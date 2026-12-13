@@ -1,0 +1,235 @@
+"""Binary-first DSMZ StrainInfo v2 REST API client and SoA culture-collection models."""
+
+import urllib.parse
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from typing import Any, ClassVar, Self
+
+import numpy as np
+
+from baclib.client.base import Client
+from baclib.struct import Batch, Column, View
+from baclib.types import Types
+
+
+class StrainPassport(View["StrainPassports"]):
+    """Zero-copy scalar cursor for a DSMZ StrainInfo v2 passport in a [`StrainPassports`][baclib.client.dsmz.StrainPassports] batch."""
+
+    __slots__ = ()
+    _batch: StrainPassports
+
+    si_id = Column("si_ids", int)
+    taxon_name = Column("taxon_names", bytes)
+    ncbi_taxid = Column("ncbi_taxids", int)
+    bacdive_id = Column("bacdive_ids", int)
+    type_strain = Column("type_strains", bool)
+    designations = Column("designations", bytes)
+    pmids = Column("pmids", bytes)
+    dois = Column("dois", bytes)
+    sequence_accessions = Column("sequence_accessions", bytes)
+    genome_accessions = Column("genome_accessions", bytes)
+
+    def __init__(
+        self,
+        si_id: int,
+        taxon_name: bytes = b"",
+        ncbi_taxid: int = 0,
+        bacdive_id: int = 0,
+        type_strain: bool = False,
+        designations: bytes = b"",
+        pmids: bytes = b"",
+        dois: bytes = b"",
+        sequence_accessions: bytes = b"",
+        genome_accessions: bytes = b"",
+    ) -> None:
+        self._bind_row(
+            si_ids=int(si_id),
+            taxon_names=taxon_name,
+            ncbi_taxids=int(ncbi_taxid),
+            bacdive_ids=int(bacdive_id),
+            type_strains=bool(type_strain),
+            designations=designations,
+            pmids=pmids,
+            dois=dois,
+            sequence_accessions=sequence_accessions,
+            genome_accessions=genome_accessions,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class StrainPassports(Batch[StrainPassport]):
+    """Contiguous Structure-of-Arrays batch of DSMZ StrainInfo v2 passports."""
+
+    si_ids: Types.Int32Array
+    taxon_names: Types.BytesArray
+    ncbi_taxids: Types.Int32Array
+    bacdive_ids: Types.Int32Array
+    type_strains: Types.BoolArray
+    designations: Types.BytesArray
+    pmids: Types.BytesArray
+    dois: Types.BytesArray
+    sequence_accessions: Types.BytesArray
+    genome_accessions: Types.BytesArray
+
+    @classmethod
+    def from_raw_dicts(cls, items: Iterable[dict[str, Any]]) -> Self:
+        """Pack an iterable of StrainInfo `/v2/data/strain/max/` JSON objects into a `StrainPassports` SoA batch."""
+        si_list: list[int] = []
+        tax_list: list[bytes] = []
+        ncbi_list: list[int] = []
+        bd_list: list[int] = []
+        ts_list: list[bool] = []
+        des_col: list[bytes] = []
+        pmid_col: list[bytes] = []
+        doi_col: list[bytes] = []
+        seq_col: list[bytes] = []
+        gen_col: list[bytes] = []
+
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            si_obj = strain_sub if isinstance(strain_sub := raw.get("strain"), dict) else raw
+            raw_id = raw_si if (raw_si := si_obj.get("siID")) is not None else si_obj.get("id")
+            if not ((raw_id_s := str(raw_id or "")).isdigit() and (si_id := int(raw_id_s)) > 0):
+                continue
+
+            taxon = si_obj.get("taxon")
+            if isinstance(taxon, dict):
+                taxon_name = str(taxon.get("name") or "").strip().encode("utf-8")
+                ncbi_taxid = int(ncbi_s) if (ncbi_s := str(taxon.get("ncbi") or "")).isdigit() else 0
+            else:
+                taxon_name = b""
+                ncbi_taxid = 0
+
+            raw_bd = bd_val if (bd_val := si_obj.get("bdID")) is not None else si_obj.get("bacdive")
+            bacdive_id = int(raw_bd_s) if (raw_bd_s := str(raw_bd or "")).isdigit() else 0
+            type_strain = bool(si_obj["typeStrain"] if "typeStrain" in si_obj else si_obj.get("type_strain"))
+
+            des_seen: dict[bytes, None] = {}
+            if isinstance(rel := si_obj.get("relation"), dict):
+                for c_item in (rel.get("deposit") or ()) or (rel.get("culture") or ()):
+                    if isinstance(c_item, dict) and (
+                        sn := str(c_item.get("designation") or c_item.get("strain_number") or "").strip()
+                    ):
+                        des_seen.setdefault(sn.encode("utf-8"), None)
+                for d_item in rel.get("designation") or ():
+                    if sn_d := str(d_item.get("designation") if isinstance(d_item, dict) else d_item or "").strip():
+                        des_seen.setdefault(sn_d.encode("utf-8"), None)
+            for dep_item in raw.get("deposits") or ():
+                if isinstance(dep_item, dict) and (sn_dep := str(dep_item.get("designation") or "").strip()):
+                    des_seen.setdefault(sn_dep.encode("utf-8"), None)
+
+            pmid_seen: dict[bytes, None] = {}
+            doi_seen: dict[bytes, None] = {}
+            for lit in si_obj.get("literature") or ():
+                if isinstance(lit, dict):
+                    if (pm_raw := str(lit.get("pubmed") or "").strip()).isdigit() and int(pm_raw) > 0:
+                        pmid_seen.setdefault(pm_raw.encode("ascii"), None)
+                    if doi_raw := str(lit.get("doi") or "").strip():
+                        doi_seen.setdefault(doi_raw.encode("utf-8"), None)
+
+            seq_seen: dict[bytes, None] = {}
+            gen_seen: dict[bytes, None] = {}
+            for seq in (si_obj.get("sequence") or ()) or (si_obj.get("sequences") or ()):
+                if isinstance(seq, dict) and (
+                    acc := str(seq.get("accessionNumber") or seq.get("accession") or "").strip()
+                ):
+                    acc_b = acc.encode("ascii", errors="ignore")
+                    s_type = str(seq.get("type") or "").lower()
+                    if "genome" in s_type or acc.startswith(("GCA_", "GCF_")):
+                        gen_seen.setdefault(acc_b, None)
+                    elif s_type != "rrnaop":
+                        seq_seen.setdefault(acc_b, None)
+
+            si_list.append(si_id)
+            tax_list.append(taxon_name)
+            ncbi_list.append(ncbi_taxid)
+            bd_list.append(bacdive_id)
+            ts_list.append(type_strain)
+            des_col.append(b";".join(des_seen))
+            pmid_col.append(b";".join(pmid_seen))
+            doi_col.append(b";".join(doi_seen))
+            seq_col.append(b";".join(seq_seen))
+            gen_col.append(b";".join(gen_seen))
+
+        if not si_list:
+            return cls.empty()
+        return cls(
+            si_ids=np.array(si_list, dtype=np.int32),
+            taxon_names=np.array(tax_list, dtype="S"),
+            ncbi_taxids=np.array(ncbi_list, dtype=np.int32),
+            bacdive_ids=np.array(bd_list, dtype=np.int32),
+            type_strains=np.array(ts_list, dtype=np.bool_),
+            designations=np.array(des_col, dtype="S"),
+            pmids=np.array(pmid_col, dtype="S"),
+            dois=np.array(doi_col, dtype="S"),
+            sequence_accessions=np.array(seq_col, dtype="S"),
+            genome_accessions=np.array(gen_col, dtype="S"),
+        )
+
+
+class StrainInfoClient(Client):
+    """Client for the public DSMZ StrainInfo v2 REST API."""
+
+    DEFAULT_BASE_URL: ClassVar[str] = "https://api.straininfo.dsmz.de/v2"
+
+    def __init__(
+        self,
+        *,
+        base_url: str | bytes = DEFAULT_BASE_URL,
+        timeout: float = 30.0,
+        max_concurrency: int = 5,
+        polite_delay: float = 0.05,
+        recorder: Any | None = None,
+    ) -> None:
+        super().__init__(
+            base_url=base_url,
+            user_agent="baclib-straininfo-client/0.1",
+            timeout=timeout,
+            max_concurrency=max_concurrency,
+            polite_delay=polite_delay,
+            recorder=recorder,
+            headers={"Accept": "application/json"},
+        )
+
+    def _search_ids(self, path: str) -> Types.Int32Array:
+        if isinstance(raw_ids := self.get_json(path, allow_404=True), list) and raw_ids:
+            return np.array([v for x in raw_ids if (v := int(x)) > 0], dtype=np.int32)
+        return Types.EMPTY_I32
+
+    def search_by_taxon(self, taxon_name: str | bytes) -> Types.Int32Array:
+        """Return all StrainInfo IDs (`SI-ID`s) for a species or genus name as a 1D `int32` array."""
+        return self._search_ids(f"search/strain/tax_name/{urllib.parse.quote(self._to_str(taxon_name).strip())}")
+
+    def search_by_cc_no(self, cc_no: str | bytes) -> Types.Int32Array:
+        """Return matching `SI-ID`s for a culture collection number (e.g. `b"ATCC 25238"`)."""
+        return self._search_ids(f"search/strain/cc_no/{urllib.parse.quote(self._to_str(cc_no).strip())}")
+
+    def search_by_designation(self, designation: str | bytes) -> Types.Int32Array:
+        """Return matching `SI-ID`s for an arbitrary strain designation."""
+        return self._search_ids(f"search/strain/des/{urllib.parse.quote(self._to_str(designation).strip())}")
+
+    def search_by_collection(self, collection_code: str | bytes) -> Types.Int32Array:
+        """Return all `SI-ID`s deposited in a culture collection (e.g. `b"CNCTC"`, `b"NCTC"`, `b"ATCC"`)."""
+        return self._search_ids(f"search/strain/cc/{urllib.parse.quote(self._to_str(collection_code).strip())}")
+
+    def fetch_passports(self, si_ids: Sequence[int] | Types.Int32Array, batch_size: int = 50) -> StrainPassports:
+        """Batch-fetch [`StrainPassports`][baclib.client.dsmz.StrainPassports] for `si_ids` via `/v2/data/strain/max/{ids}`."""
+        raw_seq = si_ids.tolist() if isinstance(si_ids, np.ndarray) else si_ids
+        if not (unique_ids := list(dict.fromkeys(v for x in raw_seq if (v := int(x)) > 0))):
+            return StrainPassports.empty()
+
+        async def _fetch_chunk(chunk: Sequence[int]) -> list[dict[str, Any]]:
+            joined = ",".join(str(x) for x in chunk)
+            if isinstance(items := await self.aget_json(f"data/strain/max/{joined}", allow_404=True), list):
+                return [item for item in items if isinstance(item, dict)]
+            return []
+
+        batches = self.map_batches(
+            unique_ids, batch_size, _fetch_chunk, label="StrainInfo passports", report_single=True
+        )
+        return StrainPassports.from_raw_dicts(d for res in batches for d in res)
+
+    def fetch_taxon_passports(self, taxon_name: str | bytes, batch_size: int = 50) -> StrainPassports:
+        """Search all strains for `taxon_name` and batch-fetch their [`StrainPassports`][baclib.client.dsmz.StrainPassports]."""
+        return self.fetch_passports(self.search_by_taxon(taxon_name), batch_size=batch_size)

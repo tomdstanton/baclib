@@ -1,0 +1,74 @@
+r"""SIMD minimizers, syncmers, randstrobes, protein `AAHash` seeds, and MinHash/FracMinHash sketch tests."""
+
+import numpy as np
+
+from baclib.hashing import SplitMix64
+from baclib.seq.alphabet import Alphabet
+from baclib.seq.hashing import AAHash, NtHash2
+from baclib.seq.kmers.seeds import MinimizerSeeder, RandstrobeSeeder, SyncmerSeeder
+from baclib.seq.kmers.sketches import FracMinHashSketcher, MinHashSketcher, SketchMetric
+from baclib.seq.models import Seqs
+
+
+class TestSeeders:
+    def test_simd_minimizers_canonical_strand_invariance(self) -> None:
+        dna = Seqs.random(Alphabet.DNA, n_seqs=6, length=600, rng=7)
+        dna_rc = dna.reverse_complement()
+
+        for w in (5, 10, 11):
+            seeder = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=15, w=w, canonical=True)
+            s_fwd = seeder(dna)
+            s_rev = seeder(dna_rc)
+            assert s_fwd.total_elements > 0
+            for i in range(len(dna)):
+                np.testing.assert_array_equal(np.sort(s_fwd[i].hashes), np.sort(s_rev[i].hashes))
+
+        fwd_only = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=17, w=8, canonical=False)(dna)
+        assert np.all(fwd_only.strands == 1)
+
+    def test_syncmers_and_randstrobes(self) -> None:
+        dna = Seqs.random(Alphabet.DNA, n_seqs=4, length=500, rng=19)
+        sync = SyncmerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=15, s=5)(dna)
+        assert sync.total_elements > 0
+
+        sync_int = SyncmerSeeder(alphabet=Alphabet.DNA, hasher=SplitMix64, k=15, s=5)(dna)
+        assert sync_int.total_elements > 0
+
+        strobes = RandstrobeSeeder(alphabet=Alphabet.DNA, hasher=SplitMix64, k=15, s=11, w_min=2, w_max=8)(dna)
+        assert strobes.total_elements > 0
+
+    def test_protein_aahash_and_large_k_fallback(self) -> None:
+        prots = Seqs.random(Alphabet.AMINO, n_seqs=5, length=250, rng=23)
+        aa_seeds = MinimizerSeeder(alphabet=Alphabet.AMINO, hasher=AAHash, k=7, w=5, canonical=False)(prots)
+        assert aa_seeds.total_elements > 0
+
+        dna = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, rng=31)
+        large_k = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=41, w=7, canonical=True)(dna)
+        assert large_k.total_elements > 0
+
+
+class TestSketchers:
+    def test_minhash_and_fracminhash_similarity_metrics(self) -> None:
+        base = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, rng=101)[0].seq.tobytes()
+        mut = bytearray(base)
+        for pos in range(50, 3950, 100):
+            mut[pos] = ord("A") if mut[pos] != ord("A") else ord("C")
+        other = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, rng=202)[0].seq.tobytes()
+        seqs = Seqs.from_parts([b"s0", b"s1", b"s2"], [base, bytes(mut), other])
+
+        mh = MinHashSketcher(k=15, num_hashes=256)(seqs)
+        jac = mh.jaccard()
+        assert np.isclose(jac[0, 0], 1.0)
+        assert jac[0, 1] > 0.45
+        assert jac[0, 2] < 0.05
+
+        fmh = FracMinHashSketcher(k=15, scaled=5)(seqs)
+        ani = fmh.ani(k=15)
+        assert ani[0, 1] > 0.96
+        assert fmh.mash_distance(k=15)[0, 1] < 0.04
+
+        u, v, sims = fmh.filter_pairs(
+            min_shared=5, metric=SketchMetric.JACCARD, min_containment=0.2, upper_triangle=True
+        )
+        assert list(zip(u.tolist(), v.tolist(), strict=True)) == [(0, 1)]
+        assert float(sims[0]) > 0.2

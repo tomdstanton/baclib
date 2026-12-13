@@ -1,0 +1,61 @@
+[package]
+name = "baclib_simd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[lib]
+name = "baclib_simd"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kodama = { version = "0.3", default-features = false }
+rayon = { version = "1.11", default-features = false }
+simd-minimizers = { version = "3.1", default-features = false }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+block-aligner = { version = "0.5", default-features = false, features = ["simd_neon"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+block-aligner = { version = "0.5", default-features = false, features = ["simd_avx2"] }
+
+[build-dependencies]
+cc = { version = "1", default-features = false }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+missing_safety_doc = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+filter_map_next = "warn"
+flat_map_option = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+manual_let_else = "warn"
+manual_string_new = "warn"
+needless_bitwise_bool = "warn"
+needless_for_each = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+todo = "warn"
+uninlined_format_args = "warn"
+unnested_or_patterns = "warn"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

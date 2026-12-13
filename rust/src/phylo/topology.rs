@@ -1,0 +1,759 @@
+//! Phylogenetic subtree induction, outgroup rerooting, and midpoint rerooting.
+
+use crate::graph::{edge_is_directed, local_typed_csr};
+use crate::phylo::ops::{
+    BlPhyloTreeResult, EulerTourRmq, UNANNOTATED_SUPPORT, build_csr_from_parents, f16_bits_to_f64,
+    f64_to_f16_bits, unpack_phylo_node,
+};
+use crate::soa::buf::{BlBuf, slice_or_empty};
+use crate::soa::pool::parallel_map;
+
+// Unrooted Adjacency Contraction & Rerooting Helpers ------------------------------------------------------------------
+
+fn unrooted_adj_with_contraction(
+    n_s: usize,
+    n_e: usize,
+    node_types: &[u32],
+    edge_indptr: &[u32],
+    edge_targets: &[u32],
+    edge_types: &[u32],
+    preserve_node: i32,
+) -> (Vec<u32>, Vec<i32>, Vec<i32>, Vec<f64>, Vec<i32>) {
+    let n = n_e.saturating_sub(n_s);
+    let raw = local_typed_csr(n_s, n_e, edge_indptr, edge_targets, edge_types, true, false);
+    let cap = (raw.indptr[n] as usize) / 2 + 1;
+    let mut eu = vec![0i32; cap];
+    let mut ev = vec![0i32; cap];
+    let mut el = vec![0.0f64; cap];
+    let mut deg = vec![0i32; n];
+    let mut seen = vec![-1i32; n];
+    let mut ne = 0usize;
+
+    for u in 0..n {
+        for k in (raw.indptr[u] as usize)..(raw.indptr[u + 1] as usize) {
+            let v = raw.targets[k] as usize;
+            if v > u && seen[v] != (u as i32) {
+                seen[v] = u as i32;
+                eu[ne] = u as i32;
+                ev[ne] = v as i32;
+                let bl_bits = ((raw.etypes[k] >> 1) & 0xFFFF) as u16;
+                el[ne] = f16_bits_to_f64(bl_bits);
+                deg[u] += 1;
+                deg[v] += 1;
+                ne += 1;
+            }
+        }
+    }
+
+    let mut drop_r: i32 = -1;
+    if n > 2 {
+        for u in 0..n {
+            let w = node_types[n_s + u];
+            let is_root = ((w >> 1) & 1) != 0;
+            let (rk, sup, tid) = unpack_phylo_node(w);
+            if (u as i32) != preserve_node
+                && deg[u] == 2
+                && is_root
+                && tid == 0
+                && rk == 0
+                && sup >= UNANNOTATED_SUPPORT
+            {
+                drop_r = u as i32;
+                break;
+            }
+        }
+    }
+
+    let mut old_to_new = vec![0i32; n];
+    let (m, new_nt) = if drop_r < 0 {
+        for (u, slot) in old_to_new.iter_mut().enumerate() {
+            *slot = u as i32;
+        }
+        (n, node_types[n_s..n_e].to_vec())
+    } else {
+        let mut e1: Option<usize> = None;
+        let mut e2: Option<usize> = None;
+        let mut a = -1i32;
+        let mut b = -1i32;
+        for e in 0..ne {
+            if eu[e] == drop_r || ev[e] == drop_r {
+                let nbr = if eu[e] == drop_r { ev[e] } else { eu[e] };
+                if e1.is_none() {
+                    e1 = Some(e);
+                    a = nbr;
+                } else {
+                    e2 = Some(e);
+                    b = nbr;
+                }
+            }
+        }
+        let i1 = e1.unwrap();
+        let i2 = e2.unwrap();
+        let merged_len = el[i1] + el[i2];
+        eu[i2] = -1;
+        let mut placed = false;
+        for e in 0..ne {
+            if e != i1 && e != i2 && ((eu[e] == a && ev[e] == b) || (eu[e] == b && ev[e] == a)) {
+                el[e] = merged_len;
+                eu[i1] = -1;
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            eu[i1] = a;
+            ev[i1] = b;
+            el[i1] = merged_len;
+        }
+        let mut nnt = Vec::with_capacity(n - 1);
+        let mut w_idx = 0i32;
+        for u in 0..n {
+            if (u as i32) == drop_r {
+                old_to_new[u] = -1;
+            } else {
+                old_to_new[u] = w_idx;
+                nnt.push(node_types[n_s + u]);
+                w_idx += 1;
+            }
+        }
+        (n - 1, nnt)
+    };
+
+    let mut c_deg = vec![0i32; m];
+    for e in 0..ne {
+        if eu[e] >= 0 {
+            let nu = old_to_new[eu[e] as usize];
+            let nv = old_to_new[ev[e] as usize];
+            eu[e] = nu;
+            ev[e] = nv;
+            c_deg[nu as usize] += 1;
+            c_deg[nv as usize] += 1;
+        }
+    }
+    let mut u_ptr = vec![0i32; m + 1];
+    for i in 0..m {
+        u_ptr[i + 1] = u_ptr[i] + c_deg[i];
+    }
+    let nnz = u_ptr[m] as usize;
+    let mut u_dst = vec![0i32; nnz];
+    let mut u_len = vec![0.0f64; nnz];
+    let mut heads = u_ptr[..m].to_vec();
+    for e in 0..ne {
+        if eu[e] >= 0 {
+            let nu = eu[e] as usize;
+            let nv = ev[e] as usize;
+            let le = el[e];
+            let pa = heads[nu] as usize;
+            let pb = heads[nv] as usize;
+            u_dst[pa] = nv as i32;
+            u_len[pa] = le;
+            heads[nu] += 1;
+            u_dst[pb] = nu as i32;
+            u_len[pb] = le;
+            heads[nv] += 1;
+        }
+    }
+    (new_nt, u_ptr, u_dst, u_len, old_to_new)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn orient_from_root_or_split(
+    nt: &[u32],
+    u_ptr: &[i32],
+    u_dst: &[i32],
+    u_len: &[f64],
+    root_a: usize,
+    root_b: i32,
+    len_a: f64,
+    len_b: f64,
+) -> BlPhyloTreeResult {
+    let m = nt.len();
+    if m == 0 {
+        return BlPhyloTreeResult::empty();
+    }
+    let split = root_b >= 0 && (root_b as usize) != root_a;
+    let out_n = if split { m + 1 } else { m };
+    let mut parents = vec![-1i32; out_n];
+    let mut bl_f16 = vec![0u16; out_n];
+    let mut visited = vec![0u8; m];
+    let mut queue = Vec::with_capacity(m);
+
+    if split {
+        let rb = root_b as usize;
+        let syn_r = m as i32;
+        visited[root_a] = 1;
+        visited[rb] = 1;
+        parents[root_a] = syn_r;
+        parents[rb] = syn_r;
+        bl_f16[root_a] = f64_to_f16_bits(len_a);
+        bl_f16[rb] = f64_to_f16_bits(len_b);
+        queue.push(root_a);
+        queue.push(rb);
+    } else {
+        visited[root_a] = 1;
+        queue.push(root_a);
+    }
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        for k in (u_ptr[u] as usize)..(u_ptr[u + 1] as usize) {
+            let v = u_dst[k] as usize;
+            if visited[v] == 0 {
+                visited[v] = 1;
+                parents[v] = u as i32;
+                bl_f16[v] = f64_to_f16_bits(u_len[k]);
+                queue.push(v);
+            }
+        }
+    }
+
+    let mut taxon_ids = vec![0u32; out_n];
+    let mut ranks = vec![0u8; out_n];
+    let mut supports = vec![UNANNOTATED_SUPPORT; out_n];
+    for (i, &w) in nt.iter().enumerate() {
+        let (rk, sup, tid) = unpack_phylo_node(w);
+        ranks[i] = rk;
+        supports[i] = sup;
+        taxon_ids[i] = tid;
+    }
+    let (out_nt, out_ip, out_tg, out_et) =
+        build_csr_from_parents(&parents, &taxon_ids, &ranks, &supports, &bl_f16);
+    BlPhyloTreeResult::from_vecs(out_nt, out_ip, out_tg, out_et)
+}
+
+fn reroot_at_node_core(
+    n_s: usize,
+    n_e: usize,
+    node_types: &[u32],
+    edge_indptr: &[u32],
+    edge_targets: &[u32],
+    edge_types: &[u32],
+    new_root_loc: usize,
+) -> BlPhyloTreeResult {
+    if n_e <= n_s {
+        return BlPhyloTreeResult::empty();
+    }
+    let (nt, u_ptr, u_dst, u_len, old_to_new) = unrooted_adj_with_contraction(
+        n_s,
+        n_e,
+        node_types,
+        edge_indptr,
+        edge_targets,
+        edge_types,
+        new_root_loc as i32,
+    );
+    orient_from_root_or_split(
+        &nt,
+        &u_ptr,
+        &u_dst,
+        &u_len,
+        old_to_new[new_root_loc] as usize,
+        -1,
+        0.0,
+        0.0,
+    )
+}
+
+fn tree_bfs_farthest(
+    start_u: usize,
+    u_ptr: &[i32],
+    u_dst: &[i32],
+    u_len: &[f64],
+) -> (usize, Vec<f64>, Vec<i32>) {
+    let m = u_ptr.len().saturating_sub(1);
+    let mut dists = vec![-1.0f64; m];
+    let mut parents = vec![-1i32; m];
+    let mut queue = Vec::with_capacity(m);
+    dists[start_u] = 0.0;
+    queue.push(start_u);
+    let mut head = 0usize;
+    let mut far_u = start_u;
+    let mut max_d = 0.0f64;
+
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        let du = dists[u];
+        if du > max_d {
+            max_d = du;
+            far_u = u;
+        }
+        for k in (u_ptr[u] as usize)..(u_ptr[u + 1] as usize) {
+            let v = u_dst[k] as usize;
+            if dists[v] < 0.0 {
+                dists[v] = du + u_len[k];
+                parents[v] = u as i32;
+                queue.push(v);
+            }
+        }
+    }
+    (far_u, dists, parents)
+}
+
+pub(crate) fn reroot_midpoint_core(
+    n_s: usize,
+    n_e: usize,
+    node_types: &[u32],
+    edge_indptr: &[u32],
+    edge_targets: &[u32],
+    edge_types: &[u32],
+) -> BlPhyloTreeResult {
+    if n_e.saturating_sub(n_s) <= 1 {
+        return reroot_at_node_core(
+            n_s,
+            n_e,
+            node_types,
+            edge_indptr,
+            edge_targets,
+            edge_types,
+            0,
+        );
+    }
+    let (nt, u_ptr, u_dst, u_len, _) = unrooted_adj_with_contraction(
+        n_s,
+        n_e,
+        node_types,
+        edge_indptr,
+        edge_targets,
+        edge_types,
+        -1,
+    );
+    let m = nt.len();
+    if m <= 1 {
+        return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, 0, -1, 0.0, 0.0);
+    }
+
+    let (far_a, _, _) = tree_bfs_farthest(0, &u_ptr, &u_dst, &u_len);
+    let (far_b, dists, parents) = tree_bfs_farthest(far_a, &u_ptr, &u_dst, &u_len);
+    let diameter = dists[far_b];
+    if diameter <= 0.0 {
+        let mut path = Vec::with_capacity(m);
+        let mut curr = far_b as i32;
+        while curr >= 0 && path.len() < m {
+            path.push(curr as usize);
+            curr = parents[curr as usize];
+        }
+        let mid_u = path[path.len() / 2];
+        if u_ptr[mid_u + 1] - u_ptr[mid_u] > 1 {
+            return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, mid_u, -1, 0.0, 0.0);
+        }
+        let p_mid = parents[far_b];
+        if p_mid >= 0 {
+            return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, far_b, p_mid, 0.0, 0.0);
+        }
+        return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, 0, -1, 0.0, 0.0);
+    }
+
+    let half_d = 0.5 * diameter;
+    let mut curr = far_b as i32;
+    while curr >= 0 {
+        let cu = curr as usize;
+        let p = parents[cu];
+        if p < 0 {
+            break;
+        }
+        let pu = p as usize;
+        if dists[pu] <= half_d && half_d <= dists[cu] {
+            if (dists[cu] - half_d).abs() <= 1e-7 && (u_ptr[cu + 1] - u_ptr[cu]) > 1 {
+                return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, cu, -1, 0.0, 0.0);
+            }
+            if (dists[pu] - half_d).abs() <= 1e-7 && (u_ptr[pu + 1] - u_ptr[pu]) > 1 {
+                return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, pu, -1, 0.0, 0.0);
+            }
+            let len_p = (half_d - dists[pu]).max(0.0);
+            let len_c = ((dists[cu] - dists[pu]) - len_p).max(0.0);
+            return orient_from_root_or_split(
+                &nt, &u_ptr, &u_dst, &u_len, pu, cu as i32, len_p, len_c,
+            );
+        }
+        curr = p;
+    }
+    orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, far_a, -1, 0.0, 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_phylo_induce_subtree(
+    n_s: usize,
+    n_e: usize,
+    nt_ptr: *const u32,
+    nt_len: usize,
+    ip_ptr: *const u32,
+    ip_len: usize,
+    tg_ptr: *const u32,
+    et_ptr: *const u32,
+    edges_len: usize,
+    query_ptr: *const i32,
+    n_q: usize,
+    out: *mut BlPhyloTreeResult,
+) {
+    if out.is_null() {
+        return;
+    }
+    let n = n_e.saturating_sub(n_s);
+    if n == 0 || n_q == 0 || query_ptr.is_null() {
+        unsafe {
+            *out = BlPhyloTreeResult::empty();
+        }
+        return;
+    }
+    let nt = unsafe { slice_or_empty(nt_ptr, nt_len) };
+    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
+    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
+    let et = unsafe { slice_or_empty(et_ptr, edges_len) };
+    let queries = unsafe { slice_or_empty(query_ptr, n_q) };
+
+    if n_e > nt.len() || n_e >= ip.len() {
+        unsafe {
+            *out = BlPhyloTreeResult::empty();
+        }
+        return;
+    }
+    let rmq = EulerTourRmq::build(n_s, n_e, ip, tg, et, true);
+    let mut q_keys: Vec<(i32, usize)> = queries
+        .iter()
+        .filter_map(|&u| {
+            if u >= 0 && (u as usize) < n {
+                let uu = u as usize;
+                Some((rmq.tin[uu], uu))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if q_keys.is_empty() {
+        unsafe {
+            *out = BlPhyloTreeResult::empty();
+        }
+        return;
+    }
+    q_keys.sort_unstable();
+    q_keys.dedup_by_key(|x| x.1);
+
+    let mut in_vtree = vec![false; n];
+    let mut v_list: Vec<(i32, usize)> = Vec::with_capacity(2 * q_keys.len());
+    for (idx, &(_, u)) in q_keys.iter().enumerate() {
+        if !in_vtree[u] {
+            in_vtree[u] = true;
+            v_list.push((rmq.tin[u], u));
+        }
+        if idx > 0 {
+            let anc = rmq.lca(q_keys[idx - 1].1, u);
+            if anc >= 0 {
+                let au = anc as usize;
+                if !in_vtree[au] {
+                    in_vtree[au] = true;
+                    v_list.push((rmq.tin[au], au));
+                }
+            }
+        }
+    }
+    v_list.sort_unstable();
+
+    let m = v_list.len();
+    let mut new_parents = vec![-1i32; m];
+    let mut bl_f16 = vec![0u16; m];
+    let mut stack: Vec<usize> = Vec::with_capacity(m);
+
+    for (i, &(_, u_orig)) in v_list.iter().enumerate() {
+        while let Some(&top_i) = stack.last() {
+            let top_orig = v_list[top_i].1;
+            if rmq.tin[top_orig] <= rmq.tin[u_orig] && rmq.tout[u_orig] <= rmq.tout[top_orig] {
+                break;
+            }
+            stack.pop();
+        }
+        if let Some(&p_idx) = stack.last() {
+            let p_orig = v_list[p_idx].1;
+            new_parents[i] = p_idx as i32;
+            bl_f16[i] = f64_to_f16_bits((rmq.root_dists[u_orig] - rmq.root_dists[p_orig]).max(0.0));
+        }
+        stack.push(i);
+    }
+
+    let mut tids = Vec::with_capacity(m);
+    let mut ranks = Vec::with_capacity(m);
+    let mut supports = Vec::with_capacity(m);
+    for &(_, u_orig) in &v_list {
+        let (rk, sup, tid) = unpack_phylo_node(nt[n_s + u_orig]);
+        ranks.push(rk);
+        supports.push(sup);
+        tids.push(tid);
+    }
+    let (out_nt, out_ip, out_tg, out_et) =
+        build_csr_from_parents(&new_parents, &tids, &ranks, &supports, &bl_f16);
+    unsafe {
+        *out = BlPhyloTreeResult::from_vecs(out_nt, out_ip, out_tg, out_et);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_phylo_reroot_outgroup(
+    n_s: usize,
+    n_e: usize,
+    nt_ptr: *const u32,
+    nt_len: usize,
+    ip_ptr: *const u32,
+    ip_len: usize,
+    tg_ptr: *const u32,
+    et_ptr: *const u32,
+    edges_len: usize,
+    outgroup_loc: usize,
+    out: *mut BlPhyloTreeResult,
+) {
+    if out.is_null() {
+        return;
+    }
+    let n = n_e.saturating_sub(n_s);
+    let nt_all = unsafe { slice_or_empty(nt_ptr, nt_len) };
+    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
+    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
+    let et = unsafe { slice_or_empty(et_ptr, edges_len) };
+
+    if n == 0 || outgroup_loc >= n || n_e > nt_all.len() || n_e >= ip.len() {
+        unsafe {
+            *out = BlPhyloTreeResult::empty();
+        }
+        return;
+    }
+    if n == 1 {
+        unsafe {
+            *out = reroot_at_node_core(n_s, n_e, nt_all, ip, tg, et, 0);
+        }
+        return;
+    }
+
+    let mut orig_parent: i32 = -1;
+    'outer: for u_loc in 0..n {
+        let gu = n_s + u_loc;
+        let ke = (ip[gu + 1] as usize).min(tg.len()).min(et.len());
+        for k in (ip[gu] as usize)..ke {
+            if (tg[k] as usize) == n_s + outgroup_loc && edge_is_directed(et[k]) {
+                orig_parent = u_loc as i32;
+                break 'outer;
+            }
+        }
+    }
+
+    let (nt, u_ptr, u_dst, u_len, old_to_new) =
+        unrooted_adj_with_contraction(n_s, n_e, nt_all, ip, tg, et, outgroup_loc as i32);
+    let og = old_to_new[outgroup_loc] as usize;
+    let s_og = u_ptr[og] as usize;
+    let e_og = u_ptr[og + 1] as usize;
+    if e_og - s_og == 1 {
+        let nbr = u_dst[s_og];
+        let half_l = 0.5 * u_len[s_og];
+        unsafe {
+            *out = orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, og, nbr, half_l, half_l);
+        }
+        return;
+    }
+
+    if orig_parent >= 0 {
+        let mut ing = old_to_new[orig_parent as usize];
+        if ing < 0 {
+            let g_og = n_s + outgroup_loc;
+            for k in s_og..e_og {
+                let cand = u_dst[k];
+                let mut was_child = false;
+                for ko in (ip[g_og] as usize)..(ip[g_og + 1] as usize) {
+                    let gv = tg[ko] as usize;
+                    if gv >= n_s && gv < n_e {
+                        let v_loc = gv - n_s;
+                        if old_to_new[v_loc] == cand && edge_is_directed(et[ko]) {
+                            was_child = true;
+                            break;
+                        }
+                    }
+                }
+                if !was_child {
+                    ing = cand;
+                    break;
+                }
+            }
+        }
+        if ing >= 0 {
+            for k in s_og..e_og {
+                if u_dst[k] == ing {
+                    let half_l = 0.5 * u_len[k];
+                    unsafe {
+                        *out = orient_from_root_or_split(
+                            &nt, &u_ptr, &u_dst, &u_len, og, ing, half_l, half_l,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    unsafe {
+        *out = orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, og, -1, 0.0, 0.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_phylo_reroot_midpoint(
+    n_s: usize,
+    n_e: usize,
+    nt_ptr: *const u32,
+    nt_len: usize,
+    ip_ptr: *const u32,
+    ip_len: usize,
+    tg_ptr: *const u32,
+    et_ptr: *const u32,
+    edges_len: usize,
+    out: *mut BlPhyloTreeResult,
+) {
+    if out.is_null() {
+        return;
+    }
+    let nt = unsafe { slice_or_empty(nt_ptr, nt_len) };
+    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
+    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
+    let et = unsafe { slice_or_empty(et_ptr, edges_len) };
+    unsafe {
+        *out = reroot_midpoint_core(n_s, n_e, nt, ip, tg, et);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_phylo_collapse_to_rank(
+    no_ptr: *const u32,
+    n_graphs: usize,
+    nt_ptr: *const u32,
+    nt_len: usize,
+    ip_ptr: *const u32,
+    ip_len: usize,
+    tg_ptr: *const u32,
+    et_ptr: *const u32,
+    edges_len: usize,
+    target_rank: u8,
+    out_node_offsets: *mut BlBuf,
+    out_tree: *mut BlPhyloTreeResult,
+) {
+    if out_node_offsets.is_null() || out_tree.is_null() {
+        return;
+    }
+    if n_graphs == 0 || no_ptr.is_null() {
+        unsafe {
+            *out_node_offsets = BlBuf::from_vec(vec![0u32]);
+            *out_tree = BlPhyloTreeResult::empty();
+        }
+        return;
+    }
+    let no = unsafe { slice_or_empty(no_ptr, n_graphs + 1) };
+    let nt = unsafe { slice_or_empty(nt_ptr, nt_len) };
+    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
+    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
+    let et = unsafe { slice_or_empty(et_ptr, edges_len) };
+
+    let per_tree = parallel_map(n_graphs, |g| {
+        let n_s = no[g] as usize;
+        let n_e = no[g + 1] as usize;
+        let n_v = n_e.saturating_sub(n_s);
+        if n_v == 0 || n_e > nt.len() || n_e >= ip.len() {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+        let tour = EulerTourRmq::build(n_s, n_e, ip, tg, et, false);
+        let mut keep = vec![false; n_v];
+        for u_loc in 0..n_v {
+            let w = nt[n_s + u_loc];
+            let rk = ((w >> 2) & 0x3F) as u8;
+            let is_root = ((w >> 1) & 1) != 0;
+            keep[u_loc] = (rk > 0 && rk <= target_rank) || (is_root && rk == 0);
+        }
+        for u_loc in 0..n_v {
+            if keep[u_loc] {
+                let mut curr = tour.parents[u_loc];
+                let mut steps = 0usize;
+                while curr >= 0 && (curr as usize) < n_v && !keep[curr as usize] && steps <= n_v {
+                    keep[curr as usize] = true;
+                    curr = tour.parents[curr as usize];
+                    steps += 1;
+                }
+            }
+        }
+        let mut old_to_new = vec![u32::MAX; n_v];
+        let mut kept_u = Vec::with_capacity(n_v);
+        for (u_loc, &k_flag) in keep.iter().enumerate() {
+            if k_flag {
+                old_to_new[u_loc] = kept_u.len() as u32;
+                kept_u.push(u_loc);
+            }
+        }
+        let m = kept_u.len();
+        if m == 0 {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+        let mut deg_g = Vec::with_capacity(m);
+        let mut in_deg = vec![0u32; m];
+        let mut tg_loc = Vec::new();
+        let mut et_loc = Vec::new();
+        for (new_u, &u_loc) in kept_u.iter().enumerate() {
+            let gu = n_s + u_loc;
+            let ks = ip[gu] as usize;
+            let ke = (ip[gu + 1] as usize).min(tg.len()).min(et.len());
+            let mut out_d = 0u32;
+            for k in ks..ke {
+                let gv = tg[k] as usize;
+                if gv >= n_s && gv < n_e {
+                    let new_v = old_to_new[gv - n_s];
+                    if new_v != u32::MAX {
+                        tg_loc.push(new_v);
+                        et_loc.push(et[k]);
+                        out_d += 1;
+                        if (new_v as usize) != new_u {
+                            in_deg[new_v as usize] += 1;
+                        }
+                    }
+                }
+            }
+            deg_g.push(out_d);
+        }
+        let mut nt_g = Vec::with_capacity(m);
+        for (new_u, &u_loc) in kept_u.iter().enumerate() {
+            let flags = u32::from(deg_g[new_u] == 0) | (u32::from(in_deg[new_u] == 0) << 1);
+            nt_g.push((nt[n_s + u_loc] & !3u32) | flags);
+        }
+        (nt_g, deg_g, tg_loc, et_loc)
+    });
+
+    let mut new_no = Vec::with_capacity(n_graphs + 1);
+    new_no.push(0u32);
+    let mut tot_v = 0usize;
+    let mut tot_e = 0usize;
+    for (nt_g, _, tg_g, _) in &per_tree {
+        tot_v += nt_g.len();
+        tot_e += tg_g.len();
+        new_no.push(tot_v as u32);
+    }
+
+    let mut out_nt = Vec::with_capacity(tot_v);
+    let mut out_ip = Vec::with_capacity(tot_v + 1);
+    out_ip.push(0u32);
+    let mut out_tg = Vec::with_capacity(tot_e);
+    let mut out_et = Vec::with_capacity(tot_e);
+    let mut cur_ip = 0u32;
+
+    for (g, (nt_g, deg_g, tg_g, et_g)) in per_tree.into_iter().enumerate() {
+        let base_v = new_no[g];
+        out_nt.extend_from_slice(&nt_g);
+        for d in deg_g {
+            cur_ip += d;
+            out_ip.push(cur_ip);
+        }
+        out_tg.extend(tg_g.into_iter().map(|v| base_v + v));
+        out_et.extend_from_slice(&et_g);
+    }
+
+    unsafe {
+        *out_node_offsets = BlBuf::from_vec(new_no);
+        *out_tree = BlPhyloTreeResult::from_vecs(out_nt, out_ip, out_tg, out_et);
+    }
+}

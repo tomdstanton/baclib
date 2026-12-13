@@ -1,0 +1,184 @@
+[project]
+site_url = "https://baclib.github.io/baclib/"
+site_name = "baclib"
+site_description = "High-performance zero-copy Structure-of-Arrays (SoA) and Rust SIMD Python library for bacterial genomics"
+site_author = "Tom Stanton"
+copyright = "Copyright &copy; 2026 Tom Stanton — baclib"
+
+repo_url = "https://github.com/baclib/baclib"
+repo_name = "baclib/baclib"
+edit_uri = "edit/main/docs/"
+
+nav = [
+  { "Overview" = [
+    { "Home" = "index.md" },
+    { "Architecture" = "architecture.md" },
+  ] },
+  { "API Reference" = [
+    { "Overview" = "reference/index.md" },
+  ] },
+  { "Community" = [
+    "citation.md",
+    "conduct.md",
+    "contributing.md",
+    "releases.md",
+  ] },
+]
+
+extra_css = ["stylesheets/extra.css"]
+
+[project.theme]
+custom_dir = "docs/overrides"
+favicon = "assets/favicon.svg"
+language = "en"
+features = [
+  "announce.dismiss",
+  "content.action.edit",
+  "content.action.view",
+  "content.code.annotate",
+  "content.code.copy",
+  "content.code.select",
+  "content.footnote.tooltips",
+  "content.tabs.link",
+  "content.tooltips",
+  "navigation.footer",
+  "navigation.indexes",
+  "navigation.instant",
+  "navigation.instant.prefetch",
+  "navigation.instant.progress",
+  "navigation.path",
+  "navigation.sections",
+  "navigation.tabs",
+  "navigation.tabs.sticky",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+  "toc.follow",
+]
+
+[project.theme.icon]
+logo = "lucide/dna"
+repo = "fontawesome/brands/github"
+
+[project.theme.font]
+text = "Inter"
+code = "JetBrains Mono"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "cyan"
+accent = "indigo"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "cyan"
+accent = "indigo"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[[project.extra.social]]
+icon = "fontawesome/brands/github"
+link = "https://github.com/baclib/baclib"
+name = "baclib on GitHub"
+
+[project.extra.status]
+new = "Recently added"
+deprecated = "Deprecated"
+
+[project.plugins.search]
+enabled = true
+
+[project.plugins.tags]
+enabled = true
+
+[project.plugins.autorefs]
+enabled = true
+
+[project.plugins.gh-admonitions]
+enabled = true
+
+[project.plugins.glightbox]
+enabled = true
+
+[project.plugins.llmstxt]
+enabled = true
+markdown_description = "baclib: High-performance zero-copy Structure-of-Arrays (SoA) and Rust SIMD Python library for bacterial genomics, gene prediction, sequence alignment, Profile-HMMs, motif scanning, assembly graphs, pathways, phylogenetics, and async repository clients."
+full_output = "llms-full.txt"
+
+[project.plugins.llmstxt.sections]
+"Overview & Architecture" = [
+  { "index.md" = "baclib Home, Core Capabilities, Quickstart, and Installation" },
+  { "architecture.md" = "Zero-copy Structure-of-Arrays (Batch, RaggedBatch, View, BitPacked) and Rust C-ABI SIMD engine (baclib_simd)" },
+]
+"API Reference" = [
+  { "reference/index.md" = "Overview of baclib modules across core SoA, io, seq, graph, math, phylo, and client" },
+]
+"Community" = [
+  { "citation.md" = "How to cite baclib in academic publications" },
+  { "conduct.md" = "Contributor Covenant Code of Conduct" },
+  { "contributing.md" = "Local development setup, testing, and pull request guidelines" },
+  { "releases.md" = "Version history and changelog" },
+]
+
+[project.plugins.mkdocstrings]
+enabled = true
+default_handler = "python"
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["src"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+show_source = true
+show_root_heading = true
+show_root_full_path = false
+show_symbol_type_heading = true
+show_symbol_type_toc = true
+separate_signature = true
+show_signature_annotations = true
+signature_crossrefs = true
+members_order = "source"
+group_by_category = true
+summary = true
+inherited_members = false
+filters = ["!^_"]
+
+[project.markdown_extensions]
+abbr = {}
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+toc.permalink = true
+pymdownx.arithmatex.generic = true
+pymdownx.betterem = {}
+pymdownx.caret = {}
+pymdownx.details = {}
+pymdownx.emoji.emoji_generator = "zensical.extensions.emoji.to_svg"
+pymdownx.emoji.emoji_index = "zensical.extensions.emoji.twemoji"
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.keys = {}
+pymdownx.magiclink = {}
+pymdownx.mark = {}
+pymdownx.smartsymbols = {}
+pymdownx.snippets = { base_path = ["."] }
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true
+pymdownx.tasklist.custom_checkbox = true
+pymdownx.tilde = {}

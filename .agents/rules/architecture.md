@@ -1,0 +1,30 @@
+---
+trigger: always_on
+description: Strict baclib 100% class-encapsulated SoA, View/Batch, BitPacked, Types, Arrow, and Rust baclib_simd FFI architectural invariants.
+---
+
+# baclib Architectural Invariants
+
+- **100% class-encapsulated modules — zero floating functions or module globals**:
+  - Every function, kernel, helper, lookup table, and constant in `src/baclib/` (excluding `hatch-vcs` `_version.py`) MUST live inside a class (`Struct`, `Batch`, `RaggedBatch`, `View`, `BitPacked`, or a `@final` static namespace class like `Types`, `Arrow`, `LinAlg`, `Native*`).
+  - Never emit module-level `def`s (`def _init_*`, `def _build_*`, `def export_*`), module-level variables/LUTs (`_CHAR_LUT`, `_RBS_LUT`, `_LIVE_EXPORTS`), or `global`-mutating callback hooks (`set_*_hook`) to work around circular/split modules.
+  - Own static lookup tables as `ClassVar[Types.*Array]` directly on the owning class (locked via `.flags.writeable = False` and passed as explicit kernel arguments from Python methods), or as `field(init=False)` arrays populated and locked in `__post_init__`.
+- **Use `Types.*` directly everywhere — never re-alias array types**:
+  - Annotate fields, parameters, and return types directly with `Types.UInt8Array`, `Types.Int32Array`, `Types.UInt32Array`, `Types.UInt64Array`, `Types.Float64Array[int, int]`, `Types.BytesArray`, etc.
+  - Never define module-local shorthand aliases such as `type _U8 = Types.UInt8Array` or `type _I32 = Types.Int32Array`.
+- **Never duplicate `Batch` / `RaggedBatch` with ad-hoc container dataclasses**:
+  - Variable-length byte/element tapes belong in `RaggedBatch` subclasses (e.g. `Seqs`, `Cigars`), never standalone pseudo-batches (`ArrowVarBytes`) re-implementing `offsets` / `lengths` slicing and conversions.
+- **Use `BitPacked` + `BitField` for all bit-packed integer words**:
+  - Subclass `BitPacked` (or `Node` / `Edge`) with `BitField(shift=..., width=...)` descriptors for every packed 32/64-bit primitive (`Atom`, `Bond`, `CigarStep`, etc.).
+  - Never hand-roll raw `<<` / `&` `pack`/`unpack` static methods on `IntEnum`s or scatter magic shift/mask literals across Python methods; use `BitField.extract`, `encode`, and `pack`, and keep matching bit-layout constants synchronized in `rust/src/`.
+- **Compiled kernels live in Rust (`rust/src/`) via `@final class Native*` FFI — zero Numba / `llvmlite`**:
+  - baclib's sole runtime Python dependency is `numpy>=2.4`. Never import `numba` or `llvmlite` anywhere in `src/baclib/` or `tests/`.
+  - Implement all compute-intensive, parallel, and SIMD kernels in Rust (`rust/src/`) with strictly `cargo-deny`-gated, minimal `default-features = false` numerical/concurrency crates (`rayon`, `faer`, `statrs`; banning `rand`, `nalgebra`, and `serde`), using the `pool::parallel_for` / `pool::install` Rayon work-stealing pool and `BlBuf` zero-copy ownership transfer.
+  - Expose every `extern "C" fn bl_*` symbol strictly through a `@final class Native*` static namespace in `src/baclib/native/` (using `ctypes` lazy binding via `Native.lib()` and `Native.take_array(...)` for Rust-allocated output buffers).
+- **Strict `View` cursor purity & `Embedder` boundaries**:
+  - `View` subclasses expose **only** `__init__`, zero-copy slice properties, and `Column` descriptors — zero compiled kernels, zero multi-record factories, and zero `self.to_batch().<op>()[0]` wrappers.
+  - Subclass `Embedder[I, O]` **only** when `O` is a genuine `Embeddings` / `RaggedEmbeddings` feature representation; keep pairwise/relational/codec operations on `Batch` / `RaggedBatch` or a `Struct` engine.
+- **Module DAG, structural linting, & file budgets**:
+  - Keep all `__init__.py` files `0` bytes (zero `__all__`, shims, or re-exports), zero `if TYPE_CHECKING:` blocks, zero function-local imports, and zero `mod.rs` files in `rust/src/` (use Rust 2024 `parent.rs` + `parent/child.rs` layout).
+  - Keep every `rust/src/**/*.rs <= 1,000` LOC (after `cargo fmt`, excluding `rust/vendor/**`), every `src/baclib/**/*.py <= 1,100` LOC, and every `tests/*.py <= 350` LOC (after `ruff format`).
+  - Enforce all file budgets and `sgconfig.yml` AST rules via `just arch` (`scripts/check_architecture.py` + `ast-grep scan`).

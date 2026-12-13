@@ -1,0 +1,197 @@
+id: no-floating-python-def
+language: Python
+severity: error
+message: "Floating module-level `def` is forbidden in `src/baclib/`; encapsulate all functions and methods inside a class."
+files:
+  - src/baclib/**/*.py
+ignores:
+  - src/baclib/_version.py
+rule:
+  kind: function_definition
+  not:
+    inside:
+      kind: class_definition
+      stopBy: end
+---
+id: no-module-level-global
+language: Python
+severity: error
+message: "Module-level variable assignment is forbidden in `src/baclib/`; store constants and lookup tables as `ClassVar` attributes on their owning class."
+files:
+  - src/baclib/**/*.py
+ignores:
+  - src/baclib/_version.py
+rule:
+  kind: assignment
+  has:
+    field: left
+    any:
+      - kind: identifier
+      - kind: pattern_list
+      - kind: tuple_pattern
+  not:
+    inside:
+      any:
+        - kind: class_definition
+        - kind: function_definition
+      stopBy: end
+---
+id: no-floating-type-alias
+language: Python
+severity: error
+message: "Module-level `type` aliases are forbidden in `src/baclib/`; nest `type` statements inside their owning class."
+files:
+  - src/baclib/**/*.py
+ignores:
+  - src/baclib/_version.py
+rule:
+  kind: type_alias_statement
+  not:
+    inside:
+      kind: class_definition
+      stopBy: end
+---
+id: no-global-statement
+language: Python
+severity: error
+message: "`global` statements are forbidden in `src/baclib/`; encapsulate state cleanly inside classes."
+files:
+  - src/baclib/**/*.py
+rule:
+  kind: global_statement
+---
+id: no-function-local-import
+language: Python
+severity: error
+message: "Function-local `import` statements are forbidden in `src/baclib/`; maintain a strict top-level DAG."
+files:
+  - src/baclib/**/*.py
+ignores:
+  - src/baclib/_version.py
+rule:
+  any:
+    - kind: import_statement
+    - kind: import_from_statement
+  inside:
+    kind: function_definition
+    stopBy: end
+---
+id: no-type-checking-block
+language: Python
+severity: error
+message: "`if TYPE_CHECKING:` blocks are forbidden in `src/baclib/`; resolve module cycles via a clean DAG."
+files:
+  - src/baclib/**/*.py
+rule:
+  kind: if_statement
+  has:
+    field: condition
+    regex: TYPE_CHECKING
+---
+id: no-local-array-type-alias
+language: Python
+severity: error
+message: "Do not re-alias `Types.*` arrays locally; annotate with `Types.*` directly."
+files:
+  - src/baclib/**/*.py
+ignores:
+  - src/baclib/types.py
+rule:
+  kind: type_alias_statement
+  has:
+    kind: identifier
+    regex: "^Types$"
+    stopBy: end
+---
+id: strict-view-purity
+language: Python
+severity: error
+message: "`View` / `Graph` cursor subclasses must remain zero-copy cursors: no `Native*` FFI calls and no `.to_batch()` wrappers."
+files:
+  - src/baclib/**/*.py
+ignores:
+  - src/baclib/struct.py
+rule:
+  any:
+    - kind: identifier
+      regex: "^Native[A-Z]?"
+    - pattern: self.to_batch()
+    - kind: function_definition
+      has:
+        field: name
+        regex: "^from_"
+  inside:
+    kind: class_definition
+    has:
+      field: superclasses
+      has:
+        any:
+          - kind: identifier
+            regex: "^(View|Graph|Seq|Orf|Motif)$"
+          - kind: subscript
+            has:
+              field: value
+              kind: identifier
+              regex: "^(View|Graph|Seq|Orf|Motif)$"
+    stopBy: end
+---
+id: native-ffi-boundary
+language: Python
+severity: error
+message: "Raw C-ABI `Bl*Result`/`BlBuf` structs and `Native.{lib,take_*}` marshalers are restricted to `src/baclib/native/*.py`."
+files:
+  - src/baclib/**/*.py
+ignores:
+  - src/baclib/native/*.py
+rule:
+  any:
+    - pattern: Native.lib($$$)
+    - pattern: Native.take_array($$$)
+    - pattern: Native.take_buffer($$$)
+    - pattern: Native.take_bytes($$$)
+    - pattern: Native.take_csr($$$)
+    - pattern: Native.take_clusters($$$)
+    - pattern: Native.take_pairs($$$)
+    - kind: identifier
+      regex: "^Bl([A-Z][A-Za-z0-9_]*Result|Buf|SeqsView)$"
+---
+id: require-final-on-native-namespace
+language: Python
+severity: error
+message: "`class Native*` FFI namespaces in `src/baclib/native/` must carry `@final`."
+files:
+  - src/baclib/native/*.py
+rule:
+  kind: class_definition
+  has:
+    field: name
+    regex: "^Native"
+  not:
+    inside:
+      kind: decorated_definition
+      has:
+        kind: decorator
+        regex: "@final"
+---
+id: prefer-flags-writeable
+language: Python
+severity: error
+message: "Use `arr.flags.writeable = False` instead of `arr.setflags(write=False)`."
+files:
+  - src/baclib/**/*.py
+rule:
+  pattern: $ARR.setflags($$$)
+---
+id: no-numba-or-llvmlite
+language: Python
+severity: error
+message: "`numba` and `llvmlite` are banned; implement compiled kernels in Rust (`rust/src/`) via `Native*` FFI."
+files:
+  - src/**/*.py
+  - tests/**/*.py
+rule:
+  any:
+    - pattern: import numba
+    - pattern: from numba import $$$
+    - pattern: import llvmlite
+    - pattern: from llvmlite import $$$
