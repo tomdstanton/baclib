@@ -2,6 +2,7 @@
 
 pub mod align;
 pub mod cluster;
+pub mod codons;
 pub mod csq;
 pub mod gene;
 pub mod genome;

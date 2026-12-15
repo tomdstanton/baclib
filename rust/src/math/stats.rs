@@ -1,7 +1,7 @@
 //! Exact/asymptotic hypothesis testing (`binomial_llr`, Fisher 2x2, Welch), BH/BY FDR, and rank concordance.
 
 use crate::math::metrics::exact_rank_1d_core;
-use crate::soa::buf::{slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::slice_or_empty;
 use crate::soa::pool::{SendMutPtr, parallel_for};
 
 // Hypothesis Testing & Error-Model Likelihood Primitives --------------------------------------------------------------
@@ -267,25 +267,7 @@ pub(crate) fn fdr_adjust_row_with_scale(
     }
 }
 
-pub fn fdr_adjust_1d_core(ps: &[f64], by_correction: bool, out: &mut [f64]) {
-    let n = ps.len();
-    if n == 0 {
-        return;
-    }
-    let c_m = if by_correction {
-        let mut h = 0.0f64;
-        for k in 1..=n {
-            h += 1.0 / (k as f64);
-        }
-        h
-    } else {
-        1.0
-    };
-    let mut order = Vec::with_capacity(n);
-    fdr_adjust_row_with_scale(ps, (n as f64) * c_m, &mut order, out);
-}
-
-pub fn spearman_rho_1d_core(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn spearman_rho_1d_core(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     if n < 2 || a[..n].iter().any(|v| v.is_nan()) || b[..n].iter().any(|v| v.is_nan()) {
         return f64::NAN;
@@ -434,21 +416,6 @@ pub fn kendall_tau_b_1d_core(a: &[f64], b: &[f64]) -> f64 {
     } else {
         (num / den).clamp(-1.0, 1.0)
     }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_fdr_adjust_1d(
-    p_ptr: *const f64,
-    n: usize,
-    method: u8,
-    out_ptr: *mut f64,
-) {
-    if n == 0 || out_ptr.is_null() {
-        return;
-    }
-    let ps = unsafe { slice_or_empty(p_ptr, n) };
-    let out = unsafe { slice_mut_or_empty(out_ptr, n) };
-    fdr_adjust_1d_core(ps, method != 0, out);
 }
 
 #[unsafe(no_mangle)]

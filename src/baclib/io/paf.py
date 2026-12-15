@@ -1,7 +1,7 @@
 r"""Pairwise mApping Format (`PAF`) streaming and Structure-of-Arrays `PairwiseAlignments` I/O."""
 
 from collections.abc import Buffer, Iterator, Sequence
-from io import BufferedIOBase, BytesIO, RawIOBase
+from io import BufferedIOBase, RawIOBase
 from typing import IO, Any, ClassVar
 
 import numpy as np
@@ -292,7 +292,7 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
 
     def _iter_records(self) -> Iterator[PairwiseAlignment]:
         if self._queries is None and self._targets is None:
-            yield from self.load()
+            yield from self.parse_bytes(self._read_all_bytes(), queries=self._queries, targets=self._targets)
             return
         for block in self._iter_line_chunks():
             yield from self.parse_bytes(block, queries=self._queries, targets=self._targets)
@@ -301,13 +301,8 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         r"""Load the `PAF` stream into a contiguous `PairwiseAlignments` SoA batch."""
         if limit is not None and limit <= 0:
             return PairwiseAlignments.empty()
-        if (
-            limit is None
-            or self._raw_bytes is not None
-            or isinstance(self._handle, BytesIO)
-            or (self._queries is None and self._targets is None)
-        ):
-            return self.parse_bytes(self._read_all_bytes(), queries=self._queries, targets=self._targets, limit=limit)
+        if limit is None and not self._stream_started:
+            return self.parse_bytes(self._read_all_bytes(), queries=self._queries, targets=self._targets)
         return super().load(limit=limit)
 
 

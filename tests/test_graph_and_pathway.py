@@ -166,7 +166,7 @@ class TestReactionCatalogAndPathways:
             compound_codes=[b"C00001", b"C00002", b"C00003"],
             reactions=cat,
         )
-        assert "Pathway" in repr(pw_view) and pw_view == pw_view and pw_view.to_dict()["code"] == b"map00520"
+        assert "Pathway" in repr(pw_view) and pw_view == pw_view and pw_view.code == b"map00520"
         pw = pw_view.to_batch()
         pw_rt = Pathways.from_bytes(pw.to_bytes())
         assert pw_rt.compound_codes.tolist() == [b"C00001", b"C00002", b"C00003"]

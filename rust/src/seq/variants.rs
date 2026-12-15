@@ -4,7 +4,9 @@ use crate::seq::align::cigar::{
     OP_D, OP_EQ, OP_I, OP_M, OP_N, OP_S, OP_X, cigar_span, step_len_usize, step_op,
 };
 use crate::seq::align::pileup::{left_align_deletion, left_align_insertion};
-use crate::soa::buf::{BlBuf, BlSeqsView, slice_or_empty};
+use crate::soa::buf::{
+    BlAllelesResult, BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView, slice_or_empty,
+};
 use crate::soa::pool::parallel_map_init;
 use crate::soa::simd::{reverse_bytes_simd, reverse_complement_slice};
 
@@ -17,12 +19,8 @@ pub struct BlVariantsResult {
     pub n_variants: usize,
     pub seq_indices: BlBuf,
     pub positions: BlBuf,
-    pub ref_bytes: BlBuf,
-    pub ref_offsets: BlBuf,
-    pub ref_lengths: BlBuf,
-    pub alt_bytes: BlBuf,
-    pub alt_offsets: BlBuf,
-    pub alt_lengths: BlBuf,
+    pub refs: BlAllelesResult,
+    pub alts: BlAllelesResult,
     pub qualities: BlBuf,
     pub frequencies: BlBuf,
     pub depths: BlBuf,
@@ -36,12 +34,8 @@ impl BlVariantsResult {
             n_variants: 0,
             seq_indices: BlBuf::empty::<u32>(),
             positions: BlBuf::empty::<i32>(),
-            ref_bytes: BlBuf::empty::<u8>(),
-            ref_offsets: BlBuf::empty::<i32>(),
-            ref_lengths: BlBuf::empty::<i32>(),
-            alt_bytes: BlBuf::empty::<u8>(),
-            alt_offsets: BlBuf::empty::<i32>(),
-            alt_lengths: BlBuf::empty::<i32>(),
+            refs: BlAllelesResult::empty(),
+            alts: BlAllelesResult::empty(),
             qualities: BlBuf::empty::<f32>(),
             frequencies: BlBuf::empty::<f32>(),
             depths: BlBuf::empty::<u32>(),
@@ -107,18 +101,11 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
     quals_ptr: *const u8,
     quals_len: usize,
     targets: BlSeqsView,
-    cigar_ops_ptr: *const u32,
-    cigar_ops_len: usize,
-    cigar_offs_ptr: *const i32,
-    cigar_lens_ptr: *const i32,
-    n_aln: usize,
+    cigars: BlRaggedView,
     q_idx_ptr: *const u32,
     t_idx_ptr: *const u32,
-    q_starts_ptr: *const i32,
-    q_ends_ptr: *const i32,
-    q_strands_ptr: *const i8,
-    t_starts_ptr: *const i32,
-    t_ends_ptr: *const i32,
+    q_intervals: BlIntervalsView,
+    t_intervals: BlIntervalsView,
     kmer_lut_ptr: *const u8,
     comp_lut_ptr: *const u8,
     n_syms: usize,
@@ -133,6 +120,7 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
         return;
     }
     let n_targets = targets.n_seqs;
+    let n_aln = cigars.n_records;
     if n_targets == 0
         || n_aln == 0
         || n_syms == 0
@@ -151,16 +139,16 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
         None
     };
 
-    let ops = unsafe { slice_or_empty(cigar_ops_ptr, cigar_ops_len) };
-    let c_offs = unsafe { slice_or_empty(cigar_offs_ptr, n_aln) };
-    let c_lens = unsafe { slice_or_empty(cigar_lens_ptr, n_aln) };
+    let ops = unsafe { cigars.data_slice::<u32>() };
+    let c_offs = unsafe { cigars.offsets_slice() };
+    let c_lens = unsafe { cigars.lengths_slice() };
     let q_idx = unsafe { slice_or_empty(q_idx_ptr, n_aln) };
     let t_idx = unsafe { slice_or_empty(t_idx_ptr, n_aln) };
-    let q_starts = unsafe { slice_or_empty(q_starts_ptr, n_aln) };
-    let q_ends = unsafe { slice_or_empty(q_ends_ptr, n_aln) };
-    let q_strands = unsafe { slice_or_empty(q_strands_ptr, n_aln) };
-    let t_starts = unsafe { slice_or_empty(t_starts_ptr, n_aln) };
-    let t_ends = unsafe { slice_or_empty(t_ends_ptr, n_aln) };
+    let q_starts = unsafe { q_intervals.starts_slice() };
+    let q_ends = unsafe { q_intervals.ends_slice() };
+    let q_strands = unsafe { q_intervals.strands_slice() };
+    let t_starts = unsafe { t_intervals.starts_slice() };
+    let t_ends = unsafe { t_intervals.ends_slice() };
 
     let mut tgt_deg = vec![0usize; n_targets];
     for a in 0..n_aln {
@@ -495,12 +483,8 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
             n_variants,
             seq_indices: BlBuf::from_vec(seq_indices),
             positions: BlBuf::from_vec(positions),
-            ref_bytes: BlBuf::from_vec(ref_bytes),
-            ref_offsets: BlBuf::from_vec(ref_offsets),
-            ref_lengths: BlBuf::from_vec(ref_lengths),
-            alt_bytes: BlBuf::from_vec(alt_bytes),
-            alt_offsets: BlBuf::from_vec(alt_offsets),
-            alt_lengths: BlBuf::from_vec(alt_lengths),
+            refs: BlAllelesResult::from_vecs(ref_bytes, ref_offsets, ref_lengths),
+            alts: BlAllelesResult::from_vecs(alt_bytes, alt_offsets, alt_lengths),
             qualities: BlBuf::from_vec(qualities),
             frequencies: BlBuf::from_vec(frequencies),
             depths: BlBuf::from_vec(depths),

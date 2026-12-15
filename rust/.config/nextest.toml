@@ -1,4 +1,4 @@
-# Nextest configuration for `baclib_simd`
+# Nextest configuration for `baclib-core`
 # `default` is tuned for interactive terminal feedback; `agent` emits minimal
 # token-economic output (1 summary line when green; immediate stdout only on failure).
 

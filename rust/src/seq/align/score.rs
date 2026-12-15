@@ -4,7 +4,7 @@ use crate::seq::align::cigar::{
     BlCigarsResult, OP_D, OP_EQ, OP_I, OP_M, OP_N, OP_S, OP_X, cigar_span, push_cigar_slice,
     step_len_usize, step_op,
 };
-use crate::soa::buf::{BlBuf, BlSeqsView, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 use crate::soa::simd::{
     ExactMatchLut, is_exact_match, lcp_exact_match_fast, reverse_complement_into,
@@ -147,18 +147,11 @@ pub unsafe extern "C" fn bl_score_diagonals(
 pub unsafe extern "C" fn bl_score_cigars(
     queries: BlSeqsView,
     targets: BlSeqsView,
-    cigar_ops_ptr: *const u32,
-    cigar_ops_len: usize,
-    cigar_offs_ptr: *const i32,
-    cigar_lens_ptr: *const i32,
-    n_cigars: usize,
+    cigars: BlRaggedView,
     q_idx_ptr: *const u32,
     t_idx_ptr: *const u32,
-    q_starts_ptr: *const i32,
-    q_ends_ptr: *const i32,
-    q_strands_ptr: *const i8,
-    t_starts_ptr: *const i32,
-    t_ends_ptr: *const i32,
+    q_intervals: BlIntervalsView,
+    t_intervals: BlIntervalsView,
     lut_ptr: *const i8,
     comp_lut_ptr: *const u8,
     gap_open: i32,
@@ -170,6 +163,7 @@ pub unsafe extern "C" fn bl_score_cigars(
     out_mm_ptr: *mut i32,
     out_g_ptr: *mut i32,
 ) {
+    let n_cigars = cigars.n_records;
     if n_cigars == 0
         || lut_ptr.is_null()
         || comp_lut_ptr.is_null()
@@ -184,16 +178,16 @@ pub unsafe extern "C" fn bl_score_cigars(
     let lut: &[i8; 65536] = unsafe { &*(lut_ptr as *const [i8; 65536]) };
     let comp_lut: &[u8; 256] = unsafe { &*(comp_lut_ptr as *const [u8; 256]) };
     let em = ExactMatchLut::from_lut(lut);
-    let ops = unsafe { slice_or_empty(cigar_ops_ptr, cigar_ops_len) };
-    let c_offs = unsafe { slice_or_empty(cigar_offs_ptr, n_cigars) };
-    let c_lens = unsafe { slice_or_empty(cigar_lens_ptr, n_cigars) };
+    let ops = unsafe { cigars.data_slice::<u32>() };
+    let c_offs = unsafe { cigars.offsets_slice() };
+    let c_lens = unsafe { cigars.lengths_slice() };
     let q_idx = unsafe { slice_or_empty(q_idx_ptr, n_cigars) };
     let t_idx = unsafe { slice_or_empty(t_idx_ptr, n_cigars) };
-    let q_starts = unsafe { slice_or_empty(q_starts_ptr, n_cigars) };
-    let q_ends = unsafe { slice_or_empty(q_ends_ptr, n_cigars) };
-    let q_strands = unsafe { slice_or_empty(q_strands_ptr, n_cigars) };
-    let t_starts = unsafe { slice_or_empty(t_starts_ptr, n_cigars) };
-    let t_ends = unsafe { slice_or_empty(t_ends_ptr, n_cigars) };
+    let q_starts = unsafe { q_intervals.starts_slice() };
+    let q_ends = unsafe { q_intervals.ends_slice() };
+    let q_strands = unsafe { q_intervals.strands_slice() };
+    let t_starts = unsafe { t_intervals.starts_slice() };
+    let t_ends = unsafe { t_intervals.ends_slice() };
 
     let p_sc = SendMutPtr(out_scores_ptr);
     let p_m = SendMutPtr(out_m_ptr);
@@ -325,18 +319,11 @@ pub unsafe extern "C" fn bl_score_cigars(
 pub unsafe extern "C" fn bl_refine_cigars(
     queries: BlSeqsView,
     targets: BlSeqsView,
-    cigar_ops_ptr: *const u32,
-    cigar_ops_len: usize,
-    cigar_offs_ptr: *const i32,
-    cigar_lens_ptr: *const i32,
-    n_cigars: usize,
+    cigars: BlRaggedView,
     q_idx_ptr: *const u32,
     t_idx_ptr: *const u32,
-    q_starts_ptr: *const i32,
-    q_ends_ptr: *const i32,
-    q_strands_ptr: *const i8,
-    t_starts_ptr: *const i32,
-    t_ends_ptr: *const i32,
+    q_intervals: BlIntervalsView,
+    t_intervals: BlIntervalsView,
     lut_ptr: *const i8,
     comp_lut_ptr: *const u8,
     out: *mut BlCigarsResult,
@@ -344,6 +331,7 @@ pub unsafe extern "C" fn bl_refine_cigars(
     if out.is_null() {
         return;
     }
+    let n_cigars = cigars.n_records;
     if n_cigars == 0 || lut_ptr.is_null() || comp_lut_ptr.is_null() {
         unsafe {
             *out = BlCigarsResult::empty();
@@ -353,16 +341,16 @@ pub unsafe extern "C" fn bl_refine_cigars(
     let lut: &[i8; 65536] = unsafe { &*(lut_ptr as *const [i8; 65536]) };
     let comp_lut: &[u8; 256] = unsafe { &*(comp_lut_ptr as *const [u8; 256]) };
     let em = ExactMatchLut::from_lut(lut);
-    let ops = unsafe { slice_or_empty(cigar_ops_ptr, cigar_ops_len) };
-    let c_offs = unsafe { slice_or_empty(cigar_offs_ptr, n_cigars) };
-    let c_lens = unsafe { slice_or_empty(cigar_lens_ptr, n_cigars) };
+    let ops = unsafe { cigars.data_slice::<u32>() };
+    let c_offs = unsafe { cigars.offsets_slice() };
+    let c_lens = unsafe { cigars.lengths_slice() };
     let q_idx = unsafe { slice_or_empty(q_idx_ptr, n_cigars) };
     let t_idx = unsafe { slice_or_empty(t_idx_ptr, n_cigars) };
-    let q_starts = unsafe { slice_or_empty(q_starts_ptr, n_cigars) };
-    let q_ends = unsafe { slice_or_empty(q_ends_ptr, n_cigars) };
-    let q_strands = unsafe { slice_or_empty(q_strands_ptr, n_cigars) };
-    let t_starts = unsafe { slice_or_empty(t_starts_ptr, n_cigars) };
-    let t_ends = unsafe { slice_or_empty(t_ends_ptr, n_cigars) };
+    let q_starts = unsafe { q_intervals.starts_slice() };
+    let q_ends = unsafe { q_intervals.ends_slice() };
+    let q_strands = unsafe { q_intervals.strands_slice() };
+    let t_starts = unsafe { t_intervals.starts_slice() };
+    let t_ends = unsafe { t_intervals.ends_slice() };
 
     let mut out_lens = vec![0i32; n_cigars];
     let p_lens = SendMutPtr(out_lens.as_mut_ptr());

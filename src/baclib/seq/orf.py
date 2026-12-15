@@ -1,12 +1,11 @@
 r"""Exact 6-frame open reading frame containers (`Orf`, `Orfs`) and Rust-accelerated `OrfFinder`."""
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Iterable, Sequence
+from dataclasses import field, replace
 from typing import Any, Self
 
 import numpy as np
 
-from baclib.arrow import Arrow
 from baclib.interval import Interval, Intervals
 from baclib.native.loader import Native
 from baclib.native.orf import NativeOrf
@@ -52,7 +51,6 @@ class Orf[B: Orfs[Any] = Any](View[B]):
         return int(self._batch.intervals.ends[self._index] - self._batch.intervals.starts[self._index])
 
 
-@dataclass(slots=True, frozen=True)
 class Orfs[T: Orf[Any] = Orf](Batch[T]):
     r"""Structure-of-Arrays (SoA) batch container for extracted 6-frame open reading frames."""
 
@@ -89,7 +87,6 @@ class Orfs[T: Orf[Any] = Orf](Batch[T]):
                 merged = self.is_partial | self.partial_5p | self.partial_3p
                 if not np.array_equal(merged, self.is_partial):
                     object.__setattr__(self, "is_partial", merged)
-        self._freeze_arrays()
 
     def _container_eq(self, other: object) -> bool:
         if not super()._container_eq(other):
@@ -118,38 +115,6 @@ class Orfs[T: Orf[Any] = Orf](Batch[T]):
         out = super().concat(batches_list)
         return out.with_genetic_code(batches_list[0]._genetic_code) if batches_list else out
 
-    @staticmethod
-    def _patch_initiator_met(
-        cds_seqs: Seqs,
-        prots: Seqs,
-        partial_5p: Types.BoolArray,
-        start_mask_64: Types.UInt8Array,
-    ) -> Seqs:
-        r"""Patch alternative 5'-complete prokaryotic initiator codons (`GTG`/`TTG`) to N-terminal `M`."""
-        if len(prots) == 0 or len(prots.seqs) == 0:
-            return prots
-        cand = np.flatnonzero((~partial_5p) & (cds_seqs.lengths >= 3) & (prots.lengths >= 1))
-        if len(cand) == 0:
-            return prots
-        cand = cand[prots.seqs[prots.offsets[cand]] != ord("M")]
-        if len(cand) == 0:
-            return prots
-        s_offs = cds_seqs.offsets[cand]
-        kmer_lut = Alphabet.DNA.kmer_lut
-        b0 = kmer_lut[cds_seqs.seqs[s_offs]].astype(np.int32)
-        b1 = kmer_lut[cds_seqs.seqs[s_offs + 1]].astype(np.int32)
-        b2 = kmer_lut[cds_seqs.seqs[s_offs + 2]].astype(np.int32)
-        valid = (b0 < 4) & (b1 < 4) & (b2 < 4)
-        if not bool(np.any(valid)):
-            return prots
-        codon_idx = (b0[valid] << 4) | (b1[valid] << 2) | b2[valid]
-        patch_rows = cand[valid][start_mask_64[codon_idx] != 0]
-        if len(patch_rows) == 0:
-            return prots
-        patched_buf = prots.seqs.copy()
-        patched_buf[prots.offsets[patch_rows]] = ord("M")
-        return Seqs(ids=prots.ids, seqs=patched_buf, offsets=prots.offsets, lengths=prots.lengths)
-
     def translate(
         self,
         code: GeneticCode | None = None,
@@ -162,40 +127,71 @@ class Orfs[T: Orf[Any] = Orf](Batch[T]):
         prots = self.seqs.translate(code=eff_code, to_stop=to_stop)
         if not init_met:
             return prots
-        return self._patch_initiator_met(self.seqs, prots, self.partial_5p, eff_code.start_mask_64)
+        return eff_code.patch_initiator_met(self.seqs, prots, self.partial_5p)
 
     def to_genomes(
         self,
+        contigs: Seqs[Any] | None = None,
         *,
+        names: Sequence[bytes] | Types.BytesArray | None = None,
         ids: Any | None = None,
         n_contigs: int | None = None,
         circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
         contig_lengths: Sequence[int] | np.ndarray[Any, Any] | None = None,
         per_contig: bool = False,
+        genome_offsets: Sequence[int] | np.ndarray[Any, Any] | None = None,
         expand_twins: bool = True,
     ) -> Genomes:
         r"""Compile `Orfs` directly into a CSR [`Genomes`][baclib.seq.genome.Genomes] synteny graph batch."""
+        if contigs is not None:
+            if contig_lengths is None:
+                contig_lengths = contigs.lengths
+            if n_contigs is None:
+                n_contigs = len(contigs)
+            if names is None:
+                names = contigs.ids
         n = len(self)
-        if n == 0:
-            return Genomes.empty()
         eff_nc = (
             int(n_contigs)
             if n_contigs is not None
-            else (len(contig_lengths) if contig_lengths is not None else int(np.max(self.contig_indices)) + 1)
+            else (
+                len(contig_lengths)
+                if contig_lengths is not None
+                else (
+                    int(np.max(self.contig_indices)) + 1
+                    if n > 0
+                    else (
+                        max(len(genome_offsets) - 1, 0)
+                        if genome_offsets is not None
+                        else (len(names) if (names is not None and per_contig) else 0)
+                    )
+                )
+            )
         )
+        if n == 0 and eff_nc == 0 and genome_offsets is None:
+            return Genomes.empty()
         c_lens_arr = (
             np.zeros(eff_nc, dtype=np.int64)
             if contig_lengths is None
             else np.ascontiguousarray(contig_lengths, dtype=np.int64).ravel()
         )
-        g_offs = None
-        if per_contig:
-            counts = np.bincount(self.contig_indices, minlength=eff_nc).astype(np.uint32, copy=False)
+        if genome_offsets is not None:
+            g_offs = np.ascontiguousarray(genome_offsets, dtype=np.uint32).ravel()
+        elif per_contig:
+            counts = (
+                np.bincount(self.contig_indices, minlength=eff_nc).astype(np.uint32, copy=False)
+                if n > 0
+                else np.zeros(eff_nc, dtype=np.uint32)
+            )
             g_offs = np.zeros(eff_nc + 1, dtype=np.uint32)
             np.cumsum(counts, out=g_offs[1:])
-        return Genomes.from_features(
-            self.to_features(),
-            key=None,
+        else:
+            g_offs = np.array([0, n], dtype=np.uint32)
+        return Genomes._from_linear_inputs(
+            self.intervals,
+            None,
+            seqs=self.seqs,
+            names=names,
             ids=ids,
             contig_indices=self.contig_indices,
             genome_offsets=g_offs,
@@ -265,33 +261,7 @@ class Orfs[T: Orf[Any] = Orf](Batch[T]):
             lengths=f_lens,
         )
 
-    def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
-        cols: dict[str, Any] = {}
-        cols.update(self.intervals._to_arrow_columns(prefix=f"{prefix}intervals."))
-        cols.update(self.seqs._to_arrow_columns(prefix=f"{prefix}seqs."))
-        cols[f"{prefix}contig_indices"] = self.contig_indices
-        cols[f"{prefix}is_partial"] = self.is_partial
-        cols[f"{prefix}partial_5p"] = self.partial_5p
-        cols[f"{prefix}partial_3p"] = self.partial_3p
-        return cols
 
-    @classmethod
-    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
-        p5_key = f"{prefix}partial_5p"
-        p3_key = f"{prefix}partial_3p"
-        p5 = Arrow.coerce_column(cols[p5_key], np.dtype(np.bool_)) if p5_key in cols else np.empty(0, dtype=np.bool_)
-        p3 = Arrow.coerce_column(cols[p3_key], np.dtype(np.bool_)) if p3_key in cols else np.empty(0, dtype=np.bool_)
-        return cls(
-            intervals=Intervals._from_arrow_columns(cols, prefix=f"{prefix}intervals."),
-            seqs=Seqs._from_arrow_columns(cols, prefix=f"{prefix}seqs."),
-            contig_indices=Arrow.coerce_column(cols[f"{prefix}contig_indices"], np.dtype(np.uint32)),
-            is_partial=Arrow.coerce_column(cols[f"{prefix}is_partial"], np.dtype(np.bool_)),
-            partial_5p=p5,
-            partial_3p=p3,
-        )
-
-
-@dataclass(frozen=True, slots=True)
 class OrfFinder(Struct):
     r"""Deterministic parallel 6-frame open reading frame scanner."""
 
@@ -310,8 +280,24 @@ class OrfFinder(Struct):
         if self.both_strands and not self.alphabet.supports_canonical:
             raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {self.alphabet}.")
 
-    def find(self, seqs: Seqs[Any], *, prefix: bytes = b"orf") -> Orfs:
+    @staticmethod
+    def _coerce_circular(circular: bool | Sequence[bool] | np.ndarray[Any, Any], n_seqs: int) -> Types.BoolArray | None:
+        if isinstance(circular, (bool, np.bool_)):
+            return np.ones(n_seqs, dtype=np.bool_) if bool(circular) else None
+        arr = np.ascontiguousarray(circular, dtype=np.bool_).ravel()
+        if len(arr) != n_seqs:
+            raise ValueError(f"circular length ({len(arr)}) must match len(seqs) ({n_seqs}).")
+        return arr if bool(np.any(arr)) else None
+
+    def find(
+        self,
+        seqs: Seqs[Any],
+        *,
+        circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
+        prefix: bytes = b"orf",
+    ) -> Orfs:
         r"""Extract 6-frame [`Orfs`][baclib.seq.orf.Orfs] across `seqs`."""
+        circ_arr = self._coerce_circular(circular, len(seqs))
         if len(seqs) == 0:
             return Orfs.empty().with_genetic_code(self.genetic_code)
         start_mask, stop_mask = self.genetic_code.codon_masks_64(
@@ -329,6 +315,7 @@ class OrfFinder(Struct):
             self.longest_per_stop,
             self.include_partial,
             self.both_strands,
+            circular=circ_arr,
         )
         n = len(starts)
         if n == 0:
@@ -343,5 +330,11 @@ class OrfFinder(Struct):
             partial_3p=part_3p,
         ).with_genetic_code(self.genetic_code)
 
-    def __call__(self, seqs: Seqs[Any], *, prefix: bytes = b"orf") -> Orfs:
-        return self.find(seqs, prefix=prefix)
+    def __call__(
+        self,
+        seqs: Seqs[Any],
+        *,
+        circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
+        prefix: bytes = b"orf",
+    ) -> Orfs:
+        return self.find(seqs, circular=circular, prefix=prefix)

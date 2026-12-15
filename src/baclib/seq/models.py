@@ -1,5 +1,5 @@
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from enum import IntEnum
 from typing import Any, ClassVar, Self, overload
 
@@ -80,7 +80,6 @@ class Seq[B: Seqs[Any] = Any](View[B]):
         return self.seq[item]
 
 
-@dataclass(frozen=True, slots=True)
 class Seqs[T: Seq[Any] = Seq](RaggedBatch[T]):
     r"""A high-performance SoA container for biological sequences.
 
@@ -133,6 +132,31 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T]):
     def gc_contents(self) -> Types.Float32Array:
         r"""Compute per-sequence fractional `G + C` content over `{A, C, G, T, U}` bases (`0.5` if empty)."""
         return NativeSeq.seqs_gc_contents(self)
+
+    def deduplicate(
+        self,
+        *,
+        base: Seqs[Any] | None = None,
+        uppercase: bool = False,
+    ) -> tuple[Seqs[Any], Types.UInt32Array, Types.UInt32Array]:
+        r"""Exact byte-verified 64-bit hash deduplication returning `(unique_seqs, inverse_ids, counts)`.
+
+        When `base` is provided (`U_base = len(base)`), indices `0 .. U_base - 1` remain 100% immutable
+        (preserving `base`'s exact sequence order, bytes, and `base.ids`), and newly discovered sequences
+        are appended at `U_base .. U_total - 1`. `counts` counts occurrences strictly in `self`
+        (`counts.sum() == len(self)`, with `0` for `base` sequences absent from `self`).
+        """
+        n_base = 0 if base is None else len(base)
+        if len(self) == 0 and n_base == 0:
+            return Seqs.empty(), Types.EMPTY_U32, Types.EMPTY_U32
+        u_seqs, u_offs, u_lens, new_idx, inv_ids, counts = NativeSeq.seqs_deduplicate(self, base, bool(uppercase))
+        if base is None or n_base == 0:
+            u_ids = self.ids[new_idx] if len(new_idx) > 0 else Types.EMPTY_BYTES
+        elif len(new_idx) == 0:
+            u_ids = base.ids
+        else:
+            u_ids = np.concatenate([base.ids, self.ids[new_idx]])
+        return Seqs(ids=u_ids, seqs=u_seqs, offsets=u_offs, lengths=u_lens), inv_ids, counts
 
     def infer_alphabet(self, *, sniffer: AlphabetSniffer | None = None) -> Alphabet:
         r"""Infer `Alphabet.DNA`, `Alphabet.RNA`, or `Alphabet.AMINO` across active sequence bytes."""
@@ -396,7 +420,6 @@ class Read(Seq["Reads"]):
         return self._batch.quals[off : off + int(self._batch.lengths[self._index])]
 
 
-@dataclass(frozen=True, slots=True)
 class Reads(Seqs[Read]):
     r"""Ragged Structure-of-Arrays (SoA) container for quality-scored sequencing reads.
 
@@ -414,7 +437,6 @@ class Reads(Seqs[Read]):
     def __post_init__(self) -> None:
         if len(self.quals) != len(self.seqs):
             raise ValueError(f"Reads.quals length ({len(self.quals)}) must match seqs length ({len(self.seqs)}).")
-        self._freeze_arrays()
 
     @classmethod
     def from_seqs(cls, seqs: Seqs, *, default_qual: int = 40) -> Self:
@@ -601,7 +623,6 @@ class Qualifier(View):
         return self._batch.values[s : s + int(self._batch.lengths[self._index])]
 
 
-@dataclass(frozen=True, slots=True)
 class Qualifiers(RaggedBatch[Qualifier]):
     r"""Ragged Structure-of-Arrays (SoA) batch of `(key, value)` feature qualifiers.
 
@@ -753,7 +774,6 @@ class Feature(View):
         return self._batch.qualifiers[off : off + int(self._batch.lengths[self._index])]
 
 
-@dataclass(frozen=True, slots=True)
 class Features(RaggedBatch[Feature]):
     r"""Ragged Structure-of-Arrays (SoA) container of annotated genomic features.
 

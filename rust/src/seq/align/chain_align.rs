@@ -719,19 +719,19 @@ pub(crate) fn pack_chain_records_out(
             mismatches: BlBuf::from_vec(out_mismatches),
             gaps: BlBuf::from_vec(out_gaps),
             mapq: BlBuf::from_vec(out_mapq),
-            q_starts: BlBuf::from_vec(out_qs),
-            q_ends: BlBuf::from_vec(out_qe),
-            q_strands: BlBuf::from_vec(out_qst),
-            t_starts: BlBuf::from_vec(out_ts),
-            t_ends: BlBuf::from_vec(out_te),
-            t_strands: BlBuf::from_vec(out_tst),
-            cigar_ops: if emit_cigar {
-                BlBuf::from_vec(all_ops)
-            } else {
-                BlBuf::empty::<u32>()
+            query_intervals: crate::soa::buf::BlIntervalsResult::from_vecs(out_qs, out_qe, out_qst),
+            target_intervals: crate::soa::buf::BlIntervalsResult::from_vecs(
+                out_ts, out_te, out_tst,
+            ),
+            cigars: crate::soa::buf::BlCigarsResult {
+                ops: if emit_cigar {
+                    BlBuf::from_vec(all_ops)
+                } else {
+                    BlBuf::empty::<u32>()
+                },
+                offsets: BlBuf::from_vec(cig_offs),
+                lengths: BlBuf::from_vec(cig_lens),
             },
-            cigar_offsets: BlBuf::from_vec(cig_offs),
-            cigar_lengths: BlBuf::from_vec(cig_lens),
         };
     }
 }

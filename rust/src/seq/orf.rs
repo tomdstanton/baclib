@@ -201,6 +201,117 @@ fn scan_oriented_strand(
     }
 }
 
+#[inline]
+fn codon_idx_mod(seq_ori: &[u8], kmer_lut: &[u8; 256], p: usize) -> usize {
+    let l = seq_ori.len();
+    let b0 = kmer_lut[seq_ori[p] as usize] as usize;
+    let b1 = kmer_lut[seq_ori[(p + 1) % l] as usize] as usize;
+    let b2 = kmer_lut[seq_ori[(p + 2) % l] as usize] as usize;
+    if (b0 | b1 | b2) < 4 {
+        (b0 << 4) | (b1 << 2) | b2
+    } else {
+        64
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_circular_oriented_strand(
+    seq_ori: &[u8],
+    contig_idx: u32,
+    strand: i8,
+    kmer_lut: &[u8; 256],
+    start_mask: &[u8; 64],
+    stop_mask: &[u8; 64],
+    min_len: usize,
+    require_start: bool,
+    longest_per_stop: bool,
+    out: &mut Vec<RawOrf>,
+) {
+    let orig_len = seq_ori.len();
+    if orig_len < 3 || orig_len < min_len {
+        return;
+    }
+
+    let push_circ = |s_pos: usize, orf_len: usize, dst: &mut Vec<RawOrf>| {
+        let (cs, ce) = if strand >= 0 {
+            (s_pos as i32, (s_pos + orf_len) as i32)
+        } else {
+            let ori_end_mod = (s_pos + orf_len) % orig_len;
+            let s = ((orig_len - ori_end_mod) % orig_len) as i32;
+            (s, s + orf_len as i32)
+        };
+        dst.push(RawOrf {
+            contig_idx,
+            start: cs,
+            end: ce,
+            strand,
+            partial_5p: 0,
+            partial_3p: 0,
+        });
+    };
+
+    let (cycle_starts, n_codons): (&[usize], usize) = if orig_len.is_multiple_of(3) {
+        (&[0, 1, 2], orig_len / 3)
+    } else {
+        (&[0], orig_len)
+    };
+
+    let mut starts_in_seg: Vec<(usize, usize)> = Vec::new();
+    for &c_start in cycle_starts {
+        let mut p = c_start;
+        let mut first_stop = None;
+        for _ in 0..n_codons {
+            let idx = codon_idx_mod(seq_ori, kmer_lut, p);
+            if idx < 64 && stop_mask[idx] != 0 {
+                first_stop = Some(p);
+                break;
+            }
+            p = (p + 3) % orig_len;
+        }
+        let Some(first_stop_pos) = first_stop else {
+            continue;
+        };
+
+        starts_in_seg.clear();
+        let mut cur = (first_stop_pos + 3) % orig_len;
+        let mut seg_open_step = 0usize;
+        let mut seg_open_pos = cur;
+
+        for step in 0..n_codons {
+            let idx = codon_idx_mod(seq_ori, kmer_lut, cur);
+            if idx < 64 && stop_mask[idx] != 0 {
+                if !require_start {
+                    let orf_len = (step + 1 - seg_open_step) * 3;
+                    if orf_len >= min_len && orf_len <= orig_len {
+                        push_circ(seg_open_pos, orf_len, out);
+                    }
+                } else if longest_per_stop {
+                    for &(s_step, s_pos) in &starts_in_seg {
+                        let orf_len = (step + 1 - s_step) * 3;
+                        if orf_len <= orig_len && orf_len >= min_len {
+                            push_circ(s_pos, orf_len, out);
+                            break;
+                        }
+                    }
+                } else {
+                    for &(s_step, s_pos) in &starts_in_seg {
+                        let orf_len = (step + 1 - s_step) * 3;
+                        if orf_len >= min_len && orf_len <= orig_len {
+                            push_circ(s_pos, orf_len, out);
+                        }
+                    }
+                }
+                starts_in_seg.clear();
+                seg_open_step = step + 1;
+                seg_open_pos = (cur + 3) % orig_len;
+            } else if idx < 64 && start_mask[idx] != 0 {
+                starts_in_seg.push((step, cur));
+            }
+            cur = (cur + 3) % orig_len;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_orf_find_6frame(
@@ -209,6 +320,7 @@ pub unsafe extern "C" fn bl_orf_find_6frame(
     comp_lut_ptr: *const u8,
     start_mask_64_ptr: *const u8,
     stop_mask_64_ptr: *const u8,
+    circular_ptr: *const u8,
     min_length: usize,
     require_start: u8,
     longest_per_stop: u8,
@@ -240,6 +352,12 @@ pub unsafe extern "C" fn bl_orf_find_6frame(
     stop_mask.copy_from_slice(stop_slice);
     let comp_upper = build_comp_upper(comp_lut);
 
+    let circ_slice = if circular_ptr.is_null() {
+        &[][..]
+    } else {
+        unsafe { slice_or_empty(circular_ptr, n_seqs) }
+    };
+
     let eff_min = min_length.max(3);
     let req_s = require_start != 0;
     let longest = longest_per_stop != 0;
@@ -255,29 +373,27 @@ pub unsafe extern "C" fn bl_orf_find_6frame(
             if s_raw.len() < eff_min {
                 continue;
             }
+            let is_circ = si < circ_slice.len() && circ_slice[si] != 0;
             local.clear();
-            scan_oriented_strand(
-                s_raw,
-                s_raw.len(),
-                si as u32,
-                1,
-                kmer_lut,
-                &start_mask,
-                &stop_mask,
-                eff_min,
-                req_s,
-                longest,
-                inc_part,
-                &mut local,
-            );
-            if both {
-                rc_buf.resize(s_raw.len(), 0);
-                reverse_complement_slice(s_raw, &mut rc_buf, &comp_upper);
+            if is_circ {
+                scan_circular_oriented_strand(
+                    s_raw,
+                    si as u32,
+                    1,
+                    kmer_lut,
+                    &start_mask,
+                    &stop_mask,
+                    eff_min,
+                    req_s,
+                    longest,
+                    &mut local,
+                );
+            } else {
                 scan_oriented_strand(
-                    &rc_buf,
+                    s_raw,
                     s_raw.len(),
                     si as u32,
-                    -1,
+                    1,
                     kmer_lut,
                     &start_mask,
                     &stop_mask,
@@ -287,6 +403,39 @@ pub unsafe extern "C" fn bl_orf_find_6frame(
                     inc_part,
                     &mut local,
                 );
+            }
+            if both {
+                rc_buf.resize(s_raw.len(), 0);
+                reverse_complement_slice(s_raw, &mut rc_buf, &comp_upper);
+                if is_circ {
+                    scan_circular_oriented_strand(
+                        &rc_buf,
+                        si as u32,
+                        -1,
+                        kmer_lut,
+                        &start_mask,
+                        &stop_mask,
+                        eff_min,
+                        req_s,
+                        longest,
+                        &mut local,
+                    );
+                } else {
+                    scan_oriented_strand(
+                        &rc_buf,
+                        s_raw.len(),
+                        si as u32,
+                        -1,
+                        kmer_lut,
+                        &start_mask,
+                        &stop_mask,
+                        eff_min,
+                        req_s,
+                        longest,
+                        inc_part,
+                        &mut local,
+                    );
+                }
             }
             local.sort_unstable_by(|a, b| {
                 a.start

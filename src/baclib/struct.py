@@ -1,46 +1,245 @@
 import annotationlib
-import importlib
 import inspect
-import io
 import sys
-from abc import ABC
+from abc import ABC, ABCMeta
 from collections.abc import Buffer, Callable, Iterable, Iterator, Mapping, Sequence
-from compression import zstd
-from dataclasses import MISSING, Field, fields, replace
-from enum import IntEnum
+from dataclasses import MISSING, Field, dataclass, field, fields, replace
 from pathlib import Path
-from types import NoneType, UnionType
-from typing import Any, ClassVar, Self, TypeAliasType, TypeVar, Union, get_args, get_origin, overload
+from typing import Any, ClassVar, Self, TypeAliasType, TypeVar, dataclass_transform, get_args, get_origin, overload
 
 import numpy as np
 
 from baclib.arrow import Arrow
+from baclib.io.bacz import BaczCodec
 from baclib.native.loader import Native
+from baclib.native.zstd import NativeZstd
 from baclib.types import Types
 
 
-# Classes --------------------------------------------------------------------------------------------------------------
-class Struct(ABC):
-    r"""Root base class for immutable `@dataclass(frozen=True, slots=True)` structures."""
+# Metaclasses & Root Struct --------------------------------------------------------------------------------------------
+class _StructMeta(ABCMeta):
+    r"""Metaclass synthesizing `@dataclass(frozen=True, slots=True)` and C-ABI array schemas for `Struct` subclasses."""
+
+    def __new__(
+        mcls,
+        name: str,
+        bases: tuple[type, ...],
+        namespace: dict[str, Any],
+        *,
+        init: bool = True,
+        eq: bool = True,
+        kw_only: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        if "__slots__" in namespace:
+            return super().__new__(mcls, name, bases, namespace, **kwargs)
+        classcell = namespace.get("__classcell__")
+        cls: Any = super().__new__(mcls, name, bases, namespace, **kwargs)
+        for fname in annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF):
+            if fname not in cls.__dict__ and isinstance(getattr(cls, fname, None), property):
+                setattr(cls, fname, field())
+        cls = dataclass(frozen=True, slots=True, init=init, eq=eq, kw_only=kw_only)(cls)
+        if classcell is not None:
+            classcell.cell_contents = cls
+        cls._init_struct_metadata()
+        return cls
+
+    def __init__(
+        cls,
+        name: str,
+        bases: tuple[type, ...],
+        namespace: dict[str, Any],
+        *,
+        init: bool = True,
+        eq: bool = True,
+        kw_only: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(name, bases, namespace, **kwargs)
+
+
+@dataclass_transform(frozen_default=True, field_specifiers=(field,))
+class Struct(ABC, metaclass=_StructMeta):
+    r"""Root base class for immutable, slotted, C-ABI-aligned structures and SoA batches."""
 
     __slots__ = ()
+    type ArraySpec = tuple[str, tuple[np.dtype[Any], ...], int, bool]
+
+    _IS_STRUCT: ClassVar[bool] = True
     __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+    _field_dtypes: ClassVar[dict[str, np.dtype[Any]]] = {}
+    _field_ndims: ClassVar[dict[str, int]] = {}
+    _init_array_specs: ClassVar[tuple[ArraySpec, ...]] = ()
+    _derived_array_specs: ClassVar[tuple[ArraySpec, ...]] = ()
+    _non_init_defaults: ClassVar[tuple[tuple[str, Any, bool], ...]] = ()
+
+    @staticmethod
+    def _normalize_array(
+        val: Any,
+        allowed: tuple[np.dtype[Any], ...],
+        ndim: int,
+        allow_none: bool,
+        cls_name: str,
+        field_name: str,
+        *,
+        lock: bool,
+    ) -> np.ndarray[Any, Any] | None:
+        if val is None and allow_none:
+            return None
+        dt0 = allowed[0]
+        if dt0.kind == "S":
+            if (
+                isinstance(val, np.ndarray)
+                and val.dtype.kind == "S"
+                and val.dtype.itemsize > 0
+                and val.ndim == ndim
+                and val.flags.c_contiguous
+            ):
+                if lock and val.flags.writeable:
+                    val.flags.writeable = False
+                return val
+            arr = (
+                np.ascontiguousarray(val)
+                if (isinstance(val, np.ndarray) and val.dtype.kind == "S")
+                else np.ascontiguousarray(val, dtype="S")
+            )
+            if arr.dtype.itemsize == 0:
+                arr = arr.astype("|S1")
+        else:
+            if (
+                isinstance(val, np.ndarray)
+                and val.ndim == ndim
+                and val.flags.c_contiguous
+                and val.dtype.byteorder in ("=", "|")
+                and val.dtype in allowed
+            ):
+                if lock and val.flags.writeable:
+                    val.flags.writeable = False
+                return val
+            target_dt = (
+                next(
+                    (
+                        d
+                        for d in allowed
+                        if isinstance(val, np.ndarray) and val.dtype.kind == d.kind and val.dtype.itemsize == d.itemsize
+                    ),
+                    dt0,
+                )
+                if len(allowed) > 1
+                else dt0
+            )
+            arr = np.ascontiguousarray(val, dtype=target_dt)
+        if arr.ndim != ndim:
+            raise ValueError(f"{cls_name}.{field_name} expected {ndim}D array, got {arr.ndim}D {arr.shape}.")
+        if lock and arr.flags.writeable:
+            arr.flags.writeable = False
+        return arr
+
+    def _coerce_init_arrays(self, *, lock: bool) -> None:
+        cls_name = type(self).__name__
+        for fname, allowed, ndim, allow_none in self._init_array_specs:
+            cur = getattr(self, fname)
+            norm = Struct._normalize_array(cur, allowed, ndim, allow_none, cls_name, fname, lock=lock)
+            if norm is not cur:
+                object.__setattr__(self, fname, norm)
+
+    def _finalize_arrays(self) -> None:
+        self._coerce_init_arrays(lock=True)
+        if self._derived_array_specs:
+            cls_name = type(self).__name__
+            for fname, allowed, ndim, allow_none in self._derived_array_specs:
+                cur = getattr(self, fname)
+                norm = Struct._normalize_array(cur, allowed, ndim, allow_none, cls_name, fname, lock=True)
+                if norm is not cur:
+                    object.__setattr__(self, fname, norm)
+
+    def __post_init__(self) -> None:
+        if self._init_array_specs or self._derived_array_specs:
+            self._finalize_arrays()
+
+    @classmethod
+    def _from_native(cls, **slots: Any) -> Self:
+        r"""Bind C-contiguous, read-only Rust `BlBuf` arrays directly to slots without `__init__` or `__post_init__`."""
+        obj = object.__new__(cls)
+        for name, val in slots.items():
+            object.__setattr__(obj, name, val)
+        for fname, dval, is_factory in cls._non_init_defaults:
+            if fname not in slots:
+                object.__setattr__(obj, fname, dval() if is_factory else dval)
+        return obj
+
+    @classmethod
+    def _collect_mro_hints(cls: type[Any]) -> dict[str, Any]:
+        hints: dict[str, Any] = {}
+        for mro_cls in reversed(cls.__mro__):
+            if mro_cls is object:
+                continue
+            try:
+                hints.update(annotationlib.get_annotations(mro_cls, format=annotationlib.Format.VALUE))
+            except Exception:
+                hints.update(annotationlib.get_annotations(mro_cls, format=annotationlib.Format.FORWARDREF))
+        return hints
 
     @classmethod
     def _init_struct_metadata(cls: type[Any]) -> None:
-        if "__dataclass_fields__" in cls.__dict__ and cls.__dict__.get("__eq__") is not None:
+        if "__dataclass_fields__" not in cls.__dict__:
+            return
+        if cls.__dict__.get("__eq__") is not None:
             cls.__eq__ = Struct._struct_eq  # type: ignore[method-assign]
 
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        cls._init_struct_metadata()
+        hints = cls._collect_mro_hints()
+        dtypes: dict[str, np.dtype[Any]] = {}
+        ndims: dict[str, int] = {}
+        init_specs: list[Struct.ArraySpec] = []
+        derived_specs: list[Struct.ArraySpec] = []
+        non_init_defs: list[tuple[str, Any, bool]] = []
+
+        for f in fields(cls):
+            if not f.init:
+                if f.default is not MISSING:
+                    non_init_defs.append((f.name, f.default, False))
+                elif f.default_factory is not MISSING:
+                    non_init_defs.append((f.name, f.default_factory, True))
+            ann = hints.get(f.name, f.type)
+            spec = Types.extract_array_specs(ann, cls)
+            if spec is None:
+                continue
+            allowed, ndim, allow_none = spec
+            if f.init:
+                dtypes[f.name] = allowed[0]
+                ndims[f.name] = ndim
+                init_specs.append((f.name, allowed, ndim, allow_none))
+            else:
+                derived_specs.append((f.name, allowed, ndim, allow_none))
+
+        cls._field_dtypes = dtypes
+        cls._field_ndims = ndims
+        cls._init_array_specs = tuple(init_specs)
+        cls._derived_array_specs = tuple(derived_specs)
+        cls._non_init_defaults = tuple(non_init_defs)
+
+        user_post = cls.__dict__.get("__post_init__")
+        if user_post is not None and (init_specs or derived_specs):
+
+            def _wrapped_post_init(self: Any) -> None:
+                self._coerce_init_arrays(lock=False)
+                user_post(self)
+                self._finalize_arrays()
+
+            cls.__post_init__ = _wrapped_post_init  # type: ignore[method-assign]
+
+    @staticmethod
+    def _arrays_equal(a: np.ndarray[Any, Any], b: np.ndarray[Any, Any]) -> bool:
+        if a is b:
+            return True
+        return np.array_equal(a, b, equal_nan=(a.dtype.kind == "f" and b.dtype.kind == "f"))
 
     @staticmethod
     def _values_equal(a: Any, b: Any) -> bool:
         if a is b:
             return True
         if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
-            return isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and np.array_equal(a, b)
+            return isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and Struct._arrays_equal(a, b)
         if isinstance(a, Struct) and isinstance(b, Struct):
             return a._struct_eq(b)
         if isinstance(a, tuple) and isinstance(b, tuple):
@@ -62,223 +261,31 @@ class Struct(ABC):
         r"""Return a new `Struct` instance with specified fields replaced."""
         return replace(self, **changes)
 
-    def to_dict(self) -> dict[str, Any]:
-        r"""Return a shallow dictionary mapping initialized field names to their values."""
-        return {f.name: getattr(self, f.name) for f in fields(self) if f.init}
-
-    @staticmethod
-    def _resolve_qualname(spec: str) -> type[Any]:
-        r"""Resolve a `'module:qualname'` string to a class object."""
-        mod_name, qualname = spec.split(":", 1)
-        obj: Any = importlib.import_module(mod_name)
-        for part in qualname.split("."):
-            obj = getattr(obj, part)
-        if not isinstance(obj, type):
-            raise TypeError(f"Resolved object {spec!r} is not a class")
-        return obj
-
-    @staticmethod
-    def _flatten_value_to_npz(val: Any, flat: dict[str, np.ndarray[Any, Any]], key: str) -> None:
-        r"""Flatten a single `Struct` field value into the `.npz` dictionary under `key`."""
-        match val:
-            case None:
-                flat[f"{key}.__none__"] = np.asarray(True, dtype=np.bool_)
-            case np.ndarray():
-                flat[key] = val
-            case Struct():
-                flat[f"{key}.__type__"] = np.asarray(
-                    f"{type(val).__module__}:{type(val).__qualname__}".encode(), dtype=np.bytes_
-                )
-                val._flatten_to_npz(flat, key)
-            case type():
-                flat[f"{key}.__class__"] = np.asarray(f"{val.__module__}:{val.__qualname__}".encode(), dtype=np.bytes_)
-            case tuple():
-                flat[f"{key}.__len__"] = np.asarray(len(val), dtype=np.int64)
-                for idx, item in enumerate(val):
-                    Struct._flatten_value_to_npz(item, flat, f"{key}.{idx}")
-            case bool():
-                flat[key] = np.asarray(val, dtype=np.bool_)
-            case IntEnum():
-                flat[f"{key}.__enum__"] = np.asarray(
-                    f"{type(val).__module__}:{type(val).__qualname__}".encode(), dtype=np.bytes_
-                )
-                flat[key] = np.asarray(int(val), dtype=np.int64)
-            case int():
-                flat[key] = np.asarray(int(val), dtype=np.int64)
-            case float():
-                flat[key] = np.asarray(float(val), dtype=np.float64)
-            case bytes():
-                flat[key] = np.asarray(val, dtype=np.bytes_)
-            case str():
-                flat[key] = np.asarray(val.encode("utf-8"), dtype=np.bytes_)
-            case np.generic():
-                flat[key] = np.asarray(val)
-            case _:
-                raise TypeError(f"Unsupported field value of type {type(val).__name__} at {key!r} for Struct.save()")
-
-    def _flatten_to_npz(self, flat: dict[str, np.ndarray[Any, Any]], prefix: str) -> None:
-        r"""Flatten all initialized fields of `self` into `flat` using `.`-separated keys."""
-        for f in fields(self):
-            if not f.init:
-                continue
-            key = f"{prefix}.{f.name}" if prefix else f.name
-            self._flatten_value_to_npz(getattr(self, f.name), flat, key)
-
-    @classmethod
-    def _unflatten_value_from_npz(
-        cls,
-        ann: Any,
-        owner_cls: type[Any],
-        archive: Mapping[str, np.ndarray[Any, Any]],
-        key: str,
-    ) -> Any:
-        r"""Reconstruct a single field value from `archive` at `key` using its type annotation `ann`."""
-        if f"{key}.__none__" in archive:
-            return None
-        if f"{key}.__class__" in archive:
-            spec = bytes(archive[f"{key}.__class__"].item()).decode("utf-8")
-            return cls._resolve_qualname(spec)
-        if f"{key}.__type__" in archive:
-            spec = bytes(archive[f"{key}.__type__"].item()).decode("utf-8")
-            sub_cls = cls._resolve_qualname(spec)
-            if not issubclass(sub_cls, Struct):
-                raise TypeError(f"Resolved __type__ {spec!r} is not a Struct subclass")
-            return sub_cls._unflatten_from_npz(archive, key)
-        if f"{key}.__enum__" in archive and key in archive:
-            spec = bytes(archive[f"{key}.__enum__"].item()).decode("utf-8")
-            enum_cls = cls._resolve_qualname(spec)
-            return enum_cls(int(archive[key].item()))
-
-        cur: Any = Types._deref_annotation(ann, owner_cls)
-        if Types._extract_ndarray_spec(cur) is not None and key in archive:
-            return archive[key]
-
-        while isinstance(cur, TypeAliasType) and Types._extract_ndarray_spec(cur) is None:
-            cur = cur.__value__
-
-        origin = get_origin(cur)
-        if origin is UnionType or origin is Union:
-            non_none = [b for b in get_args(cur) if b is not NoneType]
-            if len(non_none) == 1:
-                return cls._unflatten_value_from_npz(non_none[0], owner_cls, archive, key)
-            prefix_dot = f"{key}."
-            has_children = any(k.startswith(prefix_dot) for k in archive)
-            for branch in non_none:
-                b_deref = Types._deref_annotation(branch, owner_cls)
-                b_orig = get_origin(b_deref) or b_deref
-                if has_children and isinstance(b_orig, type) and issubclass(b_orig, (Struct, tuple)):
-                    return cls._unflatten_value_from_npz(branch, owner_cls, archive, key)
-                if not has_children and key in archive:
-                    return cls._unflatten_value_from_npz(branch, owner_cls, archive, key)
-
-        if isinstance(cur, type) and issubclass(cur, Struct):
-            return cur._unflatten_from_npz(archive, key)
-        if isinstance(origin, type) and issubclass(origin, Struct):
-            return origin._unflatten_from_npz(archive, key)
-
-        if origin is tuple or cur is tuple or f"{key}.__len__" in archive:
-            n_items = int(archive[f"{key}.__len__"].item())
-            match get_args(cur):
-                case [elem_t, p] if p is Ellipsis:
-                    elem_anns = [elem_t] * n_items
-                case [*exact] if len(exact) == n_items:
-                    elem_anns = exact
-                case _:
-                    elem_anns = [Any] * n_items
-            return tuple(
-                cls._unflatten_value_from_npz(elem_anns[i], owner_cls, archive, f"{key}.{i}") for i in range(n_items)
-            )
-
-        if key not in archive:
-            raise KeyError(f"Missing required field {key!r} when loading {owner_cls.__name__}")
-
-        arr = archive[key]
-        if Types._extract_ndarray_spec(cur) is not None:
-            return arr
-        if isinstance(cur, type):
-            item = arr.item()
-            if cur is str:
-                return bytes(item).decode("utf-8")
-            if issubclass(cur, IntEnum):
-                return cur(int(item))
-            if cur in (bool, int, float, bytes) or issubclass(cur, np.generic):
-                return cur(item)
-        return arr.item() if arr.ndim == 0 else arr
-
-    @classmethod
-    def _unflatten_from_npz(cls, archive: Mapping[str, np.ndarray[Any, Any]], prefix: str) -> Self:
-        r"""Reconstruct an instance of `cls` from flattened `.npz` arrays under `prefix`."""
-        type_key = f"{prefix}.__type__" if prefix else "__type__"
-        if type_key in archive:
-            spec = bytes(archive[type_key].item()).decode("utf-8")
-            sub_cls = cls._resolve_qualname(spec)
-            if issubclass(sub_cls, cls) and sub_cls is not cls:
-                return sub_cls._unflatten_from_npz(archive, prefix)
-        hints = Types._collect_class_hints(cls)
-        kwargs: dict[str, Any] = {}
-        for f in fields(cls):
-            if not f.init:
-                continue
-            key = f"{prefix}.{f.name}" if prefix else f.name
-            ann = hints.get(f.name, f.type)
-            prefix_dot = f"{key}."
-            if (
-                key not in archive
-                and f"{key}.__none__" not in archive
-                and f"{key}.__class__" not in archive
-                and f"{key}.__type__" not in archive
-                and not any(k.startswith(prefix_dot) for k in archive)
-            ):
-                if f.default is not MISSING:
-                    kwargs[f.name] = f.default
-                    continue
-                if f.default_factory is not MISSING:
-                    kwargs[f.name] = f.default_factory()
-                    continue
-            kwargs[f.name] = cls._unflatten_value_from_npz(ann, cls, archive, key)
-        obj = cls(**kwargs)
-        if cls.__dict__.get("__eq__") is None:
-            for v in cls.__dict__.values():
-                if type(v) is cls and Struct._struct_eq(obj, v):
-                    return v  # type: ignore[return-value]
-        return obj
-
-    _ZSTD_MAGIC: ClassVar[bytes] = b"\x28\xb5\x2f\xfd"
-    _ZSTD_SUFFIXES: ClassVar[tuple[str, ...]] = (".zst", ".zstd")
-
-    def to_bytes(self, *, compress: bool = True) -> bytes:
-        r"""Serialize this `Struct` in memory to raw `.npz` or zstd-compressed `.npz.zst` `bytes` (`allow_pickle=False`)."""
-        flat: dict[str, np.ndarray[Any, Any]] = {
-            "__type__": np.asarray(f"{type(self).__module__}:{type(self).__qualname__}".encode(), dtype=np.bytes_)
-        }
-        self._flatten_to_npz(flat, "")
-        buf = io.BytesIO()
-        np.savez(buf, allow_pickle=False, **flat)
-        raw = buf.getvalue()
-        return zstd.compress(raw) if compress else raw
+    def to_bytes(self, *, compress: bool = True, level: int = 3, frame_size: int = 65_536) -> bytes:
+        r"""Serialize this `Struct` or `Batch` to a raw or Seekable-Zstandard (`.bacz`) binary payload."""
+        return BaczCodec.encode_bytes(self, compress=compress, level=level, frame_size=frame_size)
 
     @classmethod
     def from_bytes(cls, data: Buffer, *, compressed: bool | None = None) -> Self:
-        r"""Deserialize a `Struct` of type `cls` in memory from `.npz` or `.npz.zst` `bytes` (`allow_pickle=False`)."""
-        raw = bytes(data)
-        is_zst = raw.startswith(cls._ZSTD_MAGIC) if compressed is None else bool(compressed)
-        buf = io.BytesIO(zstd.decompress(raw) if is_zst else raw)
-        with np.load(buf, allow_pickle=False) as npz_data:
-            archive = {k: npz_data[k] for k in npz_data.files}
-        return cls._unflatten_from_npz(archive, "")
+        r"""Deserialize a `Struct` or `Batch` of type `cls` from a raw or Seekable-Zstandard `.bacz` buffer."""
+        return BaczCodec.decode_bytes(data, cls, compressed=compressed)  # type: ignore[no-any-return]
 
-    def save(self, path: str | Path) -> None:
-        r"""Serialize this `Struct` to a `.npz` or zstd-compressed `.npz.zst` archive (`allow_pickle=False`)."""
-        out_path = Path(path)
-        out_path.write_bytes(self.to_bytes(compress=out_path.suffix in self._ZSTD_SUFFIXES))
+    def save(self, path: str | Path, *, compress: bool = True) -> None:
+        r"""Serialize this `Struct` or `Batch` to a Seekable-Zstandard `.bacz` file (`compress=True` by default)."""
+        Path(path).write_bytes(self.to_bytes(compress=compress))
 
     @classmethod
     def load(cls, path: str | Path) -> Self:
-        r"""Deserialize a `Struct` of type `cls` from a `.npz` or `.npz.zst` archive (`allow_pickle=False`)."""
+        r"""Deserialize a `Struct` or `Batch` of type `cls` from a `.bacz` archive on disk."""
         in_path = Path(path)
-        return cls.from_bytes(in_path.read_bytes(), compressed=in_path.suffix in cls._ZSTD_SUFFIXES)
+        with in_path.open("rb") as fh:
+            hdr = fh.read(4)
+        if hdr == BaczCodec.ZSTD_MAGIC:
+            return cls.from_bytes(NativeZstd.decompress_file_buffer(in_path), compressed=False)
+        return cls.from_bytes(in_path.read_bytes(), compressed=False)
 
 
+# Column & Standalone Zero-Copy View Cursor ----------------------------------------------------------------------------
 class Column[T]:
     r"""Typed descriptor binding a 1-to-1 array column from the backing `Batch` to a scalar `View` property."""
 
@@ -323,7 +330,7 @@ class Column[T]:
                 return val
 
 
-class View[B: Batch[Any] = Any](Struct):
+class View[B: Batch[Any] = Any](ABC):
     r"""Zero-copy single-record cursor `(_batch, _index)` into a Structure-of-Arrays [`Batch`][baclib.struct.Batch]."""
 
     __slots__ = ("_batch", "_index")
@@ -332,10 +339,8 @@ class View[B: Batch[Any] = Any](Struct):
     _batch: B
     _index: int
 
-    @classmethod
-    def _init_struct_metadata(cls: type[Any]) -> None:
-        if cls.__name__ == "View" and cls.__module__ == __name__:
-            return
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
         for base in getattr(cls, "__orig_bases__", ()):
             if isinstance(origin := get_origin(base), type) and issubclass(origin, View) and (args := get_args(base)):
                 b_arg = get_origin(args[0]) or args[0]
@@ -366,8 +371,7 @@ class View[B: Batch[Any] = Any](Struct):
         batch_cls = self._batch_type
         if batch_cls is None:
             raise TypeError(f"Cannot call _bind_row on {type(self).__name__}: _batch_type is not configured.")
-        batch = batch_cls.from_row(**scalars)
-        self._bind_batch(batch, 0)
+        self._bind_batch(batch_cls.from_row(**scalars), 0)
 
     def _bind_batch(self, batch: Batch[Any], index: int = 0) -> None:
         r"""Bind this view cursor to `batch` at 0-based record `index`."""
@@ -402,10 +406,6 @@ class View[B: Batch[Any] = Any](Struct):
     def __delattr__(self, name: str) -> None:
         raise AttributeError(f"{type(self).__name__} is immutable; cannot delete {name!r}")
 
-    def to_dict(self) -> dict[str, Any]:
-        r"""Return a shallow dictionary mapping logical view field names to their materialized values."""
-        return {name: getattr(self, name) for name in self._view_fields}
-
     def replace(self, **changes: Any) -> Self:
         r"""Return a new `View` instance with specified logical fields replaced."""
         for k in changes:
@@ -427,93 +427,68 @@ class View[B: Batch[Any] = Any](Struct):
             a = getattr(self, name)
             b = getattr(other, name)
             if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
-                if not np.array_equal(a, b):
+                if not (isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and Struct._arrays_equal(a, b)):
                     return False
             elif a != b:
                 return False
         return True
 
-    def to_bytes(self, *, compress: bool = True) -> bytes:
-        r"""Serialize this single-record `View` in memory as a 1-element `Batch` `.npz` or `.npz.zst`."""
-        return self.to_batch().to_bytes(compress=compress)
+    def to_bytes(self, *, compress: bool = True, level: int = 3, frame_size: int = 65_536) -> bytes:
+        r"""Serialize this single-record `View` in memory as a 1-element `.bacz` payload."""
+        return self.to_batch().to_bytes(compress=compress, level=level, frame_size=frame_size)
 
     @classmethod
     def from_bytes(cls, data: Buffer, *, compressed: bool | None = None) -> Self:
-        r"""Deserialize a single-record `View` in memory from a 1-element `Batch` `.npz` or `.npz.zst`."""
+        r"""Deserialize a single-record `View` in memory from a 1-element `.bacz` payload."""
         if (batch_cls := cls._batch_type) is None:
             raise TypeError(f"{cls.__name__} has no associated _batch_type for View.from_bytes()")
         return batch_cls.from_bytes(data, compressed=compressed)[0]
 
-    def save(self, path: str | Path) -> None:
-        r"""Serialize this single-record `View` as a 1-element `Batch` to `.npz` or `.npz.zst`."""
-        self.to_batch().save(path)
+    def save(self, path: str | Path, *, compress: bool = True) -> None:
+        r"""Serialize this single-record `View` as a 1-element `Batch` to a `.bacz` file."""
+        self.to_batch().save(path, compress=compress)
 
     @classmethod
     def load(cls, path: str | Path) -> Self:
-        r"""Deserialize a single-record `View` from a 1-element `Batch` `.npz` or `.npz.zst` archive."""
+        r"""Deserialize a single-record `View` from a 1-element `.bacz` archive."""
         if (batch_cls := cls._batch_type) is None:
             raise TypeError(f"{cls.__name__} has no associated _batch_type for View.load()")
         return batch_cls.load(path)[0]
 
 
-class Batch[T: View[Any] = View[Any]](Struct):
-    r"""Concrete generic base class for Structure-of-Arrays (SoA) batch containers."""
+# Structure-of-Arrays Batch & RaggedBatch ------------------------------------------------------------------------------
+class Batch[T: View[Any] = View[Any]](Struct, ABC):
+    r"""Abstract generic base class for Structure-of-Arrays (SoA) batch containers."""
 
     __slots__ = ()
-    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
-    _field_dtypes: ClassVar[dict[str, np.dtype[Any]]] = {}
-    _field_ndims: ClassVar[dict[str, int]] = {}
-    _nested_fields: ClassVar[dict[str, type[Batch[Any]]]] = {}
+    _IS_COLUMNAR_BATCH: ClassVar[bool] = False
+    _IS_RAGGED: ClassVar[bool] = False
+    _IS_GRAPH_BATCH: ClassVar[bool] = False
+    _nested_fields: ClassVar[dict[str, type[Any]]] = {}
     _all_fields: ClassVar[tuple[str, ...]] = ()
     _shared_fields: ClassVar[tuple[str, ...]] = ()
     _shared_fields_set: ClassVar[frozenset[str]] = frozenset()
     _primary_field: ClassVar[str] = ""
     _view_type: ClassVar[type[Any] | None] = None
 
-    def _freeze_arrays(self) -> None:
-        r"""Freeze all NumPy arrays in the container as read-only (`writeable = False`)."""
-        for f in self._field_dtypes:
-            arr = getattr(self, f)
-            if isinstance(arr, np.ndarray) and arr.flags.writeable:
-                arr.flags.writeable = False
-
-    def __post_init__(self) -> None:
-        r"""Freeze all NumPy arrays in the container as read-only (`writeable = False`)."""
-        self._freeze_arrays()
-
     @classmethod
-    def _resolve_field_spec(
-        cls: type[Any], annotation: Any, field_name: str
-    ) -> tuple[np.dtype[Any], int] | type[Batch[Any]]:
-        r"""Resolve a `Batch` field annotation to either `(np.dtype, ndim)` or a nested `Batch` subclass."""
+    def _resolve_nested_spec(cls: type[Any], annotation: Any, field_name: str, *, allow_struct: bool) -> type[Any]:
+        r"""Resolve a non-array `Batch` field annotation to a nested `Batch` (or shared `Struct`) subclass."""
         ann = annotation
-        if (spec := Types._extract_ndarray_spec(ann)) is not None:
-            return spec
-        if isinstance(ann, annotationlib.ForwardRef):
+        if isinstance(ann, (annotationlib.ForwardRef, str)):
+            arg = ann.__forward_arg__ if isinstance(ann, annotationlib.ForwardRef) else ann
             mod = sys.modules.get(cls.__module__)
-            ann = getattr(mod, ann.__forward_arg__, ann.__forward_arg__) if mod is not None else ann.__forward_arg__
-        if (spec := Types._extract_ndarray_spec(ann)) is not None:
-            return spec
+            ann = getattr(mod, arg, arg) if mod is not None else arg
         while isinstance(ann, TypeAliasType):
-            if (spec := Types._extract_ndarray_spec(ann)) is not None:
-                return spec
             ann = ann.__value__
-        match ann:
-            case type() as b_cls if issubclass(b_cls, Batch):
-                return b_cls
-            case _ if isinstance(origin := get_origin(ann), type) and issubclass(origin, Batch):
-                return origin
-            case _ if (spec := Types._extract_ndarray_spec(ann)) is not None:
-                return spec
-            case _:
-                raise TypeError(
-                    f"{cls.__name__}.{field_name} must be annotated as a NumPy array or Batch, got {annotation!r}"
-                )
+        cand = get_origin(ann) or ann
+        if isinstance(cand, type) and (issubclass(cand, Batch) or (allow_struct and issubclass(cand, Struct))):
+            return cand
+        raise TypeError(f"{cls.__name__}.{field_name} must be annotated as a NumPy array or Batch, got {annotation!r}")
 
     @classmethod
     def _init_struct_metadata(cls: type[Any]) -> None:
-        if cls.__name__ == "Batch" and cls.__module__ == __name__:
-            return
+        super()._init_struct_metadata()
         if "_view_type" not in cls.__dict__:
             for base in getattr(cls, "__orig_bases__", ()):
                 if (
@@ -531,59 +506,13 @@ class Batch[T: View[Any] = View[Any]](Struct):
             view_cls is not None
             and isinstance(view_cls, type)
             and issubclass(view_cls, View)
-            and (
-                "_batch_type" not in view_cls.__dict__
-                or view_cls._batch_type is None
-                or (
-                    "__dataclass_fields__" in cls.__dict__
-                    and getattr(view_cls._batch_type, "__name__", None) == cls.__name__
-                )
-            )
+            and ("_batch_type" not in view_cls.__dict__ or view_cls._batch_type is None)
         ):
             view_cls._batch_type = cls
 
         if "__dataclass_fields__" not in cls.__dict__:
             return
 
-        base_dtypes: dict[str, np.dtype[Any]] = {}
-        base_ndims: dict[str, int] = {}
-        base_nested: dict[str, type[Batch[Any]]] = {}
-        for mro_cls in reversed(cls.__mro__[1:]):
-            if issubclass(mro_cls, Batch):
-                base_dtypes.update(mro_cls.__dict__.get("_field_dtypes", {}))
-                base_ndims.update(mro_cls.__dict__.get("_field_ndims", {}))
-                base_nested.update(mro_cls.__dict__.get("_nested_fields", {}))
-
-        try:
-            hints = annotationlib.get_annotations(cls, format=annotationlib.Format.VALUE)
-        except Exception:
-            hints = annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
-
-        dtypes: dict[str, np.dtype[Any]] = {}
-        ndims: dict[str, int] = {}
-        nested: dict[str, type[Batch[Any]]] = {}
-        all_fields: list[str] = []
-        for f in fields(cls):
-            if not f.init:
-                continue
-            all_fields.append(f.name)
-            if f.name not in hints and f.name in base_dtypes:
-                dtypes[f.name], ndims[f.name] = base_dtypes[f.name], base_ndims.get(f.name, 1)
-                continue
-            if f.name not in hints and f.name in base_nested:
-                nested[f.name] = base_nested[f.name]
-                continue
-            ann = hints.get(f.name, f.type)
-            resolved = cls._resolve_field_spec(ann, f.name)
-            if isinstance(resolved, tuple):
-                dtypes[f.name], ndims[f.name] = resolved
-            else:
-                nested[f.name] = resolved
-
-        cls._field_dtypes = dtypes
-        cls._field_ndims = ndims
-        cls._nested_fields = nested
-        cls._all_fields = tuple(all_fields)
         shared_acc: list[str] = []
         for mro_cls in reversed(cls.__mro__):
             if issubclass(mro_cls, Batch):
@@ -592,19 +521,35 @@ class Batch[T: View[Any] = View[Any]](Struct):
                         shared_acc.append(sf)
         cls._shared_fields = tuple(shared_acc)
         cls._shared_fields_set = frozenset(shared_acc)
+
+        hints = cls._collect_mro_hints()
+        nested: dict[str, type[Any]] = {}
+        all_fields: list[str] = []
+        for f in fields(cls):
+            if not f.init:
+                continue
+            all_fields.append(f.name)
+            if f.name in cls._field_dtypes:
+                continue
+            ann = hints.get(f.name, f.type)
+            nested[f.name] = cls._resolve_nested_spec(ann, f.name, allow_struct=(f.name in cls._shared_fields_set))
+
+        cls._nested_fields = nested
+        cls._all_fields = tuple(all_fields)
         if not any("_primary_field" in b.__dict__ and b is not Batch for b in cls.__mro__ if issubclass(b, Batch)):
             cls._primary_field = next(
                 (f for f in all_fields if f not in cls._shared_fields_set), all_fields[0] if all_fields else ""
             )
+        cls._IS_COLUMNAR_BATCH = bool(cls._IS_RAGGED or cls._IS_GRAPH_BATCH or cls.__len__ is Batch.__len__)
         cls.__eq__ = cls._container_eq  # type: ignore[method-assign]
 
     def _container_eq(self, other: object) -> bool:
         r"""Compare two containers for exact array and nested-container equality across all registered SoA fields."""
         if type(self) is not type(other):
             return False
-        return all(np.array_equal(getattr(self, name), getattr(other, name)) for name in self._field_dtypes) and all(
-            getattr(self, name) == getattr(other, name) for name in self._nested_fields
-        )
+        return all(
+            Struct._arrays_equal(getattr(self, name), getattr(other, name)) for name in self._field_dtypes
+        ) and all(getattr(self, name) == getattr(other, name) for name in self._nested_fields)
 
     def __len__(self) -> int:
         r"""Return the number of records in the batch."""
@@ -810,38 +755,40 @@ class Batch[T: View[Any] = View[Any]](Struct):
             ]
         )
 
-    def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
-        return Arrow.batch_to_columns(self, prefix=prefix)
-
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
         r"""Export this batch as a zero-copy Apache Arrow `arrow_array_stream` PyCapsule."""
         if requested_schema is not None:
             raise NotImplementedError("Schema casting via requested_schema is not supported")
-        return Arrow.export_stream(self._to_arrow_columns())
-
-    @classmethod
-    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
-        return Arrow.batch_from_columns(cls, cols, prefix=prefix)
+        return Arrow.export_stream(Arrow.to_columns(self))
 
     @classmethod
     def from_arrow(cls, source: Any) -> Self:
         r"""Construct a `Batch` from any `__arrow_c_stream__` provider (e.g. `DuckDBPyRelation` or `Polars`)."""
         cols = source if isinstance(source, Mapping) else Arrow.import_columns(source)
-        return cls._from_arrow_columns(cols)
+        return Arrow.from_columns(cls, cols)
 
 
-class RaggedBatch[T: View[Any] = View[Any]](Batch[T]):
-    r"""Concrete generic base class for ragged Structure-of-Arrays (SoA) containers."""
+class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
+    r"""Abstract generic base class for ragged Structure-of-Arrays (SoA) containers."""
 
     __slots__ = ()
-    offsets: Types.Int32Array
-    lengths: Types.Int32Array
+    _IS_RAGGED: ClassVar[bool] = True
     _ragged_fields: ClassVar[tuple[str, ...]] = ()
     _ragged_fields_set: ClassVar[frozenset[str]] = frozenset()
     _ragged_array_fields: ClassVar[tuple[str, ...]] = ()
     _ragged_nested_fields: ClassVar[dict[str, type[Batch[Any]]]] = {}
     _record_fields: ClassVar[tuple[str, ...]] = ()
     _record_nested_fields: ClassVar[dict[str, type[Batch[Any]]]] = {}
+
+    @property
+    def offsets(self) -> Types.Int32Array:
+        r"""Per-record 0-based start offsets into ragged element tapes (overridden by concrete subclass slot)."""
+        raise NotImplementedError
+
+    @property
+    def lengths(self) -> Types.Int32Array:
+        r"""Per-record element counts into ragged element tapes (overridden by concrete subclass slot)."""
+        raise NotImplementedError
 
     @classmethod
     def _init_struct_metadata(cls: type[Any]) -> None:
@@ -871,7 +818,7 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T]):
         if not np.array_equal(self.lengths, other.lengths):
             return False
         for f in self._record_fields:
-            if not np.array_equal(getattr(self, f), getattr(other, f)):
+            if not Struct._arrays_equal(getattr(self, f), getattr(other, f)):
                 return False
         for f in self._record_nested_fields:
             if getattr(self, f) != getattr(other, f):
@@ -879,7 +826,7 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T]):
         for f in self._shared_fields:
             v_self, v_other = getattr(self, f), getattr(other, f)
             if f in self._field_dtypes:
-                if not np.array_equal(v_self, v_other):
+                if not Struct._arrays_equal(v_self, v_other):
                     return False
             elif v_self != v_other:
                 return False
@@ -888,7 +835,7 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T]):
         s_start, s_end = self.active_bounds
         o_start, o_end = other.active_bounds
         for f in self._ragged_array_fields:
-            if not np.array_equal(getattr(self, f)[s_start:s_end], getattr(other, f)[o_start:o_end]):
+            if not Struct._arrays_equal(getattr(self, f)[s_start:s_end], getattr(other, f)[o_start:o_end]):
                 return False
         for f in self._ragged_nested_fields:
             s_nb = getattr(self, f)
@@ -917,17 +864,6 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T]):
         return end - start
 
     @staticmethod
-    def indptr_to_offsets_lengths(indptr: np.ndarray[Any, Any]) -> tuple[Types.Int32Array, Types.Int32Array]:
-        r"""Convert CSR `(N + 1)`-length `indptr` into 0-based `(offsets, lengths)` `int32` arrays."""
-        ptr = np.asarray(indptr, dtype=np.int32)
-        if len(ptr) <= 1:
-            empty = np.empty(0, dtype=np.int32)
-            return empty, empty
-        offsets = np.ascontiguousarray(ptr[:-1] - ptr[0], dtype=np.int32)
-        lengths = np.ascontiguousarray(ptr[1:] - ptr[:-1], dtype=np.int32)
-        return offsets, lengths
-
-    @staticmethod
     def lengths_to_offsets(lengths: Types.Int32Array) -> Types.Int32Array:
         r"""Compute 0-based exclusive prefix-sum offsets from a 1D array of element lengths."""
         n = len(lengths)
@@ -950,35 +886,6 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T]):
     ) -> tuple[Types.Int32Array, Types.UInt32Array]:
         r"""Group `uint32` bucket keys in `[0, n_buckets)` into `(indptr, order)` in $O(N + K)$."""
         return Native.bucket_by_u32(np.ascontiguousarray(keys, dtype=np.uint32), int(n_buckets))
-
-    def compress_elements(self, mask: Types.BoolArray | Sequence[bool]) -> Self:
-        r"""Filter ragged elements across all `_ragged_fields` in one pass using boolean `mask`."""
-        if len(self) == 0:
-            return self._empty_preserving_shared()
-        mask_b = np.ascontiguousarray(mask, dtype=np.bool_).ravel()
-        n_elem = int(np.sum(self.lengths))
-        first_arr_len = len(getattr(self, self._ragged_array_fields[0])) if self._ragged_array_fields else -1
-        first_nst_len = len(getattr(self, next(iter(self._ragged_nested_fields)))) if self._ragged_nested_fields else -1
-        if len(mask_b) == n_elem:
-            compact = True
-        elif len(mask_b) in (first_arr_len, first_nst_len):
-            compact = False
-        else:
-            raise ValueError(f"mask length ({len(mask_b)}) must match sum(lengths) ({n_elem}).")
-        new_offs: Types.Int32Array | None = None
-        new_lens: Types.Int32Array | None = None
-        ragged_kw: dict[str, Any] = {}
-        for f in self._ragged_array_fields:
-            ragged_kw[f], new_offs, new_lens = Native.ragged_compress(
-                getattr(self, f), self.offsets, self.lengths, mask_b, compact_mask=compact
-            )
-        if new_offs is None or new_lens is None or self._ragged_nested_fields:
-            span_len = max(int(np.max(self.offsets + self.lengths, initial=0)), n_elem)
-            kept_idx, new_offs, new_lens = Native.ragged_compress(
-                np.arange(span_len, dtype=np.int32), self.offsets, self.lengths, mask_b, compact_mask=compact
-            )
-            ragged_kw.update({f: getattr(self, f)[kept_idx] for f in self._ragged_nested_fields})
-        return self.replace(offsets=new_offs, lengths=new_lens, **ragged_kw)
 
     def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
         r"""Slice both per-record arrays and variable-length ragged arrays/containers in parallel."""
@@ -1074,10 +981,3 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T]):
         for f in cls._shared_fields:
             kwargs[f] = getattr(batches_list[0], f)
         return cls(**kwargs)
-
-    def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
-        return Arrow.ragged_to_columns(self, prefix=prefix)
-
-    @classmethod
-    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
-        return Arrow.ragged_from_columns(cls, cols, prefix=prefix)

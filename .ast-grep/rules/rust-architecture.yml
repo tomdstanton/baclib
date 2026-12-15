@@ -1,7 +1,7 @@
 id: no-banned-rust-crate-paths
 language: Rust
 severity: error
-message: "`rand`, `nalgebra`, and `serde` are banned in `baclib_simd`; use `crate::math::prng`, `faer`, `statrs`, and binary/SoA buffers."
+message: "`rand`, `nalgebra`, and `serde` are banned in `baclib-core`; use `crate::math::prng`, `faer`, `statrs`, and binary/SoA buffers."
 files:
   - rust/src/**/*.rs
   - rust/tests/**/*.rs

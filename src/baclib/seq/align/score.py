@@ -2,13 +2,14 @@ r"""Biological sequence substitution matrices and Rust SIMD-accelerated ungapped
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from typing import Any, ClassVar, Self, overload
 
 import numpy as np
 
 from baclib.interval import Intervals, Strand
 from baclib.native.align import NativeAlign
+from baclib.native.seq import NativeSeq
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.alphabet import Alphabet, GeneticCode, ResidueScale
 from baclib.seq.models import Seqs
@@ -16,8 +17,7 @@ from baclib.struct import Struct
 from baclib.types import Types
 
 
-@dataclass(frozen=True, slots=True, eq=False)
-class SubstitutionMatrix(Struct):
+class SubstitutionMatrix(Struct, eq=False):
     r"""Immutable biological substitution matrix with a precomputed $256 \times 256$ `int8` ASCII lookup table."""
 
     alphabet: Alphabet
@@ -64,18 +64,12 @@ class SubstitutionMatrix(Struct):
             lut[all_valid, star] = self.stop_score
             lut[star, star] = 1
 
-        lut.flags.writeable = False
-        self.scores.flags.writeable = False
-
         bg64, joint64 = self._implied_bg_and_joint()
         row_sums = np.maximum(np.sum(joint64, axis=1, keepdims=True), 1e-15)
-        bg = np.ascontiguousarray(bg64, dtype=np.float32)
-        cond = np.ascontiguousarray(joint64 / row_sums, dtype=np.float32)
+        bg = bg64.astype(np.float32)
+        cond = (joint64 / row_sums).astype(np.float32)
         lam = max(float(self.lambda_), 1e-6)
         ks = np.array([1.0 / lam, lam, float(self.k)], dtype=np.float32)
-        bg.flags.writeable = False
-        cond.flags.writeable = False
-        ks.flags.writeable = False
 
         object.__setattr__(self, "ln_k", math.log(self.k))
         object.__setattr__(self, "lut", lut)
@@ -313,6 +307,10 @@ class SubstitutionMatrix(Struct):
             k=self.k,
         )
 
+    def self_scores(self, seqs: Seqs) -> Types.Int32Array:
+        r"""Compute exact ungapped self-alignment scores $S(u, u) = \sum_i M[u_i, u_i]$ across `seqs`."""
+        return NativeSeq.seqs_self_scores(seqs, self.lut)
+
     def score_diagonals(
         self,
         queries: Seqs,
@@ -345,11 +343,8 @@ class SubstitutionMatrix(Struct):
     ) -> tuple[
         Types.UInt32Array,
         Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.Int32Array,
-        Types.Int32Array,
+        Intervals,
+        Intervals,
         Types.UInt8Array,
     ]:
         n = len(cigars)
@@ -357,28 +352,33 @@ class SubstitutionMatrix(Struct):
 
         def_st = int(Strand.FORWARD if self.alphabet.supports_canonical else Strand.UNSTRANDED)
         if query_intervals is None:
-            q_starts = np.zeros(n, dtype=np.int32)
-            q_ends = np.ascontiguousarray(queries.lengths[q_idx], dtype=np.int32)
-            q_strands = np.full(n, def_st, dtype=np.int8)
+            q_ivs = Intervals(
+                np.zeros(n, dtype=np.int32),
+                np.ascontiguousarray(queries.lengths[q_idx], dtype=np.int32),
+                np.full(n, def_st, dtype=np.int8),
+            )
         else:
             if len(query_intervals) != n:
                 raise ValueError(f"query_intervals length ({len(query_intervals)}) must match cigars length ({n}).")
-            q_starts, q_ends, q_strands = query_intervals.starts, query_intervals.ends, query_intervals.strands
+            q_ivs = query_intervals
 
         if target_intervals is None:
-            t_starts = np.zeros(n, dtype=np.int32)
-            t_ends = np.ascontiguousarray(targets.lengths[t_idx], dtype=np.int32)
+            t_ivs = Intervals(
+                np.zeros(n, dtype=np.int32),
+                np.ascontiguousarray(targets.lengths[t_idx], dtype=np.int32),
+                np.full(n, def_st, dtype=np.int8),
+            )
         else:
             if len(target_intervals) != n:
                 raise ValueError(f"target_intervals length ({len(target_intervals)}) must match cigars length ({n}).")
-            t_starts, t_ends = target_intervals.starts, target_intervals.ends
+            t_ivs = target_intervals
 
-        if np.any(q_strands < 0) and not self.alphabet.supports_canonical:
+        if np.any(q_ivs.strands < 0) and not self.alphabet.supports_canonical:
             raise ValueError(
                 f"Reverse-strand CIGAR evaluation requires a complement-capable alphabet, got {self.alphabet}."
             )
         comp_lut = self.alphabet.complement_lut if self.alphabet.supports_canonical else Alphabet.DNA.complement_lut
-        return q_idx, t_idx, q_starts, q_ends, q_strands, t_starts, t_ends, comp_lut
+        return q_idx, t_idx, q_ivs, t_ivs, comp_lut
 
     def score_cigars(
         self,
@@ -399,7 +399,7 @@ class SubstitutionMatrix(Struct):
         n = len(cigars)
         if n == 0:
             return Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32
-        q_idx, t_idx, qs, qe, qst, ts, te, comp_lut = self._resolve_cigar_inputs(
+        q_idx, t_idx, q_ivs, t_ivs, comp_lut = self._resolve_cigar_inputs(
             queries, targets, cigars, query_intervals, target_intervals, query_indices, target_indices
         )
         go2 = 0 if gap_open2 is None else int(gap_open2)
@@ -410,11 +410,8 @@ class SubstitutionMatrix(Struct):
             cigars,
             q_idx,
             t_idx,
-            qs,
-            qe,
-            qst,
-            ts,
-            te,
+            q_ivs,
+            t_ivs,
             self.lut,
             comp_lut,
             int(gap_open),
@@ -438,13 +435,10 @@ class SubstitutionMatrix(Struct):
         n = len(cigars)
         if n == 0:
             return cigars
-        q_idx, t_idx, qs, qe, qst, ts, te, comp_lut = self._resolve_cigar_inputs(
+        q_idx, t_idx, q_ivs, t_ivs, comp_lut = self._resolve_cigar_inputs(
             queries, targets, cigars, query_intervals, target_intervals, query_indices, target_indices
         )
-        ops, offs, lens = NativeAlign.refine_cigars(
-            queries, targets, cigars, q_idx, t_idx, qs, qe, qst, ts, te, self.lut, comp_lut
-        )
-        return Cigars(ops=ops, offsets=offs, lengths=lens)
+        return NativeAlign.refine_cigars(queries, targets, cigars, q_idx, t_idx, q_ivs, t_ivs, self.lut, comp_lut)
 
     def to_scales(self, k: int = 8, *, varimax: bool = True) -> tuple[ResidueScale, ...]:
         r"""Derive up to `k` correlation-normalized (and optionally varimax-rotated) [`ResidueScale`][baclib.seq.alphabet.ResidueScale] axes."""

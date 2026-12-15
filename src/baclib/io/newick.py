@@ -1,7 +1,7 @@
 r"""Newick phylogenetic tree (`.nwk` / `.newick`) streaming and CSR-native `PhyloTrees` I/O."""
 
 from collections.abc import Buffer, Iterator, Sequence
-from io import BufferedIOBase, BytesIO, RawIOBase
+from io import BufferedIOBase, RawIOBase
 from typing import IO, ClassVar
 
 import numpy as np
@@ -347,14 +347,14 @@ class NewickReader(_BaseNewick, BaseReader[PhyloTree, PhyloTrees]):
         return cls.parse_with_taxa(raw, taxa=taxa, limit=limit)[0]
 
     def _iter_records(self) -> Iterator[PhyloTree]:
-        yield from self.load()
+        yield from self.parse_bytes(self._read_all_bytes(), taxa=self._taxa)
 
     def load(self, limit: int | None = None) -> PhyloTrees:
         r"""Load the Newick stream into a CSR-native `PhyloTrees` batch."""
         if limit is not None and limit <= 0:
             return PhyloTrees.empty()
-        if limit is None or self._raw_bytes is not None or isinstance(self._handle, BytesIO) or self._taxa is None:
-            return self.parse_bytes(self._read_all_bytes(), taxa=self._taxa, limit=limit)
+        if limit is None and not self._stream_started:
+            return self.parse_bytes(self._read_all_bytes(), taxa=self._taxa)
         return super().load(limit=limit)
 
 

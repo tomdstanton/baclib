@@ -1,9 +1,8 @@
-//! Multi-contig implicit interval tree (`bl_intervals_overlaps`, `bl_intervals_merge`),
-//! general ragged tape window reductions (`bl_intervals_ragged_stats`), and exact $O(N \log N)$
-//! weighted non-overlapping interval scheduling (`bl_intervals_select_non_overlapping`).
+//! Multi-contig implicit interval tree (`bl_intervals_overlaps`, `bl_intervals_merge`)
+//! and exact $O(N \log N)$ weighted non-overlapping interval scheduling (`bl_intervals_select_non_overlapping`).
 
-use crate::soa::buf::{BlBuf, slice_mut_or_empty, slice_or_empty};
-use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map_chunks};
+use crate::soa::buf::{BlBuf, BlIntervalsResult, BlIntervalsView, slice_or_empty};
+use crate::soa::pool::parallel_map_chunks;
 
 #[repr(C)]
 pub struct BlIntervalPairsResult {
@@ -16,9 +15,7 @@ pub struct BlIntervalPairsResult {
 pub struct BlIntervalsMergeResult {
     pub n_intervals: usize,
     pub seq_ids: BlBuf,
-    pub starts: BlBuf,
-    pub ends: BlBuf,
-    pub strands: BlBuf,
+    pub intervals: BlIntervalsResult,
 }
 
 #[derive(Copy, Clone)]
@@ -105,27 +102,20 @@ fn query_itree_contig(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_intervals_overlaps(
-    starts_a_ptr: *const i32,
-    ends_a_ptr: *const i32,
-    strands_a_ptr: *const i8,
+    a: BlIntervalsView,
     seq_a_ptr: *const i32,
-    has_seq_a: u8,
-    n_a: usize,
-    starts_b_ptr: *const i32,
-    ends_b_ptr: *const i32,
-    strands_b_ptr: *const i8,
+    b: BlIntervalsView,
     seq_b_ptr: *const i32,
-    has_seq_b: u8,
-    n_b: usize,
     strand_aware: u8,
     out: *mut BlIntervalPairsResult,
 ) {
     if out.is_null() {
         return;
     }
+    let n_a = a.len;
+    let n_b = b.len;
     if n_a == 0 || n_b == 0 {
         unsafe {
             *out = BlIntervalPairsResult {
@@ -137,19 +127,19 @@ pub unsafe extern "C" fn bl_intervals_overlaps(
         return;
     }
 
-    let sa = unsafe { slice_or_empty(starts_a_ptr, n_a) };
-    let ea = unsafe { slice_or_empty(ends_a_ptr, n_a) };
-    let sta = unsafe { slice_or_empty(strands_a_ptr, n_a) };
-    let c_a = if has_seq_a != 0 && !seq_a_ptr.is_null() {
+    let sa = unsafe { a.starts_slice() };
+    let ea = unsafe { a.ends_slice() };
+    let sta = unsafe { a.strands_slice() };
+    let c_a = if !seq_a_ptr.is_null() {
         Some(unsafe { slice_or_empty(seq_a_ptr, n_a) })
     } else {
         None
     };
 
-    let sb = unsafe { slice_or_empty(starts_b_ptr, n_b) };
-    let eb = unsafe { slice_or_empty(ends_b_ptr, n_b) };
-    let stb = unsafe { slice_or_empty(strands_b_ptr, n_b) };
-    let c_b = if has_seq_b != 0 && !seq_b_ptr.is_null() {
+    let sb = unsafe { b.starts_slice() };
+    let eb = unsafe { b.ends_slice() };
+    let stb = unsafe { b.strands_slice() };
+    let c_b = if !seq_b_ptr.is_null() {
         Some(unsafe { slice_or_empty(seq_b_ptr, n_b) })
     } else {
         None
@@ -254,12 +244,8 @@ pub unsafe extern "C" fn bl_intervals_overlaps(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_intervals_merge(
-    starts_ptr: *const i32,
-    ends_ptr: *const i32,
-    strands_ptr: *const i8,
+    iv: BlIntervalsView,
     seq_ids_ptr: *const i32,
-    has_seq_ids: u8,
-    n: usize,
     max_gap: i32,
     strand_aware: u8,
     out: *mut BlIntervalsMergeResult,
@@ -267,22 +253,21 @@ pub unsafe extern "C" fn bl_intervals_merge(
     if out.is_null() {
         return;
     }
+    let n = iv.len;
     if n == 0 {
         unsafe {
             *out = BlIntervalsMergeResult {
                 n_intervals: 0,
                 seq_ids: BlBuf::empty::<i32>(),
-                starts: BlBuf::empty::<i32>(),
-                ends: BlBuf::empty::<i32>(),
-                strands: BlBuf::empty::<i8>(),
+                intervals: BlIntervalsResult::empty(),
             };
         }
         return;
     }
-    let s_in = unsafe { slice_or_empty(starts_ptr, n) };
-    let e_in = unsafe { slice_or_empty(ends_ptr, n) };
-    let st_in = unsafe { slice_or_empty(strands_ptr, n) };
-    let c_in = if has_seq_ids != 0 && !seq_ids_ptr.is_null() {
+    let s_in = unsafe { iv.starts_slice() };
+    let e_in = unsafe { iv.ends_slice() };
+    let st_in = unsafe { iv.strands_slice() };
+    let c_in = if !seq_ids_ptr.is_null() {
         Some(unsafe { slice_or_empty(seq_ids_ptr, n) })
     } else {
         None
@@ -333,109 +318,9 @@ pub unsafe extern "C" fn bl_intervals_merge(
         *out = BlIntervalsMergeResult {
             n_intervals: m,
             seq_ids: BlBuf::from_vec(out_cid),
-            starts: BlBuf::from_vec(out_s),
-            ends: BlBuf::from_vec(out_e),
-            strands: BlBuf::from_vec(out_st),
+            intervals: BlIntervalsResult::from_vecs(out_s, out_e, out_st),
         };
     }
-}
-
-/// Compute `(mean, breadth >= min_value, min)` of a ragged 1D `f64` tape across `n_intervals`.
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_intervals_ragged_stats(
-    n_intervals: usize,
-    seq_ids_ptr: *const i32,
-    has_seq_ids: u8,
-    starts_ptr: *const i32,
-    ends_ptr: *const i32,
-    values_ptr: *const f64,
-    values_len: usize,
-    tgt_offsets_ptr: *const i32,
-    tgt_lengths_ptr: *const i32,
-    n_targets: usize,
-    min_value: f64,
-    out_means_ptr: *mut f64,
-    out_breadths_ptr: *mut f64,
-    out_mins_ptr: *mut f64,
-) {
-    if n_intervals == 0
-        || out_means_ptr.is_null()
-        || out_breadths_ptr.is_null()
-        || out_mins_ptr.is_null()
-    {
-        return;
-    }
-    let starts = unsafe { slice_or_empty(starts_ptr, n_intervals) };
-    let ends = unsafe { slice_or_empty(ends_ptr, n_intervals) };
-    let seq_ids = if has_seq_ids != 0 && !seq_ids_ptr.is_null() {
-        Some(unsafe { slice_or_empty(seq_ids_ptr, n_intervals) })
-    } else {
-        None
-    };
-    let values = unsafe { slice_or_empty(values_ptr, values_len) };
-    let t_offs = unsafe { slice_or_empty(tgt_offsets_ptr, n_targets) };
-    let t_lens = unsafe { slice_or_empty(tgt_lengths_ptr, n_targets) };
-    let out_m = unsafe { slice_mut_or_empty(out_means_ptr, n_intervals) };
-    let out_b = unsafe { slice_mut_or_empty(out_breadths_ptr, n_intervals) };
-    let out_mn = unsafe { slice_mut_or_empty(out_mins_ptr, n_intervals) };
-
-    if n_targets == 0 || values.is_empty() {
-        out_m.fill(0.0);
-        out_b.fill(0.0);
-        out_mn.fill(0.0);
-        return;
-    }
-
-    let p_m = SendMutPtr(out_m.as_mut_ptr());
-    let p_b = SendMutPtr(out_b.as_mut_ptr());
-    let p_mn = SendMutPtr(out_mn.as_mut_ptr());
-
-    parallel_for(n_intervals, 64, |is, ie| {
-        for k in is..ie {
-            let ti = seq_ids.map_or(0, |s| s[k]);
-            if ti < 0 || (ti as usize) >= n_targets {
-                unsafe {
-                    *p_m.ptr().add(k) = 0.0;
-                    *p_b.ptr().add(k) = 0.0;
-                    *p_mn.ptr().add(k) = 0.0;
-                }
-                continue;
-            }
-            let t_u = ti as usize;
-            let t_len = t_lens[t_u].max(0) as usize;
-            let s = starts[k].max(0) as usize;
-            let e = (ends[k].max(0) as usize).min(t_len);
-            let g_off = t_offs[t_u].max(0) as usize;
-            if e <= s || g_off + e > values.len() {
-                unsafe {
-                    *p_m.ptr().add(k) = 0.0;
-                    *p_b.ptr().add(k) = 0.0;
-                    *p_mn.ptr().add(k) = 0.0;
-                }
-                continue;
-            }
-            let slice = &values[g_off + s..g_off + e];
-            let mut sum_v = 0.0f64;
-            let mut cov = 0usize;
-            let mut min_v = f64::INFINITY;
-            for &v in slice {
-                sum_v += v;
-                if v >= min_value {
-                    cov += 1;
-                }
-                if v < min_v {
-                    min_v = v;
-                }
-            }
-            let span_f = (e - s) as f64;
-            unsafe {
-                *p_m.ptr().add(k) = sum_v / span_f;
-                *p_b.ptr().add(k) = (cov as f64) / span_f;
-                *p_mn.ptr().add(k) = if min_v.is_finite() { min_v } else { 0.0 };
-            }
-        }
-    });
 }
 
 #[derive(Copy, Clone)]
@@ -461,7 +346,6 @@ fn solve_proper_group(group: &[SchedIv], max_overlap: i32, kept: &mut Vec<i32>) 
     let mut prev = vec![0usize; m];
 
     for i in 0..m {
-        // Binary search largest p <= i such that group[p - 1].end <= group[i].start + max_overlap
         let limit = group[i].start.saturating_add(max_overlap);
         let mut lo = 0usize;
         let mut hi = i;
@@ -495,23 +379,11 @@ fn solve_proper_group(group: &[SchedIv], max_overlap: i32, kept: &mut Vec<i32>) 
     }
 }
 
-/// Exact $O(N \log N)$ maximum-weight interval subset selection subject to pairwise overlap `<= max_overlap`.
-///
-/// Note on `strand_aware != 0` when unstranded (`strand == 0`) intervals coexist with `+1`/`-1`:
-/// When all intervals on a contig are strictly stranded (`+1` or `-1`) or `strand_aware == 0`,
-/// each `(contig, strand)` partitions independently. When `strand == 0` intervals appear alongside
-/// `+1`/`-1` under `strand_aware != 0`, we schedule `(contig, +1)` and `(contig, -1)` independently
-/// when no `0`-strand intervals exist on that contig, and schedule contig-wide conservatively if `0` exists.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_intervals_select_non_overlapping(
-    starts_ptr: *const i32,
-    ends_ptr: *const i32,
-    strands_ptr: *const i8,
+    iv: BlIntervalsView,
     seq_ids_ptr: *const i32,
-    has_seq_ids: u8,
     scores_ptr: *const f64,
-    n: usize,
     max_overlap: i32,
     strand_aware: u8,
     out_indices: *mut BlBuf,
@@ -519,15 +391,16 @@ pub unsafe extern "C" fn bl_intervals_select_non_overlapping(
     if out_indices.is_null() {
         return;
     }
-    if n == 0 || starts_ptr.is_null() || ends_ptr.is_null() || scores_ptr.is_null() {
+    let n = iv.len;
+    if n == 0 || iv.starts.is_null() || iv.ends.is_null() || scores_ptr.is_null() {
         unsafe { *out_indices = BlBuf::empty::<i32>() };
         return;
     }
-    let starts = unsafe { slice_or_empty(starts_ptr, n) };
-    let ends = unsafe { slice_or_empty(ends_ptr, n) };
-    let strands = unsafe { slice_or_empty(strands_ptr, n) };
+    let starts = unsafe { iv.starts_slice() };
+    let ends = unsafe { iv.ends_slice() };
+    let strands = unsafe { iv.strands_slice() };
     let scores = unsafe { slice_or_empty(scores_ptr, n) };
-    let seq_ids = if has_seq_ids != 0 && !seq_ids_ptr.is_null() {
+    let seq_ids = if !seq_ids_ptr.is_null() {
         Some(unsafe { slice_or_empty(seq_ids_ptr, n) })
     } else {
         None
@@ -539,7 +412,6 @@ pub unsafe extern "C" fn bl_intervals_select_non_overlapping(
     let mut kept: Vec<i32> = Vec::new();
     let mut proper: Vec<SchedIv> = Vec::with_capacity(n);
 
-    // Check if any valid positive-weight interval has strand == 0 when strand_aware is requested
     let has_ambig_strand =
         sa && (0..n).any(|i| ends[i] > starts[i] && scores[i] > 0.0 && strands[i] == 0);
 
@@ -551,8 +423,6 @@ pub unsafe extern "C" fn bl_intervals_select_non_overlapping(
             continue;
         }
         let len = e.saturating_sub(s);
-        // Theorem: Any positive-weight interval with length <= max_overlap has overlap <= len <= max_overlap
-        // with EVERY other interval, so it unconditionally belongs to the optimal subset.
         if len <= ov {
             kept.push(i as i32);
             continue;

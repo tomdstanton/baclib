@@ -1,7 +1,7 @@
 r"""High-performance read-only Rust-accelerated INSDC GenBank (`.gb`, `.gbk`, `.gbff`) stream & batch parser."""
 
 from collections.abc import Buffer, Iterator
-from io import BufferedIOBase, BytesIO, RawIOBase
+from io import BufferedIOBase, RawIOBase
 from typing import IO, ClassVar
 
 import numpy as np
@@ -110,6 +110,6 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         r"""Load the GenBank stream into a contiguous `AnnotatedSeqs` SoA batch (up to `limit` records)."""
         if limit is not None and limit <= 0:
             return AnnotatedSeqs.empty()
-        if limit is None or self._raw_bytes is not None or isinstance(self._handle, BytesIO):
-            return self.parse_bytes(self._read_all_bytes(), uppercase=self._uppercase, limit=limit)
+        if limit is None and not self._stream_started:
+            return self.parse_bytes(self._read_all_bytes(), uppercase=self._uppercase)
         return super().load(limit=limit)

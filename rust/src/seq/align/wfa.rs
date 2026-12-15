@@ -85,26 +85,7 @@ pub struct WfaOutcome {
     pub te: i32,
 }
 
-#[inline]
-pub fn wfa_align_into(
-    seq1: &[u8],
-    seq2: &[u8],
-    lut: &[i8; 65536],
-    gap_open: i32,
-    gap_extend: i32,
-    block_size: i32,
-    pinned: bool,
-    emit_cigar: bool,
-    cigar_out: &mut Vec<u32>,
-    sc: &mut WfaScratch,
-) -> WfaOutcome {
-    let em = ExactMatchLut::from_lut(lut);
-    wfa_align_with_em(
-        seq1, seq2, lut, &em, gap_open, gap_extend, block_size, pinned, emit_cigar, cigar_out, sc,
-    )
-}
-
-pub fn wfa_align_with_em(
+pub(crate) fn wfa_align_with_em(
     seq1: &[u8],
     seq2: &[u8],
     lut: &[i8; 65536],

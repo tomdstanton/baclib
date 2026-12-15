@@ -1,7 +1,6 @@
 r"""Collinear anchor chaining (`minimap2`-style concave-gap Rust DP) and `Intervals`-backed ragged SoA containers."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import numpy as np
@@ -87,7 +86,6 @@ class Chain(View["Chains"]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class Chains(RaggedBatch[Chain]):
     r"""Ragged Structure-of-Arrays (SoA) batch container for collinear anchor chains."""
 
@@ -147,7 +145,6 @@ class Chains(RaggedBatch[Chain]):
         return queries[self.query_indices], targets[self.target_indices]
 
 
-@dataclass(frozen=True, slots=True)
 class Chainer(Struct):
     r"""Collinear anchor chaining engine (`minimap2`-style concave-gap Rust DP)."""
 
@@ -178,25 +175,7 @@ class Chainer(Struct):
         else:
             q_lens_arg = np.ascontiguousarray(queries, dtype=np.int32).ravel()
 
-        (
-            q_idx,
-            t_idx,
-            scores,
-            sub_scores,
-            mapq,
-            q_starts,
-            q_ends,
-            q_strands,
-            t_starts,
-            t_ends,
-            t_strands,
-            is_primary,
-            offsets,
-            lengths,
-            anchor_q_pos,
-            anchor_t_pos,
-            anchor_spans,
-        ) = NativeAlign.chain_anchors(
+        chains = NativeAlign.chain_anchors(
             anchors,
             q_lens_arg,
             int(self.max_dist_x),
@@ -207,23 +186,6 @@ class Chainer(Struct):
             float(self.gap_scale),
             int(self.max_skip),
             float(self.mask_level),
+            Chains,
         )
-        if len(q_idx) == 0:
-            return Chains.empty()
-
-        chains = Chains(
-            query_indices=q_idx,
-            target_indices=t_idx,
-            scores=scores,
-            sub_scores=sub_scores,
-            mapq=mapq,
-            query_intervals=Intervals(q_starts, q_ends, q_strands),
-            target_intervals=Intervals(t_starts, t_ends, t_strands),
-            is_primary=is_primary,
-            offsets=offsets,
-            lengths=lengths,
-            anchor_q_pos=anchor_q_pos,
-            anchor_t_pos=anchor_t_pos,
-            anchor_spans=anchor_spans,
-        )
-        return chains.primary() if primary_only else chains
+        return chains.primary() if primary_only and len(chains) > 0 else chains

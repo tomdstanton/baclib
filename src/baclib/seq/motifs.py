@@ -7,7 +7,7 @@ effective sequence counts `neff`, and Karlin-Altschul `karlin_stats`).
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from typing import Any, ClassVar, Self
 
 import numpy as np
@@ -89,7 +89,6 @@ class Motif[B: Motifs[Any] = Any](View[B]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class Motifs[T: Motif[Any] = Motif](RaggedBatch[T]):
     r"""Ragged Structure-of-Arrays (SoA) batch of ungapped position-weight motifs (`PWM` / `PPM`)."""
 
@@ -141,31 +140,27 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T]):
         return np.log(p64 / bg64).astype(np.float32)
 
     def __post_init__(self) -> None:
-        syms = np.ascontiguousarray(self.symbols, dtype=np.uint8).ravel()
-        p_arr = np.ascontiguousarray(self.probs, dtype=np.float32)
-        lo_arr = np.ascontiguousarray(self.log_odds, dtype=np.float32)
+        syms = self.symbols
         if len(syms) == 0:
-            k_inferred = int(p_arr.shape[1]) if p_arr.ndim == 2 and p_arr.shape[1] > 0 else 20
-            syms = self._default_alphabet_for_width(k_inferred).symbols.copy()
+            k_inferred = int(self.probs.shape[1]) if self.probs.shape[1] > 0 else 20
+            syms = self._default_alphabet_for_width(k_inferred).symbols
+            object.__setattr__(self, "symbols", syms)
         k = len(syms)
-        if p_arr.size == 0:
+        p_arr = self.probs
+        if p_arr.size == 0 and p_arr.shape != (0, k):
             p_arr = np.empty((0, k), dtype=np.float32)
-        if lo_arr.size == 0:
+            object.__setattr__(self, "probs", p_arr)
+        lo_arr = self.log_odds
+        if lo_arr.size == 0 and lo_arr.shape != (0, k):
             lo_arr = np.empty((0, k), dtype=np.float32)
-        if p_arr.ndim != 2 or p_arr.shape[1] != k or lo_arr.shape != p_arr.shape:
+            object.__setattr__(self, "log_odds", lo_arr)
+        if p_arr.shape[1] != k or lo_arr.shape != p_arr.shape:
             raise ValueError(f"probs {p_arr.shape} and log_odds {lo_arr.shape} must both have shape (L_tot, {k}).")
-        bg = (
-            np.full(k, 1.0 / float(k), dtype=np.float32)
-            if len(self.background) == 0
-            else np.ascontiguousarray(self.background, dtype=np.float32).ravel()
-        )
-        if len(bg) != k:
+        bg = self.background
+        if len(bg) == 0:
+            object.__setattr__(self, "background", np.full(k, 1.0 / float(k), dtype=np.float32))
+        elif len(bg) != k:
             raise ValueError(f"background length ({len(bg)}) must match symbols length ({k}).")
-        object.__setattr__(self, "symbols", syms)
-        object.__setattr__(self, "background", bg)
-        object.__setattr__(self, "probs", p_arr)
-        object.__setattr__(self, "log_odds", lo_arr)
-        self._freeze_arrays()
 
     @property
     def alphabet(self) -> Alphabet:
@@ -550,7 +545,6 @@ class Profile(Motif["Profiles"]):
         return self._batch.gap_open_ins[off : off + int(self._batch.lengths[self._index])]
 
 
-@dataclass(frozen=True, slots=True)
 class Profiles(Motifs[Profile]):
     r"""Ragged Structure-of-Arrays (SoA) batch of gapped sequence profiles (`MMseqs2` / `PSI-BLAST` / `HHsuite`-style)."""
 
@@ -564,14 +558,12 @@ class Profiles(Motifs[Profile]):
     karlin_stats: Types.Float32Array = field(default_factory=lambda: SubstitutionMatrix.BLOSUM62.karlin_stats.copy())
 
     def __post_init__(self) -> None:
-        ks = (
-            SubstitutionMatrix.BLOSUM62.karlin_stats.copy()
-            if len(self.karlin_stats) == 0
-            else np.ascontiguousarray(self.karlin_stats, dtype=np.float32).ravel()
-        )
-        if len(ks) != 3:
-            raise ValueError(f"karlin_stats must have length 3 ([score_scale, lambda_, k]), got {len(ks)}.")
-        object.__setattr__(self, "karlin_stats", ks)
+        if len(self.karlin_stats) == 0:
+            object.__setattr__(self, "karlin_stats", SubstitutionMatrix.BLOSUM62.karlin_stats)
+        elif len(self.karlin_stats) != 3:
+            raise ValueError(
+                f"karlin_stats must have length 3 ([score_scale, lambda_, k]), got {len(self.karlin_stats)}."
+            )
         if len(self.neff) == 0 and len(self.offsets) > 0:
             object.__setattr__(self, "neff", np.ones(len(self.offsets), dtype=np.float32))
         super().__post_init__()

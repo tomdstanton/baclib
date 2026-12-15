@@ -71,6 +71,67 @@ pub(super) fn kth_largest_abs(buf: &mut [f64], k: usize) -> f64 {
     buf[target as usize]
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prune_sorted_row_in_place(
+    row_i: i32,
+    out_idx: &mut Vec<i32>,
+    out_val: &mut Vec<f64>,
+    row_start: usize,
+    threshold: f64,
+    max_keep: usize,
+    drop_diagonal: bool,
+    allow_zero_val: bool,
+    scratch: &mut Vec<f64>,
+) {
+    let end = out_idx.len();
+    let mut write_pos = row_start;
+    for p in row_start..end {
+        let c = out_idx[p];
+        let v = out_val[p];
+        if drop_diagonal && c == row_i {
+            continue;
+        }
+        let keep = if threshold > 0.0 {
+            v.abs() >= threshold
+        } else {
+            allow_zero_val || v != 0.0
+        };
+        if keep {
+            out_idx[write_pos] = c;
+            out_val[write_pos] = v;
+            write_pos += 1;
+        }
+    }
+    let cnt = write_pos - row_start;
+    if max_keep > 0 && cnt > max_keep {
+        scratch.clear();
+        scratch.extend(out_val[row_start..write_pos].iter().copied().map(f64::abs));
+        let cutoff = kth_largest_abs(scratch, max_keep);
+        let mut ties_left = max_keep as isize;
+        for k in 0..cnt {
+            if out_val[row_start + k].abs() > cutoff {
+                ties_left -= 1;
+            }
+        }
+        let mut dst = row_start;
+        for k in 0..cnt {
+            let v = out_val[row_start + k];
+            let av = v.abs();
+            if av > cutoff || (av == cutoff && ties_left > 0) {
+                if av == cutoff {
+                    ties_left -= 1;
+                }
+                out_idx[dst] = out_idx[row_start + k];
+                out_val[dst] = v;
+                dst += 1;
+            }
+        }
+        write_pos = dst;
+    }
+    out_idx.truncate(write_pos);
+    out_val.truncate(write_pos);
+}
+
 pub fn csr_from_coo_core(
     n_rows: usize,
     n_cols: usize,
@@ -377,14 +438,6 @@ impl ShardedPairCsrBuilder {
         self.shards[sh].lock().unwrap().add(key, weight);
     }
 
-    #[inline]
-    pub fn local_buffer(&self) -> ShardedPairLocal<'_> {
-        ShardedPairLocal {
-            parent: self,
-            bufs: std::array::from_fn(|_| Vec::with_capacity(256)),
-        }
-    }
-
     pub fn finish(self, min_weight: f64) -> CsrOut {
         let n_v = self.n_vertices;
         if n_v == 0 {
@@ -480,56 +533,5 @@ impl ShardedPairCsrBuilder {
             indices,
             values,
         }
-    }
-}
-
-/// Thread-local batch buffer amortizing `ShardedPairCsrBuilder` shard mutex acquisitions over 2,048-pair chunks.
-pub struct ShardedPairLocal<'a> {
-    parent: &'a ShardedPairCsrBuilder,
-    bufs: [Vec<(u64, f64)>; PAIR_SHARDS],
-}
-
-impl ShardedPairLocal<'_> {
-    #[inline]
-    pub fn add_edge(&mut self, u: u32, v: u32, weight: f64) {
-        if (u as usize) >= self.parent.n_vertices
-            || (v as usize) >= self.parent.n_vertices
-            || weight == 0.0
-        {
-            return;
-        }
-        let key = if self.parent.symmetric && u > v {
-            (u64::from(v) << 32) | u64::from(u)
-        } else {
-            (u64::from(u) << 32) | u64::from(v)
-        };
-        let sh = (key.wrapping_mul(GOLDEN_GAMMA) >> 58) as usize;
-        let buf = unsafe { self.bufs.get_unchecked_mut(sh) };
-        buf.push((key, weight));
-        if buf.len() >= 2048 {
-            let mut tbl = self.parent.shards[sh].lock().unwrap();
-            for &(k, w) in buf.iter() {
-                tbl.add(k, w);
-            }
-            buf.clear();
-        }
-    }
-
-    pub fn flush(&mut self) {
-        for (sh, buf) in self.bufs.iter_mut().enumerate() {
-            if !buf.is_empty() {
-                let mut tbl = self.parent.shards[sh].lock().unwrap();
-                for &(k, w) in buf.iter() {
-                    tbl.add(k, w);
-                }
-                buf.clear();
-            }
-        }
-    }
-}
-
-impl Drop for ShardedPairLocal<'_> {
-    fn drop(&mut self) {
-        self.flush();
     }
 }

@@ -5,15 +5,17 @@ from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib.native.loader import BlBuf, BlSeqsView, Native
-from baclib.native.seq import BlSeedsResult, NativeSeq
+from baclib.native.loader import (
+    BlBuf,
+    BlCigarsResult,
+    BlIntervalsResult,
+    BlIntervalsView,
+    BlRaggedView,
+    BlSeqsView,
+    Native,
+)
+from baclib.native.seq import BlSeedsResult
 from baclib.types import Types
-
-
-class BlCigarsResult(ctypes.Structure):
-    r"""C-ABI output struct for `bl_cigar_parse_spans`, `bl_cigar_normalize`, `bl_cigar_left_normalize`, and `bl_refine_cigars`."""
-
-    _fields_ = (("ops", BlBuf), ("offsets", BlBuf), ("lengths", BlBuf))
 
 
 class BlAnchorsResult(ctypes.Structure):
@@ -30,13 +32,10 @@ class BlChainsResult(ctypes.Structure):
 
     _fields_ = (
         ("n_chains", ctypes.c_size_t),
-        *(
-            (k, BlBuf)
-            for k in (
-                "query_indices target_indices scores sub_scores mapq q_starts q_ends q_strands "
-                "t_starts t_ends t_strands is_primary offsets lengths anchor_q_pos anchor_t_pos anchor_spans"
-            ).split()
-        ),
+        *((k, BlBuf) for k in "query_indices target_indices scores sub_scores mapq".split()),
+        ("query_intervals", BlIntervalsResult),
+        ("target_intervals", BlIntervalsResult),
+        *((k, BlBuf) for k in "is_primary offsets lengths anchor_q_pos anchor_t_pos anchor_spans".split()),
     )
 
 
@@ -45,13 +44,10 @@ class BlAlignmentsResult(ctypes.Structure):
 
     _fields_ = (
         ("n_pairs", ctypes.c_size_t),
-        *(
-            (k, BlBuf)
-            for k in (
-                "query_indices target_indices scores matches mismatches gaps mapq q_starts q_ends "
-                "q_strands t_starts t_ends t_strands cigar_ops cigar_offsets cigar_lengths"
-            ).split()
-        ),
+        *((k, BlBuf) for k in "query_indices target_indices scores matches mismatches gaps mapq".split()),
+        ("query_intervals", BlIntervalsResult),
+        ("target_intervals", BlIntervalsResult),
+        ("cigars", BlCigarsResult),
     )
 
 
@@ -71,13 +67,18 @@ class BlMotifScanResult(ctypes.Structure):
 
     _fields_ = (
         ("n_hits", ctypes.c_size_t),
-        *((k, BlBuf) for k in "seq_indices motif_indices starts ends strands scores pvalues window_counts".split()),
+        ("seq_indices", BlBuf),
+        ("motif_indices", BlBuf),
+        ("intervals", BlIntervalsResult),
+        ("scores", BlBuf),
+        ("pvalues", BlBuf),
+        ("window_counts", BlBuf),
     )
 
 
 @final
 class NativeAlign:
-    r"""Static namespace wrapping `baclib_simd` alignment, CIGAR, profile, and motif entry points."""
+    r"""Static namespace wrapping `baclib-core` alignment, CIGAR, profile, and motif entry points."""
 
     _bound_lib: ClassVar[ctypes.CDLL | None] = None
 
@@ -98,16 +99,39 @@ class NativeAlign:
         search_args = [*s_head, *s_tail, ctypes.POINTER(BlAnchorsResult)]
         return (
             ("bl_cigar_parse_spans", [vp, sz, vp, vp, sz, p_cig], u8),
-            ("bl_cigar_format_bytes", [vp, sz, vp, vp, sz, p_buf, p_buf, p_buf], None),
-            ("bl_cigar_span_lengths", [vp, sz, vp, vp, sz, *[vp] * 4], None),
-            ("bl_cigar_op_stats", [vp, sz, vp, vp, sz, vp, vp], None),
-            ("bl_cigar_reverse", [vp, sz, vp, vp, sz, u8, p_buf, p_buf], None),
-            ("bl_cigar_normalize", [vp, sz, vp, vp, sz, u8, u8, p_cig], None),
-            ("bl_cigar_left_normalize", [BlSeqsView, BlSeqsView, vp, sz, vp, vp, sz, *[vp] * 8, p_cig], None),
-            ("bl_cigar_with_soft_clips", [vp, sz, *[vp] * 5, sz, p_cig], None),
+            ("bl_cigar_format_bytes", [BlRaggedView, p_buf, p_buf, p_buf], None),
+            ("bl_cigar_span_lengths", [BlRaggedView, *[vp] * 4], None),
+            ("bl_cigar_op_stats", [BlRaggedView, vp, vp], None),
+            ("bl_cigar_reverse", [BlRaggedView, u8, p_buf, p_buf], None),
+            ("bl_cigar_normalize", [BlRaggedView, u8, u8, p_cig], None),
+            (
+                "bl_cigar_left_normalize",
+                [BlSeqsView, BlSeqsView, BlRaggedView, vp, vp, BlIntervalsView, BlIntervalsView, vp, p_cig],
+                None,
+            ),
             ("bl_score_diagonals", [BlSeqsView, BlSeqsView, vp, vp, vp, sz, i32, sz, vp, vp, vp], None),
-            ("bl_score_cigars", [BlSeqsView, BlSeqsView, vp, sz, vp, vp, sz, *[vp] * 9, *[i32] * 4, *[vp] * 4], None),
-            ("bl_refine_cigars", [BlSeqsView, BlSeqsView, vp, sz, vp, vp, sz, *[vp] * 9, p_cig], None),
+            (
+                "bl_score_cigars",
+                [
+                    BlSeqsView,
+                    BlSeqsView,
+                    BlRaggedView,
+                    vp,
+                    vp,
+                    BlIntervalsView,
+                    BlIntervalsView,
+                    vp,
+                    vp,
+                    *[i32] * 4,
+                    *[vp] * 4,
+                ],
+                None,
+            ),
+            (
+                "bl_refine_cigars",
+                [BlSeqsView, BlSeqsView, BlRaggedView, vp, vp, BlIntervalsView, BlIntervalsView, vp, vp, p_cig],
+                None,
+            ),
             ("bl_search_seeds", search_args, None),
             (
                 "bl_chain_anchors",
@@ -149,47 +173,6 @@ class NativeAlign:
         lib = Native.lib()
         return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
-    @staticmethod
-    def _unpack_alignments(
-        res: BlAlignmentsResult,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-    ]:
-        t = Native.take_array
-        return (
-            t(res.query_indices, np.uint32),
-            t(res.target_indices, np.uint32),
-            t(res.scores, np.int32),
-            t(res.matches, np.int32),
-            t(res.mismatches, np.int32),
-            t(res.gaps, np.int32),
-            t(res.mapq, np.uint8),
-            t(res.q_starts, np.int32),
-            t(res.q_ends, np.int32),
-            t(res.q_strands, np.int8),
-            t(res.t_starts, np.int32),
-            t(res.t_ends, np.int32),
-            t(res.t_strands, np.int8),
-            t(res.cigar_ops, np.uint32),
-            t(res.cigar_offsets, np.int32),
-            t(res.cigar_lengths, np.int32),
-        )
-
     # 1. Scoring, Seed Search, Chaining, & Batched Alignment -----------------------------------------------------------
     @classmethod
     def score_diagonals(
@@ -222,11 +205,8 @@ class NativeAlign:
         cigars: Any,
         q_idx: Types.UInt32Array,
         t_idx: Types.UInt32Array,
-        qs: Types.Int32Array,
-        qe: Types.Int32Array,
-        qst: Types.Int8Array,
-        ts: Types.Int32Array,
-        te: Types.Int32Array,
+        q_intervals: Any,
+        t_intervals: Any,
         lut: Types.Int8Array[int, int],
         comp_lut: Types.UInt8Array,
         gap_open: int,
@@ -240,11 +220,25 @@ class NativeAlign:
         out_sc, out_m = np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int32)
         out_mm, out_g = np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int32)
         p = Native.ptr
-        c_in = (p(cigars.ops), len(cigars.ops), p(cigars.offsets), p(cigars.lengths), n)
-        iv_in = (p(q_idx), p(t_idx), p(qs), p(qe), p(qst), p(ts), p(te), p(lut), p(comp_lut))
-        g_in = (int(gap_open), int(gap_extend), int(gap_open2), int(gap_extend2))
-        outs = (p(out_sc), p(out_m), p(out_mm), p(out_g))
-        cls._lib().bl_score_cigars(Native.seqs_view(queries), Native.seqs_view(targets), *c_in, *iv_in, *g_in, *outs)
+        cls._lib().bl_score_cigars(
+            Native.seqs_view(queries),
+            Native.seqs_view(targets),
+            Native.ragged_view(cigars),
+            p(q_idx),
+            p(t_idx),
+            Native.intervals_view(q_intervals),
+            Native.intervals_view(t_intervals),
+            p(lut),
+            p(comp_lut),
+            int(gap_open),
+            int(gap_extend),
+            int(gap_open2),
+            int(gap_extend2),
+            p(out_sc),
+            p(out_m),
+            p(out_mm),
+            p(out_g),
+        )
         return out_sc, out_m, out_mm, out_g
 
     @classmethod
@@ -255,22 +249,26 @@ class NativeAlign:
         cigars: Any,
         q_idx: Types.UInt32Array,
         t_idx: Types.UInt32Array,
-        qs: Types.Int32Array,
-        qe: Types.Int32Array,
-        qst: Types.Int8Array,
-        ts: Types.Int32Array,
-        te: Types.Int32Array,
+        q_intervals: Any,
+        t_intervals: Any,
         lut: Types.Int8Array[int, int],
         comp_lut: Types.UInt8Array,
-    ) -> tuple[Types.UInt32Array, Types.Int32Array, Types.Int32Array]:
+    ) -> Any:
         res = BlCigarsResult()
         p = Native.ptr
-        c_in = (p(cigars.ops), len(cigars.ops), p(cigars.offsets), p(cigars.lengths), len(cigars))
-        iv_in = (p(q_idx), p(t_idx), p(qs), p(qe), p(qst), p(ts), p(te), p(lut), p(comp_lut))
         cls._lib().bl_refine_cigars(
-            Native.seqs_view(queries), Native.seqs_view(targets), *c_in, *iv_in, ctypes.byref(res)
+            Native.seqs_view(queries),
+            Native.seqs_view(targets),
+            Native.ragged_view(cigars),
+            p(q_idx),
+            p(t_idx),
+            Native.intervals_view(q_intervals),
+            Native.intervals_view(t_intervals),
+            p(lut),
+            p(comp_lut),
+            ctypes.byref(res),
         )
-        return cls._unpack_cigars(res)
+        return Native.take_struct(res, type(cigars))
 
     @classmethod
     def search_seeds(
@@ -303,16 +301,8 @@ class NativeAlign:
         strand_val: int,
         canonical_both: bool,
         use_diag_votes: bool,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt16Array,
-        Types.Int8Array,
-    ]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlAnchorsResult()
         p = Native.ptr
         qv = Native.seqs_view(queries) if has_seqs else Native.empty_seqs_view()
@@ -325,17 +315,7 @@ class NativeAlign:
         c2 = (int(max_occ), int(min_self_shift), int(bool(has_seqs)), qv, tv, p(lut), p(comp_lut))
         c3 = (int(strand_val), int(bool(canonical_both)), int(bool(use_diag_votes)), ctypes.byref(res))
         cls._lib().bl_search_seeds(*q1, *q2, *m1, *m2, *c1, *c2, *c3)
-        t = Native.take_array
-        return (
-            t(res.query_indices, np.uint32),
-            t(res.target_indices, np.uint32),
-            t(res.scores, np.uint32),
-            t(res.offsets, np.int32),
-            t(res.q_pos, np.int32),
-            t(res.t_pos, np.int32),
-            t(res.spans, np.uint16),
-            t(res.strands, np.int8),
-        )
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def chain_anchors(
@@ -350,25 +330,8 @@ class NativeAlign:
         gap_scale: float,
         max_skip: int,
         mask_level: float,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.BoolArray,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt16Array,
-    ]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlChainsResult()
         p = Native.ptr
         a1 = (len(anchors), p(anchors.query_indices), p(anchors.target_indices), p(anchors.q_pos))
@@ -376,26 +339,7 @@ class NativeAlign:
         c1 = (int(max_dist_x), int(max_dist_y), int(max_band), max(1, int(min_cnt)), int(min_score))
         c2 = (float(gap_scale), max(0, int(max_skip)), float(mask_level), ctypes.byref(res))
         cls._lib().bl_chain_anchors(*a1, *a2, *c1, *c2)
-        t = Native.take_array
-        return (
-            t(res.query_indices, np.uint32),
-            t(res.target_indices, np.uint32),
-            t(res.scores, np.int32),
-            t(res.sub_scores, np.int32),
-            t(res.mapq, np.uint8),
-            t(res.q_starts, np.int32),
-            t(res.q_ends, np.int32),
-            t(res.q_strands, np.int8),
-            t(res.t_starts, np.int32),
-            t(res.t_ends, np.int32),
-            t(res.t_strands, np.int8),
-            t(res.is_primary, np.bool_),
-            t(res.offsets, np.int32),
-            t(res.lengths, np.int32),
-            t(res.anchor_q_pos, np.int32),
-            t(res.anchor_t_pos, np.int32),
-            t(res.anchor_spans, np.uint16),
-        )
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def align_batched(
@@ -405,10 +349,10 @@ class NativeAlign:
         n_pairs: int,
         has_idx: bool,
         is_seeded: bool,
-        q_ptr: int,
-        t_ptr: int,
-        offs_ptr: int,
-        strands_ptr: int,
+        pair_q_idx: Types.UInt32Array | None,
+        pair_t_idx: Types.UInt32Array | None,
+        diag_offsets: Types.Int32Array | None,
+        anchor_strands: Types.Int8Array | None,
         lut: Types.Int8Array[int, int],
         comp_lut: Types.UInt8Array,
         gap_open: int,
@@ -420,31 +364,20 @@ class NativeAlign:
         emit_cigar: bool,
         both_strands: bool,
         def_st: int,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-    ]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlAlignmentsResult()
-        p1 = (int(n_pairs), int(bool(has_idx)), int(bool(is_seeded)), int(q_ptr), int(t_ptr))
-        p2 = (int(offs_ptr), int(strands_ptr), Native.ptr(lut), Native.ptr(comp_lut))
+        p = Native.ptr
+        q_ptr = 0 if pair_q_idx is None else p(pair_q_idx)
+        t_ptr = 0 if pair_t_idx is None else p(pair_t_idx)
+        o_ptr = 0 if diag_offsets is None else p(diag_offsets)
+        s_ptr = 0 if anchor_strands is None else p(anchor_strands)
+        p1 = (int(n_pairs), int(bool(has_idx)), int(bool(is_seeded)), q_ptr, t_ptr)
+        p2 = (o_ptr, s_ptr, p(lut), p(comp_lut))
         c1 = (int(gap_open), int(gap_extend), int(k), int(block_size), int(z_drop), int(mode_id))
         c2 = (int(bool(emit_cigar)), int(bool(both_strands)), int(def_st), ctypes.byref(res))
         cls._lib().bl_align_batched(Native.seqs_view(queries), Native.seqs_view(targets), *p1, *p2, *c1, *c2)
-        return cls._unpack_alignments(res)
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def align_scores(
@@ -454,8 +387,8 @@ class NativeAlign:
         all_pairs: bool,
         n_pairs: int,
         has_idx: bool,
-        q_ptr: int,
-        t_ptr: int,
+        pair_q_idx: Types.UInt32Array | None,
+        pair_t_idx: Types.UInt32Array | None,
         lut: Types.Int8Array[int, int],
         comp_lut: Types.UInt8Array,
         gap_open: int,
@@ -463,7 +396,9 @@ class NativeAlign:
         both_strands: bool,
         out_scores: Types.Int32Array,
     ) -> None:
-        ptrs = (int(bool(all_pairs)), int(n_pairs), int(bool(has_idx)), int(q_ptr), int(t_ptr))
+        q_ptr = 0 if pair_q_idx is None else Native.ptr(pair_q_idx)
+        t_ptr = 0 if pair_t_idx is None else Native.ptr(pair_t_idx)
+        ptrs = (int(bool(all_pairs)), int(n_pairs), int(bool(has_idx)), q_ptr, t_ptr)
         cfg = (Native.ptr(lut), Native.ptr(comp_lut), int(gap_open), int(gap_extend), int(bool(both_strands)))
         cls._lib().bl_align_scores(
             Native.seqs_view(queries), Native.seqs_view(targets), *ptrs, *cfg, Native.ptr(out_scores)
@@ -491,24 +426,8 @@ class NativeAlign:
         emit_cigar: bool,
         both_strands: bool,
         def_st: int,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-    ]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlAlignmentsResult()
         filt = (Native.ptr(min_scores), int(max_hits), int(bool(use_zscore)), float(min_zscore), int(n_shuffles))
         luts = (int(seed) & 0xFFFF_FFFF_FFFF_FFFF, int(bool(exclude_self)), Native.ptr(lut), Native.ptr(comp_lut))
@@ -517,7 +436,7 @@ class NativeAlign:
         cls._lib().bl_align_search(
             Native.seqs_view(queries), Native.seqs_view(targets), *filt, *luts, *cfg, *flgs, ctypes.byref(res)
         )
-        return cls._unpack_alignments(res)
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def align_zscores(
@@ -567,24 +486,8 @@ class NativeAlign:
         emit_cigar: bool,
         split_on_zdrop: bool,
         is_stranded: bool,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-    ]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlAlignmentsResult()
         p = Native.ptr
         c_a = (
@@ -618,25 +521,13 @@ class NativeAlign:
         cls._lib().bl_align_chains(
             Native.seqs_view(queries), Native.seqs_view(targets), *c_a, *c_b, *cfg, ctypes.byref(res)
         )
-        return cls._unpack_alignments(res)
+        return Native.take_struct(res, out_cls)
 
     # 2. CIGAR Codec & Algebra -----------------------------------------------------------------------------------------
-    @staticmethod
-    def _prep_cigar(ops: Types.UInt32Array, offsets: Types.Int32Array, lengths: Types.Int32Array) -> tuple[Any, ...]:
-        op_c = np.ascontiguousarray(ops, dtype=np.uint32)
-        of_c = np.ascontiguousarray(offsets, dtype=np.int32)
-        ln_c = np.ascontiguousarray(lengths, dtype=np.int32)
-        return op_c, of_c, ln_c, Native.ptr(op_c), len(op_c), Native.ptr(of_c), Native.ptr(ln_c), len(of_c)
-
-    @staticmethod
-    def _unpack_cigars(res: BlCigarsResult) -> tuple[Types.UInt32Array, Types.Int32Array, Types.Int32Array]:
-        t = Native.take_array
-        return t(res.ops, np.uint32), t(res.offsets, np.int32), t(res.lengths, np.int32)
-
     @classmethod
     def cigar_parse_spans(
-        cls, buf: Types.UInt8Array, starts: Types.Int32Array, ends: Types.Int32Array
-    ) -> tuple[bool, Types.UInt32Array, Types.Int32Array, Types.Int32Array]:
+        cls, buf: Types.UInt8Array, starts: Types.Int32Array, ends: Types.Int32Array, out_cls: type[Any]
+    ) -> tuple[bool, Any]:
         b_c = np.ascontiguousarray(buf, dtype=np.uint8)
         s_c, e_c = np.ascontiguousarray(starts, dtype=np.int32), np.ascontiguousarray(ends, dtype=np.int32)
         res = BlCigarsResult()
@@ -645,116 +536,86 @@ class NativeAlign:
                 Native.ptr(b_c), len(b_c), Native.ptr(s_c), Native.ptr(e_c), len(s_c), ctypes.byref(res)
             )
         )
-        ops, offs, lens = cls._unpack_cigars(res)
-        return ok, ops, offs, lens
+        return ok, Native.take_struct(res, out_cls)
 
     @classmethod
-    def cigar_format_bytes(
-        cls, ops: Types.UInt32Array, offsets: Types.Int32Array, lengths: Types.Int32Array
-    ) -> tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
-        _, _, _, op_p, op_n, of_p, ln_p, n = cls._prep_cigar(ops, offsets, lengths)
+    def cigar_format_bytes(cls, cigars: Any) -> tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
         b_buf, o_buf, l_buf = BlBuf(), BlBuf(), BlBuf()
         cls._lib().bl_cigar_format_bytes(
-            op_p, op_n, of_p, ln_p, n, ctypes.byref(b_buf), ctypes.byref(o_buf), ctypes.byref(l_buf)
+            Native.ragged_view(cigars), ctypes.byref(b_buf), ctypes.byref(o_buf), ctypes.byref(l_buf)
         )
         t = Native.take_array
         return t(b_buf, np.uint8), t(o_buf, np.int32), t(l_buf, np.int32)
 
     @classmethod
     def cigar_span_lengths(
-        cls, ops: Types.UInt32Array, offsets: Types.Int32Array, lengths: Types.Int32Array
+        cls, cigars: Any
     ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
-        _, _, _, op_p, op_n, of_p, ln_p, n = cls._prep_cigar(ops, offsets, lengths)
+        n = len(cigars)
         if n == 0:
             return Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32
         ql, tl, al = np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int32)
         ov = np.full(n, -1, dtype=np.int32)
         cls._lib().bl_cigar_span_lengths(
-            op_p, op_n, of_p, ln_p, n, Native.ptr(ql), Native.ptr(tl), Native.ptr(al), Native.ptr(ov)
+            Native.ragged_view(cigars), Native.ptr(ql), Native.ptr(tl), Native.ptr(al), Native.ptr(ov)
         )
         return ql, tl, al, ov
 
     @classmethod
-    def cigar_op_stats(
-        cls, ops: Types.UInt32Array, offsets: Types.Int32Array, lengths: Types.Int32Array
-    ) -> tuple[Types.Int32Array[int, int], Types.Int32Array]:
-        _, _, _, op_p, op_n, of_p, ln_p, n = cls._prep_cigar(ops, offsets, lengths)
+    def cigar_op_stats(cls, cigars: Any) -> tuple[Types.Int32Array[int, int], Types.Int32Array]:
+        n = len(cigars)
         counts = np.zeros((n, 9), dtype=np.int32)
         if n == 0:
             return counts, Types.EMPTY_I32
         gap_opens = np.zeros(n, dtype=np.int32)
-        cls._lib().bl_cigar_op_stats(op_p, op_n, of_p, ln_p, n, Native.ptr(counts), Native.ptr(gap_opens))
+        cls._lib().bl_cigar_op_stats(Native.ragged_view(cigars), Native.ptr(counts), Native.ptr(gap_opens))
         return counts, gap_opens
 
     @classmethod
-    def cigar_reverse(
-        cls, ops: Types.UInt32Array, offsets: Types.Int32Array, lengths: Types.Int32Array, swap_indels: bool
-    ) -> tuple[Types.UInt32Array, Types.Int32Array]:
-        _, _, _, op_p, op_n, of_p, ln_p, n = cls._prep_cigar(ops, offsets, lengths)
+    def cigar_reverse(cls, cigars: Any, swap_indels: bool) -> Any:
         o_ops, o_offs = BlBuf(), BlBuf()
         cls._lib().bl_cigar_reverse(
-            op_p, op_n, of_p, ln_p, n, int(bool(swap_indels)), ctypes.byref(o_ops), ctypes.byref(o_offs)
+            Native.ragged_view(cigars), int(bool(swap_indels)), ctypes.byref(o_ops), ctypes.byref(o_offs)
         )
-        return Native.take_array(o_ops, np.uint32), Native.take_array(o_offs, np.int32)
+        return type(cigars)._from_native(
+            ops=Native.take_array(o_ops, np.uint32),
+            offsets=Native.take_array(o_offs, np.int32),
+            lengths=cigars.lengths,
+        )
 
     @classmethod
-    def cigar_normalize(
-        cls,
-        ops: Types.UInt32Array,
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-        collapse_eqx: bool,
-        strip_clip: bool,
-    ) -> tuple[Types.UInt32Array, Types.Int32Array, Types.Int32Array]:
-        _, _, _, op_p, op_n, of_p, ln_p, n = cls._prep_cigar(ops, offsets, lengths)
+    def cigar_normalize(cls, cigars: Any, collapse_eqx: bool, strip_clip: bool) -> Any:
         res = BlCigarsResult()
         cls._lib().bl_cigar_normalize(
-            op_p, op_n, of_p, ln_p, n, int(bool(collapse_eqx)), int(bool(strip_clip)), ctypes.byref(res)
+            Native.ragged_view(cigars), int(bool(collapse_eqx)), int(bool(strip_clip)), ctypes.byref(res)
         )
-        return cls._unpack_cigars(res)
+        return Native.take_struct(res, type(cigars))
 
     @classmethod
     def cigar_left_normalize(
         cls,
         queries: Any,
         targets: Any,
-        ops: Types.UInt32Array,
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
+        cigars: Any,
         q_idx: Types.UInt32Array,
         t_idx: Types.UInt32Array,
-        qs: Types.Int32Array,
-        qe: Types.Int32Array,
-        qst: Types.Int8Array,
-        ts: Types.Int32Array,
-        te: Types.Int32Array,
+        q_intervals: Any,
+        t_intervals: Any,
         comp_lut: Types.UInt8Array,
-    ) -> tuple[Types.UInt32Array, Types.Int32Array, Types.Int32Array]:
-        _, _, _, op_p, op_n, of_p, ln_p, n = cls._prep_cigar(ops, offsets, lengths)
+    ) -> Any:
         res = BlCigarsResult()
-        p = Native.ptr
-        iv_in = (p(q_idx), p(t_idx), p(qs), p(qe), p(qst), p(ts), p(te), p(comp_lut))
         cls._lib().bl_cigar_left_normalize(
-            Native.seqs_view(queries), Native.seqs_view(targets), op_p, op_n, of_p, ln_p, n, *iv_in, ctypes.byref(res)
+            Native.seqs_view(queries),
+            Native.seqs_view(targets),
+            Native.ragged_view(cigars),
+            Native.ptr(q_idx),
+            Native.ptr(t_idx),
+            Native.intervals_view(q_intervals),
+            Native.intervals_view(t_intervals),
+            Native.ptr(comp_lut),
+            ctypes.byref(res),
         )
-        return cls._unpack_cigars(res)
-
-    @classmethod
-    def cigar_with_soft_clips(
-        cls,
-        ops: Types.UInt32Array,
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-        q_starts: Types.Int32Array,
-        q_ends: Types.Int32Array,
-        q_lens: Types.Int32Array,
-    ) -> tuple[Types.UInt32Array, Types.Int32Array, Types.Int32Array]:
-        _, _, _, op_p, op_n, of_p, ln_p, n = cls._prep_cigar(ops, offsets, lengths)
-        res = BlCigarsResult()
-        cls._lib().bl_cigar_with_soft_clips(
-            op_p, op_n, of_p, ln_p, Native.ptr(q_starts), Native.ptr(q_ends), Native.ptr(q_lens), n, ctypes.byref(res)
-        )
-        return cls._unpack_cigars(res)
+        return Native.take_struct(res, type(cigars))
 
     # 3. Sequence Profiles, Neighborhood Seeding & Profile Alignment ---------------------------------------------------
     @staticmethod
@@ -867,7 +728,8 @@ class NativeAlign:
         sym_seeds: Types.UInt64Array | None,
         comp_sym_seeds: Types.UInt64Array | None,
         sort_by_hash: bool,
-    ) -> tuple[Types.UInt64Array, Types.UInt32Array, Types.Int8Array, Types.Int32Array, Types.Int32Array]:
+        out_cls: type[Any],
+    ) -> Any:
         tot_len, n_syms = log_odds.shape
         res = BlSeedsResult()
         p = Native.ptr
@@ -890,7 +752,7 @@ class NativeAlign:
             int(bool(sort_by_hash)),
         )
         cls._lib().bl_profile_extract_seeds(*in_a, *in_b, *in_c, ctypes.byref(res))
-        return NativeSeq._unpack_seeds(res)
+        return Native.take_struct(res, out_cls, _is_canonical=bool(canonical))
 
     @classmethod
     def profile_align_batched(
@@ -913,24 +775,8 @@ class NativeAlign:
         emit_cigar: bool,
         both_strands: bool,
         default_strand: int,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-    ]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlAlignmentsResult()
         p = Native.ptr
         q_gd, q_gi = getattr(queries, "gap_open_del", None), getattr(queries, "gap_open_ins", None)
@@ -962,7 +808,7 @@ class NativeAlign:
         p_cfg = (int(aligner.gap_open), int(aligner.gap_extend), int(aligner.k), int(aligner.block_size), int(mode_id))
         p_flg = (int(aligner.z_drop), int(bool(emit_cigar)), int(bool(both_strands)), int(default_strand))
         cls._lib().bl_profile_align_batched(*p_head, *p_mid, *p_idx, *p_cfg, *p_flg, ctypes.byref(res))
-        return cls._unpack_alignments(res)
+        return Native.take_struct(res, out_cls)
 
     # 4. `TFM-PVALUE` Exact Motif Thresholds/P-Values & SIMD `MotifScanner` --------------------------------------------
     @classmethod
@@ -1020,16 +866,8 @@ class NativeAlign:
         thresholds: Types.Float32Array,
         comp_lut: Types.UInt8Array | None,
         both_strands: bool,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.Float32Array,
-        Types.Float32Array,
-        Types.UInt64Array,
-    ]:
+        out_cls: type[Any],
+    ) -> tuple[Any, Types.UInt64Array]:
         th_c = np.ascontiguousarray(thresholds, dtype=np.float32).ravel()
         res = BlMotifScanResult()
         p = Native.ptr
@@ -1052,14 +890,5 @@ class NativeAlign:
             int(bool(both_strands)),
             ctypes.byref(res),
         )
-        t = Native.take_array
-        return (
-            t(res.seq_indices, np.uint32),
-            t(res.motif_indices, np.uint32),
-            t(res.starts, np.int32),
-            t(res.ends, np.int32),
-            t(res.strands, np.int8),
-            t(res.scores, np.float32),
-            t(res.pvalues, np.float32),
-            t(res.window_counts, np.uint64),
-        )
+        win_cnts = Native.take_array(res.window_counts, np.uint64)
+        return Native.take_struct(res, out_cls, qvalues=Types.EMPTY_F32), win_cnts

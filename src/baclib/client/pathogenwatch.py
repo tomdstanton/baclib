@@ -3,7 +3,7 @@
 import json
 import warnings
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from typing import Any, ClassVar, Self
 
 import numpy as np
@@ -61,7 +61,6 @@ class PathogenwatchCollection(View["PathogenwatchCollections"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class PathogenwatchCollections(Batch[PathogenwatchCollection]):
     """Contiguous Structure-of-Arrays batch of Pathogenwatch collection metadata records."""
 
@@ -146,7 +145,6 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class PathogenwatchCollectionBundle(Struct):
     """Binary-serializable collection download bundle from Pathogenwatch."""
 

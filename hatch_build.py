@@ -1,4 +1,4 @@
-"""Custom Hatchling wheel build hook compiling the `baclib_simd` Rust `cdylib`."""
+"""Custom Hatchling wheel build hook compiling the `baclib-core` Rust `cdylib`."""
 
 import os
 import platform
@@ -13,7 +13,7 @@ from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 
 class RustSimdBuildHook(BuildHookInterface[Any]):
-    """Compile `rust/Cargo.toml` in `--release` mode and bundle `_baclib_simd` into platform wheels."""
+    """Compile `rust/Cargo.toml` in `--release` mode and bundle `_baclib-core` into platform wheels."""
 
     PLUGIN_NAME = "custom"
 
@@ -21,11 +21,11 @@ class RustSimdBuildHook(BuildHookInterface[Any]):
     def _lib_filenames() -> tuple[str, str]:
         match sys.platform:
             case "darwin":
-                return "libbaclib_simd.dylib", "_baclib_simd.dylib"
+                return "libbaclib_core.dylib", "_baclib_core.dylib"
             case "win32":
-                return "baclib_simd.dll", "_baclib_simd.dll"
+                return "baclib_core.dll", "_baclib_core.dll"
             case _:
-                return "libbaclib_simd.so", "_baclib_simd.so"
+                return "libbaclib_core.so", "_baclib_core.so"
 
     @staticmethod
     def _find_cargo() -> str:

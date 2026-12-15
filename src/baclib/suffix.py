@@ -1,7 +1,7 @@
 r"""Generalized Enhanced Suffix Array (`SuffixArray`), `RepeatIntervals`, and `ExactMatches` over `uint8` and `uint32` tapes."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from enum import IntEnum
 from typing import Any, Literal, Self
 
@@ -64,7 +64,6 @@ class ExactMatch(View["ExactMatches"]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class ExactMatches(Batch[ExactMatch]):
     r"""Structure-of-Arrays (SoA) batch of exact substring/subsequence matches, MEMs, or MUMs."""
 
@@ -79,7 +78,6 @@ class ExactMatches(Batch[ExactMatch]):
         n = len(self.query_indices)
         if n > 0 and len(self.strands) == 0:
             object.__setattr__(self, "strands", np.ones(n, dtype=np.int8))
-        self._freeze_arrays()
 
     @property
     def q_ends(self) -> Types.Int32Array:
@@ -124,7 +122,6 @@ class RepeatInterval(View["RepeatIntervals"]):
         return int(self._batch.depths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class RepeatIntervals(Batch[RepeatInterval]):
     r"""Structure-of-Arrays (SoA) batch of LCP-intervals `[sa_start, sa_start + sa_length)` at repeat length `depths`."""
 
@@ -137,7 +134,7 @@ class RepeatIntervals(Batch[RepeatInterval]):
         r"""Materialize all occurrences of each repeat interval as [`ExactMatches`][baclib.suffix.ExactMatches] (`query_indices == repeat_id`)."""
         if len(self) == 0 or len(index) == 0:
             return ExactMatches.empty()
-        qi, ti, qs, ts, ln, st = NativeSuffix.expand_repeats(
+        return NativeSuffix.expand_repeats(
             index.sa,
             index.doc_offsets,
             index.n_docs,
@@ -145,11 +142,10 @@ class RepeatIntervals(Batch[RepeatInterval]):
             sa_starts=self.sa_starts,
             sa_lengths=self.sa_lengths,
             depths=self.depths,
+            out_cls=ExactMatches,
         )
-        return ExactMatches(qi, ti, qs, ts, ln, st)
 
 
-@dataclass(frozen=True, slots=True)
 class SuffixArray(Struct):
     r"""Generalized Induced-Sorting Enhanced Suffix Array (`GSA-IS` + boundary-clamped `LCP` + `BWT`) over `uint8` or `uint32` tapes."""
 
@@ -164,12 +160,6 @@ class SuffixArray(Struct):
     oriented_u32: bool = False
     char_lut: Types.UInt8Array = field(default_factory=lambda: Types.EMPTY_U8)
     complement_lut: Types.UInt8Array = field(default_factory=lambda: Types.EMPTY_U8)
-
-    def __post_init__(self) -> None:
-        for fn in ("tokens", "doc_offsets", "sa", "lcp", "bwt", "char_lut", "complement_lut"):
-            arr = getattr(self, fn)
-            if isinstance(arr, np.ndarray):
-                arr.flags.writeable = False
 
     def __len__(self) -> int:
         return len(self.sa)
@@ -378,16 +368,17 @@ class SuffixArray(Struct):
 
         doc_offs = np.zeros(len(all_lens) + 1, dtype=np.int32)
         np.cumsum(all_lens, out=doc_offs[1:])
-        sa, lcp, bwt = NativeSuffix.build_u8(full_u8, doc_offs, zero_is_stopper=bool(zero_is_stopper))
-        return cls(
+        full_u8.flags.writeable = False
+        doc_offs.flags.writeable = False
+        c_lut.flags.writeable = False
+        rc_lut.flags.writeable = False
+        return NativeSuffix.build(
             full_u8,
             doc_offs,
-            sa,
-            lcp,
-            bwt,
+            zero_is_stopper=bool(zero_is_stopper),
+            out_cls=cls,
             n_docs=n_docs,
             both_strands=bool(both_strands),
-            zero_is_stopper=bool(zero_is_stopper),
             oriented_u32=False,
             char_lut=c_lut,
             complement_lut=rc_lut,
@@ -436,17 +427,18 @@ class SuffixArray(Struct):
 
         doc_offs = np.zeros(len(all_lens) + 1, dtype=np.int32)
         np.cumsum(all_lens, out=doc_offs[1:])
-        sa, lcp, bwt = NativeSuffix.build_u32(full_u32, doc_offs, zero_is_stopper=bool(zero_is_stopper))
-        return cls(
+        full_u32.flags.writeable = False
+        doc_offs.flags.writeable = False
+        return NativeSuffix.build(
             full_u32,
             doc_offs,
-            sa,
-            lcp,
-            bwt,
+            zero_is_stopper=bool(zero_is_stopper),
+            out_cls=cls,
             n_docs=n_docs,
             both_strands=bool(both_strands),
-            zero_is_stopper=bool(zero_is_stopper),
             oriented_u32=bool(oriented_u32),
+            char_lut=Types.EMPTY_U8,
+            complement_lut=Types.EMPTY_U8,
         )
 
     @classmethod
@@ -523,7 +515,7 @@ class SuffixArray(Struct):
     ) -> ExactMatches:
         r"""Locate exact canonical coordinates and strands for each query sequence."""
         q_toks, q_offs, q_lens, use_rc = self._prepare_queries(queries, offsets, lengths, both_strands)
-        qi, ti, qs, ts, ln, st = NativeSuffix.locate(
+        return NativeSuffix.locate(
             self.tokens,
             self.doc_offsets,
             self.n_docs,
@@ -536,9 +528,9 @@ class SuffixArray(Struct):
             q_lengths=q_lens,
             query_rc=use_rc,
             max_occurrences=max_occurrences,
+            out_cls=ExactMatches,
             comp_lut=self.complement_lut,
         )
-        return ExactMatches(qi, ti, qs, ts, ln, st)
 
     def repeats(
         self,
@@ -552,7 +544,7 @@ class SuffixArray(Struct):
         if len(self) < 2:
             return RepeatIntervals.empty()
         mode_enum = self._resolve_repeat_mode(mode)
-        s, ln, d, dc = NativeSuffix.repeats(
+        return NativeSuffix.repeats(
             self.sa,
             self.lcp,
             self.bwt,
@@ -564,8 +556,8 @@ class SuffixArray(Struct):
             min_occurrences=max(2, int(min_occurrences)),
             min_docs=max(1, int(min_docs)),
             mode=int(mode_enum),
+            out_cls=RepeatIntervals,
         )
-        return RepeatIntervals(s, ln, d, dc)
 
     def _run_matches(
         self,
@@ -594,7 +586,7 @@ class SuffixArray(Struct):
         else:
             q_toks, q_offs, q_lens, use_rc = self._prepare_queries(queries, offsets, lengths, both_strands)
 
-        qi, ti, qs, ts, ln, st = NativeSuffix.matches(
+        matches = NativeSuffix.matches(
             self.tokens,
             self.doc_offsets,
             self.n_docs,
@@ -613,9 +605,9 @@ class SuffixArray(Struct):
             max_occurrences=max_occurrences,
             query_rc=use_rc,
             cross_doc_only=cross_doc_only,
+            out_cls=ExactMatches,
             comp_lut=self.complement_lut,
         )
-        matches = ExactMatches(qi, ti, qs, ts, ln, st)
         if is_mums and is_self and use_rc and not self.both_strands and len(matches) > 0:
             keep = (matches.query_indices < matches.target_indices) | (
                 (matches.query_indices == matches.target_indices)

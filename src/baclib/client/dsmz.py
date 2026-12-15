@@ -2,7 +2,6 @@
 
 import urllib.parse
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
 import numpy as np
@@ -56,7 +55,6 @@ class StrainPassport(View["StrainPassports"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class StrainPassports(Batch[StrainPassport]):
     """Contiguous Structure-of-Arrays batch of DSMZ StrainInfo v2 passports."""
 

@@ -1,12 +1,11 @@
 r"""CSR-native bidirected compacted contig assembly graphs (`ContigNode`, `ContigEdge`, `ContigPaths`, `Assembly`, `Assemblies`)."""
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Sequence
+from dataclasses import field
 from typing import Any, ClassVar, Self, cast
 
 import numpy as np
 
-from baclib.arrow import Arrow
 from baclib.bitfield import BitField
 from baclib.graph.models import Edge, Graph, Graphs, Node
 from baclib.math.sparse import CSRMatrix
@@ -66,6 +65,7 @@ class ContigEdge(Edge, total_bits=64):
     SRC_REV = BitField(shift=1, width=1)
     TGT_REV = BitField(shift=2, width=1)
     WEIGHT = BitField(shift=3, width=29)
+    _match_mask: ClassVar[int] = int(SRC_REV.mask | TGT_REV.mask)
 
     def __new__(
         cls,
@@ -140,7 +140,6 @@ class ContigPath(View["ContigPaths"]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class ContigPaths(RaggedBatch[ContigPath]):
     r"""Ragged Structure-of-Arrays (SoA) batch of oriented GFA `P` paths and `W` walks over contigs."""
 
@@ -196,13 +195,14 @@ class Assembly(Graph["Assemblies"]):
         return b.paths[int(b.path_offsets[self._index]) : int(b.path_offsets[self._index + 1])]
 
 
-@dataclass(slots=True, frozen=True)
 class Assemblies(Graphs[Assembly]):
     r"""CSR-native Structure-of-Arrays (SoA) batch of compacted contig assembly graphs."""
 
     EMPTY_COLOR_CSR: ClassVar[CSRMatrix] = CSRMatrix.empty(0, 0)
 
-    _node_fields: ClassVar[tuple[str, ...]] = ("contig_lengths", "kmer_counts", "depths", "color_ids")
+    _node_fields: ClassVar[tuple[str, ...]] = ("contigs", "contig_lengths", "kmer_counts", "depths", "color_ids")
+    _edge_fields: ClassVar[tuple[str, ...]] = ("edge_cigars",)
+    _aux_indptr_fields: ClassVar[tuple[tuple[str, str], ...]] = (("path_offsets", "paths"),)
     _record_fields: ClassVar[tuple[str, ...]] = ()
     _shared_fields: ClassVar[tuple[str, ...]] = ("color_meta", "cs_indptr", "cs_indices")
     _view_type: ClassVar[type[Any] | None] = Assembly
@@ -239,7 +239,11 @@ class Assemblies(Graphs[Assembly]):
             object.__setattr__(self, "edge_cigars", Cigars.from_exact_matches(np.full(ne, -1, dtype=np.int32)))
         if len(self.path_offsets) != ng + 1:
             object.__setattr__(self, "path_offsets", np.zeros(ng + 1, dtype=np.uint32))
-        self._freeze_arrays()
+        if len(self.color_meta) == 0:
+            object.__setattr__(self, "color_meta", np.zeros(2, dtype=np.int32))
+        if len(self.cs_indptr) == 0:
+            object.__setattr__(self, "cs_indptr", Types.ZERO_INDPTR_I32.copy())
+        super().__post_init__()
 
     @property
     def active_contigs(self) -> Seqs[Any]:
@@ -541,8 +545,11 @@ class Assemblies(Graphs[Assembly]):
         n_contigs = s1 - s0
         asm_c_offs = self.node_offsets - np.uint32(s0)
 
+        raw_seqs: Seqs | None = None
+        raw_feats: Features | None = None
         if isinstance(features, Orfs):
-            raw_feats = features.to_features()
+            raw_ivs = features.intervals
+            raw_seqs = features.seqs if len(features.seqs) > 0 else None
             eff_cidx = (
                 features.contig_indices
                 if contig_indices is None
@@ -554,6 +561,8 @@ class Assemblies(Graphs[Assembly]):
         elif isinstance(features, AnnotatedSeqs):
             raw_feats, ann_cidx, _, _ = features._select_features(key, include_pseudo)
             key = None
+            raw_ivs = raw_feats.intervals
+            raw_seqs = features._extract_feature_seqs(raw_feats, ann_cidx)
             eff_cidx = (
                 ann_cidx if contig_indices is None else np.ascontiguousarray(contig_indices, dtype=np.uint32).ravel()
             )
@@ -569,12 +578,13 @@ class Assemblies(Graphs[Assembly]):
             else:
                 eff_cidx = np.ascontiguousarray(contig_indices, dtype=np.uint32).ravel()
             raw_feats = features
+            raw_ivs = features.intervals
             eff_part = is_partial
 
-        if len(eff_cidx) != len(raw_feats):
-            raise ValueError(f"contig_indices length ({len(eff_cidx)}) must match features length ({len(raw_feats)}).")
+        if len(eff_cidx) != len(raw_ivs):
+            raise ValueError(f"contig_indices length ({len(eff_cidx)}) must match features length ({len(raw_ivs)}).")
 
-        if key is not None or not include_pseudo:
+        if raw_feats is not None and (key is not None or not include_pseudo):
             pseudo_all = Genomes._is_pseudo_mask(raw_feats)
             mask = np.ones(len(raw_feats), dtype=np.bool_)
             if key is not None:
@@ -583,6 +593,9 @@ class Assemblies(Graphs[Assembly]):
                 mask &= ~pseudo_all
             if not np.all(mask):
                 raw_feats = raw_feats[mask]
+                raw_ivs = raw_feats.intervals
+                if raw_seqs is not None:
+                    raw_seqs = raw_seqs[mask]
                 eff_cidx = eff_cidx[mask]
                 if eff_part is not None:
                     eff_part = np.ascontiguousarray(eff_part, dtype=np.bool_).ravel()[mask]
@@ -593,14 +606,20 @@ class Assemblies(Graphs[Assembly]):
                 if is_pseudo is not None:
                     is_pseudo = np.ascontiguousarray(is_pseudo, dtype=np.bool_).ravel()[mask]
 
-        if len(raw_feats) > 0 and (int(np.min(eff_cidx)) < 0 or int(np.max(eff_cidx)) >= n_contigs):
+        if len(raw_ivs) > 0 and (int(np.min(eff_cidx)) < 0 or int(np.max(eff_cidx)) >= n_contigs):
             raise IndexError(f"contig_indices out of bounds for Assemblies batch with {n_contigs} total contigs.")
 
-        inf_part, inf_fs, inf_sp, inf_ps = Genomes._infer_feature_flags(raw_feats)
-        use_part = inf_part if eff_part is None else eff_part
-        use_fs = inf_fs if is_frameshifted is None else is_frameshifted
-        use_sp = inf_sp if is_split is None else is_split
-        use_ps = inf_ps if is_pseudo is None else is_pseudo
+        if raw_feats is not None:
+            inf_part, inf_fs, inf_sp, inf_ps = Genomes._infer_feature_flags(raw_feats)
+            use_part = inf_part if eff_part is None else eff_part
+            use_fs = inf_fs if is_frameshifted is None else is_frameshifted
+            use_sp = inf_sp if is_split is None else is_split
+            use_ps = inf_ps if is_pseudo is None else is_pseudo
+        else:
+            use_part = eff_part
+            use_fs = is_frameshifted
+            use_sp = is_split
+            use_ps = is_pseudo
 
         e0, e1 = int(self.edge_indptr[s0]), int(self.edge_indptr[s1])
         c_ip = self.edge_indptr[s0 : s1 + 1] - np.uint32(e0)
@@ -609,12 +628,15 @@ class Assemblies(Graphs[Assembly]):
         c_ov = self.edge_cigars[e0:e1].query_lengths if e1 > e0 else np.empty(0, dtype=np.int32)
         c_lens = self.contig_lengths[s0:s1].astype(np.int64)
         circ = self.is_circular_nodes[s0:s1]
+        asm_names = self.contigs.ids[s0:s1] if len(self.contigs) >= s1 else None
 
         return Genomes._build_projected_batch(
-            raw_feats.intervals,
+            raw_ivs,
             eff_cidx,
             asm_c_offs,
             features=raw_feats,
+            seqs=raw_seqs,
+            names=asm_names,
             ids=ids,
             contig_lengths=c_lens,
             circular=circ,
@@ -737,68 +759,4 @@ class Assemblies(Graphs[Assembly]):
             (cigs, pths, p_offs),
             (b0.color_meta, b0.cs_indptr, b0.cs_indices),
             b0._color_sets_cache,
-        )
-
-    def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
-        norm = self.concat([self], _copy_single=True) if int(self.node_offsets[0]) > 0 else self
-        cols = Graphs._to_arrow_columns(cast(Any, norm), prefix=prefix)
-        n_offs = norm.node_offsets[:-1].astype(np.int32)
-        n_lens = np.diff(norm.node_offsets).astype(np.int32)
-        for k, v in norm.contigs._to_arrow_columns().items():
-            cols[f"{prefix}contigs.{k}"] = Arrow.Column(n_offs, n_lens, v, binary=False)
-        for fn in ("contig_lengths", "kmer_counts", "depths", "color_ids"):
-            cols[f"{prefix}{fn}"] = Arrow.Column(n_offs, n_lens, getattr(norm, fn), binary=False)
-        e_offs = norm.edge_indptr[norm.node_offsets[:-1]].astype(np.int32)
-        e_lens = np.diff(norm.edge_indptr[norm.node_offsets]).astype(np.int32)
-        for k, v in norm.edge_cigars._to_arrow_columns().items():
-            cols[f"{prefix}edge_cigars.{k}"] = Arrow.Column(e_offs, e_lens, v, binary=False)
-        p_offs = norm.path_offsets[:-1].astype(np.int32)
-        p_lens = np.diff(norm.path_offsets).astype(np.int32)
-        for k, v in norm.paths._to_arrow_columns().items():
-            cols[f"{prefix}paths.{k}"] = Arrow.Column(p_offs, p_lens, v, binary=False)
-        return cols
-
-    @staticmethod
-    def _unwrap_arrow_col(cols: Mapping[str, Any], key: str, dt: Any) -> Any:
-        raw = cols[key]
-        return Arrow.coerce_column(raw.values if isinstance(raw, Arrow.Column) else raw, dt)
-
-    @classmethod
-    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
-        base = Graphs._from_arrow_columns(cols, prefix=prefix)
-        ctg_cols = {
-            k[len(f"{prefix}contigs.") :]: (v.values if isinstance(v, Arrow.Column) else v)
-            for k, v in cols.items()
-            if k.startswith(f"{prefix}contigs.")
-        }
-        cig_cols = {
-            k[len(f"{prefix}edge_cigars.") :]: (v.values if isinstance(v, Arrow.Column) else v)
-            for k, v in cols.items()
-            if k.startswith(f"{prefix}edge_cigars.")
-        }
-        pth_cols: dict[str, Any] = {}
-        p_offs = np.zeros(len(base) + 1, dtype=np.uint32)
-        for k, v in cols.items():
-            if k.startswith(f"{prefix}paths."):
-                if isinstance(v, Arrow.Column):
-                    p_offs = np.zeros(len(v.lengths) + 1, dtype=np.uint32)
-                    p_offs[1:] = np.cumsum(v.lengths, dtype=np.uint32)
-                    pth_cols[k[len(f"{prefix}paths.") :]] = v.values
-                else:
-                    pth_cols[k[len(f"{prefix}paths.") :]] = v
-        ctgs = Seqs._from_arrow_columns(ctg_cols) if ctg_cols else Seqs.empty()
-        cigs = Cigars._from_arrow_columns(cig_cols) if cig_cols else Cigars.empty()
-        pths = ContigPaths._from_arrow_columns(pth_cols) if pth_cols else ContigPaths.empty()
-
-        return cls._make(
-            (base.node_types, base.node_offsets, base.edge_indptr, base.edge_targets, base.edge_types),
-            (
-                ctgs,
-                cls._unwrap_arrow_col(cols, f"{prefix}contig_lengths", np.int32),
-                cls._unwrap_arrow_col(cols, f"{prefix}kmer_counts", np.uint32),
-                cls._unwrap_arrow_col(cols, f"{prefix}depths", np.float32),
-                cls._unwrap_arrow_col(cols, f"{prefix}color_ids", np.uint32),
-            ),
-            (cigs, pths, p_offs),
-            (np.zeros(2, dtype=np.int32), Types.ZERO_INDPTR_I32.copy(), Types.EMPTY_I32),
         )

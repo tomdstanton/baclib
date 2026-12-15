@@ -1,18 +1,20 @@
 [package]
-name = "baclib_simd"
+name = "baclib-core"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
 
 [lib]
-name = "baclib_simd"
+name = "baclib_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 kodama = { version = "0.3", default-features = false }
 rayon = { version = "1.11", default-features = false }
 simd-minimizers = { version = "3.1", default-features = false }
+zeekstd = { version = "0.6", default-features = false, features = ["std"] }
+zstd-safe = { version = "8.4", default-features = false, features = ["std"] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 block-aligner = { version = "0.5", default-features = false, features = ["simd_neon"] }

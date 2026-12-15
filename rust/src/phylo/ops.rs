@@ -423,59 +423,6 @@ pub unsafe extern "C" fn bl_phylo_build_csr_from_parents(
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_phylo_refresh_flags(
-    no_ptr: *const u32,
-    n_graphs: usize,
-    nt_ptr: *const u32,
-    nt_len: usize,
-    ip_ptr: *const u32,
-    ip_len: usize,
-    tg_ptr: *const u32,
-    edges_len: usize,
-    out_nt_ptr: *mut u32,
-) {
-    if n_graphs == 0 || out_nt_ptr.is_null() {
-        return;
-    }
-    let no = unsafe { slice_or_empty(no_ptr, n_graphs + 1) };
-    let n_s = no[0] as usize;
-    let n_e = no[n_graphs] as usize;
-    let total_v = n_e.saturating_sub(n_s);
-    if total_v == 0 {
-        return;
-    }
-    let nt = unsafe { slice_or_empty(nt_ptr, nt_len) };
-    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
-    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
-    let out_nt = unsafe { slice_mut_or_empty(out_nt_ptr, total_v) };
-
-    let mut in_deg = vec![0i32; total_v];
-    for g in 0..n_graphs {
-        let gs = no[g] as usize;
-        let ge = no[g + 1] as usize;
-        for gu in gs..ge {
-            for k in (ip[gu] as usize)..(ip[gu + 1] as usize) {
-                let gv = tg[k] as usize;
-                if gv >= gs && gv < ge && gv != gu {
-                    in_deg[gv - n_s] += 1;
-                }
-            }
-        }
-    }
-    let clear_mask = !3u32;
-    for g in 0..n_graphs {
-        let gs = no[g] as usize;
-        let ge = no[g + 1] as usize;
-        for gu in gs..ge {
-            let loc = gu - n_s;
-            let out_d = ip[gu + 1] - ip[gu];
-            let flags = (u32::from(out_d == 0)) | (u32::from(in_deg[loc] == 0) << 1);
-            out_nt[loc] = (nt[gu] & clear_mask) | flags;
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_euler_tour(

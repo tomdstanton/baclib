@@ -1,7 +1,7 @@
 r"""Magic-byte stream opener, header grammar sniffer (`BioFormat`), and symmetric `BioIO` read/write dispatch."""
 
 import sys
-from collections.abc import Buffer, Generator, Sequence
+from collections.abc import Buffer, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from io import BufferedIOBase, BytesIO, RawIOBase
 from pathlib import Path
@@ -379,6 +379,165 @@ class BioIO:
         if as_type is PhyloTrees:
             return cls.read_trees(source, fmt=fmt, limit=limit, **kwargs)
         raise TypeError(f"Unsupported BioIO.read target Batch type: {as_type!r}.")
+
+    @overload
+    @classmethod
+    def iter_batches(
+        cls,
+        source: Source,
+        as_type: None = None,
+        *,
+        batch_size: int = 4096,
+        fmt: BioFormat | str | None = None,
+        **kwargs: Any,
+    ) -> Iterator[NativeBatch]: ...
+
+    @overload
+    @classmethod
+    def iter_batches[B: Batch[Any]](
+        cls,
+        source: Source,
+        as_type: type[B],
+        *,
+        batch_size: int = 4096,
+        fmt: BioFormat | str | None = None,
+        **kwargs: Any,
+    ) -> Iterator[B]: ...
+
+    @classmethod
+    def iter_batches(
+        cls,
+        source: Source,
+        as_type: type[Any] | None = None,
+        *,
+        batch_size: int = 4096,
+        fmt: BioFormat | str | None = None,
+        **kwargs: Any,
+    ) -> Iterator[Any]:
+        r"""Stream `source` in contiguous SoA `Batch` chunks of up to `batch_size` records in $O(\text{batch\_size})$ RAM."""
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+        step = int(batch_size)
+        if as_type is None:
+            if isinstance(source, BaseReader):
+                if fmt is not None and source.format != BioFormat.resolve(fmt):
+                    raise ValueError(f"Open reader has format {source.format!r}, expected {BioFormat.resolve(fmt)!r}.")
+                yield from source.iter_batches(batch_size=step)
+                return
+            with cls.open_reader(source, fmt=fmt, **kwargs) as rdr:
+                yield from rdr.iter_batches(batch_size=step)
+            return
+
+        if as_type is Reads:
+            for chunk in cls.iter_batches(source, Seqs, batch_size=step, fmt=fmt, **kwargs):
+                yield chunk if isinstance(chunk, Reads) else Reads.from_seqs(chunk)
+            return
+
+        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
+            if as_type is Seqs:
+                match resolved_fmt:
+                    case BioFormat.FASTA | BioFormat.FASTQ:
+                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
+                            yield from rdr.iter_batches(batch_size=step)
+                    case BioFormat.GENBANK | BioFormat.GFF:
+                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
+                            for ann in rdr.iter_batches(batch_size=step):
+                                yield ann.seqs
+                    case BioFormat.GFA:
+                        with cls._reader_scope(src, fmt=BioFormat.GFA, expand_twins=False, **kwargs) as rdr:
+                            for graphs in rdr.iter_batches(batch_size=step):
+                                if len(graphs) > 0:
+                                    ctgs = (
+                                        graphs[0].contigs
+                                        if len(graphs) == 1
+                                        else Seqs.concat(g.contigs for g in graphs)
+                                    )
+                                    for pos in range(0, len(ctgs), step):
+                                        yield ctgs[pos : pos + step]
+                    case _:
+                        raise ValueError(f"BioIO.iter_batches(..., Seqs) does not support format {resolved_fmt.name}.")
+                return
+
+            if as_type is AnnotatedSeqs:
+                match resolved_fmt:
+                    case BioFormat.GENBANK | BioFormat.GFF:
+                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
+                            yield from rdr.iter_batches(batch_size=step)
+                    case BioFormat.FASTA | BioFormat.FASTQ:
+                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
+                            for loaded_seqs in rdr.iter_batches(batch_size=step):
+                                n = len(loaded_seqs)
+                                plain = Seqs(
+                                    loaded_seqs.ids, loaded_seqs.seqs, loaded_seqs.offsets, loaded_seqs.lengths
+                                )
+                                zeros = np.zeros(n, dtype=np.int32)
+                                yield AnnotatedSeqs(
+                                    plain, np.zeros(n, dtype=np.bool_), Features.empty(), zeros, zeros.copy()
+                                )
+                    case _:
+                        raise ValueError(
+                            f"BioIO.iter_batches(..., AnnotatedSeqs) does not support format {resolved_fmt.name}."
+                        )
+                return
+
+            if as_type is Features:
+                match resolved_fmt:
+                    case BioFormat.GFF:
+                        with cls._reader_scope(src, fmt=BioFormat.GFF, **kwargs) as rdr:
+                            yield from cast(GffReader, rdr).iter_feature_batches(batch_size=step)
+                    case BioFormat.BED:
+                        with cls._reader_scope(src, fmt=BioFormat.BED, **kwargs) as rdr:
+                            yield from rdr.iter_batches(batch_size=step)
+                    case BioFormat.GENBANK:
+                        with cls._reader_scope(src, fmt=BioFormat.GENBANK, **kwargs) as rdr:
+                            for ann in rdr.iter_batches(batch_size=step):
+                                feats = ann.features
+                                for pos in range(0, len(feats), step):
+                                    yield feats[pos : pos + step]
+                    case _:
+                        raise ValueError(
+                            f"BioIO.iter_batches(..., Features) does not support format {resolved_fmt.name}."
+                        )
+                return
+
+            if as_type is Assemblies:
+                per_record = bool(kwargs.pop("per_record", False))
+                expand_twins = bool(kwargs.pop("expand_twins", True))
+                match resolved_fmt:
+                    case BioFormat.GFA:
+                        with cls._reader_scope(src, fmt=BioFormat.GFA, expand_twins=expand_twins, **kwargs) as rdr:
+                            yield from rdr.iter_batches(batch_size=step)
+                    case BioFormat.GENBANK | BioFormat.GFF:
+                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
+                            for ann in rdr.iter_batches(batch_size=step):
+                                yield Assemblies.from_annotated(ann, per_record=per_record, expand_twins=expand_twins)
+                    case BioFormat.FASTA | BioFormat.FASTQ:
+                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
+                            for seq_b in rdr.iter_batches(batch_size=step):
+                                yield Assemblies.from_seqs(seq_b, per_record=per_record, expand_twins=expand_twins)
+                    case _:
+                        raise ValueError(
+                            f"BioIO.iter_batches(..., Assemblies) does not support format {resolved_fmt.name}."
+                        )
+                return
+
+            allowed: dict[type[Any], tuple[BioFormat, ...]] = {
+                Motifs: (BioFormat.MEME, BioFormat.TRANSFAC),
+                PairwiseAlignments: (BioFormat.PAF,),
+                Variants: (BioFormat.VCF,),
+                HmmProfiles: (BioFormat.HMM,),
+                PhyloTrees: (BioFormat.NEWICK,),
+            }
+            for target_cls, fmts in allowed.items():
+                if as_type is target_cls or (isinstance(as_type, type) and issubclass(as_type, target_cls)):
+                    if resolved_fmt not in fmts:
+                        raise ValueError(
+                            f"BioIO.iter_batches(..., {target_cls.__name__}) does not support format {resolved_fmt.name}."
+                        )
+                    with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
+                        yield from rdr.iter_batches(batch_size=step)
+                    return
+            raise TypeError(f"Unsupported BioIO.iter_batches target Batch type: {as_type!r}.")
 
     @classmethod
     def read_seqs(

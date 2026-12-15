@@ -1,4 +1,4 @@
-# `baclib` Modern Rust (`baclib_simd`) + Python 3.14 Task Runner (`just`)
+# `baclib` Modern Rust (`baclib-core`) + Python 3.14 Task Runner (`just`)
 # Bypasses `sccache` so Cargo incremental compilation works seamlessly on host and in agent sandboxes.
 
 export RUSTC_WRAPPER := ""
@@ -15,7 +15,7 @@ check:
 lint:
     cargo qlint
 
-# Run `baclib_simd` Rust test suite via `cargo-nextest` (`agent` profile: 1 line when green)
+# Run `baclib-core` Rust test suite via `cargo-nextest` (`agent` profile: 1 line when green)
 test *ARGS:
     cargo nextest run --manifest-path rust/Cargo.toml --profile agent --cargo-quiet --cargo-message-format=short {{ARGS}}
 
@@ -42,8 +42,8 @@ audit:
 # Build release `cdylib` and install atomically into `src/baclib/native/`
 build-simd:
     cargo build --release --manifest-path rust/Cargo.toml --quiet --message-format=short
-    cp rust/target/release/libbaclib_simd.dylib src/baclib/native/_baclib_simd.dylib.tmp
-    mv -f src/baclib/native/_baclib_simd.dylib.tmp src/baclib/native/_baclib_simd.dylib
+    cp rust/target/release/libbaclib_core.dylib src/baclib/native/_baclib_core.dylib.tmp
+    mv -f src/baclib/native/_baclib_core.dylib.tmp src/baclib/native/_baclib_core.dylib
 
 # Python formatting, lint (`ruff`), and typecheck (`ty`)
 py-lint:

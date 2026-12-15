@@ -41,24 +41,6 @@ pub fn write_u64_decimal(mut v: u64, out: &mut Vec<u8>) {
 }
 
 #[inline]
-pub fn write_u64_decimal_into(mut v: u64, dst: &mut [u8]) -> usize {
-    if v < 10 {
-        dst[0] = b'0' + (v as u8);
-        return 1;
-    }
-    let mut digs = [0u8; 20];
-    let mut k = 20usize;
-    while v > 0 {
-        k -= 1;
-        digs[k] = b'0' + ((v % 10) as u8);
-        v /= 10;
-    }
-    let len = 20 - k;
-    dst[..len].copy_from_slice(&digs[k..]);
-    len
-}
-
-#[inline]
 pub fn parse_u64_digits(s: &[u8]) -> Option<u64> {
     if s.is_empty() {
         return None;

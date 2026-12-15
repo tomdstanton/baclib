@@ -6,7 +6,6 @@ use crate::soa::simd::trimmed_nul_span;
 use std::ptr;
 
 pub const POOL_MEAN: i32 = 0;
-pub const POOL_SUM: i32 = 1;
 pub const POOL_MAX: i32 = 2;
 pub const POOL_MIN: i32 = 3;
 
@@ -337,77 +336,6 @@ pub unsafe extern "C" fn bl_ragged_reduce_f64(
     let lengths = unsafe { slice_or_empty(lengths_ptr, n_items) };
     let out = unsafe { slice_mut_or_empty(out_ptr, n_items.saturating_mul(dim)) };
     ragged_reduce_f64_core(values, total_rows, dim, offsets, lengths, mode, out);
-}
-
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_ragged_reduce_bwd_f64(
-    values_ptr: *const f64,
-    grad_out_ptr: *const f64,
-    total_rows: usize,
-    dim: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n_items: usize,
-    mode: i32,
-    grad_in_ptr: *mut f64,
-) {
-    if total_rows == 0 || dim == 0 || grad_in_ptr.is_null() {
-        return;
-    }
-    let values = unsafe { slice_or_empty(values_ptr, total_rows.saturating_mul(dim)) };
-    let grad_out = unsafe { slice_or_empty(grad_out_ptr, n_items.saturating_mul(dim)) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n_items) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n_items) };
-    let grad_in = unsafe { slice_mut_or_empty(grad_in_ptr, total_rows.saturating_mul(dim)) };
-    grad_in.fill(0.0);
-    let p_gin = SendMutPtr(grad_in.as_mut_ptr());
-
-    parallel_for(n_items, 32, |is, ie| {
-        for i in is..ie {
-            let s = offsets[i].max(0) as usize;
-            let ln = lengths[i].max(0) as usize;
-            let e = (s + ln).min(total_rows);
-            if e <= s {
-                continue;
-            }
-            let go = &grad_out[i * dim..(i + 1) * dim];
-            match mode {
-                POOL_MAX | POOL_MIN => {
-                    let is_max = mode == POOL_MAX;
-                    for c in 0..dim {
-                        let mut best_r = s;
-                        let mut best_v = values[s * dim + c];
-                        for r in (s + 1)..e {
-                            let v = values[r * dim + c];
-                            if (is_max && v > best_v) || (!is_max && v < best_v) {
-                                best_v = v;
-                                best_r = r;
-                            }
-                        }
-                        unsafe {
-                            *p_gin.ptr().add(best_r * dim + c) = go[c];
-                        }
-                    }
-                }
-                _ => {
-                    let scale = if mode == POOL_MEAN {
-                        1.0 / ((e - s) as f64)
-                    } else {
-                        1.0
-                    };
-                    for r in s..e {
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(p_gin.ptr().add(r * dim), dim)
-                        };
-                        for c in 0..dim {
-                            dst[c] = go[c] * scale;
-                        }
-                    }
-                }
-            }
-        }
-    });
 }
 
 /// 1-pass boolean mask filter over active ragged elements (`mask.len() == sum(lengths)` or global tape).

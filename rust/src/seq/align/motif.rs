@@ -3,7 +3,7 @@
 //! - Zero-transpose in-place `NEON vqtbl1q_u8` / `AVX2 _mm256_shuffle_epi8` 4×4 dinucleotide-pair & `SimdLut32`
 //!   scanner with IC-sorted superblock early-exit and L1-tiled multi-motif Rayon parallelism.
 
-use crate::soa::buf::{BlBuf, BlSeqsView, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlIntervalsResult, BlSeqsView, slice_or_empty};
 use crate::soa::pool::{parallel_map, parallel_map_init};
 use crate::soa::simd::SimdAsciiLut;
 
@@ -18,9 +18,7 @@ pub struct BlMotifScanResult {
     pub n_hits: usize,
     pub seq_indices: BlBuf,
     pub motif_indices: BlBuf,
-    pub starts: BlBuf,
-    pub ends: BlBuf,
-    pub strands: BlBuf,
+    pub intervals: BlIntervalsResult,
     pub scores: BlBuf,
     pub pvalues: BlBuf,
     pub window_counts: BlBuf, // u64 per motif: total evaluated windows (for FIMO BH q-values)
@@ -33,9 +31,7 @@ impl BlMotifScanResult {
             n_hits: 0,
             seq_indices: BlBuf::empty::<u32>(),
             motif_indices: BlBuf::empty::<u32>(),
-            starts: BlBuf::empty::<i32>(),
-            ends: BlBuf::empty::<i32>(),
-            strands: BlBuf::empty::<i8>(),
+            intervals: BlIntervalsResult::empty(),
             scores: BlBuf::empty::<f32>(),
             pvalues: BlBuf::empty::<f32>(),
             window_counts: BlBuf::empty::<u64>(),
@@ -288,9 +284,7 @@ pub unsafe extern "C" fn bl_motif_scan(
             n_hits: total_hits,
             seq_indices: BlBuf::from_vec(seq_indices),
             motif_indices: BlBuf::from_vec(motif_indices),
-            starts: BlBuf::from_vec(starts),
-            ends: BlBuf::from_vec(ends),
-            strands: BlBuf::from_vec(strands),
+            intervals: BlIntervalsResult::from_vecs(starts, ends, strands),
             scores: BlBuf::from_vec(scores),
             pvalues: BlBuf::from_vec(pvalues),
             window_counts: BlBuf::from_vec(win_counts),

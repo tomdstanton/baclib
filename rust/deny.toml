@@ -1,4 +1,4 @@
-# cargo-deny configuration for `baclib_simd`
+# cargo-deny configuration for `baclib-core`
 # Enforces zero unapproved crates, advisories, licenses, and registry sources.
 
 [graph]

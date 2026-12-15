@@ -194,12 +194,6 @@ class Arrow:
         mat = Native.arrow_pack_fixed_bytes(offsets, lengths, data, max_len)
         return mat.view(f"|S{max_len}").reshape(n)
 
-    @classmethod
-    def from_bytes_array(cls, arr: Types.BytesArray, *, strip: bool = False) -> Arrow.Column:
-        r"""Convert a fixed-width `BytesArray` into a variable-length binary `Arrow.Column` via Rust SIMD."""
-        offsets, lengths, data = Native.arrow_unpack_fixed_bytes(arr, strip=strip)
-        return cls.Column(offsets, lengths, data, binary=True)
-
     # Import Helpers (Arrow C Stream -> Zero-Copy NumPy / `Arrow.Column`) -----------------------------------------------
     @staticmethod
     def _zero_copy_1d(
@@ -684,8 +678,9 @@ class Arrow:
 
     # SoA `Batch` & `RaggedBatch` Column Projection Helpers -------------------------------------------------------------
     @classmethod
-    def coerce_column(cls, val: Any, dt: np.dtype[Any]) -> np.ndarray[Any, Any]:
-        r"""Coerce an imported Arrow column (`ndarray` or `Arrow.Column`) to target NumPy dtype `dt`."""
+    def coerce_column(cls, val: Any, dtype: Any) -> np.ndarray[Any, Any]:
+        r"""Coerce an imported Arrow column (`ndarray` or `Arrow.Column`) to target NumPy `dtype`."""
+        dt = np.dtype(dtype)
         if isinstance(val, cls.Column):
             if val.binary and dt.kind == "S":
                 return cls.pack_bytes(val.offsets, val.lengths, val.values)
@@ -695,12 +690,18 @@ class Arrow:
                 return cls.coerce_column(val.values, dt)
             raise TypeError(f"Cannot coerce binary Arrow.Column to {dt!r}")
         if isinstance(val, np.ndarray):
+            if dt.kind == "S" and dt.itemsize == 0 and val.dtype.kind == "S":
+                return val if val.dtype.itemsize > 0 else val.astype("|S1")
             return val if val.dtype == dt else val.astype(dt, copy=False)
-        return np.asarray(val, dtype=dt)
+        return np.asarray(val, dtype="S" if (dt.kind == "S" and dt.itemsize == 0) else dt)
 
     @classmethod
-    def batch_to_columns(cls, batch: Any, prefix: str = "") -> dict[str, Any]:
-        r"""Flatten a `Batch` (including nested `Batch` fields, excluding `_shared_fields`) into an ordered Arrow column dict."""
+    def to_columns(cls, batch: Any, prefix: str = "") -> dict[str, Any]:
+        r"""Flatten a `Batch` or `RaggedBatch` (excluding `_shared_fields`) into an ordered Arrow column dict."""
+        if (custom := getattr(type(batch), "_to_arrow_columns", None)) is not None:
+            return custom(batch, prefix=prefix)
+        if getattr(batch, "_IS_RAGGED", False):
+            return cls._ragged_to_columns(batch, prefix=prefix)
         out: dict[str, Any] = {}
         shared = getattr(batch, "_shared_fields_set", frozenset())
         for f in batch._all_fields:
@@ -710,12 +711,16 @@ class Arrow:
             if f in batch._field_dtypes:
                 out[key] = getattr(batch, f)
             elif f in batch._nested_fields:
-                out.update(getattr(batch, f)._to_arrow_columns(prefix=f"{key}."))
+                out.update(cls.to_columns(getattr(batch, f), prefix=f"{key}."))
         return out
 
     @classmethod
-    def batch_from_columns(cls, batch_cls: type[Any], cols: Mapping[str, Any], prefix: str = "") -> Any:
-        r"""Reconstruct a `Batch` subclass `batch_cls` from flattened Arrow columns."""
+    def from_columns(cls, batch_cls: type[Any], cols: Mapping[str, Any], prefix: str = "") -> Any:
+        r"""Reconstruct a `Batch` or `RaggedBatch` subclass `batch_cls` from flattened Arrow columns."""
+        if (custom := getattr(batch_cls, "_from_arrow_columns", None)) is not None:
+            return custom(cols, prefix=prefix)
+        if getattr(batch_cls, "_IS_RAGGED", False):
+            return cls._ragged_from_columns(batch_cls, cols, prefix=prefix)
         kwargs: dict[str, Any] = {}
         shared = getattr(batch_cls, "_shared_fields_set", frozenset())
         for f in batch_cls._all_fields:
@@ -732,11 +737,23 @@ class Arrow:
                 if f in shared and not any(ck.startswith(f"{key}.") for ck in cols):
                     kwargs[f] = child_cls.empty()
                 else:
-                    kwargs[f] = child_cls._from_arrow_columns(cols, prefix=f"{key}.")
+                    kwargs[f] = cls.from_columns(child_cls, cols, prefix=f"{key}.")
         return batch_cls(**kwargs)
 
     @classmethod
-    def ragged_to_columns(cls, batch: Any, prefix: str = "") -> dict[str, Any]:
+    def wrap_shared_column(cls, n_rows: int, val: Any) -> Column:
+        r"""Wrap a batch-wide shared array or `Arrow.Column` into an `n_rows`-length list column (stored at row 0)."""
+        if n_rows <= 0:
+            return cls.Column(Types.EMPTY_I32, Types.EMPTY_I32, val, binary=False)
+        v_len = len(val)
+        offs = np.full(n_rows, v_len, dtype=np.int32)
+        offs[0] = 0
+        lens = np.zeros(n_rows, dtype=np.int32)
+        lens[0] = v_len
+        return cls.Column(offs, lens, val, binary=False)
+
+    @classmethod
+    def _ragged_to_columns(cls, batch: Any, prefix: str = "") -> dict[str, Any]:
         r"""Flatten a `RaggedBatch` into Arrow `Arrow.Column` and record columns."""
         out: dict[str, Any] = {}
         s, e = batch.active_bounds
@@ -759,19 +776,27 @@ class Arrow:
             if f in batch._record_fields:
                 out[key] = getattr(batch, f)
             elif f in batch._record_nested_fields:
-                out.update(getattr(batch, f)._to_arrow_columns(prefix=f"{key}."))
+                out.update(cls.to_columns(getattr(batch, f), prefix=f"{key}."))
             elif f in batch._ragged_array_fields:
                 active = getattr(batch, f)[s:e]
                 out[key] = cls.Column(norm_offsets, batch.lengths, active, binary=byte_tape_only)
             elif f in batch._ragged_nested_fields:
                 child = getattr(batch, f)
                 sub_child = child if (s == 0 and e == len(child)) else child[s:e]
-                for ck, cv in sub_child._to_arrow_columns().items():
+                for ck, cv in cls.to_columns(sub_child).items():
                     out[f"{key}.{ck}"] = cls.Column(norm_offsets, batch.lengths, cv, binary=False)
+        n_rec = len(batch)
+        for f in getattr(batch, "_shared_fields", ()):
+            key = f"{prefix}{f}"
+            if f in batch._field_dtypes:
+                out[key] = cls.wrap_shared_column(n_rec, getattr(batch, f))
+            elif f in batch._nested_fields:
+                for ck, cv in cls.to_columns(getattr(batch, f)).items():
+                    out[f"{key}.{ck}"] = cls.wrap_shared_column(n_rec, cv)
         return out
 
     @classmethod
-    def ragged_from_columns(cls, batch_cls: type[Any], cols: Mapping[str, Any], prefix: str = "") -> Any:
+    def _ragged_from_columns(cls, batch_cls: type[Any], cols: Mapping[str, Any], prefix: str = "") -> Any:
         r"""Reconstruct a `RaggedBatch` subclass `batch_cls` from flattened Arrow list/binary and record columns."""
         kwargs: dict[str, Any] = {}
         offsets: Types.Int32Array | None = None
@@ -788,7 +813,7 @@ class Arrow:
             kwargs[f] = cls.coerce_column(cols[key], batch_cls._field_dtypes[f])
 
         for f, child_cls in batch_cls._record_nested_fields.items():
-            kwargs[f] = child_cls._from_arrow_columns(cols, prefix=f"{prefix}{f}.")
+            kwargs[f] = cls.from_columns(child_cls, cols, prefix=f"{prefix}{f}.")
 
         for f in batch_cls._ragged_array_fields:
             key = f"{prefix}{f}"
@@ -819,7 +844,7 @@ class Arrow:
                         child_cols[inner_name] = cv.values
                     else:
                         child_cols[inner_name] = cv
-            kwargs[f] = child_cls._from_arrow_columns(child_cols)
+            kwargs[f] = cls.from_columns(child_cls, child_cols)
 
         if offsets is None or lengths is None:
             empty_i32 = np.empty(0, dtype=np.int32)
@@ -828,18 +853,21 @@ class Arrow:
         for f in getattr(batch_cls, "_shared_fields", ()):
             key = f"{prefix}{f}"
             if f in batch_cls._field_dtypes:
-                kwargs[f] = (
-                    cls.coerce_column(cols[key], batch_cls._field_dtypes[f])
-                    if key in cols
-                    else np.empty((0,) * batch_cls._field_ndims.get(f, 1), dtype=batch_cls._field_dtypes[f])
-                )
+                if key in cols:
+                    raw_s = cols[key]
+                    raw_v = raw_s.values if isinstance(raw_s, cls.Column) and not raw_s.binary else raw_s
+                    kwargs[f] = cls.coerce_column(raw_v, batch_cls._field_dtypes[f])
+                else:
+                    kwargs[f] = np.empty((0,) * batch_cls._field_ndims.get(f, 1), dtype=batch_cls._field_dtypes[f])
             elif f in batch_cls._nested_fields:
                 child_cls = batch_cls._nested_fields[f]
-                kwargs[f] = (
-                    child_cls._from_arrow_columns(cols, prefix=f"{key}.")
-                    if any(ck.startswith(f"{key}.") for ck in cols)
-                    else child_cls.empty()
-                )
+                sub_prefix = f"{key}."
+                sub_cols = {
+                    ck[len(sub_prefix) :]: (cv.values if isinstance(cv, cls.Column) and not cv.binary else cv)
+                    for ck, cv in cols.items()
+                    if ck.startswith(sub_prefix)
+                }
+                kwargs[f] = cls.from_columns(child_cls, sub_cols) if sub_cols else child_cls.empty()
 
         kwargs["offsets"] = offsets
         kwargs["lengths"] = lengths

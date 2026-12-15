@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from enum import IntEnum
 from typing import Any, ClassVar, Self, overload
 
@@ -38,7 +38,6 @@ class Record[B: Records[Any] = Any](View[B]):
         return self._index
 
 
-@dataclass(frozen=True, slots=True)
 class Records[T: Record = Record](Batch[T]):
     r"""Immutable, read-only Structure-of-Arrays (SoA) catalog container for [`Record`][baclib.catalog.Record] entries.
 

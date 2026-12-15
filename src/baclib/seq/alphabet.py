@@ -13,7 +13,7 @@ Classes:
 """
 
 from collections.abc import Buffer
-from dataclasses import dataclass, field
+from dataclasses import field
 from typing import Any, ClassVar
 
 import numpy as np
@@ -24,8 +24,7 @@ from baclib.types import Types
 
 
 # Classes --------------------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True, eq=False)
-class Alphabet(Struct):
+class Alphabet(Struct, eq=False):
     r"""Predefined ASCII biological alphabet with pre-computed 256-byte lookup tables.
 
     Provides pre-computed 256-element `uint8` lookup tables:
@@ -130,7 +129,6 @@ class Alphabet(Struct):
         # 1. Build kmer_lut (ASCII byte -> 0..K-1 dense index; unknowns -> K)
         kmer_lut = np.full(256, n_syms, dtype=np.uint8)
         self._populate_lut(kmer_lut, self.symbols, self.aliases, np.arange(n_syms, dtype=np.uint8))
-        kmer_lut.flags.writeable = False
 
         # 2. Build complement_lut & comp_kmer_lut (non-empty only when complement is provided)
         if len(self.complement) > 0:
@@ -143,16 +141,10 @@ class Alphabet(Struct):
                 dst = self.aliases[:, 1]
                 comp_lut[src] = comp_lut[dst]
                 comp_lut[src | 0x20] = comp_lut[dst | 0x20]
-            comp_kmer_lut = np.ascontiguousarray(kmer_lut[comp_lut], dtype=np.uint8)
+            comp_kmer_lut = kmer_lut[comp_lut]
         else:
             comp_lut = np.empty(0, dtype=np.uint8)
             comp_kmer_lut = np.empty(0, dtype=np.uint8)
-
-        comp_lut.flags.writeable = False
-        comp_kmer_lut.flags.writeable = False
-        self.symbols.flags.writeable = False
-        self.complement.flags.writeable = False
-        self.aliases.flags.writeable = False
 
         object.__setattr__(self, "bits_per_char", bits_per_char)
         object.__setattr__(self, "default_k", default_k)
@@ -220,8 +212,7 @@ Alphabet.MMSEQS = Alphabet(
 
 
 # Sequence Alphabet Sniffing -------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True, eq=False)
-class AlphabetSniffer(Struct):
+class AlphabetSniffer(Struct, eq=False):
     r"""Vectorized 256-byte LUT engine inferring [`Alphabet.DNA`][baclib.seq.alphabet.Alphabet], `RNA`, or `AMINO`.
 
     Classifies up to `max_bytes` of raw ASCII sequence bytes into 6 disjoint classes via a locked 256-byte LUT:
@@ -256,7 +247,6 @@ class AlphabetSniffer(Struct):
             arr = np.frombuffer(chars, dtype=np.uint8)
             lut[arr] = cls_id
             lut[arr | 0x20] = cls_id
-        lut.flags.writeable = False
         object.__setattr__(self, "lut", lut)
 
     def sniff(self, data: Buffer | Types.UInt8Array | Any) -> Alphabet:
@@ -297,8 +287,7 @@ AlphabetSniffer.DEFAULT = AlphabetSniffer()
 
 
 # Physicochemical Residue Scales ---------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True, eq=False)
-class ResidueScale(Struct):
+class ResidueScale(Struct, eq=False):
     r"""Immutable physicochemical residue property scale with a pre-computed 256-entry `float64` ASCII lookup table.
 
     Maps each valid ASCII character byte in `alphabet` (including lowercase bytes and chemical `alphabet.aliases`)
@@ -325,18 +314,14 @@ class ResidueScale(Struct):
 
     def __post_init__(self) -> None:
         r"""Validate `values` length and populate the read-only 256-entry `float64` lookup table."""
-        vals = np.ascontiguousarray(self.values, dtype=np.float64)
         syms = self.alphabet.symbols
-        if vals.ndim != 1 or len(vals) != len(syms):
+        if len(self.values) != len(syms):
             raise ValueError(
-                f"ResidueScale.values must be a 1D array of length {len(syms)} matching alphabet.symbols, got shape {vals.shape}."
+                f"ResidueScale.values must be a 1D array of length {len(syms)} matching alphabet.symbols, got shape {self.values.shape}."
             )
 
         unk = float(self.unknown_value)
-        lut = self.alphabet.build_lut(vals, default=unk, wildcard_value=unk)
-        vals.flags.writeable = False
-        object.__setattr__(self, "values", vals)
-        object.__setattr__(self, "lut", lut)
+        object.__setattr__(self, "lut", self.alphabet.build_lut(self.values, default=unk, wildcard_value=unk))
 
     def __len__(self) -> int:
         r"""Number of primary symbols in the underlying alphabet."""
@@ -471,8 +456,7 @@ ResidueScale.WIDTH = ResidueScale(
 
 
 # Genetic Code Class ---------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True, eq=False)
-class GeneticCode(Struct):
+class GeneticCode(Struct, eq=False):
     r"""Predefined genetic code table for parallel codon translation and ORF boundary scoring.
 
     Attributes:
@@ -553,13 +537,10 @@ class GeneticCode(Struct):
         stop_idx = self._triplet_indices_64(stops, char_map)
         stop_mask_64[stop_idx[stop_idx >= 0]] = 1
 
-        self._locked(self.codons)
-        self._locked(self.starts)
-        self._locked(self.primary_starts)
-        object.__setattr__(self, "codon_map", self._locked(codon_map))
-        object.__setattr__(self, "start_mask_64", self._locked(start_mask_64))
-        object.__setattr__(self, "primary_start_mask_64", self._locked(primary_mask_64))
-        object.__setattr__(self, "stop_mask_64", self._locked(stop_mask_64))
+        object.__setattr__(self, "codon_map", codon_map)
+        object.__setattr__(self, "start_mask_64", start_mask_64)
+        object.__setattr__(self, "primary_start_mask_64", primary_mask_64)
+        object.__setattr__(self, "stop_mask_64", stop_mask_64)
 
     def codon_masks_64(
         self,
@@ -614,6 +595,38 @@ class GeneticCode(Struct):
             int(self.STOP_BYTE),
             bool(to_stop),
         )
+
+    def patch_initiator_met(
+        self,
+        cds_seqs: Any,
+        prots: Any,
+        partial_5p: Types.BoolArray | None = None,
+    ) -> Any:
+        r"""Patch 5'-complete alternative initiator codons (e.g. `GTG`/`TTG`) in `prots` to N-terminal `M`."""
+        if len(prots) == 0 or len(prots.seqs) == 0:
+            return prots
+        base_ok = (cds_seqs.lengths >= 3) & (prots.lengths >= 1)
+        cand = np.flatnonzero((~partial_5p) & base_ok) if partial_5p is not None else np.flatnonzero(base_ok)
+        if len(cand) == 0:
+            return prots
+        cand = cand[prots.seqs[prots.offsets[cand]] != ord("M")]
+        if len(cand) == 0:
+            return prots
+        s_offs = cds_seqs.offsets[cand]
+        kmer_lut = Alphabet.DNA.kmer_lut
+        b0 = kmer_lut[cds_seqs.seqs[s_offs]].astype(np.int32)
+        b1 = kmer_lut[cds_seqs.seqs[s_offs + 1]].astype(np.int32)
+        b2 = kmer_lut[cds_seqs.seqs[s_offs + 2]].astype(np.int32)
+        valid = (b0 < 4) & (b1 < 4) & (b2 < 4)
+        if not bool(np.any(valid)):
+            return prots
+        codon_idx = (b0[valid] << 4) | (b1[valid] << 2) | b2[valid]
+        patch_rows = cand[valid][self.start_mask_64[codon_idx] != 0]
+        if len(patch_rows) == 0:
+            return prots
+        patched_buf = prots.seqs.copy()
+        patched_buf[prots.offsets[patch_rows]] = ord("M")
+        return type(prots)(ids=prots.ids, seqs=patched_buf, offsets=prots.offsets, lengths=prots.lengths)
 
 
 # Predefined Genetic Code Singletons (NCBI Tables 1, 4, 11) ------------------------------------------------------------

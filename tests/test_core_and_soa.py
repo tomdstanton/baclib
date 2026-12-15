@@ -1,14 +1,19 @@
-r"""Core Structure-of-Arrays (`Batch`, `RaggedBatch`, `Arrow`, `BitPacked`, `Intervals`, `CSRMatrix`, `Metrics`) tests."""
+r"""Core `Struct` C-ABI bridge, `View`, `Batch`, `RaggedBatch`, `Arrow`, `BitPacked`, `Intervals`, `CSRMatrix`, and `Metrics` tests."""
+
+from dataclasses import FrozenInstanceError, field
 
 import numpy as np
+import pytest
 
 from baclib.bitfield import BitField, BitPacked
 from baclib.hashing import BloomFilter, BytesIndex, CountingBloomFilter, FNV1a64, SplitMix64, Wang64
 from baclib.interval import Interval, Intervals, Strand
 from baclib.math.clustering import Clusters
-from baclib.math.functions import PRNG, Metrics
+from baclib.math.functions import Metrics
 from baclib.math.sparse import CSRMatrix, MaxMin, MaxPlus, MinPlus
 from baclib.seq.models import Seqs
+from baclib.struct import Struct, View
+from baclib.types import Types
 
 
 class PackedWord(BitPacked, total_bits=32):
@@ -16,6 +21,82 @@ class PackedWord(BitPacked, total_bits=32):
     FLAG = BitField(shift=0, width=1)
     KIND = BitField(shift=1, width=7)
     PAYLOAD = BitField(shift=8, width=24)
+
+
+class SampleKernelStruct(Struct):
+    weights: Types.Float64Array
+    tags: Types.BytesArray
+    scale: float = 1.0
+    derived: Types.Int32Array = field(init=False)
+
+    def __post_init__(self) -> None:
+        if len(self.weights) != len(self.tags):
+            raise ValueError("weights and tags lengths must match.")
+        object.__setattr__(self, "derived", np.arange(len(self.weights), dtype=np.int64)[::-1])
+
+
+class IdentityOnlyStruct(Struct, eq=False, kw_only=True):
+    values: Types.Int32Array
+
+
+class CustomInitStruct(Struct, init=False):
+    coords: Types.Int32Array
+
+    def __init__(self, n: int) -> None:
+        object.__setattr__(self, "coords", np.arange(n, dtype=np.int32))
+        self._finalize_arrays()
+
+
+class TestStructAndCAbiBridge:
+    def test_struct_c_abi_normalization_zero_copy_and_view_decoupling(self) -> None:
+        # Strided non-contiguous & big-endian inputs are normalized to C-contiguous native-endian & locked read-only
+        base = np.arange(8, dtype=">f8")
+        strided = base[::2]
+        assert not strided.flags.c_contiguous
+        s = SampleKernelStruct(weights=strided, tags=np.array([b"a", b"b", b"c", b"d"]))
+        assert s.weights.flags.c_contiguous
+        assert s.weights.dtype == np.dtype(np.float64)
+        assert not s.weights.flags.writeable
+        assert s.tags.flags.c_contiguous and not s.tags.flags.writeable
+        assert s.derived.dtype == np.dtype(np.int32)
+        assert s.derived.flags.c_contiguous and not s.derived.flags.writeable
+        np.testing.assert_array_equal(s.derived, np.array([3, 2, 1, 0], dtype=np.int32))
+
+        with pytest.raises(FrozenInstanceError):
+            s.scale = 2.0  # ty: ignore[invalid-assignment]
+        with pytest.raises(ValueError):
+            s.weights[0] = 99.0
+
+        # Already C-contiguous native-endian arrays are adopted zero-copy without reallocation
+        exact_i32 = np.array([10, 20, 30], dtype=np.int32)
+        ptr_before = exact_i32.__array_interface__["data"][0]
+        iv = Intervals(
+            starts=exact_i32, ends=np.array([15, 25, 35], dtype=np.int32), strands=np.zeros(3, dtype=np.int8)
+        )
+        assert iv.starts.__array_interface__["data"][0] == ptr_before
+        assert not iv.starts.flags.writeable
+
+        # `View` is a standalone sibling cursor, NOT a `Struct`
+        cursor = iv[0]
+        assert isinstance(cursor, View)
+        assert not isinstance(cursor, Struct)
+        assert isinstance(iv, Struct)
+
+    def test_struct_class_keywords_and_from_native(self) -> None:
+        a = IdentityOnlyStruct(values=np.array([1, 2], dtype=np.int32))
+        b = IdentityOnlyStruct(values=np.array([1, 2], dtype=np.int32))
+        assert a != b and a == a
+
+        c = CustomInitStruct(4)
+        assert not c.coords.flags.writeable
+        np.testing.assert_array_equal(c.coords, np.array([0, 1, 2, 3], dtype=np.int32))
+
+        native_iv = Intervals._from_native(
+            starts=Types.EMPTY_I32,
+            ends=Types.EMPTY_I32,
+            strands=Types.EMPTY_I8,
+        )
+        assert len(native_iv) == 0 and native_iv == Intervals.empty()
 
 
 class TestBitPackedAndHashing:
@@ -31,6 +112,7 @@ class TestBitPackedAndHashing:
         np.testing.assert_array_equal(PackedWord.PAYLOAD.extract_array(arr), np.array([123456, 99], dtype=np.uint32))
 
     def test_hashers_bloom_and_bytes_index(self) -> None:
+        assert SplitMix64.seed_u64(0) != 0 and SplitMix64.seed_u64(42) == SplitMix64.seed_u64(42)
         keys = np.array([1, 2, 3, 42, 999999], dtype=np.uint64)
         for hasher in (SplitMix64, Wang64, FNV1a64):
             vec = hasher.hash(keys)
@@ -67,7 +149,7 @@ class TestIntervalsAndArrow:
 
         merged = a.merge()
         assert len(merged) == 1
-        assert merged[0] == Interval(0, 200, Strand.UNSTRANDED) or (merged[0].start == 0 and merged[0].end == 200)
+        assert merged[0] == Interval(0, 200, Strand.UNSTRANDED)
 
         kept = a.select_non_overlapping(np.array([10.0, 5.0, 20.0, 25.0], dtype=np.float64))
         np.testing.assert_array_equal(kept, np.array([0, 3], dtype=np.int32))
@@ -120,39 +202,9 @@ class TestSparseSemiringsAndMetrics:
         coarse = m.coarsen(np.array([0, 0, 1], dtype=np.int32), n_groups=2)
         assert coarse.shape == (2, 2) and np.isclose(coarse.to_dense()[0, 1], 5.0)
 
-    def test_prng_clusters_and_metrics(self) -> None:
-        st = PRNG.seed_u64(12345)
-        arr1 = np.arange(16, dtype=np.int32)
-        arr2 = np.arange(16, dtype=np.int32)
-        PRNG.shuffle_i32(arr1, st)
-        PRNG.shuffle_i32(arr2, st)
-        np.testing.assert_array_equal(arr1, arr2)
-
+    def test_clusters_and_statistical_metrics(self) -> None:
         cl = Clusters.from_labels(np.array([10, 20, 10, 30, 20], dtype=np.int32))
-        assert len(cl) == 3
-        assert cl.n_nodes == 5
-
-        comp, k = Metrics.compact_labels(np.array([100, -5, 100, 999], dtype=np.int32))
-        assert k == 3 and comp[0] == comp[2]
-
-        gram = np.array([[4.0, 2.0], [2.0, 9.0]], dtype=np.float64)
-        norm_g = Metrics.normalize_symmetric_gram(gram)
-        np.testing.assert_allclose(np.diag(norm_g), [1.0, 1.0])
-        cross_g = Metrics.normalize_cross_gram(gram, np.array([4.0, 9.0]), np.array([4.0, 9.0]))
-        np.testing.assert_allclose(cross_g, norm_g)
-        hilb = Metrics.gram_to_hilbert_distance(gram, np.array([4.0, 9.0]), np.array([4.0, 9.0]))
-        np.testing.assert_allclose(np.diag(hilb), [0.0, 0.0], atol=1e-12)
-
-        pts = np.array([[0.0, 1.0], [2.0, 4.0]], dtype=np.float64)
-        np.testing.assert_allclose(Metrics.l1_distance_symmetric(pts), [[0.0, 5.0], [5.0, 0.0]])
-        np.testing.assert_allclose(Metrics.l1_distance_cross(pts[:1], pts[1:]), [[5.0]])
-        assert (
-            Metrics.sorted_multiset_dot(np.array([1, 1, 3], dtype=np.uint64), np.array([1, 3, 3], dtype=np.uint64))
-            == 4.0
-        )
-        np.testing.assert_allclose(
-            Metrics.exact_rank_1d(np.array([30.0, 10.0, 10.0], dtype=np.float64)), [3.0, 1.5, 1.5]
-        )
+        assert len(cl) == 3 and cl.n_nodes == 5
 
         llr, _ = Metrics.binomial_llr([18.0, 1.0], [20.0, 20.0], [0.01, 0.01])
         assert llr[0] > llr[1]

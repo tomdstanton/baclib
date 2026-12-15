@@ -1,7 +1,7 @@
 r"""High-performance Rust-accelerated `MEME` (v4/v5) and `TRANSFAC` / `PFM` motif readers and writers."""
 
 from collections.abc import Buffer, Iterable, Iterator
-from io import BufferedIOBase, BytesIO, RawIOBase
+from io import BufferedIOBase, RawIOBase
 from typing import IO, Any, ClassVar
 
 import numpy as np
@@ -85,10 +85,12 @@ class MemeReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
         r"""Load the `MEME` stream into a contiguous `Motifs` SoA batch."""
         if limit is not None and limit <= 0:
             return Motifs.empty(alphabet=Alphabet.DNA)
-        return self.parse_bytes(self._read_all_bytes(), pseudocount=self._pseudocount, limit=limit)
+        if limit is None and not self._stream_started:
+            return self.parse_bytes(self._read_all_bytes(), pseudocount=self._pseudocount)
+        return super().load(limit=limit)
 
     def _iter_records(self) -> Iterator[Motif]:
-        yield from self.load()
+        yield from self.parse_bytes(self._read_all_bytes(), pseudocount=self._pseudocount)
 
 
 class MemeWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
@@ -214,8 +216,8 @@ class TransfacReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
         r"""Load the `TRANSFAC` stream into a contiguous `Motifs` SoA batch."""
         if limit is not None and limit <= 0:
             return Motifs.empty(alphabet=Alphabet.DNA)
-        if limit is None or self._raw_bytes is not None or isinstance(self._handle, BytesIO):
-            return self.parse_bytes(self._read_all_bytes(), pseudocount=self._pseudocount, limit=limit)
+        if limit is None and not self._stream_started:
+            return self.parse_bytes(self._read_all_bytes(), pseudocount=self._pseudocount)
         return super().load(limit=limit)
 
 

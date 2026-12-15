@@ -1,7 +1,7 @@
 //! Parallel batched pairwise sequence alignment (`BlAlignmentsResult`, `bl_align_batched`).
 
 use crate::seq::align::cigar::{left_normalize_cigar_into, lengths_to_offsets};
-use crate::soa::buf::{BlBuf, BlSeqsView, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlCigarsResult, BlIntervalsResult, BlSeqsView, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, num_threads, parallel_map_init};
 use crate::soa::simd::{ExactMatchLut, reverse_complement_into};
 
@@ -17,15 +17,9 @@ pub struct BlAlignmentsResult {
     pub mismatches: BlBuf,
     pub gaps: BlBuf,
     pub mapq: BlBuf,
-    pub q_starts: BlBuf,
-    pub q_ends: BlBuf,
-    pub q_strands: BlBuf,
-    pub t_starts: BlBuf,
-    pub t_ends: BlBuf,
-    pub t_strands: BlBuf,
-    pub cigar_ops: BlBuf,
-    pub cigar_offsets: BlBuf,
-    pub cigar_lengths: BlBuf,
+    pub query_intervals: BlIntervalsResult,
+    pub target_intervals: BlIntervalsResult,
+    pub cigars: BlCigarsResult,
 }
 
 impl BlAlignmentsResult {
@@ -40,15 +34,9 @@ impl BlAlignmentsResult {
             mismatches: BlBuf::empty::<i32>(),
             gaps: BlBuf::empty::<i32>(),
             mapq: BlBuf::empty::<u8>(),
-            q_starts: BlBuf::empty::<i32>(),
-            q_ends: BlBuf::empty::<i32>(),
-            q_strands: BlBuf::empty::<i8>(),
-            t_starts: BlBuf::empty::<i32>(),
-            t_ends: BlBuf::empty::<i32>(),
-            t_strands: BlBuf::empty::<i8>(),
-            cigar_ops: BlBuf::empty::<u32>(),
-            cigar_offsets: BlBuf::empty::<i32>(),
-            cigar_lengths: BlBuf::empty::<i32>(),
+            query_intervals: BlIntervalsResult::empty(),
+            target_intervals: BlIntervalsResult::empty(),
+            cigars: BlCigarsResult::empty(),
         }
     }
 }
@@ -152,23 +140,15 @@ pub(crate) fn pack_alignments_tiled<S>(
         if emit_cigar { local_cigar } else { Vec::new() }
     });
 
-    let (cigar_ops_buf, cigar_offs_buf, cigar_lens_buf) = if emit_cigar {
+    let cigars = if emit_cigar {
         let (offs, tot) = lengths_to_offsets(&cig_lens);
         let mut all_ops = Vec::with_capacity(tot);
         for chunk in tile_cigars {
             all_ops.extend_from_slice(&chunk);
         }
-        (
-            BlBuf::from_vec(all_ops),
-            BlBuf::from_vec(offs),
-            BlBuf::from_vec(cig_lens),
-        )
+        BlCigarsResult::from_vecs(all_ops, offs, cig_lens)
     } else {
-        (
-            BlBuf::empty::<u32>(),
-            BlBuf::from_vec(vec![0i32; n_pairs]),
-            BlBuf::from_vec(cig_lens),
-        )
+        BlCigarsResult::from_vecs(Vec::new(), vec![0i32; n_pairs], cig_lens)
     };
 
     BlAlignmentsResult {
@@ -180,15 +160,9 @@ pub(crate) fn pack_alignments_tiled<S>(
         mismatches: BlBuf::from_vec(out_mismatches),
         gaps: BlBuf::from_vec(out_gaps),
         mapq: BlBuf::from_vec(out_mapq),
-        q_starts: BlBuf::from_vec(out_qs),
-        q_ends: BlBuf::from_vec(out_qe),
-        q_strands: BlBuf::from_vec(out_qst),
-        t_starts: BlBuf::from_vec(out_ts),
-        t_ends: BlBuf::from_vec(out_te),
-        t_strands: BlBuf::from_vec(out_tst),
-        cigar_ops: cigar_ops_buf,
-        cigar_offsets: cigar_offs_buf,
-        cigar_lengths: cigar_lens_buf,
+        query_intervals: BlIntervalsResult::from_vecs(out_qs, out_qe, out_qst),
+        target_intervals: BlIntervalsResult::from_vecs(out_ts, out_te, out_tst),
+        cigars,
     }
 }
 

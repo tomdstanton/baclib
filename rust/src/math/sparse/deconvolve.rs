@@ -1,6 +1,6 @@
 //! SQUAREM-accelerated sparse mixture EM deconvolution (`CSRMatrix.em_deconvolve`).
 
-use crate::soa::buf::{slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlCsrView, slice_mut_or_empty, slice_or_empty};
 
 #[inline]
 fn em_step_and_ll(
@@ -69,14 +69,9 @@ fn em_step_and_ll(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_csr_em_deconvolve(
-    n_rows: usize,
-    n_cols: usize,
-    ip_ptr: *const i32,
-    ix_ptr: *const i32,
-    vl_ptr: *const f64,
+    a: BlCsrView,
     counts_ptr: *const f64,
     col_weights_ptr: *const f64,
-    has_col_weights: u8,
     prior: f64,
     max_iter: usize,
     tol: f64,
@@ -84,6 +79,7 @@ pub unsafe extern "C" fn bl_csr_em_deconvolve(
     out_pi_ptr: *mut f64,
     out_counts_ptr: *mut f64,
 ) -> usize {
+    let (n_rows, n_cols) = (a.n_rows, a.n_cols);
     if n_cols == 0 || out_pi_ptr.is_null() || out_counts_ptr.is_null() {
         return 0;
     }
@@ -95,12 +91,11 @@ pub unsafe extern "C" fn bl_csr_em_deconvolve(
         return 0;
     }
 
-    let ip = unsafe { slice_or_empty(ip_ptr, n_rows + 1) };
-    let nnz = ip[n_rows].max(0) as usize;
-    let ix = unsafe { slice_or_empty(ix_ptr, nnz) };
-    let vl = unsafe { slice_or_empty(vl_ptr, nnz) };
+    let ip = unsafe { a.indptr_slice() };
+    let ix = unsafe { a.indices_slice() };
+    let vl = unsafe { a.values_slice() };
     let counts = unsafe { slice_or_empty(counts_ptr, n_rows) };
-    let col_w = if has_col_weights != 0 && !col_weights_ptr.is_null() {
+    let col_w = if !col_weights_ptr.is_null() {
         Some(unsafe { slice_or_empty(col_weights_ptr, n_cols) })
     } else {
         None

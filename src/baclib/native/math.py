@@ -1,4 +1,4 @@
-r"""Typed zero-copy Rust `SIMD` wrappers (`NativeMath`) for `baclib.math.functions` (`PRNG`, `Metrics`)."""
+r"""Typed zero-copy Rust `SIMD` wrappers (`NativeMath`) for `baclib.math.functions` (`Metrics`)."""
 
 import ctypes
 from typing import Any, ClassVar, Never, final
@@ -11,7 +11,7 @@ from baclib.types import Types
 
 @final
 class NativeMath:
-    r"""Static namespace wrapping `baclib_simd` PRNG and Metrics kernels."""
+    r"""Static namespace wrapping `baclib-core` statistical `Metrics` kernels."""
 
     _bound_lib: ClassVar[ctypes.CDLL | None] = None
 
@@ -20,27 +20,11 @@ class NativeMath:
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
-        vp, sz, u8, u64, f64 = (
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_uint8,
-            ctypes.c_uint64,
-            ctypes.c_double,
-        )
+        vp, sz, u8, f64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_double
         return (
-            ("bl_prng_shuffle_i32", [vp, sz, u64], u64),
-            ("bl_compact_labels", [vp, sz, vp], sz),
-            ("bl_normalize_symmetric_gram", [vp, sz, vp], None),
-            ("bl_normalize_cross_gram", [vp, sz, sz, vp, vp, vp], None),
-            ("bl_gram_to_hilbert_distance", [vp, sz, sz, vp, vp, vp], None),
-            ("bl_l1_distance_symmetric", [vp, sz, sz, vp], None),
-            ("bl_l1_distance_cross", [vp, sz, vp, sz, sz, vp], None),
-            ("bl_sorted_multiset_dot", [vp, sz, vp, sz], f64),
-            ("bl_exact_rank_1d", [vp, sz, vp], None),
             ("bl_binomial_llr_batch", [vp, vp, vp, sz, vp, vp], None),
             ("bl_fisher_exact_2x2_batch", [vp, vp, vp, vp, sz, vp, vp], None),
             ("bl_welch_zscore_batch", [vp, vp, vp, vp, vp, vp, sz, vp], None),
-            ("bl_fdr_adjust_1d", [vp, sz, u8, vp], None),
             ("bl_fdr_adjust_batch", [vp, sz, sz, u8, vp], None),
             ("bl_spearman_rho_1d", [vp, vp, sz], f64),
             ("bl_kendall_tau_b_1d", [vp, vp, sz], f64),
@@ -50,93 +34,6 @@ class NativeMath:
     def _lib(cls) -> ctypes.CDLL:
         lib = Native.lib()
         return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
-
-    @classmethod
-    def prng_shuffle_i32(cls, arr: Types.Int32Array, state: np.uint64) -> np.uint64:
-        return np.uint64(cls._lib().bl_prng_shuffle_i32(Native.ptr(arr), len(arr), int(state)))
-
-    @classmethod
-    def compact_labels(cls, labels: Types.Int32Array) -> tuple[Types.Int32Array, int]:
-        arr = np.ascontiguousarray(labels, dtype=np.int32)
-        n = len(arr)
-        if n == 0:
-            return Types.EMPTY_I32, 0
-        out = np.empty(n, dtype=np.int32)
-        k = int(cls._lib().bl_compact_labels(Native.ptr(arr), n, Native.ptr(out)))
-        return out, k
-
-    @classmethod
-    def normalize_symmetric_gram(cls, k_mat: Types.Float64Array[int, int]) -> Types.Float64Array[int, int]:
-        kc = np.ascontiguousarray(k_mat, dtype=np.float64)
-        n = kc.shape[0]
-        out = np.zeros((n, n), dtype=np.float64)
-        if n > 0:
-            cls._lib().bl_normalize_symmetric_gram(Native.ptr(kc), n, Native.ptr(out))
-        return out
-
-    @classmethod
-    def normalize_cross_gram(
-        cls, k_xy: Types.Float64Array[int, int], diag_x: Types.Float64Array, diag_y: Types.Float64Array
-    ) -> Types.Float64Array[int, int]:
-        kc = np.ascontiguousarray(k_xy, dtype=np.float64)
-        dx = np.ascontiguousarray(diag_x, dtype=np.float64)
-        dy = np.ascontiguousarray(diag_y, dtype=np.float64)
-        nx, ny = kc.shape
-        out = np.zeros((nx, ny), dtype=np.float64)
-        if nx > 0 and ny > 0:
-            cls._lib().bl_normalize_cross_gram(Native.ptr(kc), nx, ny, Native.ptr(dx), Native.ptr(dy), Native.ptr(out))
-        return out
-
-    @classmethod
-    def gram_to_hilbert_distance(
-        cls, k_xy: Types.Float64Array[int, int], diag_x: Types.Float64Array, diag_y: Types.Float64Array
-    ) -> Types.Float64Array[int, int]:
-        kc = np.ascontiguousarray(k_xy, dtype=np.float64)
-        dx = np.ascontiguousarray(diag_x, dtype=np.float64)
-        dy = np.ascontiguousarray(diag_y, dtype=np.float64)
-        nx, ny = kc.shape
-        out = np.zeros((nx, ny), dtype=np.float64)
-        if nx > 0 and ny > 0:
-            cls._lib().bl_gram_to_hilbert_distance(
-                Native.ptr(kc), nx, ny, Native.ptr(dx), Native.ptr(dy), Native.ptr(out)
-            )
-        return out
-
-    @classmethod
-    def l1_distance_symmetric(cls, x: Types.Float64Array[int, int]) -> Types.Float64Array[int, int]:
-        xc = np.ascontiguousarray(x, dtype=np.float64)
-        n, d = xc.shape
-        out = np.zeros((n, n), dtype=np.float64)
-        if n > 1 and d > 0:
-            cls._lib().bl_l1_distance_symmetric(Native.ptr(xc), n, d, Native.ptr(out))
-        return out
-
-    @classmethod
-    def l1_distance_cross(
-        cls, x: Types.Float64Array[int, int], y: Types.Float64Array[int, int]
-    ) -> Types.Float64Array[int, int]:
-        xc = np.ascontiguousarray(x, dtype=np.float64)
-        yc = np.ascontiguousarray(y, dtype=np.float64)
-        nx, d = xc.shape
-        ny = yc.shape[0]
-        out = np.zeros((nx, ny), dtype=np.float64)
-        if nx > 0 and ny > 0 and d > 0:
-            cls._lib().bl_l1_distance_cross(Native.ptr(xc), nx, Native.ptr(yc), ny, d, Native.ptr(out))
-        return out
-
-    @classmethod
-    def sorted_multiset_dot(cls, a: Types.UInt64Array, b: Types.UInt64Array) -> float:
-        ac = np.ascontiguousarray(a, dtype=np.uint64)
-        bc = np.ascontiguousarray(b, dtype=np.uint64)
-        return float(cls._lib().bl_sorted_multiset_dot(Native.ptr(ac), len(ac), Native.ptr(bc), len(bc)))
-
-    @classmethod
-    def exact_rank_1d(cls, x: Types.Float64Array) -> Types.Float64Array:
-        xc = np.ascontiguousarray(x, dtype=np.float64)
-        out = np.empty(len(xc), dtype=np.float64)
-        if len(xc) > 0:
-            cls._lib().bl_exact_rank_1d(Native.ptr(xc), len(xc), Native.ptr(out))
-        return out
 
     @classmethod
     def binomial_llr_batch(
@@ -219,15 +116,6 @@ class NativeMath:
                 m,
                 Native.ptr(out),
             )
-        return out
-
-    @classmethod
-    def fdr_adjust_1d(cls, ps: Types.Float64Array, by_correction: bool = False) -> Types.Float64Array:
-        pc = np.ascontiguousarray(ps, dtype=np.float64).ravel()
-        n = len(pc)
-        out = np.empty(n, dtype=np.float64)
-        if n > 0:
-            cls._lib().bl_fdr_adjust_1d(Native.ptr(pc), n, int(by_correction), Native.ptr(out))
         return out
 
     @classmethod

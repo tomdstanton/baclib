@@ -5,14 +5,8 @@ from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib.native.loader import BlBuf, BlSeqsView, Native
+from baclib.native.loader import BlAllelesResult, BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView, Native
 from baclib.types import Types
-
-
-class BlConsensusResult(ctypes.Structure):
-    r"""C-ABI output struct for `bl_pileup_consensus`."""
-
-    _fields_ = (("seqs", BlBuf), ("offsets", BlBuf), ("lengths", BlBuf), ("depths", BlBuf))
 
 
 class BlPileupsResult(ctypes.Structure):
@@ -50,12 +44,8 @@ class BlVariantsResult(ctypes.Structure):
         ("n_variants", ctypes.c_size_t),
         ("seq_indices", BlBuf),
         ("positions", BlBuf),
-        ("ref_bytes", BlBuf),
-        ("ref_offsets", BlBuf),
-        ("ref_lengths", BlBuf),
-        ("alt_bytes", BlBuf),
-        ("alt_offsets", BlBuf),
-        ("alt_lengths", BlBuf),
+        ("refs", BlAllelesResult),
+        ("alts", BlAllelesResult),
         ("qualities", BlBuf),
         ("frequencies", BlBuf),
         ("depths", BlBuf),
@@ -64,11 +54,10 @@ class BlVariantsResult(ctypes.Structure):
     )
 
 
-class BlCsqResult(ctypes.Structure):
-    r"""C-ABI output struct for `bl_variants_csq`."""
+class BlConsequencesResult(ctypes.Structure):
+    r"""C-ABI output block matching `Consequences`."""
 
     _fields_ = (
-        ("n_records", ctypes.c_size_t),
         ("feature_indices", BlBuf),
         ("haplotype_ids", BlBuf),
         ("kinds", BlBuf),
@@ -76,15 +65,20 @@ class BlCsqResult(ctypes.Structure):
         ("wt_lengths_aa", BlBuf),
         ("mut_lengths_aa", BlBuf),
         ("retained_fractions", BlBuf),
-        ("ref_aa_bytes", BlBuf),
-        ("ref_aa_offsets", BlBuf),
-        ("ref_aa_lengths", BlBuf),
-        ("alt_aa_bytes", BlBuf),
-        ("alt_aa_offsets", BlBuf),
-        ("alt_aa_lengths", BlBuf),
-        ("var_indices", BlBuf),
-        ("var_offsets", BlBuf),
-        ("var_lengths", BlBuf),
+        ("ref_aa", BlAllelesResult),
+        ("alt_aa", BlAllelesResult),
+        ("variant_indices", BlBuf),
+        ("offsets", BlBuf),
+        ("lengths", BlBuf),
+    )
+
+
+class BlCsqResult(ctypes.Structure):
+    r"""C-ABI output struct for `bl_variants_csq`."""
+
+    _fields_ = (
+        ("n_records", ctypes.c_size_t),
+        ("csq", BlConsequencesResult),
         ("mut_prot_seqs", BlBuf),
         ("mut_prot_offsets", BlBuf),
         ("mut_prot_lengths", BlBuf),
@@ -93,7 +87,7 @@ class BlCsqResult(ctypes.Structure):
 
 @final
 class NativeVariants:
-    r"""Static namespace wrapping `baclib_simd` pileup, variant extraction, and `csq` entry points."""
+    r"""Static namespace wrapping `baclib-core` pileup, variant extraction, and `csq` entry points."""
 
     _bound_lib: ClassVar[ctypes.CDLL | None] = None
 
@@ -111,36 +105,18 @@ class NativeVariants:
         )
         return (
             (
-                "bl_pileup_consensus",
-                [
-                    BlSeqsView,
-                    BlSeqsView,
-                    vp,
-                    sz,
-                    vp,
-                    vp,
-                    sz,
-                    *[vp] * 10,
-                    sz,
-                    u32,
-                    ctypes.POINTER(BlConsensusResult),
-                ],
-                None,
-            ),
-            (
                 "bl_pileup_build",
                 [
                     BlSeqsView,
                     vp,
                     sz,
                     BlSeqsView,
+                    BlRaggedView,
                     vp,
-                    sz,
                     vp,
+                    BlIntervalsView,
+                    BlIntervalsView,
                     vp,
-                    sz,
-                    *[vp] * 8,
-                    u8,
                     vp,
                     vp,
                     vp,
@@ -166,12 +142,13 @@ class NativeVariants:
                     vp,
                     sz,
                     BlSeqsView,
+                    BlRaggedView,
                     vp,
-                    sz,
+                    vp,
+                    BlIntervalsView,
+                    BlIntervalsView,
                     vp,
                     vp,
-                    sz,
-                    *[vp] * 9,
                     sz,
                     u8,
                     u8,
@@ -187,21 +164,16 @@ class NativeVariants:
                 [
                     BlSeqsView,
                     vp,
-                    *[vp] * 6,
-                    sz,
+                    vp,
+                    vp,
+                    BlIntervalsView,
+                    vp,
                     u8,
                     vp,
                     vp,
+                    BlRaggedView,
+                    BlRaggedView,
                     vp,
-                    sz,
-                    vp,
-                    vp,
-                    vp,
-                    sz,
-                    vp,
-                    vp,
-                    vp,
-                    sz,
                     vp,
                     vp,
                     vp,
@@ -221,53 +193,6 @@ class NativeVariants:
         return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     @classmethod
-    def pileup_consensus(
-        cls,
-        queries: Any,
-        targets: Any,
-        cigars: Any,
-        q_idx: Types.UInt32Array,
-        t_idx: Types.UInt32Array,
-        qs: Types.Int32Array,
-        qe: Types.Int32Array,
-        qst: Types.Int8Array,
-        ts: Types.Int32Array,
-        te: Types.Int32Array,
-        alphabet: Any,
-        min_depth: int,
-    ) -> tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array, Types.Float32Array]:
-        res = BlConsensusResult()
-        comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Types.IDENT_U8
-        cls._lib().bl_pileup_consensus(
-            Native.seqs_view(queries),
-            Native.seqs_view(targets),
-            Native.ptr(cigars.ops),
-            len(cigars.ops),
-            Native.ptr(cigars.offsets),
-            Native.ptr(cigars.lengths),
-            len(cigars),
-            Native.ptr(q_idx),
-            Native.ptr(t_idx),
-            Native.ptr(qs),
-            Native.ptr(qe),
-            Native.ptr(qst),
-            Native.ptr(ts),
-            Native.ptr(te),
-            Native.ptr(alphabet.kmer_lut),
-            Native.ptr(comp_lut),
-            Native.ptr(alphabet.symbols),
-            len(alphabet.symbols),
-            max(1, int(min_depth)),
-            ctypes.byref(res),
-        )
-        return (
-            Native.take_array(res.seqs, np.uint8),
-            Native.take_array(res.offsets, np.int32),
-            Native.take_array(res.lengths, np.int32),
-            Native.take_array(res.depths, np.float32),
-        )
-
-    @classmethod
     def pileup_build(
         cls,
         queries: Any,
@@ -276,11 +201,8 @@ class NativeVariants:
         cigars: Any,
         q_idx: Types.UInt32Array,
         t_idx: Types.UInt32Array,
-        q_starts: Types.Int32Array,
-        q_ends: Types.Int32Array,
-        q_strands: Types.Int8Array,
-        t_starts: Types.Int32Array,
-        t_ends: Types.Int32Array,
+        q_intervals: Any,
+        t_intervals: Any,
         pair_ids: Types.Int32Array | None,
         mapq: Types.UInt8Array | None,
         alphabet: Any,
@@ -289,29 +211,12 @@ class NativeVariants:
         min_pident: float,
         edge_trim: int,
         default_qual: int,
-    ) -> tuple[
-        Types.UInt32Array[int, int],
-        Types.UInt32Array[int, int],
-        Types.UInt32Array[int, int],
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.UInt32Array,
-    ]:
+        pileups_cls: type[Any],
+        indels_cls: type[Any],
+    ) -> Any:
         has_q = quals is not None and len(quals) > 0
         q_arr = np.ascontiguousarray(quals, dtype=np.uint8) if has_q else Types.EMPTY_U8
-        has_p = pair_ids is not None
-        p_arr = np.ascontiguousarray(pair_ids, dtype=np.int32) if has_p else Types.EMPTY_I32
+        p_arr = np.ascontiguousarray(pair_ids, dtype=np.int32) if pair_ids is not None else Types.EMPTY_I32
         has_m = mapq is not None and len(mapq) > 0
         m_arr = np.ascontiguousarray(mapq, dtype=np.uint8) if has_m else Types.EMPTY_U8
         comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Types.IDENT_U8
@@ -321,20 +226,12 @@ class NativeVariants:
             Native.ptr(q_arr) if has_q else 0,
             len(q_arr),
             Native.seqs_view(targets),
-            Native.ptr(cigars.ops),
-            len(cigars.ops),
-            Native.ptr(cigars.offsets),
-            Native.ptr(cigars.lengths),
-            len(q_idx),
+            Native.ragged_view(cigars),
             Native.ptr(q_idx),
             Native.ptr(t_idx),
-            Native.ptr(q_starts),
-            Native.ptr(q_ends),
-            Native.ptr(q_strands),
-            Native.ptr(t_starts),
-            Native.ptr(t_ends),
-            Native.ptr(p_arr) if has_p else 0,
-            int(has_p),
+            Native.intervals_view(q_intervals),
+            Native.intervals_view(t_intervals),
+            Native.ptr(p_arr) if pair_ids is not None else 0,
             Native.ptr(m_arr) if has_m else 0,
             Native.ptr(alphabet.kmer_lut),
             Native.ptr(comp_lut),
@@ -349,24 +246,33 @@ class NativeVariants:
         t = Native.take_array
         k = max(int(res.n_syms), 1)
         tot = int(res.total_pos)
-        return (
-            t(res.counts_fwd, np.uint32).reshape(tot, k),
-            t(res.counts_rev, np.uint32).reshape(tot, k),
-            t(res.qual_sums, np.uint32).reshape(tot, k),
-            t(res.del_fwd, np.uint32),
-            t(res.del_rev, np.uint32),
-            t(res.span_depths, np.uint32),
-            t(res.offsets, np.int32),
-            t(res.lengths, np.int32),
-            t(res.indel_target_indices, np.uint32),
-            t(res.indel_positions, np.int32),
-            t(res.indel_ref_lengths, np.int32),
-            t(res.indel_alt_bytes, np.uint8),
-            t(res.indel_offsets, np.int32),
-            t(res.indel_lengths, np.int32),
-            t(res.indel_counts_fwd, np.uint32),
-            t(res.indel_counts_rev, np.uint32),
-            t(res.indel_qual_sums, np.uint32),
+        cf = t(res.counts_fwd, np.uint32).reshape(tot, k)
+        cr = t(res.counts_rev, np.uint32).reshape(tot, k)
+        qs = t(res.qual_sums, np.uint32).reshape(tot, k)
+        cf.flags.writeable = False
+        cr.flags.writeable = False
+        qs.flags.writeable = False
+        indels = indels_cls._from_native(
+            target_indices=t(res.indel_target_indices, np.uint32),
+            positions=t(res.indel_positions, np.int32),
+            ref_lengths=t(res.indel_ref_lengths, np.int32),
+            alt_bytes=t(res.indel_alt_bytes, np.uint8),
+            offsets=t(res.indel_offsets, np.int32),
+            lengths=t(res.indel_lengths, np.int32),
+            counts_fwd=t(res.indel_counts_fwd, np.uint32),
+            counts_rev=t(res.indel_counts_rev, np.uint32),
+            qual_sums=t(res.indel_qual_sums, np.uint32),
+        )
+        return pileups_cls._from_native(
+            counts_fwd=cf,
+            counts_rev=cr,
+            qual_sums=qs,
+            del_fwd=t(res.del_fwd, np.uint32),
+            del_rev=t(res.del_rev, np.uint32),
+            span_depths=t(res.span_depths, np.uint32),
+            offsets=t(res.offsets, np.int32),
+            lengths=t(res.lengths, np.int32),
+            indels=indels,
         )
 
     @classmethod
@@ -419,35 +325,15 @@ class NativeVariants:
         queries: Any,
         quals: Types.UInt8Array | None,
         targets: Any,
-        cigars: Any,
-        q_idx: Types.UInt32Array,
-        t_idx: Types.UInt32Array,
-        q_starts: Types.Int32Array,
-        q_ends: Types.Int32Array,
-        q_strands: Types.Int8Array,
-        t_starts: Types.Int32Array,
-        t_ends: Types.Int32Array,
+        alignments: Any,
         alphabet: Any,
         min_baseq: int,
         default_qual: int,
         min_alt_count: int,
         min_af: float,
         assign_haplotypes: bool,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Float32Array,
-        Types.Float32Array,
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-    ]:
+        out_cls: type[Any],
+    ) -> Any:
         has_q = quals is not None and len(quals) > 0
         q_arr = np.ascontiguousarray(quals, dtype=np.uint8) if has_q else Types.EMPTY_U8
         comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Types.IDENT_U8
@@ -457,18 +343,11 @@ class NativeVariants:
             Native.ptr(q_arr) if has_q else 0,
             len(q_arr),
             Native.seqs_view(targets),
-            Native.ptr(cigars.ops),
-            len(cigars.ops),
-            Native.ptr(cigars.offsets),
-            Native.ptr(cigars.lengths),
-            len(q_idx),
-            Native.ptr(q_idx),
-            Native.ptr(t_idx),
-            Native.ptr(q_starts),
-            Native.ptr(q_ends),
-            Native.ptr(q_strands),
-            Native.ptr(t_starts),
-            Native.ptr(t_ends),
+            Native.ragged_view(alignments.cigars),
+            Native.ptr(alignments.query_indices),
+            Native.ptr(alignments.target_indices),
+            Native.intervals_view(alignments.query_intervals),
+            Native.intervals_view(alignments.target_intervals),
             Native.ptr(alphabet.kmer_lut),
             Native.ptr(comp_lut),
             len(alphabet.symbols),
@@ -479,22 +358,7 @@ class NativeVariants:
             int(bool(assign_haplotypes)),
             ctypes.byref(res),
         )
-        t = Native.take_array
-        return (
-            t(res.seq_indices, np.uint32),
-            t(res.positions, np.int32),
-            t(res.ref_bytes, np.uint8),
-            t(res.ref_offsets, np.int32),
-            t(res.ref_lengths, np.int32),
-            t(res.alt_bytes, np.uint8),
-            t(res.alt_offsets, np.int32),
-            t(res.alt_lengths, np.int32),
-            t(res.qualities, np.float32),
-            t(res.frequencies, np.float32),
-            t(res.depths, np.uint32),
-            t(res.alt_depths, np.uint32),
-            t(res.haplotype_ids, np.int32),
-        )
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def variants_csq(
@@ -503,9 +367,7 @@ class NativeVariants:
         circular_u8: Types.UInt8Array,
         feat_seq_idx: Types.Int32Array,
         feat_keys: Types.UInt8Array,
-        feat_starts: Types.Int32Array,
-        feat_ends: Types.Int32Array,
-        feat_strands: Types.Int8Array,
+        feat_intervals: Any,
         feat_codon_shifts: Types.UInt8Array,
         cds_feature_key: int,
         variants: Any,
@@ -514,62 +376,23 @@ class NativeVariants:
         start_mask_64: Types.UInt8Array,
         readthrough_bp: int,
         emit_proteins: bool,
-    ) -> tuple[
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Float32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-    ]:
+        out_cls: type[Any],
+    ) -> tuple[Any, tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array]]:
         res = BlCsqResult()
         comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Types.IDENT_U8
-        refs = getattr(variants, "refs", None)
-        if refs is not None:
-            ref_vals, ref_offs, ref_lens = refs.values, refs.offsets, refs.lengths
-        else:
-            ref_vals, ref_offs, ref_lens = variants.ref_bytes, variants.ref_offsets, variants.ref_lengths
-        alts = getattr(variants, "alts", None)
-        if alts is not None:
-            alt_vals, alt_offs, alt_lens = alts.values, alts.offsets, alts.lengths
-        else:
-            alt_vals, alt_offs, alt_lens = variants.alt_bytes, variants.alt_offsets, variants.alt_lengths
         cls._lib().bl_variants_csq(
             Native.seqs_view(contigs),
             Native.ptr(circular_u8),
             Native.ptr(feat_seq_idx),
             Native.ptr(feat_keys),
-            Native.ptr(feat_starts),
-            Native.ptr(feat_ends),
-            Native.ptr(feat_strands),
+            Native.intervals_view(feat_intervals),
             Native.ptr(feat_codon_shifts),
-            len(feat_starts),
             int(cds_feature_key),
             Native.ptr(variants.seq_indices),
             Native.ptr(variants.positions),
-            Native.ptr(ref_vals),
-            len(ref_vals),
-            Native.ptr(ref_offs),
-            Native.ptr(ref_lens),
-            Native.ptr(alt_vals),
-            len(alt_vals),
-            Native.ptr(alt_offs),
-            Native.ptr(alt_lens),
+            Native.ragged_view(variants.refs),
+            Native.ragged_view(variants.alts),
             Native.ptr(variants.haplotype_ids),
-            len(variants),
             Native.ptr(alphabet.kmer_lut),
             Native.ptr(comp_lut),
             Native.ptr(code.codon_map),
@@ -580,23 +403,7 @@ class NativeVariants:
             ctypes.byref(res),
         )
         t = Native.take_array
-        return (
-            t(res.feature_indices, np.int32),
-            t(res.haplotype_ids, np.int32),
-            t(res.kinds, np.uint32),
-            t(res.aa_positions, np.int32),
-            t(res.wt_lengths_aa, np.int32),
-            t(res.mut_lengths_aa, np.int32),
-            t(res.retained_fractions, np.float32),
-            t(res.ref_aa_bytes, np.uint8),
-            t(res.ref_aa_offsets, np.int32),
-            t(res.ref_aa_lengths, np.int32),
-            t(res.alt_aa_bytes, np.uint8),
-            t(res.alt_aa_offsets, np.int32),
-            t(res.alt_aa_lengths, np.int32),
-            t(res.var_indices, np.int32),
-            t(res.var_offsets, np.int32),
-            t(res.var_lengths, np.int32),
+        return Native.take_struct(res.csq, out_cls), (
             t(res.mut_prot_seqs, np.uint8),
             t(res.mut_prot_offsets, np.int32),
             t(res.mut_prot_lengths, np.int32),

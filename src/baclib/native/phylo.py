@@ -23,7 +23,7 @@ class BlPhyloTreeResult(ctypes.Structure):
 
 @final
 class NativePhylo:
-    r"""Static namespace wrapping `baclib_simd` Euler-RMQ LCA, phylogenetic rerooting, NJ/UPGMA, and Zobrist RF kernels."""
+    r"""Static namespace wrapping `baclib-core` Euler-RMQ LCA, phylogenetic rerooting, NJ/UPGMA, and Zobrist RF kernels."""
 
     _bound_lib: ClassVar[ctypes.CDLL | None] = None
 
@@ -37,7 +37,6 @@ class NativePhylo:
         p_tr = ctypes.POINTER(BlPhyloTreeResult)
         return (
             ("bl_phylo_build_csr_from_parents", [vp, vp, vp, vp, vp, sz, p_tr], None),
-            ("bl_phylo_refresh_flags", [vp, sz, vp, sz, vp, sz, vp, sz, vp], None),
             ("bl_phylo_euler_tour", [sz, sz, vp, sz, vp, vp, sz, vp, vp, vp, vp, vp], None),
             ("bl_phylo_mrca", [sz, sz, vp, sz, vp, vp, sz, vp, sz], i32),
             ("bl_phylo_patristic_matrix", [sz, sz, vp, sz, vp, vp, sz, vp, sz, vp], None),
@@ -92,36 +91,6 @@ class NativePhylo:
             Native.ptr(p_c), Native.ptr(t_c), Native.ptr(r_c), Native.ptr(s_c), Native.ptr(b_c), n, ctypes.byref(res)
         )
         return cls._take_tree(res)
-
-    @classmethod
-    def refresh_flags(
-        cls,
-        node_offsets: Types.UInt32Array,
-        node_types: Types.UInt32Array,
-        edge_indptr: Types.UInt32Array,
-        edge_targets: Types.UInt32Array,
-    ) -> Types.UInt32Array:
-        n_graphs = len(node_offsets) - 1
-        total_v = int(node_offsets[n_graphs] - node_offsets[0]) if n_graphs > 0 else 0
-        if n_graphs <= 0 or total_v <= 0:
-            return Types.EMPTY_U32
-        out = np.empty(total_v, dtype=np.uint32)
-        no_c = np.ascontiguousarray(node_offsets, dtype=np.uint32)
-        nt_c = np.ascontiguousarray(node_types, dtype=np.uint32)
-        ip_c = np.ascontiguousarray(edge_indptr, dtype=np.uint32)
-        tg_c = np.ascontiguousarray(edge_targets, dtype=np.uint32)
-        cls._lib().bl_phylo_refresh_flags(
-            Native.ptr(no_c),
-            n_graphs,
-            Native.ptr(nt_c),
-            len(nt_c),
-            Native.ptr(ip_c),
-            len(ip_c),
-            Native.ptr(tg_c),
-            len(tg_c),
-            Native.ptr(out),
-        )
-        return out
 
     @classmethod
     def euler_tour(

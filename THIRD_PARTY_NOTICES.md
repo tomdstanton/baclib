@@ -81,3 +81,5 @@ Redistributed under the BSD 3-Clause License reproduced above.
 - **`kodama` `0.3`** — MIT OR Unlicense, Copyright (c) Andrew Gallant (`BurntSushi`).
 - **`rayon` `1.12`** — Apache-2.0 OR MIT License, Copyright (c) Josh Stone and Niko Matsakis.
 - **`simd-minimizers` `3.1` / `seq-hash` / `packed-seq`** — MIT License, Copyright (c) Ragnar Groot Koerkamp and Igor Martayan.
+- **`zeekstd` `0.6`** — BSD-2-Clause License, Copyright (c) Klaus Post / Martin G. (`rorosen`).
+- **`zstd-safe` / `zstd-sys` `8.4` (`libzstd`)** — MIT OR Apache-2.0 License (Rust bindings, Copyright (c) Alexandre Bury) and BSD-3-Clause License (Zstandard C library, Copyright (c) Meta Platforms, Inc. and affiliates).

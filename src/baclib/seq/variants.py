@@ -1,7 +1,6 @@
 r"""Genomic `Variant` / `Variants` containers, deterministic CIGAR variant extraction, and `bcftools csq` `Consequences`."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from enum import IntFlag
 from typing import Any, ClassVar, Self
 
@@ -66,7 +65,6 @@ class Allele(View["Alleles"]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class Alleles(RaggedBatch[Allele]):
     r"""Ragged Structure-of-Arrays (SoA) batch of variable-length `uint8` allele or residue spans."""
 
@@ -156,7 +154,6 @@ class Consequence(View["Consequences"]):
         return self._batch.variant_indices[off : off + int(self._batch.lengths[self._index])]
 
 
-@dataclass(frozen=True, slots=True)
 class Consequences(RaggedBatch[Consequence]):
     r"""Ragged Structure-of-Arrays (SoA) batch of `bcftools csq`-style functional consequences."""
 
@@ -240,7 +237,6 @@ class Variant(View["Variants"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class Variants(Batch[Variant]):
     r"""Structure-of-Arrays (SoA) batch of genomic variants with symmetrical `refs`/`alts`, frequencies, depths, and haplotype IDs."""
 
@@ -286,51 +282,18 @@ class Variants(Batch[Variant]):
                 f"Reverse-strand variant extraction requires a complement-capable alphabet, got {alphabet}."
             )
         quals = queries.quals if isinstance(queries, Reads) else None
-        (
-            seq_idx,
-            pos,
-            ref_b,
-            ref_o,
-            ref_l,
-            alt_b,
-            alt_o,
-            alt_l,
-            quals_out,
-            freqs,
-            depths,
-            alt_depths,
-            hap_ids,
-        ) = NativeVariants.variants_from_alignments(
+        return NativeVariants.variants_from_alignments(
             queries,
             quals,
             targets,
-            alignments.cigars,
-            alignments.query_indices,
-            alignments.target_indices,
-            alignments.query_intervals.starts,
-            alignments.query_intervals.ends,
-            alignments.query_intervals.strands,
-            alignments.target_intervals.starts,
-            alignments.target_intervals.ends,
+            alignments,
             alphabet,
             min_baseq,
             default_qual,
             min_alt_count,
             min_af,
             assign_haplotypes,
-        )
-        if len(seq_idx) == 0:
-            return cls.empty()
-        return cls(
-            seq_indices=seq_idx,
-            positions=pos,
-            refs=Alleles(values=ref_b, offsets=ref_o, lengths=ref_l),
-            alts=Alleles(values=alt_b, offsets=alt_o, lengths=alt_l),
-            qualities=quals_out,
-            frequencies=freqs,
-            depths=depths,
-            alt_depths=alt_depths,
-            haplotype_ids=hap_ids,
+            cls,
         )
 
     @staticmethod
@@ -341,9 +304,7 @@ class Variants(Batch[Variant]):
         Types.UInt8Array,
         Types.Int32Array,
         Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
+        Any,
         Types.UInt8Array,
     ]:
         contigs = annotated_seqs.seqs
@@ -355,9 +316,7 @@ class Variants(Batch[Variant]):
                 circ_u8,
                 Types.EMPTY_I32,
                 Types.EMPTY_U8,
-                Types.EMPTY_I32,
-                Types.EMPTY_I32,
-                Types.EMPTY_I8,
+                None,
                 Types.EMPTY_U8,
             )
 
@@ -376,8 +335,7 @@ class Variants(Batch[Variant]):
                 if np.any(valid):
                     q_owner = RaggedBatch.expand_offsets_u32(feats.offsets, feats.lengths)
                     shifts[q_owner[cs_rel[valid]]] = (parsed[valid] - np.int32(1)).astype(np.uint8)
-        ivs = feats.intervals
-        return contigs, circ_u8, f_seq, feats.keys, ivs.starts, ivs.ends, ivs.strands, shifts
+        return contigs, circ_u8, f_seq, feats.keys, feats.intervals, shifts
 
     def _eval_csq(
         self,
@@ -391,38 +349,14 @@ class Variants(Batch[Variant]):
             return Consequences.empty(), (Types.EMPTY_U8, Types.EMPTY_I32, Types.EMPTY_I32)
         if not alphabet.supports_canonical:
             raise ValueError(f"Variants.csq requires a complement-capable nucleotide alphabet, got {alphabet}.")
-        contigs, circ_u8, f_seq, f_keys, f_starts, f_ends, f_strands, f_shifts = self._prepare_annotation_tables(
-            annotated_seqs
-        )
+        contigs, circ_u8, f_seq, f_keys, f_intervals, f_shifts = self._prepare_annotation_tables(annotated_seqs)
         start_mask, _ = code.codon_masks_64(alphabet)
-        (
-            feat_idx,
-            hap_ids,
-            kinds,
-            aa_pos,
-            wt_lens,
-            mut_lens,
-            ret_fracs,
-            ref_aa_b,
-            ref_aa_o,
-            ref_aa_l,
-            alt_aa_b,
-            alt_aa_o,
-            alt_aa_l,
-            var_idx,
-            var_o,
-            var_l,
-            p_seqs,
-            p_offs,
-            p_lens,
-        ) = NativeVariants.variants_csq(
+        return NativeVariants.variants_csq(
             contigs,
             circ_u8,
             f_seq,
             f_keys,
-            f_starts,
-            f_ends,
-            f_strands,
+            f_intervals,
             f_shifts,
             int(FeatureKey.CDS),
             self,
@@ -431,22 +365,8 @@ class Variants(Batch[Variant]):
             start_mask,
             readthrough_bp,
             emit_proteins,
+            Consequences,
         )
-        csq = Consequences(
-            feature_indices=feat_idx,
-            haplotype_ids=hap_ids,
-            kinds=kinds,
-            aa_positions=aa_pos,
-            wt_lengths_aa=wt_lens,
-            mut_lengths_aa=mut_lens,
-            retained_fractions=ret_fracs,
-            ref_aa=Alleles(values=ref_aa_b, offsets=ref_aa_o, lengths=ref_aa_l),
-            alt_aa=Alleles(values=alt_aa_b, offsets=alt_aa_o, lengths=alt_aa_l),
-            variant_indices=var_idx,
-            offsets=var_o,
-            lengths=var_l,
-        )
-        return csq, (p_seqs, p_offs, p_lens)
 
     def csq(
         self,

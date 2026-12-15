@@ -59,7 +59,7 @@ class BlGeneFindResult(ctypes.Structure):
 
 @final
 class NativeOrf:
-    r"""Static namespace wrapping `baclib_simd` 6-frame ORF and Prodigal gene-finding kernels."""
+    r"""Static namespace wrapping `baclib-core` 6-frame ORF and Prodigal gene-finding kernels."""
 
     _bound_lib: ClassVar[ctypes.CDLL | None] = None
 
@@ -73,20 +73,44 @@ class NativeOrf:
         return (
             (
                 "bl_orf_find_6frame",
-                [BlSeqsView, vp, vp, vp, vp, sz, u8, u8, u8, u8, ctypes.POINTER(BlOrfFindResult)],
+                [BlSeqsView, vp, vp, vp, vp, vp, sz, u8, u8, u8, u8, ctypes.POINTER(BlOrfFindResult)],
                 None,
             ),
             (
                 "bl_prodigal_train",
-                [BlSeqsView, u8, u8, sz, i32, sz, sz, sz, u8, f64, ctypes.POINTER(BlProdigalTrainResult)],
+                [BlSeqsView, vp, u8, u8, sz, i32, sz, sz, sz, u8, f64, ctypes.POINTER(BlProdigalTrainResult)],
                 None,
             ),
             (
                 "bl_gene_find_prodigal",
-                [BlSeqsView, vp, u8, u8, u8, sz, i32, sz, sz, sz, u8, f64, vp, sz, ctypes.POINTER(BlGeneFindResult)],
+                [
+                    BlSeqsView,
+                    vp,
+                    vp,
+                    u8,
+                    u8,
+                    u8,
+                    sz,
+                    i32,
+                    sz,
+                    sz,
+                    sz,
+                    u8,
+                    f64,
+                    vp,
+                    sz,
+                    ctypes.POINTER(BlGeneFindResult),
+                ],
                 None,
             ),
         )
+
+    @staticmethod
+    def _circ_ptr(circular: Types.BoolArray | None) -> tuple[Types.UInt8Array, int]:
+        if circular is None or len(circular) == 0:
+            return Types.EMPTY_U8, 0
+        arr = np.ascontiguousarray(circular, dtype=np.uint8)
+        return arr, Native.ptr(arr)
 
     @classmethod
     def _lib(cls) -> ctypes.CDLL:
@@ -106,6 +130,7 @@ class NativeOrf:
         longest_per_stop: bool,
         include_partial: bool,
         both_strands: bool,
+        circular: Types.BoolArray | None = None,
     ) -> tuple[
         Types.Int32Array,
         Types.Int32Array,
@@ -118,12 +143,14 @@ class NativeOrf:
         Types.Int32Array,
     ]:
         res = BlOrfFindResult()
+        _c_arr, c_ptr = cls._circ_ptr(circular)
         cls._lib().bl_orf_find_6frame(
             Native.seqs_view(seqs),
             Native.ptr(np.ascontiguousarray(kmer_lut, dtype=np.uint8)),
             Native.ptr(np.ascontiguousarray(comp_lut, dtype=np.uint8)),
             Native.ptr(np.ascontiguousarray(start_mask_64, dtype=np.uint8)),
             Native.ptr(np.ascontiguousarray(stop_mask_64, dtype=np.uint8)),
+            c_ptr,
             max(3, int(min_length)),
             int(bool(require_start)),
             int(bool(longest_per_stop)),
@@ -157,10 +184,13 @@ class NativeOrf:
         max_overlap: int,
         force_nonsd: bool,
         start_weight: float,
+        circular: Types.BoolArray | None = None,
     ) -> tuple[bool, bool, float, Types.UInt8Array]:
         res = BlProdigalTrainResult()
+        _c_arr, c_ptr = cls._circ_ptr(circular)
         cls._lib().bl_prodigal_train(
             Native.seqs_view(seqs),
+            c_ptr,
             int(bool(closed)),
             int(bool(mask)),
             max(1, int(min_mask)),
@@ -191,6 +221,7 @@ class NativeOrf:
         force_nonsd: bool,
         start_weight: float,
         training_weights: Types.UInt8Array | None,
+        circular: Types.BoolArray | None = None,
     ) -> tuple[
         bool,
         Types.Int32Array,
@@ -206,11 +237,13 @@ class NativeOrf:
         Types.Int32Array,
     ]:
         res = BlGeneFindResult()
+        _c_arr, c_ptr = cls._circ_ptr(circular)
         has_t = training_weights is not None and len(training_weights) > 0
         t_arr = np.ascontiguousarray(training_weights, dtype=np.uint8) if has_t else Types.EMPTY_U8
         cls._lib().bl_gene_find_prodigal(
             Native.seqs_view(seqs),
             Native.ptr(np.ascontiguousarray(comp_lut, dtype=np.uint8)),
+            c_ptr,
             int(bool(meta)),
             int(bool(closed)),
             int(bool(mask)),

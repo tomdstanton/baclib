@@ -179,15 +179,6 @@ impl SimdLut16 {
         Self { table }
     }
 
-    #[inline]
-    pub fn from_i8(scores: [i8; 16]) -> Self {
-        let mut t = [0u8; 16];
-        for i in 0..16 {
-            t[i] = scores[i] as u8;
-        }
-        Self { table: t }
-    }
-
     /// Map compact symbol codes (`0..15`, out-of-range `>= 16` mapped to `default_val`) into `dst` (`i8`).
     #[inline]
     pub fn map_codes_i8(&self, codes: &[u8], default_val: i8, dst: &mut [i8]) {
@@ -261,20 +252,6 @@ pub struct SimdLut32 {
 }
 
 impl SimdLut32 {
-    #[inline]
-    pub fn from_i8_slice(scores: &[i8], default_val: i8) -> Self {
-        let mut lo = [default_val as u8; 16];
-        let mut hi = [default_val as u8; 16];
-        for (idx, &sc) in scores.iter().take(32).enumerate() {
-            if idx < 16 {
-                lo[idx] = sc as u8;
-            } else {
-                hi[idx - 16] = sc as u8;
-            }
-        }
-        Self { lo, hi }
-    }
-
     #[inline]
     pub fn from_u8_slice(scores: &[u8], default_val: u8) -> Self {
         let mut lo = [default_val; 16];

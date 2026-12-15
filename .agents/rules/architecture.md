@@ -1,6 +1,6 @@
 ---
 trigger: always_on
-description: Strict baclib 100% class-encapsulated SoA, View/Batch, BitPacked, Types, Arrow, and Rust baclib_simd FFI architectural invariants.
+description: Strict baclib 100% class-encapsulated SoA, View/Batch, BitPacked, Types, Arrow, and Rust baclib-core FFI architectural invariants.
 ---
 
 # baclib Architectural Invariants
@@ -17,14 +17,21 @@ description: Strict baclib 100% class-encapsulated SoA, View/Batch, BitPacked, T
 - **Use `BitPacked` + `BitField` for all bit-packed integer words**:
   - Subclass `BitPacked` (or `Node` / `Edge`) with `BitField(shift=..., width=...)` descriptors for every packed 32/64-bit primitive (`Atom`, `Bond`, `CigarStep`, etc.).
   - Never hand-roll raw `<<` / `&` `pack`/`unpack` static methods on `IntEnum`s or scatter magic shift/mask literals across Python methods; use `BitField.extract`, `encode`, and `pack`, and keep matching bit-layout constants synchronized in `rust/src/`.
+- **`Struct` (`@dataclass_transform`) C-ABI bridge & standalone `View` cursors**:
+  - `Struct` automatically synthesizes `@dataclass(frozen=True, slots=True)` and normalizes/locks every `Types.*Array` field (native-endian, C-contiguous, `ndim`-checked, `writeable = False`) across `Struct`, `Batch`, and `RaggedBatch` subclasses.
+  - Never decorate any `Struct`, `Batch`, or `RaggedBatch` subclass (in `src/` or `tests/`) with `@dataclass`, and never hand-write `np.ascontiguousarray` / `.flags.writeable = False` / `_freeze_arrays` boilerplate in `__post_init__` for annotated array fields.
+  - `View` is a standalone sibling cursor `(_batch, _index)` — never inherit `View` from `Struct`, and never add speculative uncalled convenience properties to `View` subclasses.
 - **Compiled kernels live in Rust (`rust/src/`) via `@final class Native*` FFI — zero Numba / `llvmlite`**:
   - baclib's sole runtime Python dependency is `numpy>=2.4`. Never import `numba` or `llvmlite` anywhere in `src/baclib/` or `tests/`.
   - Implement all compute-intensive, parallel, and SIMD kernels in Rust (`rust/src/`) with strictly `cargo-deny`-gated, minimal `default-features = false` numerical/concurrency crates (`rayon`, `faer`, `statrs`; banning `rand`, `nalgebra`, and `serde`), using the `pool::parallel_for` / `pool::install` Rayon work-stealing pool and `BlBuf` zero-copy ownership transfer.
-  - Expose every `extern "C" fn bl_*` symbol strictly through a `@final class Native*` static namespace in `src/baclib/native/` (using `ctypes` lazy binding via `Native.lib()` and `Native.take_array(...)` for Rust-allocated output buffers).
+  - Expose every `extern "C" fn bl_*` symbol strictly through a `@final class Native*` static namespace in `src/baclib/native/` using `Native.bind_lazy`, canonical `#[repr(C)]` borrow views (`BlSeqsView`, `BlRaggedView`, `BlIntervalsView`, `BlCsrView`), and field-aligned `Native.take_struct` ($\to$ `Struct._from_native`) / `Native.take_array`.
+  - Domain modules outside `src/baclib/native/` must never touch `ctypes` or `Native.ptr(...)`. Zero dead `bl_*` exports or `Native*` methods are permitted (`just arch`).
 - **Strict `View` cursor purity & `Embedder` boundaries**:
   - `View` subclasses expose **only** `__init__`, zero-copy slice properties, and `Column` descriptors — zero compiled kernels, zero multi-record factories, and zero `self.to_batch().<op>()[0]` wrappers.
   - Subclass `Embedder[I, O]` **only** when `O` is a genuine `Embeddings` / `RaggedEmbeddings` feature representation; keep pairwise/relational/codec operations on `Batch` / `RaggedBatch` or a `Struct` engine.
+- **Canonical domain & IO module placement**:
+  - Place all file formats, array streamers, compression codecs, and on-disk stores (`BatchStore`, `NpyReader`/`NpyWriter`, `SeekableZstd*`) under `src/baclib/io/` (`rust/src/io/`), and extend canonical domain registries (e.g. `Alphabet` / `GeneticCode` in `seq/alphabet.py`) rather than creating local duplicate singletons.
 - **Module DAG, structural linting, & file budgets**:
   - Keep all `__init__.py` files `0` bytes (zero `__all__`, shims, or re-exports), zero `if TYPE_CHECKING:` blocks, zero function-local imports, and zero `mod.rs` files in `rust/src/` (use Rust 2024 `parent.rs` + `parent/child.rs` layout).
   - Keep every `rust/src/**/*.rs <= 1,000` LOC (after `cargo fmt`, excluding `rust/vendor/**`), every `src/baclib/**/*.py <= 1,100` LOC, and every `tests/*.py <= 350` LOC (after `ruff format`).
-  - Enforce all file budgets and `sgconfig.yml` AST rules via `just arch` (`scripts/check_architecture.py` + `ast-grep scan`).
+  - Enforce all file budgets, FFI liveness, and `sgconfig.yml` AST rules via `just arch` (`scripts/check_architecture.py` + `ast-grep scan`).

@@ -1,4 +1,4 @@
-# Stable Rust compiler target flags and developer aliases for `baclib_simd`.
+# Stable Rust compiler target flags and developer aliases for `baclib-core`.
 # `justfile`, `bacon.toml`, `hatch_build.py`, and `Native` also set `RUSTC_WRAPPER=""`
 # so `sccache` never overrides Cargo incremental compilation.
 

@@ -1,7 +1,9 @@
 //! `bcftools csq`-style compound haplotype CDS splicing & SIMD protein consequence engine (`bl_variants_csq`).
 
 use crate::seq::models::{build_codon64, translate_codons_simd};
-use crate::soa::buf::{BlBuf, BlSeqsView, slice_or_empty};
+use crate::soa::buf::{
+    BlAllelesResult, BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView, slice_or_empty,
+};
 use crate::soa::interval::{BlIntervalPairsResult, bl_intervals_overlaps};
 use crate::soa::simd::{copy_uppercase_simd, reverse_complement_slice};
 
@@ -21,8 +23,8 @@ pub const CSQ_NON_CODING: u32 = 1 << 10;
 pub const CSQ_INTERGENIC: u32 = 1 << 11;
 
 #[repr(C)]
-pub struct BlCsqResult {
-    pub n_records: usize,
+#[derive(Copy, Clone, Debug)]
+pub struct BlConsequencesResult {
     pub feature_indices: BlBuf,
     pub haplotype_ids: BlBuf,
     pub kinds: BlBuf,
@@ -30,15 +32,36 @@ pub struct BlCsqResult {
     pub wt_lengths_aa: BlBuf,
     pub mut_lengths_aa: BlBuf,
     pub retained_fractions: BlBuf,
-    pub ref_aa_bytes: BlBuf,
-    pub ref_aa_offsets: BlBuf,
-    pub ref_aa_lengths: BlBuf,
-    pub alt_aa_bytes: BlBuf,
-    pub alt_aa_offsets: BlBuf,
-    pub alt_aa_lengths: BlBuf,
-    pub var_indices: BlBuf,
-    pub var_offsets: BlBuf,
-    pub var_lengths: BlBuf,
+    pub ref_aa: BlAllelesResult,
+    pub alt_aa: BlAllelesResult,
+    pub variant_indices: BlBuf,
+    pub offsets: BlBuf,
+    pub lengths: BlBuf,
+}
+
+impl BlConsequencesResult {
+    const fn empty() -> Self {
+        Self {
+            feature_indices: BlBuf::empty::<i32>(),
+            haplotype_ids: BlBuf::empty::<i32>(),
+            kinds: BlBuf::empty::<u32>(),
+            aa_positions: BlBuf::empty::<i32>(),
+            wt_lengths_aa: BlBuf::empty::<i32>(),
+            mut_lengths_aa: BlBuf::empty::<i32>(),
+            retained_fractions: BlBuf::empty::<f32>(),
+            ref_aa: BlAllelesResult::empty(),
+            alt_aa: BlAllelesResult::empty(),
+            variant_indices: BlBuf::empty::<i32>(),
+            offsets: BlBuf::empty::<i32>(),
+            lengths: BlBuf::empty::<i32>(),
+        }
+    }
+}
+
+#[repr(C)]
+pub struct BlCsqResult {
+    pub n_records: usize,
+    pub csq: BlConsequencesResult,
     pub mut_prot_seqs: BlBuf,
     pub mut_prot_offsets: BlBuf,
     pub mut_prot_lengths: BlBuf,
@@ -48,22 +71,7 @@ impl BlCsqResult {
     const fn empty() -> Self {
         Self {
             n_records: 0,
-            feature_indices: BlBuf::empty::<i32>(),
-            haplotype_ids: BlBuf::empty::<i32>(),
-            kinds: BlBuf::empty::<u32>(),
-            aa_positions: BlBuf::empty::<i32>(),
-            wt_lengths_aa: BlBuf::empty::<i32>(),
-            mut_lengths_aa: BlBuf::empty::<i32>(),
-            retained_fractions: BlBuf::empty::<f32>(),
-            ref_aa_bytes: BlBuf::empty::<u8>(),
-            ref_aa_offsets: BlBuf::empty::<i32>(),
-            ref_aa_lengths: BlBuf::empty::<i32>(),
-            alt_aa_bytes: BlBuf::empty::<u8>(),
-            alt_aa_offsets: BlBuf::empty::<i32>(),
-            alt_aa_lengths: BlBuf::empty::<i32>(),
-            var_indices: BlBuf::empty::<i32>(),
-            var_offsets: BlBuf::empty::<i32>(),
-            var_lengths: BlBuf::empty::<i32>(),
+            csq: BlConsequencesResult::empty(),
             mut_prot_seqs: BlBuf::empty::<u8>(),
             mut_prot_offsets: BlBuf::empty::<i32>(),
             mut_prot_lengths: BlBuf::empty::<i32>(),
@@ -269,24 +277,14 @@ pub unsafe extern "C" fn bl_variants_csq(
     circular_ptr: *const u8,
     feat_seq_idx_ptr: *const i32,
     feat_keys_ptr: *const u8,
-    feat_starts_ptr: *const i32,
-    feat_ends_ptr: *const i32,
-    feat_strands_ptr: *const i8,
+    feat_intervals: BlIntervalsView,
     feat_codon_shifts_ptr: *const u8,
-    n_features: usize,
     cds_feature_key: u8,
     var_seq_idx_ptr: *const u32,
     var_pos_ptr: *const i32,
-    var_ref_bytes_ptr: *const u8,
-    var_ref_bytes_len: usize,
-    var_ref_offs_ptr: *const i32,
-    var_ref_lens_ptr: *const i32,
-    var_alt_bytes_ptr: *const u8,
-    var_alt_bytes_len: usize,
-    var_alt_offs_ptr: *const i32,
-    var_alt_lens_ptr: *const i32,
+    var_refs: BlRaggedView,
+    var_alts: BlRaggedView,
     var_hap_ids_ptr: *const i32,
-    n_vars: usize,
     kmer_lut_ptr: *const u8,
     comp_lut_ptr: *const u8,
     codon_map_ptr: *const u8,
@@ -299,6 +297,8 @@ pub unsafe extern "C" fn bl_variants_csq(
     if out.is_null() {
         return;
     }
+    let n_features = feat_intervals.len;
+    let n_vars = var_refs.n_records;
     if n_vars == 0 || kmer_lut_ptr.is_null() || comp_lut_ptr.is_null() || codon_map_ptr.is_null() {
         unsafe { *out = BlCsqResult::empty() };
         return;
@@ -320,19 +320,17 @@ pub unsafe extern "C" fn bl_variants_csq(
 
     let f_seq = unsafe { slice_or_empty(feat_seq_idx_ptr, n_features) };
     let f_key = unsafe { slice_or_empty(feat_keys_ptr, n_features) };
-    let f_starts = unsafe { slice_or_empty(feat_starts_ptr, n_features) };
-    let f_ends = unsafe { slice_or_empty(feat_ends_ptr, n_features) };
-    let f_strands = unsafe { slice_or_empty(feat_strands_ptr, n_features) };
+    let f_starts = unsafe { feat_intervals.starts_slice() };
+    let f_ends = unsafe { feat_intervals.ends_slice() };
+    let f_strands = unsafe { feat_intervals.strands_slice() };
     let f_shifts = unsafe { slice_or_empty(feat_codon_shifts_ptr, n_features) };
 
     let v_seq = unsafe { slice_or_empty(var_seq_idx_ptr, n_vars) };
     let v_pos = unsafe { slice_or_empty(var_pos_ptr, n_vars) };
-    let _v_rbytes = unsafe { slice_or_empty(var_ref_bytes_ptr, var_ref_bytes_len) };
-    let _v_roffs = unsafe { slice_or_empty(var_ref_offs_ptr, n_vars) };
-    let v_rlens = unsafe { slice_or_empty(var_ref_lens_ptr, n_vars) };
-    let v_abytes = unsafe { slice_or_empty(var_alt_bytes_ptr, var_alt_bytes_len) };
-    let v_aoffs = unsafe { slice_or_empty(var_alt_offs_ptr, n_vars) };
-    let v_alens = unsafe { slice_or_empty(var_alt_lens_ptr, n_vars) };
+    let v_rlens = unsafe { var_refs.lengths_slice() };
+    let v_abytes = unsafe { var_alts.data_slice::<u8>() };
+    let v_aoffs = unsafe { var_alts.offsets_slice() };
+    let v_alens = unsafe { var_alts.lengths_slice() };
     let v_haps = unsafe { slice_or_empty(var_hap_ids_ptr, n_vars) };
 
     let mut q_orig_vi: Vec<usize> = Vec::with_capacity(n_vars * 2);
@@ -371,20 +369,18 @@ pub unsafe extern "C" fn bl_variants_csq(
         idx_b: BlBuf::empty::<i32>(),
     };
     if n_features > 0 && n_q > 0 {
+        let q_view = BlIntervalsView {
+            starts: v_ivs_s.as_ptr(),
+            ends: v_ivs_e.as_ptr(),
+            strands: v_dummy_st.as_ptr(),
+            len: n_q,
+        };
         unsafe {
             bl_intervals_overlaps(
-                v_ivs_s.as_ptr(),
-                v_ivs_e.as_ptr(),
-                v_dummy_st.as_ptr(),
+                q_view,
                 v_seq_i32.as_ptr(),
-                1,
-                n_q,
-                f_starts.as_ptr(),
-                f_ends.as_ptr(),
-                f_strands.as_ptr(),
-                f_seq.as_ptr(),
-                1,
-                n_features,
+                feat_intervals,
+                feat_seq_idx_ptr,
                 0,
                 &mut ov_res,
             );
@@ -803,22 +799,20 @@ pub unsafe extern "C" fn bl_variants_csq(
     unsafe {
         *out = BlCsqResult {
             n_records: n_rec,
-            feature_indices: BlBuf::from_vec(out_f_idx),
-            haplotype_ids: BlBuf::from_vec(out_hap),
-            kinds: BlBuf::from_vec(out_kind),
-            aa_positions: BlBuf::from_vec(out_aa_pos),
-            wt_lengths_aa: BlBuf::from_vec(out_wt_len),
-            mut_lengths_aa: BlBuf::from_vec(out_mut_len),
-            retained_fractions: BlBuf::from_vec(out_ret_frac),
-            ref_aa_bytes: BlBuf::from_vec(out_ref_aa),
-            ref_aa_offsets: BlBuf::from_vec(out_ref_aa_offs),
-            ref_aa_lengths: BlBuf::from_vec(out_ref_aa_lens),
-            alt_aa_bytes: BlBuf::from_vec(out_alt_aa),
-            alt_aa_offsets: BlBuf::from_vec(out_alt_aa_offs),
-            alt_aa_lengths: BlBuf::from_vec(out_alt_aa_lens),
-            var_indices: BlBuf::from_vec(out_v_idx),
-            var_offsets: BlBuf::from_vec(out_v_offs),
-            var_lengths: BlBuf::from_vec(out_v_lens),
+            csq: BlConsequencesResult {
+                feature_indices: BlBuf::from_vec(out_f_idx),
+                haplotype_ids: BlBuf::from_vec(out_hap),
+                kinds: BlBuf::from_vec(out_kind),
+                aa_positions: BlBuf::from_vec(out_aa_pos),
+                wt_lengths_aa: BlBuf::from_vec(out_wt_len),
+                mut_lengths_aa: BlBuf::from_vec(out_mut_len),
+                retained_fractions: BlBuf::from_vec(out_ret_frac),
+                ref_aa: BlAllelesResult::from_vecs(out_ref_aa, out_ref_aa_offs, out_ref_aa_lens),
+                alt_aa: BlAllelesResult::from_vecs(out_alt_aa, out_alt_aa_offs, out_alt_aa_lens),
+                variant_indices: BlBuf::from_vec(out_v_idx),
+                offsets: BlBuf::from_vec(out_v_offs),
+                lengths: BlBuf::from_vec(out_v_lens),
+            },
             mut_prot_seqs: BlBuf::from_vec(out_prot_seqs),
             mut_prot_offsets: BlBuf::from_vec(out_prot_offs),
             mut_prot_lengths: BlBuf::from_vec(out_prot_lens),

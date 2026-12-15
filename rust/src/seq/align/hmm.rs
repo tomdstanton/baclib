@@ -303,15 +303,10 @@ pub struct BlHmmHitsResult {
     pub matches: BlBuf,
     pub mismatches: BlBuf,
     pub gaps: BlBuf,
-    pub q_starts: BlBuf,
-    pub q_ends: BlBuf,
-    pub t_starts: BlBuf,
-    pub t_ends: BlBuf,
-    pub env_starts: BlBuf,
-    pub env_ends: BlBuf,
-    pub cigar_ops: BlBuf,
-    pub cigar_offsets: BlBuf,
-    pub cigar_lengths: BlBuf,
+    pub query_intervals: crate::soa::buf::BlIntervalsResult,
+    pub target_intervals: crate::soa::buf::BlIntervalsResult,
+    pub envelope_intervals: crate::soa::buf::BlIntervalsResult,
+    pub cigars: crate::soa::buf::BlCigarsResult,
 }
 
 impl BlHmmHitsResult {
@@ -333,15 +328,10 @@ impl BlHmmHitsResult {
             matches: BlBuf::empty::<i32>(),
             mismatches: BlBuf::empty::<i32>(),
             gaps: BlBuf::empty::<i32>(),
-            q_starts: BlBuf::empty::<i32>(),
-            q_ends: BlBuf::empty::<i32>(),
-            t_starts: BlBuf::empty::<i32>(),
-            t_ends: BlBuf::empty::<i32>(),
-            env_starts: BlBuf::empty::<i32>(),
-            env_ends: BlBuf::empty::<i32>(),
-            cigar_ops: BlBuf::empty::<u32>(),
-            cigar_offsets: BlBuf::empty::<i32>(),
-            cigar_lengths: BlBuf::empty::<i32>(),
+            query_intervals: crate::soa::buf::BlIntervalsResult::empty(),
+            target_intervals: crate::soa::buf::BlIntervalsResult::empty(),
+            envelope_intervals: crate::soa::buf::BlIntervalsResult::empty(),
+            cigars: crate::soa::buf::BlCigarsResult::empty(),
         }
     }
 }

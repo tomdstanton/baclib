@@ -1,24 +1,32 @@
-//! Integration tests for `baclib_simd` C-ABI kernels and lightweight Rust crate backends
+//! Integration tests for `baclib-core` C-ABI kernels and lightweight Rust crate backends
 //! (`kodama`, native 3-phase Leiden & sparse MCL, `simd-minimizers`, `block-aligner`, vendored `HMMER 3.4`, `wfa`, `pathway`).
 
-use baclib_simd::graph::cluster::{
+use baclib_core::graph::cluster::{
     BlGreedyClustersResult, bl_graphs_cluster_leiden, bl_graphs_cluster_mcl,
 };
-use baclib_simd::graph::pathway::bl_dnf_evaluate;
-use baclib_simd::phylo::{BlPhyloTreeResult, bl_phylo_upgma};
-use baclib_simd::seq::align::hmm::{
+use baclib_core::graph::pathway::bl_dnf_evaluate;
+use baclib_core::io::zstd::npy::{
+    bl_npy_reader_free, bl_npy_reader_gather_rows, bl_npy_reader_open, bl_npy_reader_read_slice,
+    bl_npy_writer_append, bl_npy_writer_finish, bl_npy_writer_open,
+};
+use baclib_core::io::zstd::{
+    bl_zstd_compress_seekable, bl_zstd_decompress_bytes, bl_zstd_decompress_file,
+    bl_zstd_reader_free, bl_zstd_reader_gather_ranges, bl_zstd_reader_open_bytes,
+};
+use baclib_core::phylo::{BlPhyloTreeResult, bl_phylo_upgma};
+use baclib_core::seq::align::hmm::{
     BlHmmHitsResult, BlHmmProfilesResult, bl_hmm_align, bl_hmm_bank_build, bl_hmm_bank_free,
     bl_hmm_format_p7hmm, bl_hmm_from_seqs, bl_hmm_parse_p7hmm,
 };
-use baclib_simd::seq::align::pairwise::{
+use baclib_core::seq::align::pairwise::{
     BlAlignmentsResult, bl_align_batched, bl_align_scores, bl_align_search, bl_align_zscores,
 };
-use baclib_simd::seq::align::sw_simd::{
+use baclib_core::seq::align::sw_simd::{
     StripedQueryProfile, SwScratch, sw_locate_endpoints, sw_score_only,
 };
-use baclib_simd::seq::gene::{BlGeneFindResult, bl_gene_find_prodigal};
-use baclib_simd::seq::kmers::seeds::{BlSeedsResult, bl_extract_minimizers, bl_extract_syncmers};
-use baclib_simd::soa::buf::{BlBuf, BlSeqsView, bl_free_buf};
+use baclib_core::seq::gene::{BlGeneFindResult, bl_gene_find_prodigal};
+use baclib_core::seq::kmers::seeds::{BlSeedsResult, bl_extract_minimizers, bl_extract_syncmers};
+use baclib_core::soa::buf::{BlBuf, BlSeqsView, bl_free_buf};
 
 fn build_dna_tables() -> ([u8; 256], [u8; 256], [u64; 256], [u64; 256]) {
     let mut kmer_lut = [255u8; 256];
@@ -283,15 +291,15 @@ fn block_aligner_wfa_hmmer_and_dnf_roundtrip() {
             bl_free_buf(&raw mut res.mismatches);
             bl_free_buf(&raw mut res.gaps);
             bl_free_buf(&raw mut res.mapq);
-            bl_free_buf(&raw mut res.q_starts);
-            bl_free_buf(&raw mut res.q_ends);
-            bl_free_buf(&raw mut res.q_strands);
-            bl_free_buf(&raw mut res.t_starts);
-            bl_free_buf(&raw mut res.t_ends);
-            bl_free_buf(&raw mut res.t_strands);
-            bl_free_buf(&raw mut res.cigar_ops);
-            bl_free_buf(&raw mut res.cigar_offsets);
-            bl_free_buf(&raw mut res.cigar_lengths);
+            bl_free_buf(&raw mut res.query_intervals.starts);
+            bl_free_buf(&raw mut res.query_intervals.ends);
+            bl_free_buf(&raw mut res.query_intervals.strands);
+            bl_free_buf(&raw mut res.target_intervals.starts);
+            bl_free_buf(&raw mut res.target_intervals.ends);
+            bl_free_buf(&raw mut res.target_intervals.strands);
+            bl_free_buf(&raw mut res.cigars.ops);
+            bl_free_buf(&raw mut res.cigars.offsets);
+            bl_free_buf(&raw mut res.cigars.lengths);
         }
     }
 
@@ -393,10 +401,13 @@ fn block_aligner_wfa_hmmer_and_dnf_roundtrip() {
         );
         bl_hmm_bank_free(bank);
         assert_eq!(hits_res.n_hits, 4);
-        let ts_s = std::slice::from_raw_parts(hits_res.t_starts.ptr.cast::<i32>(), 4);
-        let te_s = std::slice::from_raw_parts(hits_res.t_ends.ptr.cast::<i32>(), 4);
-        let es_s = std::slice::from_raw_parts(hits_res.env_starts.ptr.cast::<i32>(), 4);
-        let ee_s = std::slice::from_raw_parts(hits_res.env_ends.ptr.cast::<i32>(), 4);
+        let ts_s =
+            std::slice::from_raw_parts(hits_res.target_intervals.starts.ptr.cast::<i32>(), 4);
+        let te_s = std::slice::from_raw_parts(hits_res.target_intervals.ends.ptr.cast::<i32>(), 4);
+        let es_s =
+            std::slice::from_raw_parts(hits_res.envelope_intervals.starts.ptr.cast::<i32>(), 4);
+        let ee_s =
+            std::slice::from_raw_parts(hits_res.envelope_intervals.ends.ptr.cast::<i32>(), 4);
         for d in 0..4 {
             assert!(es_s[d] <= ts_s[d] && ee_s[d] >= te_s[d]);
         }
@@ -480,15 +491,18 @@ fn block_aligner_wfa_hmmer_and_dnf_roundtrip() {
         bl_free_buf(&raw mut hits_res.matches);
         bl_free_buf(&raw mut hits_res.mismatches);
         bl_free_buf(&raw mut hits_res.gaps);
-        bl_free_buf(&raw mut hits_res.q_starts);
-        bl_free_buf(&raw mut hits_res.q_ends);
-        bl_free_buf(&raw mut hits_res.t_starts);
-        bl_free_buf(&raw mut hits_res.t_ends);
-        bl_free_buf(&raw mut hits_res.env_starts);
-        bl_free_buf(&raw mut hits_res.env_ends);
-        bl_free_buf(&raw mut hits_res.cigar_ops);
-        bl_free_buf(&raw mut hits_res.cigar_offsets);
-        bl_free_buf(&raw mut hits_res.cigar_lengths);
+        bl_free_buf(&raw mut hits_res.query_intervals.starts);
+        bl_free_buf(&raw mut hits_res.query_intervals.ends);
+        bl_free_buf(&raw mut hits_res.query_intervals.strands);
+        bl_free_buf(&raw mut hits_res.target_intervals.starts);
+        bl_free_buf(&raw mut hits_res.target_intervals.ends);
+        bl_free_buf(&raw mut hits_res.target_intervals.strands);
+        bl_free_buf(&raw mut hits_res.envelope_intervals.starts);
+        bl_free_buf(&raw mut hits_res.envelope_intervals.ends);
+        bl_free_buf(&raw mut hits_res.envelope_intervals.strands);
+        bl_free_buf(&raw mut hits_res.cigars.ops);
+        bl_free_buf(&raw mut hits_res.cigars.offsets);
+        bl_free_buf(&raw mut hits_res.cigars.lengths);
     }
 
     // Pathway DNF evaluator smoke check
@@ -535,6 +549,7 @@ fn prodigal_meta_kernel_predicts_planted_cds() {
         bl_gene_find_prodigal(
             view,
             comp_lut.as_ptr(),
+            std::ptr::null(),
             1,
             0,
             0,
@@ -795,14 +810,162 @@ fn farrar_striped_sw_exact_parity_overflow_and_zscores() {
         bl_free_buf(&raw mut aln_res.mismatches);
         bl_free_buf(&raw mut aln_res.gaps);
         bl_free_buf(&raw mut aln_res.mapq);
-        bl_free_buf(&raw mut aln_res.q_starts);
-        bl_free_buf(&raw mut aln_res.q_ends);
-        bl_free_buf(&raw mut aln_res.q_strands);
-        bl_free_buf(&raw mut aln_res.t_starts);
-        bl_free_buf(&raw mut aln_res.t_ends);
-        bl_free_buf(&raw mut aln_res.t_strands);
-        bl_free_buf(&raw mut aln_res.cigar_ops);
-        bl_free_buf(&raw mut aln_res.cigar_offsets);
-        bl_free_buf(&raw mut aln_res.cigar_lengths);
+        bl_free_buf(&raw mut aln_res.query_intervals.starts);
+        bl_free_buf(&raw mut aln_res.query_intervals.ends);
+        bl_free_buf(&raw mut aln_res.query_intervals.strands);
+        bl_free_buf(&raw mut aln_res.target_intervals.starts);
+        bl_free_buf(&raw mut aln_res.target_intervals.ends);
+        bl_free_buf(&raw mut aln_res.target_intervals.strands);
+        bl_free_buf(&raw mut aln_res.cigars.ops);
+        bl_free_buf(&raw mut aln_res.cigars.offsets);
+        bl_free_buf(&raw mut aln_res.cigars.lengths);
     }
+}
+
+#[test]
+fn test_seekable_zstd_parallel_decode_and_range_gather() {
+    let mut raw = Vec::with_capacity(70_000);
+    for i in 0u32..17_500 {
+        raw.extend_from_slice(&i.wrapping_mul(2_654_435_761).to_le_bytes());
+    }
+
+    let mut comp = BlBuf::empty::<u8>();
+    let mut decomp = BlBuf::empty::<u8>();
+    let mut gathered = BlBuf::empty::<u8>();
+    unsafe {
+        let ok_c = bl_zstd_compress_seekable(raw.as_ptr(), raw.len(), 3, 2048, &raw mut comp);
+        assert_eq!(ok_c, 1);
+        let comp_slice = core::slice::from_raw_parts(comp.ptr, comp.len);
+        assert!(comp_slice.len() > 9);
+        assert_eq!(
+            &comp_slice[comp_slice.len() - 4..],
+            &0x8F92EAB1u32.to_le_bytes()
+        );
+
+        let ok_d = bl_zstd_decompress_bytes(comp.ptr, comp.len, &raw mut decomp);
+        assert_eq!(ok_d, 1);
+        let dec_slice = core::slice::from_raw_parts(decomp.ptr, decomp.len);
+        assert_eq!(dec_slice, raw.as_slice());
+
+        let mut n_frames = 0u32;
+        let mut uncomp_sz = 0u64;
+        let mut comp_sz = 0u64;
+        let rdr = bl_zstd_reader_open_bytes(
+            comp.ptr,
+            comp.len,
+            &raw mut n_frames,
+            &raw mut uncomp_sz,
+            &raw mut comp_sz,
+        );
+        assert!(!rdr.is_null());
+        assert!(n_frames >= 30);
+        assert_eq!(uncomp_sz as usize, raw.len());
+
+        let offs = [65_000u64, 2040, 0, 2040];
+        let lens = [1500u32, 300, 64, 300];
+        let ok_g =
+            bl_zstd_reader_gather_ranges(rdr, offs.as_ptr(), lens.as_ptr(), 4, &raw mut gathered);
+        assert_eq!(ok_g, 1);
+        let g_slice = core::slice::from_raw_parts(gathered.ptr, gathered.len);
+        let mut expected = Vec::new();
+        for (&o, &l) in offs.iter().zip(lens.iter()) {
+            expected.extend_from_slice(&raw[o as usize..o as usize + l as usize]);
+        }
+        assert_eq!(g_slice, expected.as_slice());
+
+        bl_zstd_reader_free(rdr);
+        bl_free_buf(&raw mut comp);
+        bl_free_buf(&raw mut decomp);
+        bl_free_buf(&raw mut gathered);
+    }
+}
+
+#[test]
+fn test_streaming_npy_zst_raw_frame0_and_gathers() {
+    let tmp = std::env::temp_dir().join(format!("baclib_test_npy_{}.npy.zst", std::process::id()));
+    let path_str = tmp.to_str().unwrap();
+    let descr = b"<i4";
+    let inner = [4u64];
+
+    let mut all_vals = Vec::<i32>::new();
+    for r in 0..300i32 {
+        all_vals.extend_from_slice(&[r * 10, r * 10 + 1, r * 10 + 2, r * 10 + 3]);
+    }
+
+    unsafe {
+        let w = bl_npy_writer_open(
+            path_str.as_ptr(),
+            path_str.len(),
+            descr.as_ptr(),
+            descr.len(),
+            inner.as_ptr(),
+            1,
+            4,
+            1,
+            3,
+            1024,
+        );
+        assert!(!w.is_null());
+        for chunk in all_vals.chunks(100 * 4) {
+            let bytes = core::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), chunk.len() * 4);
+            assert_eq!(bl_npy_writer_append(w, bytes.as_ptr(), bytes.len(), 100), 1);
+        }
+        assert_eq!(bl_npy_writer_finish(w), 1);
+
+        let mut full_dec = BlBuf::empty::<u8>();
+        assert_eq!(
+            bl_zstd_decompress_file(path_str.as_ptr(), path_str.len(), &raw mut full_dec),
+            1
+        );
+        let full_bytes = core::slice::from_raw_parts(full_dec.ptr, full_dec.len);
+        assert_eq!(&full_bytes[0..8], b"\x93NUMPY\x01\x00");
+        assert_eq!(full_bytes.len(), 128 + 300 * 16);
+        bl_free_buf(&raw mut full_dec);
+
+        let mut n_rows = 0u64;
+        let mut elem_sz = 0usize;
+        let mut row_stride = 0usize;
+        let mut is_comp = 0u8;
+        let mut descr_buf = BlBuf::empty::<u8>();
+        let mut dims_buf = BlBuf::empty::<u8>();
+        let rdr = bl_npy_reader_open(
+            path_str.as_ptr(),
+            path_str.len(),
+            &raw mut n_rows,
+            &raw mut elem_sz,
+            &raw mut row_stride,
+            &raw mut is_comp,
+            &raw mut descr_buf,
+            &raw mut dims_buf,
+        );
+        assert!(!rdr.is_null());
+        assert_eq!(n_rows, 300);
+        assert_eq!(elem_sz, 4);
+        assert_eq!(row_stride, 16);
+        assert_eq!(is_comp, 1);
+
+        let mut sl_buf = BlBuf::empty::<u8>();
+        assert_eq!(bl_npy_reader_read_slice(rdr, 10, 5, &raw mut sl_buf), 1);
+        let sl_i32 = core::slice::from_raw_parts(sl_buf.ptr.cast::<i32>(), sl_buf.len / 4);
+        assert_eq!(sl_i32, &all_vals[40..60]);
+
+        let idx = [-1i64, 42, 0, 42];
+        let mut g_buf = BlBuf::empty::<u8>();
+        assert_eq!(
+            bl_npy_reader_gather_rows(rdr, idx.as_ptr(), idx.len(), &raw mut g_buf),
+            1
+        );
+        let g_i32 = core::slice::from_raw_parts(g_buf.ptr.cast::<i32>(), g_buf.len / 4);
+        assert_eq!(&g_i32[0..4], &all_vals[299 * 4..300 * 4]);
+        assert_eq!(&g_i32[4..8], &all_vals[42 * 4..43 * 4]);
+        assert_eq!(&g_i32[8..12], &all_vals[0..4]);
+        assert_eq!(&g_i32[12..16], &all_vals[42 * 4..43 * 4]);
+
+        bl_npy_reader_free(rdr);
+        bl_free_buf(&raw mut descr_buf);
+        bl_free_buf(&raw mut dims_buf);
+        bl_free_buf(&raw mut sl_buf);
+        bl_free_buf(&raw mut g_buf);
+    }
+    let _ = std::fs::remove_file(&tmp);
 }

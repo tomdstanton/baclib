@@ -1,7 +1,7 @@
 """High-performance parallel Rust SIMD FASTA stream/batch readers and writers."""
 
 from collections.abc import Buffer, Iterator
-from io import BufferedIOBase, BytesIO, RawIOBase
+from io import BufferedIOBase, RawIOBase
 from typing import IO, ClassVar
 
 import numpy as np
@@ -19,7 +19,7 @@ class _BaseFastaIO:
 class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
     r"""High-performance stateful FASTA stream iterator and parallel SIMD batch loader."""
 
-    __slots__ = ("_truncate_id", "_uppercase")
+    __slots__ = ("_truncate_id", "_uppercase", "_buf", "_started", "_eof", "_rem")
 
     def __init__(
         self,
@@ -31,23 +31,42 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
         """Initialize the stateful FASTA reader."""
         self._truncate_id = truncate_id
         self._uppercase = uppercase
+        self._buf = bytearray()
+        self._started = False
+        self._eof = False
+        self._rem: Seqs | None = None
         super().__init__(handle, chunk_size=chunk_size)
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        s = peek.lstrip(b" \t\r\n")
+        s = peek.lstrip(b"\xef\xbb\xbf \t\r\n")
         return s.startswith(b">")
 
-    def _iter_records(self) -> Iterator[Seq]:
-        """Stateful generator yielding `Seq` records across chunk boundaries via Rust SIMD chunk parsing."""
-        buf = bytearray()
-        started = False
-
-        while chunk := self._handle.read(self._chunk_size):
+    def _pull_chunk_batch(self) -> Seqs | None:
+        if self._rem is not None and len(self._rem) > 0:
+            out = self._rem
+            self._rem = None
+            return out
+        buf = self._buf
+        while not self._eof:
+            chunk = self._handle.read(self._chunk_size)
+            if not chunk:
+                self._eof = True
+                break
             buf.extend(chunk)
-            if not started:
+            if not self._started:
+                lead = 0
+                n_buf = len(buf)
+                if n_buf >= 3 and buf[0] == 0xEF and buf[1] == 0xBB and buf[2] == 0xBF:
+                    lead = 3
+                while lead < n_buf and buf[lead] in (32, 9, 13, 10):
+                    lead += 1
+                if lead > 0:
+                    del buf[:lead]
+                if not buf:
+                    continue
                 if buf[0] == 62:  # ord('>')
-                    started = True
+                    self._started = True
                 elif (nl_gt := buf.find(b"\n>")) == -1:
                     if buf.endswith(b"\n"):
                         del buf[:-1]
@@ -56,17 +75,70 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
                     continue
                 else:
                     del buf[: nl_gt + 1]
-                    started = True
+                    self._started = True
 
             if (cut := buf.rfind(b"\n>")) > 0:
                 complete = bytes(buf[:cut])
                 del buf[: cut + 1]
                 batch = self.parse_bytes(complete, truncate_id=self._truncate_id, uppercase=self._uppercase)
-                yield from batch
+                if len(batch) > 0:
+                    return batch
 
-        if started and buf:
-            batch = self.parse_bytes(bytes(buf), truncate_id=self._truncate_id, uppercase=self._uppercase)
-            yield from batch
+        if self._started and buf:
+            tail = bytes(buf)
+            buf.clear()
+            batch = self.parse_bytes(tail, truncate_id=self._truncate_id, uppercase=self._uppercase)
+            if len(batch) > 0:
+                return batch
+        return None
+
+    def iter_batches(self, batch_size: int = 4096) -> Iterator[Seqs]:
+        r"""Stream vectorized Rust SIMD [`Seqs`][baclib.seq.models.Seqs] batches of up to `batch_size` records."""
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+        target = int(batch_size)
+        acc: list[Seqs] = []
+        acc_n = 0
+        while (batch := self._pull_chunk_batch()) is not None:
+            pos = 0
+            n_b = len(batch)
+            while pos < n_b:
+                need = target - acc_n
+                take = min(need, n_b - pos)
+                sub = batch if (pos == 0 and take == n_b) else batch[pos : pos + take]
+                pos += take
+                if acc_n == 0 and take == target:
+                    if pos < n_b:
+                        self._rem = batch[pos:]
+                    yield sub
+                    if self._rem is not None:
+                        batch = self._rem
+                        self._rem = None
+                        pos, n_b = 0, len(batch)
+                    continue
+                acc.append(sub)
+                acc_n += take
+                if acc_n == target:
+                    out = acc[0] if len(acc) == 1 else Seqs.concat(acc)
+                    acc.clear()
+                    acc_n = 0
+                    if pos < n_b:
+                        self._rem = batch[pos:]
+                    yield out
+                    if self._rem is not None:
+                        batch = self._rem
+                        self._rem = None
+                        pos, n_b = 0, len(batch)
+        if acc:
+            yield acc[0] if len(acc) == 1 else Seqs.concat(acc)
+
+    def _iter_records(self) -> Iterator[Seq]:
+        """Stateful generator yielding `Seq` records across chunk boundaries via Rust SIMD chunk parsing."""
+        while (batch := self._pull_chunk_batch()) is not None:
+            n = len(batch)
+            for i in range(n):
+                self._rem = batch[i + 1 :] if i + 1 < n else None
+                yield batch[i]
 
     @classmethod
     def parse_bytes(
@@ -82,6 +154,14 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
             return Seqs.empty()
         buf_mv = raw if isinstance(raw, (bytes, bytearray, memoryview)) else memoryview(raw)
         u8 = np.frombuffer(buf_mv, dtype=np.uint8)
+        lead = 0
+        n_u8 = len(u8)
+        if n_u8 >= 3 and u8[0] == 0xEF and u8[1] == 0xBB and u8[2] == 0xBF:
+            lead = 3
+        while lead < n_u8 and int(u8[lead]) in (32, 9, 13, 10):
+            lead += 1
+        if lead > 0:
+            u8 = u8[lead:]
         if len(u8) == 0:
             return Seqs.empty()
         max_recs = int(limit) if limit is not None else 0
@@ -93,49 +173,31 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
         return Seqs(ids=ids_flat.view(f"|S{max_id}"), seqs=seqs_u8, offsets=offs, lengths=lens)
 
     def load(self, limit: int | None = None) -> Seqs:
-        r"""Load the FASTA stream into memory as a contiguous [`Seqs`][baclib.seq.models.Seqs] batch."""
+        r"""Load up to `limit` records (or all remaining records when `limit=None`) as a contiguous [`Seqs`][baclib.seq.models.Seqs] batch."""
         if limit is not None and limit <= 0:
             return Seqs.empty()
-
-        if limit is None or self._raw_bytes is not None or isinstance(self._handle, BytesIO):
+        if (
+            limit is None
+            and not self._started
+            and not self._eof
+            and not self._buf
+            and self._rem is None
+            and not self._stream_started
+        ):
+            self._eof = True
             return self.parse_bytes(
                 self._read_all_bytes(),
                 truncate_id=self._truncate_id,
                 uppercase=self._uppercase,
-                limit=limit,
             )
-
-        target = int(limit)
-        chunks: list[bytes] = []
-        started = False
-        boundary_count = 0
-        tail = b""
-
-        while chunk := self._handle.read(self._chunk_size):
-            raw_chunk = chunk if isinstance(chunk, bytes) else bytes(chunk)
-            chunks.append(raw_chunk)
-            scan = tail + raw_chunk
-            if not started:
-                if scan[0] == 62:  # ord('>')
-                    started = True
-                    boundary_count += scan.count(b"\n>")
-                elif (nl_gt := scan.find(b"\n>")) != -1:
-                    started = True
-                    boundary_count += scan.count(b"\n>", nl_gt + 2)
-            else:
-                boundary_count += scan.count(b"\n>")
-            if started and boundary_count >= target:
-                break
-            tail = raw_chunk[-1:]
-
-        if not chunks:
+        if limit is not None:
+            return next(self.iter_batches(int(limit)), Seqs.empty())
+        parts: list[Seqs] = []
+        while (batch := self._pull_chunk_batch()) is not None:
+            parts.append(batch)
+        if not parts:
             return Seqs.empty()
-        return self.parse_bytes(
-            b"".join(chunks),
-            truncate_id=self._truncate_id,
-            uppercase=self._uppercase,
-            limit=target,
-        )
+        return parts[0] if len(parts) == 1 else Seqs.concat(parts)
 
 
 class FastaWriter(_BaseFastaIO, BaseWriter[Seq, Seqs]):

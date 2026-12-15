@@ -1,6 +1,6 @@
 r"""Bitfield packing descriptor and bit-packed integer base class for graph nodes and edges."""
 
-from dataclasses import dataclass, field
+from dataclasses import field
 from typing import Any, ClassVar, cast
 
 import numpy as np
@@ -10,7 +10,6 @@ from baclib.types import Types
 
 
 # Classes --------------------------------------------------------------------------------------------------------------
-@dataclass(slots=True, frozen=True)
 class BitField(Struct):
     r"""Descriptor defining a bitfield slice (`shift`, `width`, `mask`, `max_val`).
 

@@ -1,7 +1,7 @@
 //! Pure-Rust parallel CSR `SpMM`, 1-pass Gustavson `SpGEMM`, and direct group coarsening (`P^T A P`).
 
 use crate::math::prng::GOLDEN_GAMMA;
-use crate::soa::buf::{BlBuf, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlCsrView, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, num_threads, parallel_for, parallel_map_init};
 
 pub struct CsrOut {
@@ -125,7 +125,7 @@ pub fn csr_spmm_f64_core(
     });
 }
 
-enum Spa {
+pub(crate) enum Spa {
     Dense {
         mark: Vec<i32>,
         acc: Vec<f64>,
@@ -140,7 +140,7 @@ enum Spa {
 }
 
 impl Spa {
-    fn new(n_cols: usize) -> Self {
+    pub(crate) fn new(n_cols: usize) -> Self {
         if n_cols <= 131_072 {
             Self::Dense {
                 mark: vec![-1i32; n_cols],
@@ -158,7 +158,7 @@ impl Spa {
     }
 
     #[inline]
-    fn prepare_row(&mut self, max_entries: usize) {
+    pub(crate) fn prepare_row(&mut self, max_entries: usize) {
         match self {
             Self::Dense { cols, .. } => cols.clear(),
             Self::Hash {
@@ -182,7 +182,7 @@ impl Spa {
     }
 
     #[inline(always)]
-    fn add(&mut self, row_tag: i32, col: i32, val: f64) {
+    pub(crate) fn add(&mut self, row_tag: i32, col: i32, val: f64) {
         match self {
             Self::Dense { mark, acc, cols } => {
                 let ju = col as usize;
@@ -228,7 +228,7 @@ impl Spa {
     }
 
     #[inline]
-    fn flush_sorted(&mut self, out_idx: &mut Vec<i32>, out_val: &mut Vec<f64>) {
+    pub(crate) fn flush_sorted(&mut self, out_idx: &mut Vec<i32>, out_val: &mut Vec<f64>) {
         match self {
             Self::Dense { acc, cols, .. } => {
                 if cols.len() > 1 {
@@ -265,7 +265,7 @@ impl Spa {
     }
 }
 
-fn build_flop_tiles(row_work: &[usize], n_tiles: usize) -> Vec<usize> {
+pub(crate) fn build_flop_tiles(row_work: &[usize], n_tiles: usize) -> Vec<usize> {
     let n_rows = row_work.len();
     let tot: usize = row_work.iter().sum();
     if n_tiles <= 1 || n_rows == 0 || tot == 0 {
@@ -289,13 +289,13 @@ fn build_flop_tiles(row_work: &[usize], n_tiles: usize) -> Vec<usize> {
     bounds
 }
 
-pub(super) struct TileChunk {
-    pub(super) row_lens: Vec<i32>,
-    pub(super) indices: Vec<i32>,
-    pub(super) values: Vec<f64>,
+pub(crate) struct TileChunk {
+    pub(crate) row_lens: Vec<i32>,
+    pub(crate) indices: Vec<i32>,
+    pub(crate) values: Vec<f64>,
 }
 
-pub(super) fn merge_tile_chunks(
+pub(crate) fn merge_tile_chunks(
     n_rows: usize,
     tile_bounds: &[usize],
     chunks: Vec<TileChunk>,
@@ -693,28 +693,20 @@ pub fn csr_coarsen_f64_core(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_csr_coarsen_f64(
-    n_rows: usize,
+    a: BlCsrView,
     n_groups: usize,
-    ip_ptr: *const i32,
-    ix_ptr: *const i32,
-    vl_ptr: *const f64,
     labels_ptr: *const i32,
     out: *mut BlCsrResult,
 ) {
     if out.is_null() {
         return;
     }
-    let ip = unsafe { slice_or_empty(ip_ptr, n_rows + 1) };
-    let nnz = if n_rows > 0 && !ip.is_empty() {
-        ip[n_rows].max(0) as usize
-    } else {
-        0
-    };
-    let ix = unsafe { slice_or_empty(ix_ptr, nnz) };
-    let vl = unsafe { slice_or_empty(vl_ptr, nnz) };
-    let labels = unsafe { slice_or_empty(labels_ptr, n_rows) };
+    let ip = unsafe { a.indptr_slice() };
+    let ix = unsafe { a.indices_slice() };
+    let vl = unsafe { a.values_slice() };
+    let labels = unsafe { slice_or_empty(labels_ptr, a.n_rows) };
 
-    let res = csr_coarsen_f64_core(n_rows, n_groups, ip, ix, vl, labels);
+    let res = csr_coarsen_f64_core(a.n_rows, n_groups, ip, ix, vl, labels);
     unsafe {
         *out = BlCsrResult::from_out(n_groups, n_groups, res);
     }

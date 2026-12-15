@@ -1,7 +1,7 @@
 r"""High-performance Rust-accelerated Structure-of-Arrays GFF3 I/O (`Features` & multi-contig `AnnotatedSeqs`)."""
 
 from collections.abc import Buffer, Iterable, Iterator
-from io import BufferedIOBase, BytesIO, RawIOBase
+from io import BufferedIOBase, RawIOBase
 from typing import IO, ClassVar, cast
 
 import numpy as np
@@ -22,7 +22,7 @@ class _BaseGff:
 class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
     r"""High-performance GFF3 stream iterator, multi-contig `AnnotatedSeqs` loader, and flat `Features` parser."""
 
-    __slots__ = ("_seqs", "_uppercase")
+    __slots__ = ("_seqs", "_uppercase", "_feat_buf", "_feat_eof", "_feat_stopped", "_feat_rem")
 
     def __init__(
         self,
@@ -34,6 +34,10 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
     ) -> None:
         self._seqs = seqs
         self._uppercase = bool(uppercase)
+        self._feat_buf = bytearray()
+        self._feat_eof = False
+        self._feat_stopped = False
+        self._feat_rem: Features | None = None
         super().__init__(handle, chunk_size=chunk_size)
 
     @classmethod
@@ -85,20 +89,25 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         ann = AnnotatedSeqs._from_unpacked(unpacked)
         return ann if limit is None else ann[:limit]
 
-    def _iter_feature_batches(self, limit: int | None = None) -> Iterator[Features]:
-        buf = bytearray()
-        rem = None if limit is None else int(limit)
-        stopped = False
-        while not stopped and (rem is None or rem > 0):
-            chunk = self._handle.read(self._chunk_size)
-            eof = not chunk
-            if chunk:
-                buf.extend(chunk)
+    def _pull_feature_chunk(self) -> Features | None:
+        if self._feat_rem is not None and len(self._feat_rem) > 0:
+            out = self._feat_rem
+            self._feat_rem = None
+            return out
+        buf = self._feat_buf
+        while not self._feat_stopped:
+            if not self._feat_eof:
+                chunk = self._handle.read(self._chunk_size)
+                if not chunk:
+                    self._feat_eof = True
+                else:
+                    buf.extend(chunk)
             if not buf:
-                break
-            if eof:
+                return None
+            if self._feat_eof:
                 block = bytes(buf)
                 buf.clear()
+                self._feat_stopped = True
             else:
                 nl = buf.rfind(b"\n")
                 if nl < 0:
@@ -107,39 +116,90 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
                 del buf[: nl + 1]
 
             if block.lstrip(b" \t\r\n").startswith(b"##FASTA"):
-                break
+                self._feat_stopped = True
+                return None
             if (fa_pos := block.find(b"\n##FASTA")) >= 0:
                 block = block[:fa_pos]
-                stopped = True
+                self._feat_stopped = True
 
-            batch = self.parse_features(block, limit=rem)
+            batch = self.parse_features(block)
             if len(batch) > 0:
-                if rem is not None:
-                    rem -= len(batch)
-                yield batch
-            if eof:
-                break
+                return batch
+        return None
+
+    def iter_feature_batches(self, batch_size: int = 4096) -> Iterator[Features]:
+        r"""Stream flat contig-agnostic [`Features`][baclib.seq.models.Features] batches of up to `batch_size` rows."""
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+        target = int(batch_size)
+        acc: list[Features] = []
+        acc_n = 0
+        while (batch := self._pull_feature_chunk()) is not None:
+            pos = 0
+            n_b = len(batch)
+            while pos < n_b:
+                need = target - acc_n
+                take = min(need, n_b - pos)
+                sub = batch if (pos == 0 and take == n_b) else batch[pos : pos + take]
+                pos += take
+                if acc_n == 0 and take == target:
+                    if pos < n_b:
+                        self._feat_rem = batch[pos:]
+                    yield sub
+                    if self._feat_rem is not None:
+                        batch = self._feat_rem
+                        self._feat_rem = None
+                        pos, n_b = 0, len(batch)
+                    continue
+                acc.append(sub)
+                acc_n += take
+                if acc_n == target:
+                    out = acc[0] if len(acc) == 1 else Features.concat(acc)
+                    acc.clear()
+                    acc_n = 0
+                    if pos < n_b:
+                        self._feat_rem = batch[pos:]
+                    yield out
+                    if self._feat_rem is not None:
+                        batch = self._feat_rem
+                        self._feat_rem = None
+                        pos, n_b = 0, len(batch)
+        if acc:
+            yield acc[0] if len(acc) == 1 else Features.concat(acc)
 
     def load_features(self, limit: int | None = None) -> Features:
-        r"""Load the GFF3 stream into a flat contig-agnostic `Features` SoA batch via Rust."""
+        r"""Load up to `limit` flat GFF3 features (or all remaining when `limit=None`) as a contiguous `Features` batch."""
         if limit is not None and limit <= 0:
             return Features.empty()
-        if limit is None or self._raw_bytes is not None or isinstance(self._handle, BytesIO):
-            return self.parse_features(self._read_all_bytes(), limit=limit)
-        parts = list(self._iter_feature_batches(limit=limit))
+        if (
+            limit is None
+            and not self._feat_eof
+            and not self._feat_stopped
+            and not self._feat_buf
+            and self._feat_rem is None
+            and not self._stream_started
+        ):
+            self._feat_eof = True
+            self._feat_stopped = True
+            return self.parse_features(self._read_all_bytes())
+        if limit is not None:
+            return next(self.iter_feature_batches(int(limit)), Features.empty())
+        parts = list(self.iter_feature_batches())
         if not parts:
             return Features.empty()
         return parts[0] if len(parts) == 1 else Features.concat(parts)
 
     def _iter_records(self) -> Iterator[AnnotatedSeq]:
         r"""Yield per-contig `AnnotatedSeq` records parsed from the GFF3 stream."""
-        yield from self.load()
+        yield from self.parse_bytes(self._read_all_bytes(), seqs=self._seqs, uppercase=self._uppercase)
 
     def load(self, limit: int | None = None) -> AnnotatedSeqs:
         r"""Load the GFF3 stream into a multi-contig `AnnotatedSeqs` SoA batch via Rust."""
         if limit is not None and limit <= 0:
             return AnnotatedSeqs.empty()
-        return self.parse_bytes(self._read_all_bytes(), seqs=self._seqs, uppercase=self._uppercase, limit=limit)
+        if limit is None and not self._stream_started:
+            return self.parse_bytes(self._read_all_bytes(), seqs=self._seqs, uppercase=self._uppercase)
+        return super().load(limit=limit)
 
 
 class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):

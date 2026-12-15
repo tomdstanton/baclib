@@ -3,7 +3,6 @@
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
@@ -39,7 +38,6 @@ class KeggPair(View["KeggPairs"]):
         self._bind_row(sources=source, targets=target)
 
 
-@dataclass(frozen=True, slots=True)
 class KeggPairs(Batch[KeggPair]):
     """Contiguous Structure-of-Arrays batch of 2-column KEGG TSV pairs (`sources`, `targets`)."""
 
@@ -89,7 +87,6 @@ class KeggOrganism(View["KeggOrganisms"]):
         self._bind_row(t_numbers=t_number, org_codes=org_code, species_names=species_name, phylogenies=phylogeny)
 
 
-@dataclass(frozen=True, slots=True)
 class KeggOrganisms(Batch[KeggOrganism]):
     """Contiguous Structure-of-Arrays batch of KEGG organisms from `/list/genome` and `/get/br:br08601`."""
 
@@ -206,7 +203,6 @@ class KeggEntry(View["KeggEntries"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class KeggEntries(Batch[KeggEntry]):
     """Contiguous Structure-of-Arrays batch of parsed KEGG flatfile records."""
 
@@ -476,10 +472,6 @@ class KeggClient(Client):
             return KeggEntries.empty()
         eff_batch = min(max(1, int(batch_size)), self._MAX_GET_BATCH)
         return KeggEntries.from_flatfile_bytes(self._batched_get_bytes("get", ids, batch_size=eff_batch))
-
-    def get_entry(self, dbentry: IdLike) -> KeggEntry | None:
-        entries = self.fetch_entries(dbentry, batch_size=1)
-        return entries[0] if len(entries) > 0 else None
 
     def fetch_sequences(
         self,
@@ -876,17 +868,3 @@ class KeggClient(Client):
             )
 
         return Pathways.from_list(built_pathways)
-
-    def fetch_pathway(
-        self,
-        pathway_id: IdLike,
-        *,
-        include_cofactors: bool = True,
-        batch_size: int = 10,
-    ) -> Pathway | None:
-        pws = self.fetch_pathways(
-            pathway_id,
-            include_cofactors=include_cofactors,
-            batch_size=batch_size,
-        )
-        return pws[0] if len(pws) > 0 else None

@@ -1,7 +1,6 @@
 r"""HMMER3 ASCII Plan7 Profile-HMM (`.hmm`) streaming and Structure-of-Arrays `HmmProfiles` I/O."""
 
 from collections.abc import Buffer, Iterator
-from io import BytesIO
 from typing import ClassVar
 
 from baclib.io.base import BaseReader, BaseWriter, BioFormat
@@ -75,8 +74,8 @@ class HmmReader(BaseReader[HmmProfile, HmmProfiles]):
         r"""Load the `.hmm` stream into a contiguous `HmmProfiles` SoA batch."""
         if limit is not None and limit <= 0:
             return HmmProfiles.empty()
-        if limit is None or self._raw_bytes is not None or isinstance(self._handle, BytesIO):
-            return self.parse_bytes(self._read_all_bytes(), limit=limit)
+        if limit is None and not self._stream_started:
+            return self.parse_bytes(self._read_all_bytes())
         return super().load(limit=limit)
 
 

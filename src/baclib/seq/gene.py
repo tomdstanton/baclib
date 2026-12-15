@@ -1,18 +1,17 @@
 r"""Prokaryotic gene prediction containers (`Gene`, `Genes`, `TrainingInfo`) and parallel SIMD `GeneFinder`."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Any, ClassVar, Self
+from collections.abc import Sequence
+from dataclasses import field
+from typing import Any, ClassVar
 
 import numpy as np
 
-from baclib.arrow import Arrow
 from baclib.interval import Interval, Intervals
 from baclib.native.loader import Native
 from baclib.native.orf import NativeOrf
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
-from baclib.seq.orf import Orf, Orfs
+from baclib.seq.orf import Orf, OrfFinder, Orfs
 from baclib.struct import Column, Struct
 from baclib.types import Types
 
@@ -48,7 +47,6 @@ class Gene(Orf["Genes"]):
         )
 
 
-@dataclass(slots=True, frozen=True)
 class Genes(Orfs[Gene]):
     r"""Structure-of-Arrays (SoA) batch container for predicted prokaryotic coding genes."""
 
@@ -162,33 +160,7 @@ class Genes(Orfs[Gene]):
             lengths=f_lens,
         )
 
-    def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
-        cols = super()._to_arrow_columns(prefix=prefix)
-        cols[f"{prefix}scores"] = self.scores
-        cols[f"{prefix}translation_tables"] = self.translation_tables
-        return cols
 
-    @classmethod
-    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
-        p5_key = f"{prefix}partial_5p"
-        p3_key = f"{prefix}partial_3p"
-        tt_key = f"{prefix}translation_tables"
-        p5 = Arrow.coerce_column(cols[p5_key], np.dtype(np.bool_)) if p5_key in cols else np.empty(0, dtype=np.bool_)
-        p3 = Arrow.coerce_column(cols[p3_key], np.dtype(np.bool_)) if p3_key in cols else np.empty(0, dtype=np.bool_)
-        tt = Arrow.coerce_column(cols[tt_key], np.dtype(np.uint8)) if tt_key in cols else np.empty(0, dtype=np.uint8)
-        return cls(
-            intervals=Intervals._from_arrow_columns(cols, prefix=f"{prefix}intervals."),
-            seqs=Seqs._from_arrow_columns(cols, prefix=f"{prefix}seqs."),
-            contig_indices=Arrow.coerce_column(cols[f"{prefix}contig_indices"], np.dtype(np.uint32)),
-            is_partial=Arrow.coerce_column(cols[f"{prefix}is_partial"], np.dtype(np.bool_)),
-            partial_5p=p5,
-            partial_3p=p3,
-            scores=Arrow.coerce_column(cols[f"{prefix}scores"], np.dtype(np.float32)),
-            translation_tables=tt,
-        )
-
-
-@dataclass(frozen=True, slots=True)
 class TrainingInfo(Struct):
     r"""Immutable single-genome Prodigal training profile serializable via `.save()` / `TrainingInfo.load()`.
 
@@ -211,14 +183,10 @@ class TrainingInfo(Struct):
     def __post_init__(self) -> None:
         if self.translation_table not in (1, 11):
             raise ValueError(f"translation_table must be 1 or 11, got {self.translation_table}.")
-        w = np.ascontiguousarray(self.weights, dtype=np.uint8).ravel()
-        if len(w) == 0:
+        if len(self.weights) == 0:
             raise ValueError("TrainingInfo.weights cannot be empty.")
-        w.flags.writeable = False
-        object.__setattr__(self, "weights", w)
 
 
-@dataclass(frozen=True, slots=True)
 class GeneFinder(Struct):
     r"""Parallel SIMD-accelerated prokaryotic gene caller powered by Prodigal v2.6.3.
 
@@ -266,10 +234,16 @@ class GeneFinder(Struct):
         if self.start_weight <= 0.0:
             raise ValueError(f"start_weight must be > 0, got {self.start_weight}.")
 
-    def train(self, seqs: Seqs[Any]) -> TrainingInfo:
+    def train(
+        self,
+        seqs: Seqs[Any],
+        *,
+        circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
+    ) -> TrainingInfo:
         r"""Train an immutable single-genome [`TrainingInfo`][baclib.seq.gene.TrainingInfo] profile across `seqs`."""
         if self.meta:
             raise RuntimeError("Cannot call GeneFinder.train() when meta=True.")
+        circ_arr = OrfFinder._coerce_circular(circular, len(seqs))
         total_bp = int(np.sum(seqs.lengths)) if len(seqs) > 0 else 0
         min_req = max(self._MIN_TRAIN_FLOOR_BP, self.min_train_length)
         if total_bp < min_req:
@@ -287,6 +261,7 @@ class GeneFinder(Struct):
             self.max_overlap,
             self.force_nonsd,
             self.start_weight,
+            circular=circ_arr,
         )
         if not ok or len(weights) == 0:
             raise ValueError("Prodigal single-genome training failed to converge on the provided sequences.")
@@ -303,6 +278,7 @@ class GeneFinder(Struct):
         self,
         seqs: Seqs[Any],
         *,
+        circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
         meta: bool | None = None,
         training_info: TrainingInfo | None = None,
         prefix: bytes = b"cds",
@@ -311,6 +287,7 @@ class GeneFinder(Struct):
         eff_meta = self.meta if meta is None else bool(meta)
         if training_info is not None and eff_meta:
             raise ValueError("Cannot provide training_info when running in metagenomic (meta=True) mode.")
+        circ_arr = OrfFinder._coerce_circular(circular, len(seqs))
         eff_table = training_info.translation_table if training_info is not None else self.translation_table
         code = GeneticCode.from_table(eff_table)
         if len(seqs) == 0:
@@ -347,6 +324,7 @@ class GeneFinder(Struct):
             self.force_nonsd,
             self.start_weight,
             None if training_info is None else training_info.weights,
+            circular=circ_arr,
         )
         if not ok:
             raise ValueError(
@@ -371,8 +349,9 @@ class GeneFinder(Struct):
         self,
         seqs: Seqs[Any],
         *,
+        circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
         meta: bool | None = None,
         training_info: TrainingInfo | None = None,
         prefix: bytes = b"cds",
     ) -> Genes:
-        return self.find(seqs, meta=meta, training_info=training_info, prefix=prefix)
+        return self.find(seqs, circular=circular, meta=meta, training_info=training_info, prefix=prefix)

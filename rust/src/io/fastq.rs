@@ -1,8 +1,9 @@
 //! SIMD 4-line FASTQ batch/chunk parsers (`bl_fastq_parse_4line`, `bl_fastq_parse_4line_chunk`),
-//! mate-ID verifier (`bl_fastq_verify_mate_ids`), and parallel batch formatter (`bl_fastq_format_batch`).
+//! parallel batch formatter (`bl_fastq_format_batch`), and `NtHash2` `BloomFilter` read sieve (`sieve`).
+
+pub mod sieve;
 
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::soa::ascii::decimal_digits_usize;
 use crate::soa::buf::{BlBuf, alloc_vec_with, slice_or_empty};
@@ -375,91 +376,6 @@ pub unsafe extern "C" fn bl_fastq_parse_4line_chunk(
         unsafe { *out_consumed = consumed };
     }
     unsafe { *out = res };
-}
-
-#[inline]
-fn strip_slash_dot_mate(raw: &[u8], mate: u8) -> &[u8] {
-    let n = raw.len();
-    if n >= 2 && raw[n - 1] == mate && (raw[n - 2] == b'/' || raw[n - 2] == b'.') {
-        &raw[..n - 2]
-    } else {
-        raw
-    }
-}
-
-#[inline]
-fn mate_ids_equal(id1: &[u8], id2: &[u8]) -> bool {
-    if strip_slash_dot_mate(id1, b'1') == strip_slash_dot_mate(id2, b'2') {
-        return true;
-    }
-    let n1 = id1.len();
-    let n2 = id2.len();
-    n1 >= 2
-        && n1 == n2
-        && id1[n1 - 2] == b'_'
-        && id1[n1 - 1] == b'1'
-        && id2[n2 - 2] == b'_'
-        && id2[n2 - 1] == b'2'
-        && id1[..n1 - 2] == id2[..n2 - 2]
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_fastq_verify_mate_ids(
-    ids1_ptr: *const u8,
-    stride1: usize,
-    ids2_ptr: *const u8,
-    stride2: usize,
-    n_pairs: usize,
-    out_bad_index: *mut isize,
-) -> u8 {
-    if n_pairs == 0 {
-        if !out_bad_index.is_null() {
-            unsafe { *out_bad_index = -1 };
-        }
-        return 1;
-    }
-    let ids1 = unsafe { slice_or_empty(ids1_ptr, n_pairs.saturating_mul(stride1)) };
-    let ids2 = unsafe { slice_or_empty(ids2_ptr, n_pairs.saturating_mul(stride2)) };
-    let min_bad = AtomicUsize::new(usize::MAX);
-
-    parallel_for(n_pairs, 1024, |ps, pe| {
-        if ps >= min_bad.load(Ordering::Relaxed) {
-            return;
-        }
-        for i in ps..pe {
-            let s1 = if stride1 == 0 {
-                &[][..]
-            } else {
-                let r1 = &ids1[i * stride1..(i + 1) * stride1];
-                let (a1, b1) = trimmed_nul_span(r1, true);
-                &r1[a1..b1]
-            };
-            let s2 = if stride2 == 0 {
-                &[][..]
-            } else {
-                let r2 = &ids2[i * stride2..(i + 1) * stride2];
-                let (a2, b2) = trimmed_nul_span(r2, true);
-                &r2[a2..b2]
-            };
-            if !mate_ids_equal(s1, s2) {
-                min_bad.fetch_min(i, Ordering::Relaxed);
-                break;
-            }
-        }
-    });
-
-    let bad = min_bad.load(Ordering::Relaxed);
-    if bad == usize::MAX {
-        if !out_bad_index.is_null() {
-            unsafe { *out_bad_index = -1 };
-        }
-        1
-    } else {
-        if !out_bad_index.is_null() {
-            unsafe { *out_bad_index = bad as isize };
-        }
-        0
-    }
 }
 
 #[unsafe(no_mangle)]

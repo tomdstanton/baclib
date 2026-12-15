@@ -7,7 +7,6 @@ Programmatic queries against `https://www.ebi.ac.uk/interpro/api` are subject to
 import re
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from enum import IntEnum
 from json import loads as json_loads
 from typing import Any, ClassVar, Self
@@ -16,7 +15,7 @@ import numpy as np
 
 from baclib.client.base import Client
 from baclib.io.hmm import HmmReader
-from baclib.seq.align.hmm import HmmProfile, HmmProfiles
+from baclib.seq.align.hmm import HmmProfiles
 from baclib.struct import Batch, Column, View
 from baclib.types import Types
 
@@ -246,7 +245,6 @@ class InterProEntry(View["InterProEntries"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class InterProEntries(Batch[InterProEntry]):
     """Contiguous Structure-of-Arrays (SoA) batch of InterPro and member-database catalog entries."""
 
@@ -629,33 +627,20 @@ class InterProClient(Client):
             params["integrated"] = int_str
         return params
 
-    def get_entry(
-        self,
-        accession: str | bytes,
-        *,
-        source_db: InterProDb | str | bytes | int | None = None,
-    ) -> InterProEntry | None:
-        """Fetch a single [`InterProEntry`][baclib.client.interpro.InterProEntry] by accession (`None` on HTTP 404)."""
-        db, canon = InterProEntries.parse_accession(accession, source_db=source_db)
-        if db == InterProDb.UNKNOWN or not canon:
-            raise ValueError(
-                f"Cannot infer InterPro source_db from accession {accession!r}; specify source_db explicitly."
-            )
-        ep = f"entry/{db.to_api_str()}/{urllib.parse.quote(canon, safe=':')}"
-        data = self._get_interpro_json(ep, allow_404=True)
-        if data is None:
-            return None
-        batch = InterProEntries.from_raw_dicts((data,))
-        return batch[0] if len(batch) > 0 else None
+    @staticmethod
+    def _coerce_accessions_seq(accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray) -> Sequence[Any]:
+        if isinstance(accessions, (str, bytes, np.bytes_)):
+            return (accessions,)
+        return accessions.tolist() if isinstance(accessions, np.ndarray) else accessions
 
     def fetch_entries(
         self,
-        accessions: Sequence[str | bytes] | Types.BytesArray,
+        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
         *,
         allow_missing: bool = False,
     ) -> InterProEntries:
-        """Concurrently fetch multiple InterPro or member-database entries into an [`InterProEntries`][baclib.client.interpro.InterProEntries] batch."""
-        raw_seq = accessions.tolist() if isinstance(accessions, np.ndarray) else accessions
+        """Concurrently fetch one or more InterPro or member-database entries into an [`InterProEntries`][baclib.client.interpro.InterProEntries] batch."""
+        raw_seq = self._coerce_accessions_seq(accessions)
         targets: list[tuple[InterProDb, str]] = []
         seen: set[tuple[InterProDb, str]] = set()
         invalid: list[str] = []
@@ -796,7 +781,7 @@ class InterProClient(Client):
 
     def resolve_hmm_targets(
         self,
-        accessions: Sequence[str | bytes] | Types.BytesArray,
+        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
         *,
         sources: Sequence[InterProDb | str | bytes | int] | None = None,
         prefer_single: bool = False,
@@ -804,7 +789,7 @@ class InterProClient(Client):
     ) -> list[tuple[InterProDb, str]]:
         """Resolve member and `IPR*` umbrella accessions into deduplicated `(InterProDb, canonical_accession)` pairs."""
         resolved_sources = self._normalize_hmm_sources(sources)
-        raw_seq = accessions.tolist() if isinstance(accessions, np.ndarray) else accessions
+        raw_seq = self._coerce_accessions_seq(accessions)
 
         parsed_inputs: list[tuple[InterProDb, str, str]] = []
         ipr_keys: list[str] = []
@@ -883,49 +868,15 @@ class InterProClient(Client):
 
         return list(targets)
 
-    def fetch_hmm(
-        self,
-        accession: str | bytes,
-        *,
-        source_db: InterProDb | str | bytes | int | None = None,
-        allow_missing: bool = False,
-    ) -> HmmProfile | None:
-        """Fetch a single curated HMMER3 [`HmmProfile`][baclib.seq.align.hmm.HmmProfile] with canonical unversioned `accession`."""
-        db, canon = InterProEntries.parse_accession(accession, source_db=source_db)
-        if db == InterProDb.INTERPRO:
-            raise ValueError(
-                f"{canon!r} is an InterPro umbrella accession; use fetch_hmms([{canon!r}]) to expand member HMMs."
-            )
-        if db == InterProDb.UNKNOWN or not db.has_hmmer3_profile or not canon:
-            if allow_missing:
-                return None
-            raise ValueError(f"Accession {accession!r} does not map to an HMMER3-backed InterPro member database.")
-
-        raw = self._fetch_single_hmm_bytes(db, canon)
-        if not raw:
-            if allow_missing:
-                return None
-            raise ValueError(f"HMMER3 profile not found on InterPro for '{db.to_api_str()}:{canon}'.")
-
-        profs = HmmProfiles.from_p7hmm(raw)
-        if len(profs) == 0:
-            if allow_missing:
-                return None
-            raise ValueError(f"Empty HMMER3 payload returned for '{db.to_api_str()}:{canon}'.")
-
-        canon_b = canon.encode("ascii")
-        normed = self._canonicalize_parsed_hmms(profs[:1], (canon_b,))
-        return normed[0]
-
     def fetch_hmms(
         self,
-        accessions: Sequence[str | bytes] | Types.BytesArray,
+        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
         *,
         sources: Sequence[InterProDb | str | bytes | int] | None = None,
         prefer_single: bool = False,
         allow_missing: bool = False,
     ) -> HmmProfiles:
-        """Concurrently fetch curated Pfam, NCBIfam, PANTHER, or `IPR*`-expanded HMMs into an [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] SoA batch."""
+        """Concurrently fetch one or more curated Pfam, NCBIfam, PANTHER, or `IPR*`-expanded HMMs into an [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] SoA batch."""
         targets = self.resolve_hmm_targets(
             accessions,
             sources=sources,

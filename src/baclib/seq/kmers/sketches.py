@@ -7,14 +7,12 @@ Average Nucleotide Identity (ANI) estimation built on
 """
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 from enum import IntEnum
 from typing import ClassVar, overload
 
 import numpy as np
 
 from baclib.hashing import HasherBase, SplitMix64
-from baclib.native.loader import Native
 from baclib.native.seq import NativeSeq
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2, SeqHasherBase
@@ -65,7 +63,6 @@ class Sketch(View["Sketches"]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class Sketches(RaggedBatch[Sketch]):
     r"""Ragged Structure-of-Arrays (SoA) batch of sorted, deduplicated 64-bit hash sketches."""
 
@@ -74,22 +71,6 @@ class Sketches(RaggedBatch[Sketch]):
     hashes: Types.UInt64Array
     offsets: Types.Int32Array
     lengths: Types.Int32Array
-
-    def inverted_index(self) -> tuple[Types.UInt64Array, Types.UInt32Array]:
-        r"""Build a parallel radix-sorted `(hashes, sketch_indices)` inverted index across active sketches."""
-        s, e = self.active_bounds
-        if s >= e:
-            return Types.EMPTY_U64, Types.EMPTY_U32
-        seq_idx = self.expand_offsets_u32(self.offsets, self.lengths)
-        sorted_h, sorted_s, _ = Native.radix_sort_u64(self.hashes[s:e], seq_idx, Types.EMPTY_U32)
-        return sorted_h, sorted_s
-
-    def intersection_counts(self, other: Sketches | None = None) -> Types.UInt32Array[int, int]:
-        r"""Compute the $(N_q, N_t)$ matrix of shared hash counts using parallel two-pointer merge."""
-        target = self if other is None else other
-        if len(self) == 0 or len(target) == 0:
-            return np.zeros((len(self), len(target)), dtype=np.uint32)
-        return NativeSeq.sketch_intersection_counts(self, target)
 
     def jaccard(self, other: Sketches | None = None) -> Types.Float64Array[int, int]:
         r"""Compute the $(N_q, N_t)$ pairwise Jaccard similarity matrix."""
@@ -145,7 +126,6 @@ class Sketches(RaggedBatch[Sketch]):
 
 
 # Sketcher Hierarchy ---------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class SketcherBase(Struct, ABC):
     r"""Abstract base class for coordinate-free sequence sketchers (`FracMinHashSketcher`, `MinHashSketcher`)."""
 
@@ -220,7 +200,6 @@ class SketcherBase(Struct, ABC):
         return self.sketch(*seqs, as_samples=as_samples)
 
 
-@dataclass(frozen=True, slots=True)
 class FracMinHashSketcher(SketcherBase):
     r"""Fractional MinHash (`Sourmash`-style) sequence sketcher."""
 
@@ -237,16 +216,15 @@ class FracMinHashSketcher(SketcherBase):
 
     def _extract_per_seq(self, batch: Seqs) -> Sketches:
         rk, rcan, hk, seq_hasher = self._resolve_params()
-        h, offs, lens = NativeSeq.sketch_fracminhash(batch, rk, self.scaled, rcan, False, hk, self.alphabet, seq_hasher)
-        return Sketches(h, offs, lens)
+        return NativeSeq.sketch_fracminhash(
+            batch, rk, self.scaled, rcan, False, hk, self.alphabet, seq_hasher, Sketches
+        )
 
     def _extract_sample(self, batch: Seqs) -> Types.UInt64Array:
         rk, rcan, hk, seq_hasher = self._resolve_params()
-        h, _, _ = NativeSeq.sketch_fracminhash(batch, rk, self.scaled, rcan, True, hk, self.alphabet, seq_hasher)
-        return h
+        return NativeSeq.sketch_fracminhash(batch, rk, self.scaled, rcan, True, hk, self.alphabet, seq_hasher)
 
 
-@dataclass(frozen=True, slots=True)
 class MinHashSketcher(SketcherBase):
     r"""Fixed-size bottom-$s$ MinHash (`Mash`-style) sequence sketcher."""
 
@@ -263,10 +241,10 @@ class MinHashSketcher(SketcherBase):
 
     def _extract_per_seq(self, batch: Seqs) -> Sketches:
         rk, rcan, hk, seq_hasher = self._resolve_params()
-        h, offs, lens = NativeSeq.sketch_minhash(batch, rk, self.num_hashes, rcan, False, hk, self.alphabet, seq_hasher)
-        return Sketches(h, offs, lens)
+        return NativeSeq.sketch_minhash(
+            batch, rk, self.num_hashes, rcan, False, hk, self.alphabet, seq_hasher, Sketches
+        )
 
     def _extract_sample(self, batch: Seqs) -> Types.UInt64Array:
         rk, rcan, hk, seq_hasher = self._resolve_params()
-        h, _, _ = NativeSeq.sketch_minhash(batch, rk, self.num_hashes, rcan, True, hk, self.alphabet, seq_hasher)
-        return h
+        return NativeSeq.sketch_minhash(batch, rk, self.num_hashes, rcan, True, hk, self.alphabet, seq_hasher)

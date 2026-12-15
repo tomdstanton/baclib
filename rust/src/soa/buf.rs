@@ -1,4 +1,5 @@
-//! Zero-copy C-ABI buffer ownership (`BlBuf`) and borrowed sequence batch views (`BlSeqsView`).
+//! Zero-copy C-ABI buffer ownership (`BlBuf`), composite result blocks (`BlIntervalsResult`, `BlCigarsResult`),
+//! and borrowed Structure-of-Arrays batch views (`BlSeqsView`, `BlRaggedView`, `BlIntervalsView`, `BlCsrView`).
 
 use std::alloc::{Layout, dealloc};
 use std::mem::{ManuallyDrop, align_of, size_of};
@@ -96,6 +97,90 @@ impl BlPairsResult {
             first: BlBuf::empty::<I>(),
             second: BlBuf::empty::<I>(),
             values: BlBuf::empty::<V>(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct BlIntervalsResult {
+    pub starts: BlBuf,
+    pub ends: BlBuf,
+    pub strands: BlBuf,
+}
+
+impl BlIntervalsResult {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            starts: BlBuf::empty::<i32>(),
+            ends: BlBuf::empty::<i32>(),
+            strands: BlBuf::empty::<i8>(),
+        }
+    }
+
+    #[inline]
+    pub fn from_vecs(starts: Vec<i32>, ends: Vec<i32>, strands: Vec<i8>) -> Self {
+        Self {
+            starts: BlBuf::from_vec(starts),
+            ends: BlBuf::from_vec(ends),
+            strands: BlBuf::from_vec(strands),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct BlCigarsResult {
+    pub ops: BlBuf,
+    pub offsets: BlBuf,
+    pub lengths: BlBuf,
+}
+
+impl BlCigarsResult {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            ops: BlBuf::empty::<u32>(),
+            offsets: BlBuf::empty::<i32>(),
+            lengths: BlBuf::empty::<i32>(),
+        }
+    }
+
+    #[inline]
+    pub fn from_vecs(ops: Vec<u32>, offsets: Vec<i32>, lengths: Vec<i32>) -> Self {
+        Self {
+            ops: BlBuf::from_vec(ops),
+            offsets: BlBuf::from_vec(offsets),
+            lengths: BlBuf::from_vec(lengths),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct BlAllelesResult {
+    pub values: BlBuf,
+    pub offsets: BlBuf,
+    pub lengths: BlBuf,
+}
+
+impl BlAllelesResult {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            values: BlBuf::empty::<u8>(),
+            offsets: BlBuf::empty::<i32>(),
+            lengths: BlBuf::empty::<i32>(),
+        }
+    }
+
+    #[inline]
+    pub fn from_vecs(values: Vec<u8>, offsets: Vec<i32>, lengths: Vec<i32>) -> Self {
+        Self {
+            values: BlBuf::from_vec(values),
+            offsets: BlBuf::from_vec(offsets),
+            lengths: BlBuf::from_vec(lengths),
         }
     }
 }
@@ -202,6 +287,119 @@ impl BlSeqsView {
             tiles.push((s, self.n_seqs));
         }
         tiles
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BlRaggedView {
+    pub data: *const u8,
+    pub data_len: usize,
+    pub offsets: *const i32,
+    pub lengths: *const i32,
+    pub n_records: usize,
+}
+
+unsafe impl Sync for BlRaggedView {}
+unsafe impl Send for BlRaggedView {}
+
+impl BlRaggedView {
+    #[inline]
+    pub unsafe fn data_slice<'a, T>(&self) -> &'a [T] {
+        unsafe { slice_or_empty(self.data as *const T, self.data_len) }
+    }
+
+    #[inline]
+    pub unsafe fn offsets_slice<'a>(&self) -> &'a [i32] {
+        unsafe { slice_or_empty(self.offsets, self.n_records) }
+    }
+
+    #[inline]
+    pub unsafe fn lengths_slice<'a>(&self) -> &'a [i32] {
+        unsafe { slice_or_empty(self.lengths, self.n_records) }
+    }
+
+    #[inline]
+    pub unsafe fn record_slice<'a, T>(&self, idx: usize) -> &'a [T] {
+        if idx >= self.n_records
+            || self.data.is_null()
+            || self.offsets.is_null()
+            || self.lengths.is_null()
+        {
+            return &[];
+        }
+        let off = unsafe { *self.offsets.add(idx) }.max(0) as usize;
+        let len = unsafe { *self.lengths.add(idx) }.max(0) as usize;
+        let end = off.saturating_add(len).min(self.data_len);
+        if off >= end {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts((self.data as *const T).add(off), end - off) }
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BlIntervalsView {
+    pub starts: *const i32,
+    pub ends: *const i32,
+    pub strands: *const i8,
+    pub len: usize,
+}
+
+unsafe impl Sync for BlIntervalsView {}
+unsafe impl Send for BlIntervalsView {}
+
+impl BlIntervalsView {
+    #[inline]
+    pub unsafe fn starts_slice<'a>(&self) -> &'a [i32] {
+        unsafe { slice_or_empty(self.starts, self.len) }
+    }
+
+    #[inline]
+    pub unsafe fn ends_slice<'a>(&self) -> &'a [i32] {
+        unsafe { slice_or_empty(self.ends, self.len) }
+    }
+
+    #[inline]
+    pub unsafe fn strands_slice<'a>(&self) -> &'a [i8] {
+        unsafe { slice_or_empty(self.strands, self.len) }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BlCsrView {
+    pub n_rows: usize,
+    pub n_cols: usize,
+    pub indptr: *const i32,
+    pub indices: *const i32,
+    pub values: *const f64,
+    pub nnz: usize,
+}
+
+unsafe impl Sync for BlCsrView {}
+unsafe impl Send for BlCsrView {}
+
+impl BlCsrView {
+    #[inline]
+    pub unsafe fn indptr_slice<'a>(&self) -> &'a [i32] {
+        if self.indptr.is_null() {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.indptr, self.n_rows + 1) }
+        }
+    }
+
+    #[inline]
+    pub unsafe fn indices_slice<'a>(&self) -> &'a [i32] {
+        unsafe { slice_or_empty(self.indices, self.nnz) }
+    }
+
+    #[inline]
+    pub unsafe fn values_slice<'a>(&self) -> &'a [f64] {
+        unsafe { slice_or_empty(self.values, self.nnz) }
     }
 }
 

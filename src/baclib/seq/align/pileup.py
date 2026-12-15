@@ -1,7 +1,7 @@
 r"""Multi-alignment `mpileup` columns (`Pileup`, `Pileups`) and canonical left-normalized `Indel` / `Indels` containers."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from typing import Any, ClassVar, Self
 
 import numpy as np
@@ -65,7 +65,6 @@ class Indel(View["Indels"]):
         return self._batch.alt_bytes[off : off + int(self._batch.lengths[self._index])]
 
 
-@dataclass(frozen=True, slots=True)
 class Indels(RaggedBatch[Indel]):
     r"""Ragged Structure-of-Arrays (SoA) batch of parsimony left-aligned indel alleles across targets."""
 
@@ -185,7 +184,6 @@ class Pileup(View["Pileups"]):
         return self._batch.span_depths[off : off + int(self._batch.lengths[self._index])]
 
 
-@dataclass(frozen=True, slots=True)
 class Pileups(RaggedBatch[Pileup]):
     r"""Alphabet-general dense column SoA `mpileup` container paired with left-normalized [`Indels`][baclib.seq.align.pileup.Indels]."""
 
@@ -340,7 +338,7 @@ class Pileups(RaggedBatch[Pileup]):
             i_offs = np.searchsorted(self.indels.target_indices, targets_u32, side="left").astype(np.int32)
             i_ends = np.searchsorted(self.indels.target_indices, targets_u32, side="right").astype(np.int32)
             i_lens = i_ends - i_offs
-        for ck, cv in self.indels._to_arrow_columns().items():
+        for ck, cv in Arrow.to_columns(self.indels).items():
             out[f"{prefix}indels.{ck}"] = Arrow.Column(i_offs, i_lens, cv, binary=False)
         return out
 
@@ -363,7 +361,7 @@ class Pileups(RaggedBatch[Pileup]):
         for ck, cv in cols.items():
             if ck.startswith(sub_prefix):
                 indel_cols[ck[len(sub_prefix) :]] = cv.values if isinstance(cv, Arrow.Column) else cv
-        kwargs["indels"] = Indels._from_arrow_columns(indel_cols) if indel_cols else Indels.empty()
+        kwargs["indels"] = Arrow.from_columns(Indels, indel_cols) if indel_cols else Indels.empty()
         if offsets is None or lengths is None:
             offsets, lengths = Types.EMPTY_I32, Types.EMPTY_I32
         kwargs["offsets"] = offsets
@@ -422,36 +420,15 @@ class Pileups(RaggedBatch[Pileup]):
             if len(m_arr) != n_aln:
                 raise ValueError("mapq length must match len(cigars).")
         quals = queries.quals if isinstance(queries, Reads) else None
-        (
-            counts_fwd,
-            counts_rev,
-            qual_sums,
-            del_fwd,
-            del_rev,
-            span_depths,
-            offsets,
-            lengths,
-            indel_target_indices,
-            indel_positions,
-            indel_ref_lengths,
-            indel_alt_bytes,
-            indel_offsets,
-            indel_lengths,
-            indel_counts_fwd,
-            indel_counts_rev,
-            indel_qual_sums,
-        ) = NativeVariants.pileup_build(
+        return NativeVariants.pileup_build(
             queries,
             quals,
             targets,
             cigars,
             q_idx,
             t_idx,
-            query_intervals.starts,
-            query_intervals.ends,
-            query_intervals.strands,
-            target_intervals.starts,
-            target_intervals.ends,
+            query_intervals,
+            target_intervals,
             p_arr,
             m_arr,
             alphabet,
@@ -460,27 +437,8 @@ class Pileups(RaggedBatch[Pileup]):
             min_pident,
             edge_trim,
             default_qual,
-        )
-        return cls(
-            counts_fwd=counts_fwd,
-            counts_rev=counts_rev,
-            qual_sums=qual_sums,
-            del_fwd=del_fwd,
-            del_rev=del_rev,
-            span_depths=span_depths,
-            offsets=offsets,
-            lengths=lengths,
-            indels=Indels(
-                target_indices=indel_target_indices,
-                positions=indel_positions,
-                ref_lengths=indel_ref_lengths,
-                alt_bytes=indel_alt_bytes,
-                offsets=indel_offsets,
-                lengths=indel_lengths,
-                counts_fwd=indel_counts_fwd,
-                counts_rev=indel_counts_rev,
-                qual_sums=indel_qual_sums,
-            ),
+            cls,
+            Indels,
         )
 
     def interval_stats(

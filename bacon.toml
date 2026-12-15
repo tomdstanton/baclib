@@ -1,5 +1,5 @@
 #:schema https://dystroy.org/bacon/.bacon.schema.json
-# Bacon v3 configuration for `baclib_simd` — interactive TUI + headless `.bacon-locations`
+# Bacon v3 configuration for `baclib-core` — interactive TUI + headless `.bacon-locations`
 # single-line diagnostic export for low-token LLM agent consumption.
 
 default_job = "clippy-all"

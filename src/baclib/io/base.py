@@ -16,6 +16,7 @@ from re import escape as re_escape
 from stat import S_ISREG
 from typing import IO, Any, ClassVar, Self, TypeIs, cast, get_args, get_origin
 
+from baclib.io.zstd import SeekableZstd, SeekableZstdFile
 from baclib.struct import Batch, View
 
 
@@ -104,6 +105,16 @@ class PeekableReader(BufferedIOBase):
 
     def readable(self) -> bool:
         return True
+
+    @property
+    def name(self) -> Any:
+        return getattr(self._raw, "name", "")
+
+    def fileno(self) -> int:
+        return int(self._raw.fileno())
+
+    def tell(self) -> int:
+        return int(self._raw.tell()) - len(self._buf)
 
     def peek(self, size: int = 8192) -> bytes:
         r"""Return up to `size` upcoming bytes without advancing the stream position."""
@@ -217,8 +228,8 @@ class _BaseIO:
         "bzip2": bz2.open,
         "xz": lzma.open,
         "lzma": lzma.open,
-        "zst": zstd.open,
-        "zstd": zstd.open,
+        "zst": SeekableZstd.open,
+        "zstd": SeekableZstd.open,
     }
     _COMPRESSION_SUFFIXES: ClassVar[dict[str, str]] = {
         "gz": "gz",
@@ -311,7 +322,7 @@ class _BaseIO:
             case "xz":
                 return cast(IO[bytes], lzma.LZMAFile(cast(IO[bytes], handle), mode="wb"))
             case "zst":
-                return cast(IO[bytes], zstd.ZstdFile(cast(IO[bytes], handle), mode="wb"))
+                return cast(IO[bytes], SeekableZstdFile(handle, mode="wb"))
             case _:
                 raise ValueError(f"Unsupported compression codec: {compression!r}.")
 
@@ -369,7 +380,7 @@ class _BaseIO:
                 case "xz":
                     dec = lzma.LZMAFile(cast(IO[bytes], cur), mode="rb")
                 case _:
-                    dec = zstd.ZstdFile(cur, mode="rb")
+                    dec = SeekableZstdFile(cur, mode="rb")
             cur = PeekableReader(dec, owned=tuple(owned))
             owned = []
         return cur
@@ -428,6 +439,7 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         "_handle",
         "_chunk_size",
         "_stream",
+        "_stream_started",
         "_raw_bytes",
         "_mmap",
     )
@@ -442,6 +454,7 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         self._chunk_size = chunk_size
         self._raw_bytes: Buffer | None = None
         self._mmap: mmap.mmap | None = None
+        self._stream_started: bool = False
         self._stream: Iterator[T] = self._iter_records()
 
     @classmethod
@@ -471,9 +484,15 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
             self._handle.seek(memoryview(raw).nbytes)
             return raw
 
+        if isinstance(self._handle, SeekableZstdFile) and self._handle.is_seekable_zstd and self._handle.tell() == 0:
+            if self._handle._path is not None:
+                buf = SeekableZstd.decompress_file(self._handle._path)
+                self._handle.seek(self._handle.uncompressed_size)
+                return buf
+
         if self._mmap is None and not isinstance(
             self._handle,
-            (BytesIO, PeekableReader, gzip.GzipFile, bz2.BZ2File, lzma.LZMAFile, zstd.ZstdFile),
+            (BytesIO, PeekableReader, gzip.GzipFile, bz2.BZ2File, lzma.LZMAFile, zstd.ZstdFile, SeekableZstdFile),
         ):
             try:
                 if self._handle.tell() == 0:
@@ -506,6 +525,7 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
 
     def __next__(self) -> T:
         """Fetch the next scalar record from the stream."""
+        self._stream_started = True
         return next(self._stream)
 
     def __enter__(self) -> Self:
@@ -532,36 +552,6 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
                 pass
         self._handle.close()
 
-    def _iter_nonempty_lines(
-        self,
-        *,
-        comment_prefix: bytes | None = b"#",
-        stop_prefix: bytes | None = None,
-    ) -> Iterator[bytes]:
-        r"""Stream raw `\n`-delimited lines across chunk boundaries, skipping blank/comment lines."""
-        tail = b""
-        stopped = False
-        while not stopped and (chunk := self._handle.read(self._chunk_size)):
-            buf = tail + (chunk if isinstance(chunk, bytes) else bytes(chunk))
-            parts = buf.split(b"\n")
-            tail = parts.pop()
-            for raw_line in parts:
-                if not (stripped := raw_line.strip()):
-                    continue
-                if stop_prefix is not None and stripped.startswith(stop_prefix):
-                    stopped = True
-                    break
-                if comment_prefix is not None and stripped.startswith(comment_prefix):
-                    continue
-                yield raw_line
-        if (
-            not stopped
-            and (stripped := tail.strip())
-            and (stop_prefix is None or not stripped.startswith(stop_prefix))
-            and (comment_prefix is None or not stripped.startswith(comment_prefix))
-        ):
-            yield tail
-
     def _iter_line_chunks(self) -> Iterator[bytes]:
         r"""Yield newline-aligned byte blocks (~`_chunk_size` bytes) from `self._handle`."""
         buf = bytearray()
@@ -577,6 +567,16 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
     @abstractmethod
     def _iter_records(self) -> Iterator[T]:
         """Stateful generator yielding scalar view records across chunk boundaries."""
+
+    def iter_batches(self, batch_size: int = 4096) -> Iterator[B]:
+        r"""Stream contiguous Structure-of-Arrays `Batch` chunks of up to `batch_size` records."""
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+        if (batch_cls := type(self)._batch_cls) is None:
+            raise TypeError(f"{type(self).__name__} must parameterize BaseReader[T, B] or override iter_batches().")
+        step = int(batch_size)
+        while chunk := list(islice(self, step)):
+            yield batch_cls.from_list(chunk)
 
     def load(self, limit: int | None = None) -> B:
         """Load the stream into memory as a contiguous Structure-of-Arrays `Batch` (up to `limit` records)."""

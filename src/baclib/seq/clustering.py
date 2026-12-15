@@ -9,7 +9,6 @@ longest-first greedy representative clustering.
 """
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
 
@@ -18,6 +17,7 @@ import numpy as np
 from baclib.graph.clustering import GraphClusterer, GreedyCoverClusterer, LeidenClusterer
 from baclib.graph.models import Graphs
 from baclib.math.clustering import Clusters
+from baclib.math.sparse import CSRMatrix
 from baclib.native.seq import NativeSeq
 from baclib.seq.align.anchors import AnchorFinder, Anchors
 from baclib.seq.align.chaining import Chainer
@@ -55,11 +55,11 @@ class AlignmentMetric(IntEnum):
     IDENTITY = 0
     BITSCORE = 1
     SCORE = 2
+    NORMALIZED_SCORE = 3
 
 
 # Base Class -----------------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True, kw_only=True)
-class SeqClusterer(Struct, ABC):
+class SeqClusterer(Struct, ABC, kw_only=True):
     r"""Abstract base class for sequence clustering engines."""
 
     graph_clusterer: GraphClusterer | None = LeidenClusterer()
@@ -115,6 +115,45 @@ class SeqClusterer(Struct, ABC):
         r"""Construct a 1-graph undirected sequence similarity [`Graphs`][baclib.graph.models.Graphs] batch for `seqs`."""
         ...
 
+    @abstractmethod
+    def build_matrix(
+        self,
+        queries: Seqs,
+        targets: Seqs | None = None,
+        *,
+        include_diagonal: bool = True,
+    ) -> CSRMatrix:
+        r"""Construct a sparse `float64` similarity [`CSRMatrix`][baclib.math.sparse.CSRMatrix] for `queries`.
+
+        When `targets is None` (self-search), returns a square `(len(queries), len(queries))` matrix with
+        symmetric off-diagonal entries, optional `max_neighbors` row pruning on off-diagonal neighbors, and
+        self-similarity diagonal entries when `include_diagonal=True`. When `targets is not None` (cross-search),
+        returns a rectangular `(len(queries), len(targets))` matrix (`include_diagonal` is ignored).
+        """
+        ...
+
+    def _finalize_similarity_matrix(
+        self,
+        n_rows: int,
+        n_cols: int,
+        rows: Types.Int32Array,
+        cols: Types.Int32Array,
+        vals: Types.Float64Array,
+        *,
+        is_self: bool,
+        diag: Types.Float64Array | None,
+    ) -> CSRMatrix:
+        csr = (
+            CSRMatrix.from_coo(n_rows, n_cols, rows, cols, vals, dup_op="max", drop_diagonal=is_self)
+            if len(rows) > 0
+            else CSRMatrix.empty(n_rows, n_cols)
+        )
+        if self.max_neighbors > 0 and csr.nnz > 0:
+            csr = csr.prune(0.0, int(self.max_neighbors), drop_diagonal=is_self)
+        if is_self and diag is not None:
+            csr = csr.with_diagonal(diag)
+        return csr
+
     def _cluster_greedy(self, seqs: Seqs) -> Clusters:
         r"""Partition `seqs` via longest-first greedy representative cover over `self.build_graph(seqs)`."""
         graph = self.build_graph(seqs)
@@ -146,7 +185,6 @@ class SeqClusterer(Struct, ABC):
 
 
 # 1. SeederClusterer ---------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class SeederClusterer(SeqClusterer):
     r"""Positional seed-based sequence clusterer (`MinimizerSeeder`, `SyncmerSeeder`, `RandstrobeSeeder`)."""
 
@@ -227,9 +265,99 @@ class SeederClusterer(SeqClusterer):
         )
         return Graphs.from_coo(n, u_idx, v_idx, et_arr, directed=False, expand_undirected=True)
 
+    def build_matrix(
+        self,
+        queries: Seqs,
+        targets: Seqs | None = None,
+        *,
+        include_diagonal: bool = True,
+    ) -> CSRMatrix:
+        r"""Build a `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from shared seeds (self or cross-search)."""
+        is_self = targets is None
+        eff_targets = queries if is_self else targets
+        n_q, n_t = len(queries), len(eff_targets)
+        if n_q == 0 or n_t == 0:
+            return CSRMatrix.empty(n_q, n_t)
+
+        metric_enum = SeedMetric(int(self.metric))
+        cov_enum = CoverageMode(int(self.coverage_mode))
+        bidir_cov = float(self.min_coverage) if cov_enum == CoverageMode.BIDIRECTIONAL else 0.0
+        eff_finder = (
+            self.anchor_finder.replace(
+                min_score=self.min_shared_seeds,
+                min_coverage=bidir_cov,
+                upper_triangle=is_self,
+                mode="aggregate",
+            )
+            if self.anchor_finder is not None
+            else AnchorFinder(
+                k=self.seeder.k,
+                min_score=self.min_shared_seeds,
+                min_coverage=bidir_cov,
+                upper_triangle=is_self,
+                mode="aggregate",
+            )
+        )
+        q_seeds = self.seeder(queries)
+        t_seeds = q_seeds if is_self else self.seeder(eff_targets)
+
+        diag: Types.Float64Array | None = None
+        if is_self and include_diagonal:
+            if metric_enum in (SeedMetric.CONTAINMENT, SeedMetric.JACCARD):
+                diag = np.where(q_seeds.lengths > 0, 1.0, 0.0).astype(np.float64)
+            elif metric_enum == SeedMetric.SHARED_SEEDS:
+                diag = q_seeds.lengths.astype(np.float64)
+            else:
+                diag = np.maximum(0, eff_finder.matrix.self_scores(queries)).astype(np.float64)
+
+        if q_seeds.total_elements == 0 or t_seeds.total_elements == 0 or (is_self and n_q <= 1):
+            return self._finalize_similarity_matrix(
+                n_q, n_t, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_F64, is_self=is_self, diag=diag
+            )
+
+        need_seqs = metric_enum == SeedMetric.UNGAPPED_SCORE or eff_finder.min_ungapped_score > 0
+        anchors = eff_finder(
+            q_seeds,
+            None if is_self else t_seeds,
+            queries=queries if need_seqs else None,
+            targets=eff_targets if need_seqs else None,
+        )
+        if len(anchors) == 0:
+            return self._finalize_similarity_matrix(
+                n_q, n_t, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_F64, is_self=is_self, diag=diag
+            )
+
+        anchor_scores = anchors.scores
+        if metric_enum == SeedMetric.UNGAPPED_SCORE:
+            diag_scores, _ = eff_finder.matrix.score_diagonals(
+                queries,
+                eff_targets,
+                anchors.query_indices,
+                anchors.target_indices,
+                anchors.offsets,
+                window=eff_finder.window,
+            )
+            anchor_scores = np.maximum(0, diag_scores).astype(np.uint32)
+
+        rows, cols, vals = NativeSeq.cluster_seed_matrix_pairs(
+            anchors.query_indices,
+            anchors.target_indices,
+            anchor_scores,
+            q_seeds.lengths,
+            queries.lengths,
+            t_seeds.lengths,
+            eff_targets.lengths,
+            int(metric_enum),
+            int(self.min_shared_seeds),
+            float(self.min_similarity),
+            float(self.min_coverage),
+            int(cov_enum),
+            is_self,
+        )
+        return self._finalize_similarity_matrix(n_q, n_t, rows, cols, vals, is_self=is_self, diag=diag)
+
 
 # 2. SketcherClusterer -------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class SketcherClusterer(SeqClusterer):
     r"""Coordinate-free k-mer sketch sequence clusterer (`FracMinHashSketcher`, `MinHashSketcher`)."""
 
@@ -270,9 +398,49 @@ class SketcherClusterer(SeqClusterer):
         )
         return Graphs.from_coo(n, u_idx, v_idx, et_arr, directed=False, expand_undirected=True)
 
+    def build_matrix(
+        self,
+        queries: Seqs,
+        targets: Seqs | None = None,
+        *,
+        include_diagonal: bool = True,
+    ) -> CSRMatrix:
+        r"""Build a `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from k-mer sketches (self or cross-search)."""
+        is_self = targets is None
+        eff_targets = queries if is_self else targets
+        n_q, n_t = len(queries), len(eff_targets)
+        if n_q == 0 or n_t == 0:
+            return CSRMatrix.empty(n_q, n_t)
+
+        q_sk = self.sketcher(queries)
+        t_sk = q_sk if is_self else self.sketcher(eff_targets)
+        diag = np.where(q_sk.lengths > 0, 1.0, 0.0).astype(np.float64) if (is_self and include_diagonal) else None
+        if q_sk.total_elements == 0 or t_sk.total_elements == 0 or (is_self and n_q <= 1):
+            return self._finalize_similarity_matrix(
+                n_q, n_t, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_F64, is_self=is_self, diag=diag
+            )
+        u_idx, v_idx, sims = q_sk.filter_pairs(
+            None if is_self else t_sk,
+            min_containment=self.min_similarity,
+            min_shared=self.min_shared,
+            metric=SketchMetric(int(self.metric)),
+            k=self.sketcher._resolve_params()[0],
+            upper_triangle=is_self,
+        )
+        rows, cols, vals = NativeSeq.cluster_sketch_matrix_pairs(
+            u_idx,
+            v_idx,
+            sims,
+            queries.lengths,
+            eff_targets.lengths,
+            float(self.min_coverage),
+            int(CoverageMode(int(self.coverage_mode))),
+            is_self,
+        )
+        return self._finalize_similarity_matrix(n_q, n_t, rows, cols, vals, is_self=is_self, diag=diag)
+
 
 # 3. AlignerClusterer --------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class AlignerClusterer(SeqClusterer):
     r"""Base-level pairwise alignment sequence clusterer with optional sketch, seed-anchor, or chain prefiltering."""
 
@@ -304,9 +472,10 @@ class AlignerClusterer(SeqClusterer):
         self._validate_base(self.min_coverage, self.coverage_mode)
         AlignmentMetric(int(self.metric))
 
-    def _resolve_seed_engines(self) -> tuple[SeederBase, AnchorFinder]:
+    def _resolve_seed_engines(self, *, upper_triangle: bool = True) -> tuple[SeederBase, AnchorFinder]:
         r"""Resolve effective `(seeder, anchor_finder)` when seed/anchor/chain prefiltering is active."""
-        default_alpha = Alphabet.DNA if self.aligner.matrix.alphabet.supports_canonical else Alphabet.MMSEQS
+        eff_mat = self.aligner.effective_matrix
+        default_alpha = Alphabet.DNA if eff_mat.alphabet.supports_canonical else Alphabet.MMSEQS
         default_k = (
             self.anchor_finder.k if self.anchor_finder is not None else (11 if default_alpha == Alphabet.DNA else 5)
         )
@@ -318,75 +487,127 @@ class AlignerClusterer(SeqClusterer):
         target_mode = "all" if self.chainer is not None else "aggregate"
         if self.anchor_finder is not None:
             eff_finder = self.anchor_finder.replace(
-                upper_triangle=True, mode=target_mode if self.chainer is not None else self.anchor_finder.mode
+                upper_triangle=upper_triangle,
+                mode=target_mode if self.chainer is not None else self.anchor_finder.mode,
             )
         else:
             eff_finder = AnchorFinder(
                 k=eff_seeder.k,
                 min_score=self.min_prefilter_shared,
-                upper_triangle=True,
+                upper_triangle=upper_triangle,
                 mode=target_mode,
-                matrix=self.aligner.matrix,
+                matrix=eff_mat,
             )
         return eff_seeder, eff_finder
 
     def _prefilter_sketch_pairs(
         self,
-        seqs: Seqs,
+        queries: Seqs,
         cov_enum: CoverageMode,
+        targets: Seqs | None = None,
     ) -> tuple[Types.UInt32Array, Types.UInt32Array]:
         assert self.sketcher is not None
-        u_idx, v_idx, _ = self._discover_sketch_edges_for(
-            self.sketcher,
-            seqs,
-            metric=SketchMetric.MAX_CONTAINMENT,
-            min_similarity=self.min_prefilter_similarity,
+        if targets is None:
+            u_idx, v_idx, _ = self._discover_sketch_edges_for(
+                self.sketcher,
+                queries,
+                metric=SketchMetric.MAX_CONTAINMENT,
+                min_similarity=self.min_prefilter_similarity,
+                min_shared=self.min_prefilter_shared,
+                min_coverage=self.min_coverage,
+                cov_mode=cov_enum,
+                pack_weights=False,
+            )
+            return u_idx, v_idx
+        q_sk = self.sketcher(queries)
+        t_sk = self.sketcher(targets)
+        if q_sk.total_elements == 0 or t_sk.total_elements == 0:
+            return Types.EMPTY_U32, Types.EMPTY_U32
+        u_idx, v_idx, sims = q_sk.filter_pairs(
+            t_sk,
+            min_containment=self.min_prefilter_similarity,
             min_shared=self.min_prefilter_shared,
-            min_coverage=self.min_coverage,
-            cov_mode=cov_enum,
-            pack_weights=False,
+            metric=SketchMetric.MAX_CONTAINMENT,
+            k=self.sketcher._resolve_params()[0],
+            upper_triangle=False,
         )
-        return u_idx, v_idx
+        rows, cols, _ = NativeSeq.cluster_sketch_matrix_pairs(
+            u_idx,
+            v_idx,
+            sims,
+            queries.lengths,
+            targets.lengths,
+            float(self.min_coverage),
+            int(cov_enum),
+            False,
+        )
+        return rows.astype(np.uint32, copy=False), cols.astype(np.uint32, copy=False)
 
-    def _prefilter_seed_anchors(self, seqs: Seqs, cov_enum: CoverageMode, *, aggregate_only: bool = False) -> Anchors:
-        eff_seeder, eff_finder = self._resolve_seed_engines()
-        if (seeds := eff_seeder(seqs)).total_elements == 0:
+    def _prefilter_seed_anchors(
+        self,
+        queries: Seqs,
+        cov_enum: CoverageMode,
+        *,
+        targets: Seqs | None = None,
+        aggregate_only: bool = False,
+    ) -> Anchors:
+        is_self = targets is None
+        eff_targets = queries if is_self else targets
+        eff_seeder, eff_finder = self._resolve_seed_engines(upper_triangle=is_self)
+        q_seeds = eff_seeder(queries)
+        t_seeds = q_seeds if is_self else eff_seeder(eff_targets)
+        if q_seeds.total_elements == 0 or t_seeds.total_elements == 0:
             return Anchors.empty()
         bidir_cov = float(self.min_coverage) if cov_enum == CoverageMode.BIDIRECTIONAL else 0.0
-        updates: dict[str, Any] = {"min_coverage": bidir_cov, "upper_triangle": True}
+        updates: dict[str, Any] = {"min_coverage": bidir_cov, "upper_triangle": is_self}
         if aggregate_only:
             updates["mode"] = "aggregate"
-        return eff_finder.replace(**updates)(seeds, queries=seqs, targets=seqs)
+        return eff_finder.replace(**updates)(
+            q_seeds,
+            None if is_self else t_seeds,
+            queries=queries,
+            targets=eff_targets,
+        )
 
     def _prefilter_and_align(
         self,
-        seqs: Seqs,
+        queries: Seqs,
         cov_enum: CoverageMode,
+        targets: Seqs | None = None,
     ) -> PairwiseAlignments:
         r"""Run configured prefilter (`sketcher`, `seeder`/`anchor_finder`/`chainer`, or all-pairs) and align pairs."""
+        is_self = targets is None
+        eff_targets = queries if is_self else targets
         if self.sketcher is not None:
-            u_idx, v_idx = self._prefilter_sketch_pairs(seqs, cov_enum)
+            u_idx, v_idx = self._prefilter_sketch_pairs(queries, cov_enum, targets)
             return (
                 PairwiseAlignments.empty()
                 if len(u_idx) == 0
-                else self.aligner(seqs, seqs, query_indices=u_idx, target_indices=v_idx, emit_cigar=False)
+                else self.aligner(queries, eff_targets, query_indices=u_idx, target_indices=v_idx, emit_cigar=False)
             )
 
         if self.seeder is not None or self.anchor_finder is not None or self.chainer is not None:
-            anchors = self._prefilter_seed_anchors(seqs, cov_enum)
+            anchors = self._prefilter_seed_anchors(queries, cov_enum, targets=targets)
             if len(anchors) == 0:
                 return PairwiseAlignments.empty()
             if self.chainer is not None:
-                if len(chains := self.chainer(anchors, queries=seqs, primary_only=True).top_chains()) == 0:
+                if len(chains := self.chainer(anchors, queries=queries, primary_only=True).top_chains()) == 0:
                     return PairwiseAlignments.empty()
-                return self.aligner.align_chains(seqs, seqs, chains, emit_cigar=False)
-            return self.aligner(seqs, seqs, guide=anchors, emit_cigar=False)
+                return self.aligner.align_chains(queries, eff_targets, chains, emit_cigar=False)
+            return self.aligner(queries, eff_targets, guide=anchors, emit_cigar=False)
 
-        u_idx, v_idx = NativeSeq.cluster_upper_triangle_pairs(seqs.lengths, float(self.min_coverage), int(cov_enum))
+        if is_self:
+            u_idx, v_idx = NativeSeq.cluster_upper_triangle_pairs(
+                queries.lengths, float(self.min_coverage), int(cov_enum)
+            )
+        else:
+            u_idx, v_idx = NativeSeq.cluster_cross_pairs(
+                queries.lengths, eff_targets.lengths, float(self.min_coverage), int(cov_enum)
+            )
         return (
             PairwiseAlignments.empty()
             if len(u_idx) == 0
-            else self.aligner(seqs, seqs, query_indices=u_idx, target_indices=v_idx, emit_cigar=False)
+            else self.aligner(queries, eff_targets, query_indices=u_idx, target_indices=v_idx, emit_cigar=False)
         )
 
     def build_graph(self, seqs: Seqs, /) -> Graphs[Any]:
@@ -402,10 +623,12 @@ class AlignerClusterer(SeqClusterer):
             empty = np.empty(0, dtype=np.uint32)
             return Graphs.from_coo(n, empty, empty, directed=False)
 
-        mat = self.aligner.matrix
+        mat = self.aligner.effective_matrix
+        self_sc = mat.self_scores(seqs) if metric_enum == AlignmentMetric.NORMALIZED_SCORE else None
         kept_u, kept_v, et_arr = NativeSeq.cluster_filter_alignments(
             alns,
             seqs.lengths,
+            self_sc,
             mat.lambda_,
             mat.ln_k,
             int(metric_enum),
@@ -418,6 +641,76 @@ class AlignerClusterer(SeqClusterer):
         )
         return Graphs.from_coo(n, kept_u, kept_v, et_arr, directed=False, expand_undirected=True)
 
+    def build_matrix(
+        self,
+        queries: Seqs,
+        targets: Seqs | None = None,
+        *,
+        include_diagonal: bool = True,
+    ) -> CSRMatrix:
+        r"""Build a `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from pairwise alignments (self or cross-search)."""
+        is_self = targets is None
+        eff_targets = queries if is_self else targets
+        n_q, n_t = len(queries), len(eff_targets)
+        if n_q == 0 or n_t == 0:
+            return CSRMatrix.empty(n_q, n_t)
+
+        metric_enum = AlignmentMetric(int(self.metric))
+        cov_enum = CoverageMode(int(self.coverage_mode))
+        mat = self.aligner.effective_matrix
+        need_q_self = metric_enum == AlignmentMetric.NORMALIZED_SCORE or (
+            is_self and include_diagonal and metric_enum in (AlignmentMetric.SCORE, AlignmentMetric.BITSCORE)
+        )
+        q_self = mat.self_scores(queries) if need_q_self else None
+        t_self = (
+            q_self
+            if is_self
+            else (mat.self_scores(eff_targets) if metric_enum == AlignmentMetric.NORMALIZED_SCORE else None)
+        )
+
+        diag: Types.Float64Array | None = None
+        if is_self and include_diagonal:
+            if metric_enum == AlignmentMetric.IDENTITY:
+                diag = np.where(queries.lengths > 0, 1.0, 0.0).astype(np.float64)
+            elif metric_enum == AlignmentMetric.NORMALIZED_SCORE:
+                assert q_self is not None
+                diag = np.where(q_self > 0, 1.0, 0.0).astype(np.float64)
+            elif metric_enum == AlignmentMetric.SCORE:
+                assert q_self is not None
+                diag = np.maximum(0, q_self).astype(np.float64)
+            else:
+                assert q_self is not None
+                diag = mat.bitscore(q_self).astype(np.float64)
+
+        if is_self and n_q <= 1:
+            return self._finalize_similarity_matrix(
+                n_q, n_t, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_F64, is_self=is_self, diag=diag
+            )
+
+        alns = self._prefilter_and_align(queries, cov_enum, targets)
+        if len(alns) == 0:
+            return self._finalize_similarity_matrix(
+                n_q, n_t, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_F64, is_self=is_self, diag=diag
+            )
+
+        rows, cols, vals = NativeSeq.cluster_alignment_matrix_pairs(
+            alns,
+            queries.lengths,
+            q_self if metric_enum == AlignmentMetric.NORMALIZED_SCORE else None,
+            eff_targets.lengths,
+            t_self if metric_enum == AlignmentMetric.NORMALIZED_SCORE else None,
+            mat.lambda_,
+            mat.ln_k,
+            int(metric_enum),
+            float(self.min_identity),
+            float(self.min_coverage),
+            int(cov_enum),
+            int(self.min_score),
+            float(self.min_bitscore),
+            is_self,
+        )
+        return self._finalize_similarity_matrix(n_q, n_t, rows, cols, vals, is_self=is_self, diag=diag)
+
     def _cluster_greedy(self, seqs: Seqs) -> Clusters:
         r"""Fused parallel Rust CD-HIT / MMseqs2 longest-first greedy clustering."""
         n = len(seqs)
@@ -426,7 +719,8 @@ class AlignerClusterer(SeqClusterer):
         if self.chainer is not None:
             return super()._cluster_greedy(seqs)
 
-        alph = self.aligner.matrix.alphabet
+        mat = self.aligner.effective_matrix
+        alph = mat.alphabet
         if self.aligner.both_strands and not alph.supports_canonical:
             raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {alph}.")
 
@@ -454,9 +748,8 @@ class AlignerClusterer(SeqClusterer):
 
         mode_id = int(AlignMode.resolve(self.aligner.mode))
         comp_lut = alph.complement_lut if alph.supports_canonical else Alphabet.DNA.complement_lut
-        mat = self.aligner.matrix
 
-        reps, members, offsets, lengths = NativeSeq.align_greedy_cluster(
+        return NativeSeq.align_greedy_cluster(
             seqs,
             has_prefilter=has_prefilter,
             use_seeded_guide=use_seeded_guide,
@@ -480,5 +773,5 @@ class AlignerClusterer(SeqClusterer):
             cov_mode=int(cov_enum),
             min_score=int(self.min_score),
             min_bitscore=float(self.min_bitscore),
+            out_cls=Clusters,
         )
-        return Clusters(representatives=reps, members=members, offsets=offsets, lengths=lengths)

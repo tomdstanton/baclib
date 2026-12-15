@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use crate::soa::buf::{BlBuf, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlIntervalsResult, slice_or_empty};
 use crate::soa::pool::parallel_map_init;
 
 #[repr(C)]
@@ -13,12 +13,8 @@ pub struct BlChainsResult {
     pub scores: BlBuf,
     pub sub_scores: BlBuf,
     pub mapq: BlBuf,
-    pub q_starts: BlBuf,
-    pub q_ends: BlBuf,
-    pub q_strands: BlBuf,
-    pub t_starts: BlBuf,
-    pub t_ends: BlBuf,
-    pub t_strands: BlBuf,
+    pub query_intervals: BlIntervalsResult,
+    pub target_intervals: BlIntervalsResult,
     pub is_primary: BlBuf,
     pub offsets: BlBuf,
     pub lengths: BlBuf,
@@ -37,12 +33,8 @@ impl BlChainsResult {
             scores: BlBuf::empty::<i32>(),
             sub_scores: BlBuf::empty::<i32>(),
             mapq: BlBuf::empty::<u8>(),
-            q_starts: BlBuf::empty::<i32>(),
-            q_ends: BlBuf::empty::<i32>(),
-            q_strands: BlBuf::empty::<i8>(),
-            t_starts: BlBuf::empty::<i32>(),
-            t_ends: BlBuf::empty::<i32>(),
-            t_strands: BlBuf::empty::<i8>(),
+            query_intervals: BlIntervalsResult::empty(),
+            target_intervals: BlIntervalsResult::empty(),
             is_primary: BlBuf::empty::<u8>(),
             offsets: BlBuf::empty::<i32>(),
             lengths: BlBuf::empty::<i32>(),
@@ -517,12 +509,8 @@ pub unsafe extern "C" fn bl_chain_anchors(
             scores: BlBuf::from_vec(out_scores),
             sub_scores: BlBuf::from_vec(sub_scores),
             mapq: BlBuf::from_vec(mapq),
-            q_starts: BlBuf::from_vec(out_qs),
-            q_ends: BlBuf::from_vec(out_qe),
-            q_strands: BlBuf::from_vec(out_qst),
-            t_starts: BlBuf::from_vec(out_ts),
-            t_ends: BlBuf::from_vec(out_te),
-            t_strands: BlBuf::from_vec(out_tst),
+            query_intervals: BlIntervalsResult::from_vecs(out_qs, out_qe, out_qst),
+            target_intervals: BlIntervalsResult::from_vecs(out_ts, out_te, out_tst),
             is_primary: BlBuf::from_vec(is_primary),
             offsets: BlBuf::from_vec(out_offs),
             lengths: BlBuf::from_vec(out_lens),

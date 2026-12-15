@@ -1,7 +1,6 @@
 r"""CSR-native phylogenetic and taxonomic tree models (`PhyloNode`, `PhyloEdge`, `PhyloTree`, `PhyloTrees`)."""
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
 import numpy as np
@@ -161,7 +160,6 @@ class PhyloTree[B: PhyloTrees = Any](Graph[B]):
     _type_mask: ClassVar[int] = PhyloNode.TAXONOMIC_MASK
 
 
-@dataclass(slots=True, frozen=True)
 class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
     r"""CSR-native 5-array Structure-of-Arrays (SoA) batch container for [`PhyloTree`][baclib.phylo.models.PhyloTree]s."""
 

@@ -10,6 +10,7 @@ from baclib.native.loader import (
     BlCsrResult,
     BlGreedyClustersResult,
     BlPairsResult,
+    BlRaggedView,
     BlSeqsView,
     Native,
 )
@@ -42,6 +43,19 @@ class BlSketchesResult(ctypes.Structure):
     )
 
 
+class BlSeqsDedupResult(ctypes.Structure):
+    r"""C-ABI output struct for `bl_seqs_deduplicate`."""
+
+    _fields_ = (
+        ("seqs", BlBuf),
+        ("offsets", BlBuf),
+        ("lengths", BlBuf),
+        ("new_first_indices", BlBuf),
+        ("inverse_ids", BlBuf),
+        ("counts", BlBuf),
+    )
+
+
 class BlGenomesBuildResult(ctypes.Structure):
     r"""C-ABI output struct for `bl_genomes_build_projected`."""
 
@@ -59,7 +73,7 @@ class BlGenomesBuildResult(ctypes.Structure):
 
 @final
 class NativeSeq:
-    r"""Static namespace wrapping `baclib_simd` sequence, k-mer, sketch, clustering, and `Genomes` entry points."""
+    r"""Static namespace wrapping `baclib-core` sequence, k-mer, sketch, clustering, and `Genomes` entry points."""
 
     HASHER_SEQ: ClassVar[int] = 0
     HASHER_SPLITMIX64: ClassVar[int] = 1
@@ -92,6 +106,8 @@ class NativeSeq:
             ("bl_seqs_gc_contents", [BlSeqsView, vp], None),
             ("bl_seqs_translate", [BlSeqsView, vp, u8, vp, vp, u8, u8, p_buf, p_buf, p_buf], None),
             ("bl_seqs_canonicalize_circular", [BlSeqsView, vp, vp, sz, vp, vp, vp, vp], None),
+            ("bl_seqs_deduplicate", [BlSeqsView, u8, BlSeqsView, u8, ctypes.POINTER(BlSeqsDedupResult)], None),
+            ("bl_seqs_self_scores", [BlSeqsView, vp, vp], None),
             ("bl_reads_extract_quals", [vp, sz, vp, vp, sz, *[vp] * 4, sz, vp, vp], BlBuf),
             ("bl_reads_qc_stats", [vp, sz, vp, vp, sz, vp, vp, vp], None),
             ("bl_extract_minimizers", [BlSeqsView, sz, sz, *[u8] * 4, *[vp] * 4, p_seeds], None),
@@ -99,11 +115,10 @@ class NativeSeq:
             ("bl_extract_randstrobes", [BlSeqsView, *[sz] * 4, *[u8] * 3, vp, vp, p_seeds], None),
             ("bl_sketch_fracminhash", [BlSeqsView, sz, u64, *[u8] * 5, *[vp] * 4, p_sk], None),
             ("bl_sketch_minhash", [BlSeqsView, sz, sz, *[u8] * 5, *[vp] * 4, p_sk], None),
-            ("bl_u64_sets_intersection_counts", [vp, sz, vp, vp, sz, vp, sz, vp, vp, sz, vp], None),
-            ("bl_u64_sets_metrics_matrix", [vp, sz, vp, vp, sz, vp, sz, vp, vp, sz, sz, i32, vp], None),
+            ("bl_u64_sets_metrics_matrix", [BlRaggedView, BlRaggedView, sz, i32, vp], None),
             (
                 "bl_u64_sets_filter_pairs",
-                [vp, sz, vp, vp, sz, vp, sz, vp, vp, sz, sz, i32, f64, sz, u8, p_pairs],
+                [BlRaggedView, BlRaggedView, sz, i32, f64, sz, u8, p_pairs],
                 None,
             ),
             ("bl_cluster_filter_sketch_edges", [sz, vp, vp, vp, sz, vp, f64, i32, f64, u8, p_pairs], None),
@@ -113,9 +128,25 @@ class NativeSeq:
                 None,
             ),
             ("bl_cluster_upper_triangle_pairs", [sz, vp, f64, i32, p_pairs], None),
+            ("bl_cluster_cross_pairs", [sz, vp, sz, vp, f64, i32, p_pairs], None),
+            (
+                "bl_cluster_sketch_matrix_pairs",
+                [sz, vp, vp, vp, sz, vp, sz, vp, f64, i32, u8, p_pairs],
+                None,
+            ),
+            (
+                "bl_cluster_seed_matrix_pairs",
+                [sz, vp, vp, vp, sz, vp, vp, sz, vp, vp, i32, i32, f64, f64, i32, u8, p_pairs],
+                None,
+            ),
             (
                 "bl_cluster_filter_alignments",
-                [sz, *[vp] * 10, sz, vp, f64, f64, i32, f64, f64, i32, i32, f64, f64, p_pairs],
+                [sz, *[vp] * 10, sz, vp, vp, f64, f64, i32, f64, f64, i32, i32, f64, f64, p_pairs],
+                None,
+            ),
+            (
+                "bl_cluster_alignment_matrix_pairs",
+                [sz, *[vp] * 10, sz, vp, vp, sz, vp, vp, f64, f64, i32, f64, f64, i32, i32, f64, u8, p_pairs],
                 None,
             ),
             ("bl_cluster_candidate_csr", [sz, sz, vp, vp, vp, p_csr], None),
@@ -344,18 +375,6 @@ class NativeSeq:
         return means, ees
 
     # Seeders & Sketchers ----------------------------------------------------------------------------------------------
-    @staticmethod
-    def _unpack_seeds(
-        res: BlSeedsResult,
-    ) -> tuple[Types.UInt64Array, Types.UInt32Array, Types.Int8Array, Types.Int32Array, Types.Int32Array]:
-        return (
-            Native.take_array(res.hashes, np.uint64),
-            Native.take_array(res.positions, np.uint32),
-            Native.take_array(res.strands, np.int8),
-            Native.take_array(res.offsets, np.int32),
-            Native.take_array(res.lengths, np.int32),
-        )
-
     @classmethod
     def extract_minimizers(
         cls,
@@ -366,7 +385,8 @@ class NativeSeq:
         hasher_kind: int,
         alphabet: Any,
         seq_hasher: Any,
-    ) -> tuple[Types.UInt64Array, Types.UInt32Array, Types.Int8Array, Types.Int32Array, Types.Int32Array]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlSeedsResult()
         cls._lib().bl_extract_minimizers(
             Native.seqs_view(seqs_batch),
@@ -382,7 +402,7 @@ class NativeSeq:
             Native.ptr(seq_hasher.comp_seed_lut) if (hasher_kind == cls.HASHER_SEQ and canonical) else 0,
             ctypes.byref(res),
         )
-        return cls._unpack_seeds(res)
+        return Native.take_struct(res, out_cls, _is_canonical=bool(canonical))
 
     @classmethod
     def extract_syncmers(
@@ -393,7 +413,8 @@ class NativeSeq:
         hasher_kind: int,
         alphabet: Any,
         seq_hasher: Any,
-    ) -> tuple[Types.UInt64Array, Types.UInt32Array, Types.Int8Array, Types.Int32Array, Types.Int32Array]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlSeedsResult()
         cls._lib().bl_extract_syncmers(
             Native.seqs_view(seqs_batch),
@@ -406,7 +427,7 @@ class NativeSeq:
             Native.ptr(seq_hasher.seed_lut) if hasher_kind == cls.HASHER_SEQ else 0,
             ctypes.byref(res),
         )
-        return cls._unpack_seeds(res)
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def extract_randstrobes(
@@ -419,7 +440,8 @@ class NativeSeq:
         hasher_kind: int,
         alphabet: Any,
         seq_hasher: Any,
-    ) -> tuple[Types.UInt64Array, Types.UInt32Array, Types.Int8Array, Types.Int32Array, Types.Int32Array]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlSeedsResult()
         cls._lib().bl_extract_randstrobes(
             Native.seqs_view(seqs_batch),
@@ -434,7 +456,7 @@ class NativeSeq:
             Native.ptr(seq_hasher.seed_lut) if hasher_kind == cls.HASHER_SEQ else 0,
             ctypes.byref(res),
         )
-        return cls._unpack_seeds(res)
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def sketch_fracminhash(
@@ -447,7 +469,8 @@ class NativeSeq:
         hasher_kind: int,
         alphabet: Any,
         seq_hasher: Any,
-    ) -> tuple[Types.UInt64Array, Types.Int32Array, Types.Int32Array]:
+        out_cls: type[Any] | None = None,
+    ) -> Any:
         res = BlSketchesResult()
         cls._lib().bl_sketch_fracminhash(
             Native.seqs_view(seqs_batch),
@@ -464,11 +487,11 @@ class NativeSeq:
             Native.ptr(seq_hasher.comp_seed_lut) if (hasher_kind == cls.HASHER_SEQ and canonical) else 0,
             ctypes.byref(res),
         )
-        return (
-            Native.take_array(res.hashes, np.uint64),
-            Native.take_array(res.offsets, np.int32),
-            Native.take_array(res.lengths, np.int32),
-        )
+        if out_cls is not None:
+            return Native.take_struct(res, out_cls)
+        Native.take_array(res.offsets, np.int32)
+        Native.take_array(res.lengths, np.int32)
+        return Native.take_array(res.hashes, np.uint64)
 
     @classmethod
     def sketch_minhash(
@@ -481,7 +504,8 @@ class NativeSeq:
         hasher_kind: int,
         alphabet: Any,
         seq_hasher: Any,
-    ) -> tuple[Types.UInt64Array, Types.Int32Array, Types.Int32Array]:
+        out_cls: type[Any] | None = None,
+    ) -> Any:
         res = BlSketchesResult()
         cls._lib().bl_sketch_minhash(
             Native.seqs_view(seqs_batch),
@@ -498,37 +522,11 @@ class NativeSeq:
             Native.ptr(seq_hasher.comp_seed_lut) if (hasher_kind == cls.HASHER_SEQ and canonical) else 0,
             ctypes.byref(res),
         )
-        return (
-            Native.take_array(res.hashes, np.uint64),
-            Native.take_array(res.offsets, np.int32),
-            Native.take_array(res.lengths, np.int32),
-        )
-
-    @classmethod
-    def sketch_intersection_counts(cls, q_sketches: Any, t_sketches: Any) -> Types.UInt32Array[int, int]:
-        nq, nt = len(q_sketches.offsets), len(t_sketches.offsets)
-        out = np.zeros((nq, nt), dtype=np.uint32)
-        if nq > 0 and nt > 0:
-            qh_c = np.ascontiguousarray(q_sketches.hashes, dtype=np.uint64)
-            qo_c = np.ascontiguousarray(q_sketches.offsets, dtype=np.int32)
-            ql_c = np.ascontiguousarray(q_sketches.lengths, dtype=np.int32)
-            th_c = np.ascontiguousarray(t_sketches.hashes, dtype=np.uint64)
-            to_c = np.ascontiguousarray(t_sketches.offsets, dtype=np.int32)
-            tl_c = np.ascontiguousarray(t_sketches.lengths, dtype=np.int32)
-            cls._lib().bl_u64_sets_intersection_counts(
-                Native.ptr(qh_c),
-                len(qh_c),
-                Native.ptr(qo_c),
-                Native.ptr(ql_c),
-                nq,
-                Native.ptr(th_c),
-                len(th_c),
-                Native.ptr(to_c),
-                Native.ptr(tl_c),
-                nt,
-                Native.ptr(out),
-            )
-        return out
+        if out_cls is not None:
+            return Native.take_struct(res, out_cls)
+        Native.take_array(res.offsets, np.int32)
+        Native.take_array(res.lengths, np.int32)
+        return Native.take_array(res.hashes, np.uint64)
 
     @classmethod
     def sketch_metrics_matrix(
@@ -541,23 +539,9 @@ class NativeSeq:
         nq, nt = len(q_sketches.offsets), len(t_sketches.offsets)
         out = np.zeros((nq, nt), dtype=np.float64)
         if nq > 0 and nt > 0:
-            qh_c = np.ascontiguousarray(q_sketches.hashes, dtype=np.uint64)
-            qo_c = np.ascontiguousarray(q_sketches.offsets, dtype=np.int32)
-            ql_c = np.ascontiguousarray(q_sketches.lengths, dtype=np.int32)
-            th_c = np.ascontiguousarray(t_sketches.hashes, dtype=np.uint64)
-            to_c = np.ascontiguousarray(t_sketches.offsets, dtype=np.int32)
-            tl_c = np.ascontiguousarray(t_sketches.lengths, dtype=np.int32)
             cls._lib().bl_u64_sets_metrics_matrix(
-                Native.ptr(qh_c),
-                len(qh_c),
-                Native.ptr(qo_c),
-                Native.ptr(ql_c),
-                nq,
-                Native.ptr(th_c),
-                len(th_c),
-                Native.ptr(to_c),
-                Native.ptr(tl_c),
-                nt,
+                Native.ragged_view(q_sketches),
+                Native.ragged_view(t_sketches),
                 int(k),
                 int(metric_id),
                 Native.ptr(out),
@@ -575,24 +559,10 @@ class NativeSeq:
         min_shared: int,
         upper_triangle: bool,
     ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.Float64Array]:
-        qh_c = np.ascontiguousarray(q_sketches.hashes, dtype=np.uint64)
-        qo_c = np.ascontiguousarray(q_sketches.offsets, dtype=np.int32)
-        ql_c = np.ascontiguousarray(q_sketches.lengths, dtype=np.int32)
-        th_c = np.ascontiguousarray(t_sketches.hashes, dtype=np.uint64)
-        to_c = np.ascontiguousarray(t_sketches.offsets, dtype=np.int32)
-        tl_c = np.ascontiguousarray(t_sketches.lengths, dtype=np.int32)
         res = BlPairsResult()
         cls._lib().bl_u64_sets_filter_pairs(
-            Native.ptr(qh_c),
-            len(qh_c),
-            Native.ptr(qo_c),
-            Native.ptr(ql_c),
-            len(qo_c),
-            Native.ptr(th_c),
-            len(th_c),
-            Native.ptr(to_c),
-            Native.ptr(tl_c),
-            len(to_c),
+            Native.ragged_view(q_sketches),
+            Native.ragged_view(t_sketches),
             int(k),
             int(metric_id),
             float(min_similarity),
@@ -679,10 +649,102 @@ class NativeSeq:
         return u, v
 
     @classmethod
+    def cluster_cross_pairs(
+        cls,
+        q_lengths: Types.Int32Array,
+        t_lengths: Types.Int32Array,
+        min_coverage: float,
+        cov_mode: int,
+    ) -> tuple[Types.UInt32Array, Types.UInt32Array]:
+        res = BlPairsResult()
+        cls._lib().bl_cluster_cross_pairs(
+            len(q_lengths),
+            Native.ptr(q_lengths),
+            len(t_lengths),
+            Native.ptr(t_lengths),
+            float(min_coverage),
+            int(cov_mode),
+            ctypes.byref(res),
+        )
+        u, v, _ = Native.take_pairs(res, np.uint32, np.float64)
+        return u, v
+
+    @classmethod
+    def cluster_sketch_matrix_pairs(
+        cls,
+        u_indices: Types.UInt32Array,
+        v_indices: Types.UInt32Array,
+        sims: Types.Float64Array,
+        q_lengths: Types.Int32Array,
+        t_lengths: Types.Int32Array,
+        min_coverage: float,
+        cov_mode: int,
+        is_self: bool,
+    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Float64Array]:
+        res = BlPairsResult()
+        p = Native.ptr
+        cls._lib().bl_cluster_sketch_matrix_pairs(
+            len(u_indices),
+            p(u_indices),
+            p(v_indices),
+            p(sims),
+            len(q_lengths),
+            p(q_lengths),
+            len(t_lengths),
+            p(t_lengths),
+            float(min_coverage),
+            int(cov_mode),
+            int(bool(is_self)),
+            ctypes.byref(res),
+        )
+        return Native.take_pairs(res, np.int32, np.float64)
+
+    @classmethod
+    def cluster_seed_matrix_pairs(
+        cls,
+        q_indices: Types.UInt32Array,
+        t_indices: Types.UInt32Array,
+        anchor_scores: Types.UInt32Array,
+        q_seed_counts: Types.Int32Array,
+        q_lengths: Types.Int32Array,
+        t_seed_counts: Types.Int32Array,
+        t_lengths: Types.Int32Array,
+        metric_id: int,
+        min_shared_seeds: int,
+        min_similarity: float,
+        min_coverage: float,
+        cov_mode: int,
+        is_self: bool,
+    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Float64Array]:
+        res = BlPairsResult()
+        p = Native.ptr
+        cls._lib().bl_cluster_seed_matrix_pairs(
+            len(q_indices),
+            p(q_indices),
+            p(t_indices),
+            p(anchor_scores),
+            len(q_lengths),
+            p(q_seed_counts),
+            p(q_lengths),
+            len(t_lengths),
+            p(t_seed_counts),
+            p(t_lengths),
+            int(metric_id),
+            int(min_shared_seeds),
+            float(min_similarity),
+            float(min_coverage),
+            int(cov_mode),
+            int(bool(is_self)),
+            ctypes.byref(res),
+        )
+        return Native.take_pairs(res, np.int32, np.float64)
+
+    @classmethod
     def cluster_filter_alignments(
         cls,
         alns: Any,
         seq_lengths: Types.Int32Array,
+        self_scores: Types.Int32Array | None,
         lambda_: float,
         ln_k: float,
         metric_id: int,
@@ -710,6 +772,7 @@ class NativeSeq:
             p(ti.ends),
             len(seq_lengths),
             p(seq_lengths),
+            p(self_scores) if self_scores is not None else 0,
             float(lambda_),
             float(ln_k),
             int(metric_id),
@@ -722,6 +785,58 @@ class NativeSeq:
             ctypes.byref(res),
         )
         return Native.take_pairs(res, np.uint32, np.uint32)
+
+    @classmethod
+    def cluster_alignment_matrix_pairs(
+        cls,
+        alns: Any,
+        q_lengths: Types.Int32Array,
+        q_self_scores: Types.Int32Array | None,
+        t_lengths: Types.Int32Array,
+        t_self_scores: Types.Int32Array | None,
+        lambda_: float,
+        ln_k: float,
+        metric_id: int,
+        min_identity: float,
+        min_coverage: float,
+        cov_mode: int,
+        min_score: int,
+        min_bitscore: float,
+        is_self: bool,
+    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Float64Array]:
+        res = BlPairsResult()
+        p = Native.ptr
+        qi, ti = alns.query_intervals, alns.target_intervals
+        cls._lib().bl_cluster_alignment_matrix_pairs(
+            len(alns),
+            p(alns.query_indices),
+            p(alns.target_indices),
+            p(alns.scores),
+            p(alns.matches),
+            p(alns.mismatches),
+            p(alns.gaps),
+            p(qi.starts),
+            p(qi.ends),
+            p(ti.starts),
+            p(ti.ends),
+            len(q_lengths),
+            p(q_lengths),
+            p(q_self_scores) if q_self_scores is not None else 0,
+            len(t_lengths),
+            p(t_lengths),
+            p(t_self_scores) if t_self_scores is not None else 0,
+            float(lambda_),
+            float(ln_k),
+            int(metric_id),
+            float(min_identity),
+            float(min_coverage),
+            int(cov_mode),
+            int(min_score),
+            float(min_bitscore),
+            int(bool(is_self)),
+            ctypes.byref(res),
+        )
+        return Native.take_pairs(res, np.int32, np.float64)
 
     @classmethod
     def cluster_candidate_csr(
@@ -765,7 +880,8 @@ class NativeSeq:
         cov_mode: int,
         min_score: int,
         min_bitscore: float,
-    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlGreedyClustersResult()
         p = Native.ptr
         cls._lib().bl_align_greedy_cluster(
@@ -795,7 +911,46 @@ class NativeSeq:
             float(min_bitscore),
             ctypes.byref(res),
         )
-        return Native.take_clusters(res)
+        return Native.take_struct(res, out_cls)
+
+    @classmethod
+    def seqs_deduplicate(
+        cls,
+        seqs: Any,
+        base: Any | None,
+        uppercase: bool,
+    ) -> tuple[
+        Types.UInt8Array,
+        Types.Int32Array,
+        Types.Int32Array,
+        Types.UInt32Array,
+        Types.UInt32Array,
+        Types.UInt32Array,
+    ]:
+        res = BlSeqsDedupResult()
+        cls._lib().bl_seqs_deduplicate(
+            Native.seqs_view(seqs),
+            int(base is not None),
+            Native.seqs_view(base) if base is not None else Native.empty_seqs_view(),
+            int(bool(uppercase)),
+            ctypes.byref(res),
+        )
+        return (
+            Native.take_array(res.seqs, np.uint8),
+            Native.take_array(res.offsets, np.int32),
+            Native.take_array(res.lengths, np.int32),
+            Native.take_array(res.new_first_indices, np.uint32),
+            Native.take_array(res.inverse_ids, np.uint32),
+            Native.take_array(res.counts, np.uint32),
+        )
+
+    @classmethod
+    def seqs_self_scores(cls, seqs: Any, lut: Types.Int8Array[int, int]) -> Types.Int32Array:
+        if (n := len(seqs)) == 0:
+            return Types.EMPTY_I32
+        out = np.zeros(n, dtype=np.int32)
+        cls._lib().bl_seqs_self_scores(Native.seqs_view(seqs), Native.ptr(lut), Native.ptr(out))
+        return out
 
     # Genomes Synteny CSR Builders -------------------------------------------------------------------------------------
     @classmethod

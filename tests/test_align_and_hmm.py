@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from baclib.graph.clustering import MarkovClusterer
-from baclib.interval import Interval, Intervals, Strand
+from baclib.interval import Interval, Strand
 from baclib.io.hmm import HmmWriter
 from baclib.seq.align.anchors import AnchorFinder
 from baclib.seq.align.chaining import Chainer
@@ -120,13 +120,7 @@ class TestHmmer34AlignerAndSequenceClustering:
             lengths=hmms.lengths,
         )
         assert legacy_hmms.stats.shape == (1, 12) and np.all(np.isnan(legacy_hmms.stats[:, 8:]))
-        legacy_cols = {
-            k: v
-            for k, v in legacy_hmms._to_arrow_columns().items()
-            if k not in ("insert_emissions", "entry_insert_emissions", "compo")
-        }
-        legacy_cols["stats"] = legacy_hmms.stats[:, :8]
-        assert HmmProfiles._from_arrow_columns(legacy_cols).stats.shape == (1, 12)
+        assert HmmProfiles.from_arrow(hmms) == hmms
 
         aligner = HmmAligner(max_evalue=1e-4, emit_cigar=True)
         full_hits = aligner.search(hmms, targets)
@@ -179,13 +173,7 @@ class TestHmmer34AlignerAndSequenceClustering:
         assert len(synth.filter_cutoffs(ga_hmm, HmmCutoff.GA, domain=True)) == 2
         assert len(synth.filter_cutoffs(ga_hmm, HmmCutoff.GA, domain=False)) == 1
         assert synth.to_domains(2, use_envelopes=True)[0].t_starts.tolist() == [8]
-        old_hit_cols = {
-            k: v
-            for k, v in synth._to_arrow_columns().items()
-            if not k.startswith("envelope_intervals.") and k not in ("seq_bit_scores", "seq_evalues", "c_evalues")
-        }
-        upgraded_hits = HmmHits._from_arrow_columns(old_hit_cols)
-        assert isinstance(upgraded_hits.envelope_intervals, Intervals) and len(upgraded_hits) == 2
+        assert HmmHits.from_arrow(synth) == synth
 
         cigs = Cigars.parse([b"5=1X4=2I1D4=", b"3M2M", b"*"])
         assert cigs.to_bytes_list() == [b"5=1X4=2I1D4=", b"3M2M", b"*"]

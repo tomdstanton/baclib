@@ -9,11 +9,13 @@ from urllib.parse import parse_qs, urlsplit
 import numpy as np
 import pytest
 
+from baclib.client.bigsdb import BIGSdbClient
 from baclib.client.interpro import InterProClient, InterProDb, InterProEntries, InterProEntry, InterProType
 from baclib.client.kegg import KeggClient, KeggEntries, KeggOrganisms, KeggPairs
 from baclib.client.ncbi import AssemblyLevel
 from baclib.client.pathogenwatch import PathogenwatchCollectionBundle, PathogenwatchCollections
-from baclib.client.uniprot import UniProtEntries, UniProtEntry
+from baclib.client.prodoric import ProdoricClient
+from baclib.client.uniprot import UniProtClient, UniProtEntries, UniProtEntry
 from baclib.io.hmm import HmmWriter
 from baclib.seq.align.hmm import HmmAligner, HmmProfiles
 from baclib.seq.models import Seq, Seqs
@@ -300,6 +302,37 @@ class TestClientOfflineParsers:
         partial = client.fetch_hmms(["PF00593", "PF99999", "PR00385"], allow_missing=True)
         assert partial.accessions.tolist() == [b"PF00593"]
 
-        # End-to-end compatibility with HmmAligner
+        # End-to-end compatibility with HmmAligner & scalar-ID Batch returns
         hits = HmmAligner().search(panel, seed_seqs)
         assert len(hits) >= 3
+        assert client.fetch_hmms("PF00593").accessions.tolist() == [b"PF00593"]
+        assert client.fetch_entries("IPR001045").accessions.tolist() == [b"IPR001045"]
+
+    def test_batch_only_client_endpoints_offline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        motifs = ProdoricClient.parse_motif_dicts({"accession": "MX000001", "A": [10, 0], "C": [0, 10]})
+        assert len(motifs) == 1 and motifs.ids.tolist() == [b"MX000001"]
+        regs = ProdoricClient.parse_regulon_dicts(
+            (
+                "MX000001",
+                {
+                    "nodes": [{"id": "b0001", "is_regulator": True}, {"id": "b0002"}],
+                    "edges": [{"from": "b0001", "to": "b0002"}],
+                },
+            )
+        )
+        assert len(regs) == 1 and regs.network_ids.tolist() == [b"MX000001"]
+
+        up = UniProtClient(polite_delay=0.0)
+        tsv = b"Entry\tEntry Name\tProtein names\tGene Names\tOrganism\tOrganism (ID)\tLength\tReviewed\tFragment\tSequence\nP0A796\tKPYK1\tPyruvate kinase\tpykF\tEcoli\t83333\t470\treviewed\t\tMKKTK\n"
+        monkeypatch.setattr(up, "get_bytes", lambda *_a, **_k: tsv)
+        entries = up.fetch_entries("P0A796")
+        assert len(entries) == 1 and entries.accessions.tolist() == [b"P0A796"]
+
+        bg = BIGSdbClient(polite_delay=0.0)
+        monkeypatch.setattr(
+            bg,
+            "get_json",
+            lambda ep, **_k: {"id": "abcZ", "data_type": "DNA"} if "/loci/" in ep else {"provenance": {"id": 42}},
+        )
+        assert bg.fetch_loci("pubmlst_neisseria_seqdef", "abcZ").ids.tolist() == [b"abcZ"]
+        assert bg.fetch_isolates("pubmlst_neisseria_isolates", 42).isolate_ids.tolist() == [42]

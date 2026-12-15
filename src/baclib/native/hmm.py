@@ -7,7 +7,7 @@ from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib.native.loader import BlBuf, BlSeqsView, Native
+from baclib.native.loader import BlBuf, BlCigarsResult, BlIntervalsResult, BlSeqsView, Native
 from baclib.types import Types
 
 
@@ -39,11 +39,13 @@ class BlHmmHitsResult(ctypes.Structure):
             for k in (
                 "query_indices target_indices bit_scores null2_bits seq_bit_scores "
                 "pvalues evalues seq_evalues c_evalues mean_posteriors "
-                "scores matches mismatches gaps "
-                "q_starts q_ends t_starts t_ends env_starts env_ends "
-                "cigar_ops cigar_offsets cigar_lengths"
+                "scores matches mismatches gaps"
             ).split()
         ),
+        ("query_intervals", BlIntervalsResult),
+        ("target_intervals", BlIntervalsResult),
+        ("envelope_intervals", BlIntervalsResult),
+        ("cigars", BlCigarsResult),
     )
 
 
@@ -60,7 +62,7 @@ class HmmerBankHandle:
 
 @final
 class NativeHmm:
-    r"""Static namespace wrapping `baclib_simd` vendored HMMER 3.4 Plan7 Profile-HMM entry points."""
+    r"""Static namespace wrapping `baclib-core` vendored HMMER 3.4 Plan7 Profile-HMM entry points."""
 
     _bound_lib: ClassVar[ctypes.CDLL | None] = None
 
@@ -302,31 +304,8 @@ class NativeHmm:
         multi_domain: bool,
         emit_cigar: bool,
         seed: int,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Float32Array,
-        Types.Float32Array,
-        Types.Float64Array,
-        Types.Float64Array,
-        Types.Float32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Float32Array,
-        Types.Float64Array,
-        Types.Float64Array,
-    ]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlHmmHitsResult()
         p = Native.ptr
         cls._lib().bl_hmm_align(
@@ -364,29 +343,4 @@ class NativeHmm:
             int(seed) & 0xFFFF_FFFF,
             ctypes.byref(res),
         )
-        t = Native.take_array
-        return (
-            t(res.query_indices, np.uint32),
-            t(res.target_indices, np.uint32),
-            t(res.bit_scores, np.float32),
-            t(res.null2_bits, np.float32),
-            t(res.pvalues, np.float64),
-            t(res.evalues, np.float64),
-            t(res.mean_posteriors, np.float32),
-            t(res.scores, np.int32),
-            t(res.matches, np.int32),
-            t(res.mismatches, np.int32),
-            t(res.gaps, np.int32),
-            t(res.q_starts, np.int32),
-            t(res.q_ends, np.int32),
-            t(res.t_starts, np.int32),
-            t(res.t_ends, np.int32),
-            t(res.cigar_ops, np.uint32),
-            t(res.cigar_offsets, np.int32),
-            t(res.cigar_lengths, np.int32),
-            t(res.env_starts, np.int32),
-            t(res.env_ends, np.int32),
-            t(res.seq_bit_scores, np.float32),
-            t(res.seq_evalues, np.float64),
-            t(res.c_evalues, np.float64),
-        )
+        return Native.take_struct(res, out_cls)

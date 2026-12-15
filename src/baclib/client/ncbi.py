@@ -6,7 +6,6 @@ import re
 import urllib.parse
 import zipfile
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, ClassVar, Self
 
@@ -113,7 +112,6 @@ class AssemblyReport(View["AssemblyReports"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class AssemblyReports(Batch[AssemblyReport]):
     """Contiguous Structure-of-Arrays (SoA) batch of NCBI Datasets v2 genome assembly reports."""
 
@@ -333,11 +331,6 @@ class NcbiDatasetsClient(Client):
         )
         return AssemblyReports.from_raw_dicts(r for batch_res in batches for r in batch_res)
 
-    def fetch_report(self, accession: str | bytes) -> AssemblyReport | None:
-        """Fetch a single [`AssemblyReport`][baclib.client.ncbi.AssemblyReport] by accession (`None` if not found)."""
-        reports = self.fetch_reports(accession, batch_size=1)
-        return reports[0] if len(reports) > 0 else None
-
     def search_by_taxon(
         self,
         taxon: str | bytes | int,
@@ -442,7 +435,6 @@ class NcbiDatasetsClient(Client):
         return GenBankReader.parse_bytes(raw_gbff)
 
 
-@dataclass(frozen=True, slots=True)
 class NuccoreQuery(Struct):
     """Parsed NCBI Nucleotide (`nuccore`) accession with optional 1-based coordinate slice and strand."""
 

@@ -1,7 +1,7 @@
 """Biosynthetic and metabolic pathway graphs (`MetaboliteNode`, `ReactionEdge`, `ReactionCatalog`, `Pathway`, `Pathways`)."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from enum import IntEnum
 from typing import Any, ClassVar, Self
 
@@ -108,6 +108,7 @@ class ReactionEdge(Edge, total_bits=64):
 
     MAX_REACTION_ID: ClassVar[int] = REACTION_ID.max_val
     MAX_WEIGHT: ClassVar[int] = WEIGHT.max_val
+    _match_mask: ClassVar[int] = int(TRANSITION_ROLE.mask)
 
     def __new__(
         cls,
@@ -172,7 +173,6 @@ class ReactionEdge(Edge, total_bits=64):
 
 
 # Disjunctive Normal Form (DNF) Reaction & Catalyst Catalog ------------------------------------------------------------
-@dataclass(slots=True, frozen=True)
 class ReactionCatalog(Struct):
     r"""CSR-packed Disjunctive Normal Form (DNF: OR of AND-subunit complexes) reaction and catalyst table."""
 
@@ -184,28 +184,10 @@ class ReactionCatalog(Struct):
     _catalyst_index: BytesIndex | None = field(default=None, init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
-        rc = np.ascontiguousarray(self.reaction_codes)
-        cc = np.ascontiguousarray(self.catalyst_codes)
-        rci = (
-            np.ascontiguousarray(self.reaction_complex_indptr, dtype=np.uint32)
-            if len(self.reaction_complex_indptr) == len(rc) + 1
-            else np.zeros(len(rc) + 1, dtype=np.uint32)
-        )
-        csi = (
-            np.ascontiguousarray(self.complex_subunit_indptr, dtype=np.uint32)
-            if len(self.complex_subunit_indptr) > 0
-            else Types.ZERO_INDPTR_U32
-        )
-        sub = np.ascontiguousarray(self.subunit_ids, dtype=np.uint32)
-        for name, arr in (
-            ("reaction_codes", rc),
-            ("catalyst_codes", cc),
-            ("reaction_complex_indptr", rci),
-            ("complex_subunit_indptr", csi),
-            ("subunit_ids", sub),
-        ):
-            arr.flags.writeable = False
-            object.__setattr__(self, name, arr)
+        if len(self.reaction_complex_indptr) != len(self.reaction_codes) + 1:
+            object.__setattr__(self, "reaction_complex_indptr", np.zeros(len(self.reaction_codes) + 1, dtype=np.uint32))
+        if len(self.complex_subunit_indptr) == 0:
+            object.__setattr__(self, "complex_subunit_indptr", Types.ZERO_INDPTR_U32)
 
     def __len__(self) -> int:
         return len(self.reaction_codes)
@@ -535,7 +517,6 @@ class Pathway(Graph["Pathways"]):
         return self._batch.reactions
 
 
-@dataclass(slots=True, frozen=True)
 class Pathways(Graphs[Pathway]):
     r"""CSR-native Structure-of-Arrays (SoA) batch container for [`Pathway`][baclib.graph.pathway.Pathway] graphs."""
 
@@ -587,7 +568,7 @@ class Pathways(Graphs[Pathway]):
             object.__setattr__(self, "codes", np.zeros(n_graphs, dtype="S1"))
         if len(self.names) == 0 and n_graphs > 0:
             object.__setattr__(self, "names", np.zeros(n_graphs, dtype="S1"))
-        self._freeze_arrays()
+        super().__post_init__()
 
     def compound_index(self) -> BytesIndex:
         if (cached := self._compound_index) is None:

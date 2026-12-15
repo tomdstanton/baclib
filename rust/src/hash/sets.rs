@@ -1,12 +1,11 @@
-//! Sorted `u64` set intersection, Jaccard/Mash/containment metrics, and inverted-index pair filtering.
+//! Sorted `u64` set Jaccard/Mash/containment metrics and inverted-index pair filtering.
 
-use crate::hash::multiset::ragged_u64_span;
-use crate::soa::buf::{BlBuf, BlPairsResult, slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlPairsResult, BlRaggedView, slice_mut_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map_chunks};
 use crate::soa::sort::{find_sorted_ranges_u64_into, radix_sort_u64_into};
 
 #[inline(always)]
-pub fn sorted_u64_intersection_count(a: &[u64], b: &[u64]) -> usize {
+pub(crate) fn sorted_u64_intersection_count(a: &[u64], b: &[u64]) -> usize {
     let mut i = 0usize;
     let mut j = 0usize;
     let mut shared = 0usize;
@@ -79,78 +78,18 @@ fn eval_pair_metric(inter: usize, ql: usize, tl: usize, inv_k: f64, metric: i32)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_u64_sets_intersection_counts(
-    q_hashes_ptr: *const u64,
-    q_hashes_len: usize,
-    q_offsets_ptr: *const i32,
-    q_lengths_ptr: *const i32,
-    nq: usize,
-    t_hashes_ptr: *const u64,
-    t_hashes_len: usize,
-    t_offsets_ptr: *const i32,
-    t_lengths_ptr: *const i32,
-    nt: usize,
-    out_ptr: *mut u32,
-) {
-    if nq == 0 || nt == 0 || out_ptr.is_null() {
-        return;
-    }
-    let q_hashes = unsafe { slice_or_empty(q_hashes_ptr, q_hashes_len) };
-    let q_offsets = unsafe { slice_or_empty(q_offsets_ptr, nq) };
-    let q_lengths = unsafe { slice_or_empty(q_lengths_ptr, nq) };
-    let t_hashes = unsafe { slice_or_empty(t_hashes_ptr, t_hashes_len) };
-    let t_offsets = unsafe { slice_or_empty(t_offsets_ptr, nt) };
-    let t_lengths = unsafe { slice_or_empty(t_lengths_ptr, nt) };
-    let out = unsafe { slice_mut_or_empty(out_ptr, nq * nt) };
-    out.fill(0);
-    let p_out = SendMutPtr(out.as_mut_ptr());
-
-    parallel_for(nq, 1, |is, ie| {
-        for i in is..ie {
-            let q_sl = ragged_u64_span(q_hashes, q_offsets, q_lengths, i);
-            if q_sl.is_empty() {
-                continue;
-            }
-            let row_base = i * nt;
-            for j in 0..nt {
-                let t_sl = ragged_u64_span(t_hashes, t_offsets, t_lengths, j);
-                if t_sl.is_empty() {
-                    continue;
-                }
-                let inter = sorted_u64_intersection_count(q_sl, t_sl);
-                unsafe {
-                    *p_out.ptr().add(row_base + j) = inter as u32;
-                }
-            }
-        }
-    });
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_u64_sets_metrics_matrix(
-    q_hashes_ptr: *const u64,
-    q_hashes_len: usize,
-    q_offsets_ptr: *const i32,
-    q_lengths_ptr: *const i32,
-    nq: usize,
-    t_hashes_ptr: *const u64,
-    t_hashes_len: usize,
-    t_offsets_ptr: *const i32,
-    t_lengths_ptr: *const i32,
-    nt: usize,
+    queries: BlRaggedView,
+    targets: BlRaggedView,
     k: usize,
     metric_id: i32,
     out_ptr: *mut f64,
 ) {
+    let nq = queries.n_records;
+    let nt = targets.n_records;
     if nq == 0 || nt == 0 || out_ptr.is_null() {
         return;
     }
-    let q_hashes = unsafe { slice_or_empty(q_hashes_ptr, q_hashes_len) };
-    let q_offsets = unsafe { slice_or_empty(q_offsets_ptr, nq) };
-    let q_lengths = unsafe { slice_or_empty(q_lengths_ptr, nq) };
-    let t_hashes = unsafe { slice_or_empty(t_hashes_ptr, t_hashes_len) };
-    let t_offsets = unsafe { slice_or_empty(t_offsets_ptr, nt) };
-    let t_lengths = unsafe { slice_or_empty(t_lengths_ptr, nt) };
     let out = unsafe { slice_mut_or_empty(out_ptr, nq * nt) };
     let default_val = if metric_id == 4 { 1.0 } else { 0.0 };
     out.fill(default_val);
@@ -159,14 +98,14 @@ pub unsafe extern "C" fn bl_u64_sets_metrics_matrix(
 
     parallel_for(nq, 1, |is, ie| {
         for i in is..ie {
-            let q_sl = ragged_u64_span(q_hashes, q_offsets, q_lengths, i);
+            let q_sl = unsafe { queries.record_slice::<u64>(i) };
             let ql = q_sl.len();
             if ql == 0 {
                 continue;
             }
             let row_base = i * nt;
             for j in 0..nt {
-                let t_sl = ragged_u64_span(t_hashes, t_offsets, t_lengths, j);
+                let t_sl = unsafe { targets.record_slice::<u64>(j) };
                 let tl = t_sl.len();
                 if tl == 0 {
                     continue;
@@ -190,19 +129,10 @@ struct PairBlock {
     s: Vec<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_u64_sets_filter_pairs(
-    q_hashes_ptr: *const u64,
-    q_hashes_len: usize,
-    q_offsets_ptr: *const i32,
-    q_lengths_ptr: *const i32,
-    nq: usize,
-    t_hashes_ptr: *const u64,
-    t_hashes_len: usize,
-    t_offsets_ptr: *const i32,
-    t_lengths_ptr: *const i32,
-    nt: usize,
+    queries: BlRaggedView,
+    targets: BlRaggedView,
     k: usize,
     metric_id: i32,
     min_similarity: f64,
@@ -213,18 +143,20 @@ pub unsafe extern "C" fn bl_u64_sets_filter_pairs(
     if out.is_null() {
         return;
     }
+    let nq = queries.n_records;
+    let nt = targets.n_records;
     if nq == 0 || nt == 0 {
         unsafe {
             *out = BlPairsResult::empty::<u32, f64>();
         }
         return;
     }
-    let q_hashes = unsafe { slice_or_empty(q_hashes_ptr, q_hashes_len) };
-    let q_offsets = unsafe { slice_or_empty(q_offsets_ptr, nq) };
-    let q_lengths = unsafe { slice_or_empty(q_lengths_ptr, nq) };
-    let t_hashes = unsafe { slice_or_empty(t_hashes_ptr, t_hashes_len) };
-    let t_offsets = unsafe { slice_or_empty(t_offsets_ptr, nt) };
-    let t_lengths = unsafe { slice_or_empty(t_lengths_ptr, nt) };
+    let q_hashes = unsafe { queries.data_slice::<u64>() };
+    let q_offsets = unsafe { queries.offsets_slice() };
+    let q_lengths = unsafe { queries.lengths_slice() };
+    let t_hashes = unsafe { targets.data_slice::<u64>() };
+    let t_offsets = unsafe { targets.offsets_slice() };
+    let t_lengths = unsafe { targets.lengths_slice() };
 
     let mut q_contig = true;
     let q_base = q_offsets[0].max(0) as usize;
@@ -270,7 +202,7 @@ pub unsafe extern "C" fn bl_u64_sets_filter_pairs(
     } else {
         t_packed.reserve(t_tot);
         for ti in 0..nt {
-            let sl = ragged_u64_span(t_hashes, t_offsets, t_lengths, ti);
+            let sl = unsafe { targets.record_slice::<u64>(ti) };
             t_packed.extend_from_slice(sl);
             t_seq_idx.resize(t_seq_idx.len() + sl.len(), ti as u32);
         }
@@ -299,7 +231,7 @@ pub unsafe extern "C" fn bl_u64_sets_filter_pairs(
         q_comp_offs.reserve(nq + 1);
         q_comp_offs.push(0usize);
         for qi in 0..nq {
-            let sl = ragged_u64_span(q_hashes, q_offsets, q_lengths, qi);
+            let sl = unsafe { queries.record_slice::<u64>(qi) };
             q_packed.extend_from_slice(sl);
             q_comp_offs.push(q_packed.len());
         }
@@ -316,7 +248,7 @@ pub unsafe extern "C" fn bl_u64_sets_filter_pairs(
 
     let raw_blocks = parallel_map_chunks(nq, 8, |u_start, u_end| {
         let mut pb = PairBlock::default();
-        let mut targets: Vec<u32> = Vec::new();
+        let mut tgt_hits: Vec<u32> = Vec::new();
 
         for u in u_start..u_end {
             let (su, eu) = if q_contig {
@@ -330,30 +262,30 @@ pub unsafe extern "C" fn bl_u64_sets_filter_pairs(
             if lu < eff_shared {
                 continue;
             }
-            targets.clear();
+            tgt_hits.clear();
             for idx in su..eu {
                 let ms = match_starts[idx] as usize;
                 let me = match_ends[idx] as usize;
                 if upper {
                     for &v_id in &sorted_ts[ms..me] {
                         if (v_id as usize) > u {
-                            targets.push(v_id);
+                            tgt_hits.push(v_id);
                         }
                     }
                 } else {
-                    targets.extend_from_slice(&sorted_ts[ms..me]);
+                    tgt_hits.extend_from_slice(&sorted_ts[ms..me]);
                 }
             }
-            if targets.len() < eff_shared {
+            if tgt_hits.len() < eff_shared {
                 continue;
             }
-            targets.sort_unstable();
+            tgt_hits.sort_unstable();
             let mut rs = 0usize;
-            let nh = targets.len();
+            let nh = tgt_hits.len();
             while rs < nh {
-                let v = targets[rs] as usize;
+                let v = tgt_hits[rs] as usize;
                 let mut re = rs + 1;
-                while re < nh && (targets[re] as usize) == v {
+                while re < nh && (tgt_hits[re] as usize) == v {
                     re += 1;
                 }
                 let inter = re - rs;
@@ -361,7 +293,7 @@ pub unsafe extern "C" fn bl_u64_sets_filter_pairs(
                 if inter < eff_shared {
                     continue;
                 }
-                let lv = ragged_u64_span(t_hashes, t_offsets, t_lengths, v).len();
+                let lv = unsafe { targets.record_slice::<u64>(v) }.len();
                 if lv == 0 {
                     continue;
                 }

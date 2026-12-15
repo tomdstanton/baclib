@@ -1,7 +1,7 @@
 r"""Alignment anchor Structure-of-Arrays (SoA) batch containers (`Anchor`, `Anchors`) and Rust SIMD `AnchorFinder` engine."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from enum import IntEnum
 from typing import Any, ClassVar, Literal, Self
 
@@ -82,7 +82,6 @@ class Anchor(View):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class Anchors(Batch[Anchor]):
     r"""Pure Structure-of-Arrays (SoA) batch container for alignment anchors."""
 
@@ -105,7 +104,6 @@ class Anchors(Batch[Anchor]):
             object.__setattr__(self, "spans", np.ones(n, dtype=np.uint16))
         if n > 0 and len(self.strands) == 0:
             object.__setattr__(self, "strands", np.ones(n, dtype=np.int8))
-        self._freeze_arrays()
 
     @staticmethod
     def _select_top_per_query(
@@ -200,7 +198,6 @@ class Anchors(Batch[Anchor]):
 
 
 # Engine ---------------------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class AnchorFinder(Struct):
     r"""Seed-to-anchor matching, ungapped diagonal prefiltering, and diagonal refinement engine."""
 
@@ -268,7 +265,7 @@ class AnchorFinder(Struct):
 
         alph = self.matrix.alphabet
         comp_lut = alph.complement_lut if (canonical_both and alph.supports_canonical) else Types.EMPTY_U8
-        q_idx, t_idx, scores, offsets, q_pos, t_pos, spans, strands = NativeAlign.search_seeds(
+        anchors = NativeAlign.search_seeds(
             n_queries,
             query_seeds.offsets,
             query_seeds.lengths,
@@ -297,19 +294,7 @@ class AnchorFinder(Struct):
             int(strand_val),
             canonical_both,
             use_diag_votes,
-        )
-        if len(q_idx) == 0:
-            return Anchors.empty()
-
-        anchors = Anchors(
-            query_indices=q_idx,
-            target_indices=t_idx,
-            scores=scores,
-            offsets=offsets,
-            q_pos=q_pos,
-            t_pos=t_pos,
-            spans=spans,
-            strands=strands,
+            Anchors,
         )
         if len(anchors) > 0 and self.window > 0 and has_seqs and mode_enum != AnchorMode.ALL:
             assert q_seqs_eff is not None and t_seqs_eff is not None

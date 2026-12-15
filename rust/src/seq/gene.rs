@@ -10,6 +10,10 @@ use crate::seq::models::{build_comp_upper, pack_cds_intervals};
 use crate::soa::buf::{BlBuf, BlSeqsView, slice_or_empty};
 use crate::soa::pool::parallel_map_init;
 
+mod circular;
+
+use circular::{append_training_contig, prepare_contig_slice, unpack_circular_prodigal_genes};
+
 const NUM_META: usize = 50;
 const MAX_TRAIN_BP: usize = 32_000_000;
 const TRAIN_LINKER: &[u8; 12] = b"TTAATTAATTAA";
@@ -57,14 +61,14 @@ struct CMetagenomicBin {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-struct CProdigalGeneOut {
-    start_0: c_int,
-    end_0: c_int,
-    strand: i8,
-    partial_5p: u8,
-    partial_3p: u8,
-    trans_table: u8,
-    score: f32,
+pub(super) struct CProdigalGeneOut {
+    pub(super) start_0: c_int,
+    pub(super) end_0: c_int,
+    pub(super) strand: i8,
+    pub(super) partial_5p: u8,
+    pub(super) partial_3p: u8,
+    pub(super) trans_table: u8,
+    pub(super) score: f32,
 }
 
 #[repr(C)]
@@ -269,7 +273,7 @@ const fn build_bitmap_luts() -> ([u8; 256], [u8; 256], [u8; 256]) {
     (fwd, rev, is_gc)
 }
 
-const BITMAP_LUTS: ([u8; 256], [u8; 256], [u8; 256]) = build_bitmap_luts();
+pub(super) const BITMAP_LUTS: ([u8; 256], [u8; 256], [u8; 256]) = build_bitmap_luts();
 
 fn encode_prodigal_bitmaps(
     raw: &[u8],
@@ -356,20 +360,34 @@ fn encode_prodigal_bitmaps(
     (gc_count as f64) / (slen as f64)
 }
 
-fn build_training_buffer(seqs: BlSeqsView) -> Vec<u8> {
+fn build_training_buffer(seqs: BlSeqsView, circular: &[u8]) -> Vec<u8> {
     let n = seqs.n_seqs;
     if n == 0 {
         return Vec::new();
     }
     if n == 1 {
         let s0 = unsafe { seqs.seq_slice(0) };
-        let take = s0.len().min(MAX_TRAIN_BP);
-        return s0[..take].to_vec();
+        let is_circ = !circular.is_empty() && circular[0] != 0;
+        if !is_circ {
+            let take = s0.len().min(MAX_TRAIN_BP);
+            return s0[..take].to_vec();
+        }
+        let mut joined =
+            Vec::with_capacity((s0.len() + circular::CIRC_TRAIN_PAD_MAX).min(MAX_TRAIN_BP));
+        append_training_contig(&mut joined, s0, true, MAX_TRAIN_BP);
+        return joined;
     }
     let mut total_est = 0usize;
     for i in 0..n {
+        let sl = unsafe { seqs.seq_len(i) };
+        let extra = if i < circular.len() && circular[i] != 0 {
+            sl.min(circular::CIRC_TRAIN_PAD_MAX)
+        } else {
+            0
+        };
         total_est = total_est
-            .saturating_add(unsafe { seqs.seq_len(i) })
+            .saturating_add(sl)
+            .saturating_add(extra)
             .saturating_add(TRAIN_LINKER.len());
     }
     let mut joined = Vec::with_capacity(total_est.min(MAX_TRAIN_BP + 32));
@@ -381,13 +399,8 @@ fn build_training_buffer(seqs: BlSeqsView) -> Vec<u8> {
             joined.extend_from_slice(TRAIN_LINKER);
         }
         let s = unsafe { seqs.seq_slice(i) };
-        let rem = MAX_TRAIN_BP.saturating_sub(joined.len());
-        if rem == 0 {
-            break;
-        }
-        let take = s.len().min(rem);
-        joined.extend_from_slice(&s[..take]);
-        if take < s.len() {
+        let is_circ = i < circular.len() && circular[i] != 0;
+        if append_training_contig(&mut joined, s, is_circ, MAX_TRAIN_BP) {
             break;
         }
     }
@@ -397,8 +410,10 @@ fn build_training_buffer(seqs: BlSeqsView) -> Vec<u8> {
     joined
 }
 
+#[allow(clippy::too_many_arguments)]
 fn train_from_seqs_inner(
     seqs: BlSeqsView,
+    circular: &[u8],
     closed: bool,
     do_mask: bool,
     cfg: CProdigalCfg,
@@ -407,7 +422,7 @@ fn train_from_seqs_inner(
     start_weight: f64,
     simd_mode: c_int,
 ) -> Option<Box<CTraining>> {
-    let raw = build_training_buffer(seqs);
+    let raw = build_training_buffer(seqs, circular);
     if raw.len() < 3 || raw.len() > c_int::MAX as usize {
         return None;
     }
@@ -468,9 +483,11 @@ impl BlProdigalTrainResult {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_prodigal_train(
     seqs: BlSeqsView,
+    circular_ptr: *const u8,
     closed: u8,
     mask: u8,
     min_mask: usize,
@@ -489,6 +506,11 @@ pub unsafe extern "C" fn bl_prodigal_train(
         unsafe { *out = BlProdigalTrainResult::empty() };
         return;
     }
+    let circ_slice = if circular_ptr.is_null() {
+        &[][..]
+    } else {
+        unsafe { slice_or_empty(circular_ptr, seqs.n_seqs) }
+    };
     let cfg = CProdigalCfg {
         min_gene: min_gene.max(3) as c_int,
         min_edge_gene: min_edge_gene.max(3) as c_int,
@@ -498,6 +520,7 @@ pub unsafe extern "C" fn bl_prodigal_train(
     let simd_mode = detect_simd_mode();
     let Some(tinf) = train_from_seqs_inner(
         seqs,
+        circ_slice,
         closed != 0,
         mask != 0,
         cfg,
@@ -567,15 +590,15 @@ impl BlGeneFindResult {
 }
 
 #[derive(Copy, Clone)]
-struct RawPredictedGene {
-    contig_idx: u32,
-    start: i32,
-    end: i32,
-    strand: i8,
-    partial_5p: u8,
-    partial_3p: u8,
-    trans_table: u8,
-    score: f32,
+pub(super) struct RawPredictedGene {
+    pub(super) contig_idx: u32,
+    pub(super) start: i32,
+    pub(super) end: i32,
+    pub(super) strand: i8,
+    pub(super) partial_5p: u8,
+    pub(super) partial_3p: u8,
+    pub(super) trans_table: u8,
+    pub(super) score: f32,
 }
 
 fn unpack_prodigal_genes(
@@ -612,10 +635,12 @@ enum PredictModel {
 unsafe impl Sync for CTraining {}
 unsafe impl Send for CTraining {}
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_gene_find_prodigal(
     seqs: BlSeqsView,
     comp_lut_ptr: *const u8,
+    circular_ptr: *const u8,
     meta: u8,
     closed: u8,
     mask: u8,
@@ -643,6 +668,11 @@ pub unsafe extern "C" fn bl_gene_find_prodigal(
         return;
     }
 
+    let circ_slice = if circular_ptr.is_null() {
+        &[][..]
+    } else {
+        unsafe { slice_or_empty(circular_ptr, n_seqs) }
+    };
     let comp_lut: &[u8; 256] = unsafe { &*comp_lut_ptr.cast::<[u8; 256]>() };
     let comp_upper = build_comp_upper(comp_lut);
 
@@ -678,6 +708,7 @@ pub unsafe extern "C" fn bl_gene_find_prodigal(
     } else {
         let Some(trained) = train_from_seqs_inner(
             seqs,
+            circ_slice,
             is_closed,
             do_mask,
             cfg,
@@ -696,22 +727,28 @@ pub unsafe extern "C" fn bl_gene_find_prodigal(
         && n_seqs <= 4
     {
         let mut out_vecs = Vec::with_capacity(n_seqs);
+        let mut circ_buf = Vec::new();
         for si in 0..n_seqs {
             let s_raw = unsafe { seqs.seq_slice(si) };
             if s_raw.len() < 3 || s_raw.len() > c_int::MAX as usize {
                 continue;
             }
+            let (pred_slice, left_pad, gc_override) =
+                prepare_contig_slice(s_raw, circ_slice, si, &mut circ_buf);
+            let used_circ = gc_override.is_some();
+            let eff_closed = if used_circ { 0 } else { c_int::from(is_closed) };
             let mut seq_bm = Vec::new();
             let mut rseq_bm = Vec::new();
             let mut masks = Vec::new();
-            let gc = encode_prodigal_bitmaps(
-                s_raw,
+            let raw_gc = encode_prodigal_bitmaps(
+                pred_slice,
                 do_mask,
                 cfg.min_mask as usize,
                 &mut seq_bm,
                 &mut rseq_bm,
                 &mut masks,
             );
+            let gc = gc_override.unwrap_or(raw_gc);
             let low = (0.88495 * gc - 0.0102337).min(0.65);
             let high = (0.86596 * gc + 0.1131991).max(0.35);
             let eligible: Vec<usize> = (0..NUM_META)
@@ -739,8 +776,8 @@ pub unsafe extern "C" fn bl_gene_find_prodigal(
                             &raw mut ws.0,
                             seq_bm.as_ptr(),
                             rseq_bm.as_ptr(),
-                            s_raw.len() as c_int,
-                            c_int::from(is_closed),
+                            pred_slice.len() as c_int,
+                            eff_closed,
                             m_ptr_val as *const CMask,
                             masks.len() as c_int,
                             &raw const cfg,
@@ -764,7 +801,20 @@ pub unsafe extern "C" fn bl_gene_find_prodigal(
                     best_raw = cands;
                 }
             }
-            out_vecs.push(unpack_prodigal_genes(&best_raw, si as u32, s_raw.len()));
+            let unpacked = if used_circ {
+                unpack_circular_prodigal_genes(
+                    &best_raw,
+                    si as u32,
+                    s_raw.len(),
+                    left_pad,
+                    pred_slice.len(),
+                    do_mask,
+                    max_overlap,
+                )
+            } else {
+                unpack_prodigal_genes(&best_raw, si as u32, s_raw.len())
+            };
+            out_vecs.push(unpacked);
         }
         out_vecs
     } else {
@@ -776,21 +826,27 @@ pub unsafe extern "C" fn bl_gene_find_prodigal(
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                 )
             },
-            |(ws, seq_bm, rseq_bm, masks), si| {
+            |(ws, seq_bm, rseq_bm, masks, circ_buf), si| {
                 let s_raw = unsafe { seqs.seq_slice(si) };
                 if s_raw.len() < 3 || s_raw.len() > c_int::MAX as usize {
                     return Vec::new();
                 }
-                let gc = encode_prodigal_bitmaps(
-                    s_raw,
+                let (pred_slice, left_pad, gc_override) =
+                    prepare_contig_slice(s_raw, circ_slice, si, circ_buf);
+                let used_circ = gc_override.is_some();
+                let eff_closed = if used_circ { 0 } else { c_int::from(is_closed) };
+                let raw_gc = encode_prodigal_bitmaps(
+                    pred_slice,
                     do_mask,
                     cfg.min_mask as usize,
                     seq_bm,
                     rseq_bm,
                     masks,
                 );
+                let gc = gc_override.unwrap_or(raw_gc);
                 let m_ptr = if masks.is_empty() {
                     ptr::null()
                 } else {
@@ -802,8 +858,8 @@ pub unsafe extern "C" fn bl_gene_find_prodigal(
                             &raw mut ws.0,
                             seq_bm.as_ptr(),
                             rseq_bm.as_ptr(),
-                            s_raw.len() as c_int,
-                            c_int::from(is_closed),
+                            pred_slice.len() as c_int,
+                            eff_closed,
                             m_ptr,
                             masks.len() as c_int,
                             &raw const cfg,
@@ -815,9 +871,9 @@ pub unsafe extern "C" fn bl_gene_find_prodigal(
                             &raw mut ws.0,
                             seq_bm.as_ptr(),
                             rseq_bm.as_ptr(),
-                            s_raw.len() as c_int,
+                            pred_slice.len() as c_int,
                             gc,
-                            c_int::from(is_closed),
+                            eff_closed,
                             m_ptr,
                             masks.len() as c_int,
                             &raw const cfg,
@@ -829,7 +885,19 @@ pub unsafe extern "C" fn bl_gene_find_prodigal(
                     return Vec::new();
                 }
                 let raw_genes = unsafe { slice_or_empty(ws.0.out_genes, ng as usize) };
-                unpack_prodigal_genes(raw_genes, si as u32, s_raw.len())
+                if used_circ {
+                    unpack_circular_prodigal_genes(
+                        raw_genes,
+                        si as u32,
+                        s_raw.len(),
+                        left_pad,
+                        pred_slice.len(),
+                        do_mask,
+                        max_overlap,
+                    )
+                } else {
+                    unpack_prodigal_genes(raw_genes, si as u32, s_raw.len())
+                }
             },
         )
     };

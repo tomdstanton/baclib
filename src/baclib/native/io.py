@@ -127,7 +127,7 @@ class BlMotifsParseResult(ctypes.Structure):
 
 @final
 class NativeIO:
-    r"""Static namespace wrapping `baclib_simd` sequence & graph I/O codecs."""
+    r"""Static namespace wrapping `baclib-core` sequence & graph I/O codecs."""
 
     _bound_lib: ClassVar[ctypes.CDLL | None] = None
 
@@ -136,10 +136,9 @@ class NativeIO:
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
-        vp, sz, ssz, u8, i32, f32 = (
+        vp, sz, u8, i32, f32 = (
             ctypes.c_void_p,
             ctypes.c_size_t,
-            ctypes.c_ssize_t,
             ctypes.c_uint8,
             ctypes.c_int32,
             ctypes.c_float,
@@ -151,24 +150,13 @@ class NativeIO:
         return (
             ("bl_fastq_parse_4line", [vp, sz, u8, u8, i32, sz, p_fq], None),
             ("bl_fastq_parse_4line_chunk", [vp, sz, u8, u8, i32, sz, sz, u8, p_sz, p_fq], None),
-            ("bl_fastq_verify_mate_ids", [vp, sz, vp, sz, sz, ctypes.POINTER(ssz)], u8),
             ("bl_fastq_format_batch", [vp, sz, sz, vp, sz, vp, sz, vp, vp, u8, sz, u8, u8, u8], BlBuf),
             (
                 "bl_fastq_sieve_chunk",
                 [vp, sz, u8, u8, u8, i32, sz, vp, vp, sz, u8, vp, sz, sz, sz, p_sz, p_fq],
                 None,
             ),
-            (
-                "bl_fastq_sieve_paired_chunk",
-                [vp, sz, vp, sz, u8, u8, u8, i32, sz, vp, vp, sz, u8, vp, sz, sz, sz, p_sz, p_sz, p_fq, p_fq],
-                None,
-            ),
             ("bl_fastq_sieve_file", [vp, sz, u8, u8, i32, sz, vp, vp, sz, u8, vp, sz, sz, sz, p_fq], None),
-            (
-                "bl_fastq_sieve_paired_files",
-                [vp, sz, vp, sz, u8, u8, i32, sz, vp, vp, sz, u8, vp, sz, sz, sz, p_fq, p_fq],
-                None,
-            ),
             ("bl_fasta_parse", [vp, sz, u8, u8, sz, ctypes.POINTER(BlFastaParseResult)], None),
             ("bl_fasta_format_batch", [vp, sz, sz, vp, sz, vp, vp, u8, sz], BlBuf),
             ("bl_genbank_parse", [vp, sz, u8, sz, p_ann], None),
@@ -326,21 +314,6 @@ class NativeIO:
             ctypes.byref(res),
         )
         return cls._unpack_fastq_result(res), int(consumed.value)
-
-    @classmethod
-    def fastq_verify_mate_ids(cls, ids1: Types.BytesArray, ids2: Types.BytesArray) -> int:
-        r"""Verify paired-end mate IDs in parallel via Rust, returning `-1` if valid or the first mismatch index."""
-        n = min(len(ids1), len(ids2))
-        if n == 0:
-            return -1
-        c1 = np.ascontiguousarray(ids1)
-        c2 = np.ascontiguousarray(ids2)
-        s1, s2 = int(c1.dtype.itemsize), int(c2.dtype.itemsize)
-        u1 = c1.view(np.uint8) if s1 > 0 else Types.EMPTY_U8
-        u2 = c2.view(np.uint8) if s2 > 0 else Types.EMPTY_U8
-        bad = ctypes.c_ssize_t(-1)
-        ok = int(cls._lib().bl_fastq_verify_mate_ids(Native.ptr(u1), s1, Native.ptr(u2), s2, n, ctypes.byref(bad)))
-        return -1 if ok != 0 else int(bad.value)
 
     @classmethod
     def fastq_format_batch(
@@ -830,57 +803,6 @@ class NativeIO:
         return cls._unpack_fastq_result(res), int(consumed.value)
 
     @classmethod
-    def fastq_sieve_paired_chunk(
-        cls,
-        u8_buf1: Types.UInt8Array,
-        u8_buf2: Types.UInt8Array,
-        eof: bool,
-        truncate_id: bool,
-        uppercase: bool,
-        phred_offset: int,
-        max_pairs: int,
-        seed_lut: Types.UInt64Array,
-        comp_seed_lut: Types.UInt64Array,
-        k: int,
-        canonical: bool,
-        bloom_words: Types.UInt64Array,
-        n_blocks: int,
-        num_hashes: int,
-        min_hits: int,
-    ) -> tuple[
-        tuple[bool, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array],
-        tuple[bool, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array],
-        int,
-        int,
-    ]:
-        res1, res2 = BlFastqParseResult(), BlFastqParseResult()
-        c1, c2 = ctypes.c_size_t(0), ctypes.c_size_t(0)
-        cls._lib().bl_fastq_sieve_paired_chunk(
-            Native.ptr(u8_buf1),
-            len(u8_buf1),
-            Native.ptr(u8_buf2),
-            len(u8_buf2),
-            int(bool(eof)),
-            int(bool(truncate_id)),
-            int(bool(uppercase)),
-            int(phred_offset),
-            int(max_pairs),
-            Native.ptr(seed_lut),
-            Native.ptr(comp_seed_lut) if canonical else 0,
-            int(k),
-            int(bool(canonical)),
-            Native.ptr(bloom_words),
-            int(n_blocks),
-            int(num_hashes),
-            int(min_hits),
-            ctypes.byref(c1),
-            ctypes.byref(c2),
-            ctypes.byref(res1),
-            ctypes.byref(res2),
-        )
-        return cls._unpack_fastq_result(res1), cls._unpack_fastq_result(res2), int(c1.value), int(c2.value)
-
-    @classmethod
     def fastq_sieve_file(
         cls,
         path_bytes: bytes,
@@ -919,52 +841,6 @@ class NativeIO:
             ctypes.byref(res),
         )
         return cls._unpack_fastq_result(res)
-
-    @classmethod
-    def fastq_sieve_paired_files(
-        cls,
-        path1_bytes: bytes,
-        path2_bytes: bytes,
-        truncate_id: bool,
-        uppercase: bool,
-        phred_offset: int,
-        max_pairs: int,
-        seed_lut: Types.UInt64Array,
-        comp_seed_lut: Types.UInt64Array,
-        k: int,
-        canonical: bool,
-        bloom_words: Types.UInt64Array,
-        n_blocks: int,
-        num_hashes: int,
-        min_hits: int,
-    ) -> tuple[
-        tuple[bool, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array],
-        tuple[bool, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array],
-    ]:
-        p1 = np.frombuffer(path1_bytes, dtype=np.uint8)
-        p2 = np.frombuffer(path2_bytes, dtype=np.uint8)
-        res1, res2 = BlFastqParseResult(), BlFastqParseResult()
-        cls._lib().bl_fastq_sieve_paired_files(
-            Native.ptr(p1),
-            len(p1),
-            Native.ptr(p2),
-            len(p2),
-            int(bool(truncate_id)),
-            int(bool(uppercase)),
-            int(phred_offset),
-            int(max_pairs),
-            Native.ptr(seed_lut),
-            Native.ptr(comp_seed_lut) if canonical else 0,
-            int(k),
-            int(bool(canonical)),
-            Native.ptr(bloom_words),
-            int(n_blocks),
-            int(num_hashes),
-            int(min_hits),
-            ctypes.byref(res1),
-            ctypes.byref(res2),
-        )
-        return cls._unpack_fastq_result(res1), cls._unpack_fastq_result(res2)
 
     # MEME & TRANSFAC Motif Codecs -------------------------------------------------------------------------------------
     @staticmethod

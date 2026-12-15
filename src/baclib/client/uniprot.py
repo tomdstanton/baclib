@@ -1,7 +1,6 @@
 """Binary-first streaming and batch client for the UniProt REST API (`uniprotkb`, `uniref`, `uniparc`)."""
 
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
 from itertools import islice
 from typing import Any, ClassVar, Literal, Self
 
@@ -74,7 +73,6 @@ class UniProtEntry(View["UniProtEntries"]):
         return self._batch.sequences[self._index].seq
 
 
-@dataclass(frozen=True, slots=True)
 class UniProtEntries(Batch[UniProtEntry]):
     """Contiguous Structure-of-Arrays batch of UniProt metadata records with an embedded [`Seqs`][baclib.seq.models.Seqs] batch."""
 
@@ -406,15 +404,29 @@ class UniProtClient(Client):
         )
         return UniProtEntries.from_tsv_bytes(raw, limit=limit)
 
-    def get_entry(
+    def fetch_entries(
         self,
-        accession: str | bytes,
+        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
         *,
         database: Database = "uniprotkb",
-    ) -> UniProtEntry | None:
-        """Fetch a single [`UniProtEntry`][baclib.client.uniprot.UniProtEntry] by accession (`None` on HTTP 404)."""
-        if not (clean := self._to_str(accession).strip()):
-            return None
+        fields: Sequence[str | bytes] | None = None,
+    ) -> UniProtEntries:
+        """Fetch one or more UniProt entries by accession into a [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] SoA batch."""
+        raw_seq: Sequence[Any] = (
+            (accessions,)
+            if isinstance(accessions, (str, bytes, np.bytes_))
+            else (accessions.tolist() if isinstance(accessions, np.ndarray) else accessions)
+        )
+        clean_accs: list[str] = []
+        seen: set[str] = set()
+        for item in raw_seq:
+            tok = self._to_str(item).strip()
+            if tok and tok not in seen:
+                seen.add(tok)
+                clean_accs.append(tok)
+        if not clean_accs:
+            return UniProtEntries.empty()
+
         match database:
             case "uniprotkb":
                 key_field = "accession"
@@ -422,10 +434,19 @@ class UniProtClient(Client):
                 key_field = "id"
             case _:
                 key_field = "upi"
-        entries = self.search(
-            f"{key_field}:{clean}",
-            database=database,
-            limit=1,
-            include_fragments=True,
-        )
-        return entries[0] if len(entries) > 0 else None
+
+        chunk_size = 100
+        batches: list[UniProtEntries] = []
+        for start in range(0, len(clean_accs), chunk_size):
+            chunk = clean_accs[start : start + chunk_size]
+            query = " OR ".join(f"{key_field}:{acc}" for acc in chunk)
+            batch = self.search(
+                query,
+                database=database,
+                limit=len(chunk),
+                include_fragments=True,
+                fields=fields,
+            )
+            if len(batch) > 0:
+                batches.append(batch)
+        return UniProtEntries.concat(batches) if batches else UniProtEntries.empty()

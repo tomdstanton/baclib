@@ -1,7 +1,6 @@
 r"""Position-specific `ProfileAligner` (`Profiles` / `Motifs` x `Seqs` via `block-aligner` `AAProfile`) and iterative `search`."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -21,7 +20,6 @@ from baclib.struct import Struct
 from baclib.types import Types
 
 
-@dataclass(frozen=True, slots=True)
 class ProfileAligner(Struct):
     r"""Position-specific `block-aligner` SIMD PSSM aligner and iterative `MMseqs2`-style profile search engine."""
 
@@ -109,7 +107,7 @@ class ProfileAligner(Struct):
                     return PairwiseAlignments.empty()
                 if np.any(guide.strands < 0) and not alph.supports_canonical:
                     raise ValueError(f"Reverse-strand Anchors require a complement-capable alphabet, got {alph}.")
-                unpacked = NativeAlign.profile_align_batched(
+                return NativeAlign.profile_align_batched(
                     self,
                     queries,
                     targets,
@@ -127,8 +125,8 @@ class ProfileAligner(Struct):
                     emit_cigar=eff_cigar,
                     both_strands=False,
                     default_strand=def_st,
+                    out_cls=PairwiseAlignments,
                 )
-                return PairwiseAlignments._from_native(unpacked)
             case None:
                 has_idx = query_indices is not None or target_indices is not None
                 q_arr, t_arr = SubstitutionMatrix.validate_pairs(
@@ -138,7 +136,7 @@ class ProfileAligner(Struct):
                 if n_pairs == 0:
                     return PairwiseAlignments.empty()
 
-                unpacked = NativeAlign.profile_align_batched(
+                return NativeAlign.profile_align_batched(
                     self,
                     queries,
                     targets,
@@ -156,8 +154,8 @@ class ProfileAligner(Struct):
                     emit_cigar=eff_cigar,
                     both_strands=eff_both,
                     default_strand=def_st,
+                    out_cls=PairwiseAlignments,
                 )
-                return PairwiseAlignments._from_native(unpacked)
 
     def search(
         self,

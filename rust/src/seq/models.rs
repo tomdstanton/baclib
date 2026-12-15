@@ -2,6 +2,9 @@
 //! `internal_stops`, 16-codon SIMD `translate`, `reads_qc_stats`, `reads_trim_bounds`,
 //! and circular canonicalization).
 
+pub mod dedup;
+pub use dedup::*;
+
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
@@ -275,24 +278,52 @@ pub(crate) unsafe fn pack_cds_intervals(
         alloc_vec_with::<u8>(total_nt, |raw_p| {
             let dst_p = SendMutPtr(raw_p);
             parallel_for(n, 128, |is, ie| {
+                let mut wrap_tmp: Vec<u8> = Vec::new();
                 for i in is..ie {
                     let ci = contig_indices[i] as usize;
                     let s_raw = seqs.seq_slice(ci);
+                    let p_len = s_raw.len();
                     let st = starts[i].max(0) as usize;
-                    let en = (ends[i].max(0) as usize).min(s_raw.len());
-                    if en <= st {
+                    let raw_en = ends[i].max(0) as usize;
+                    if p_len == 0 || st >= p_len || raw_en <= st {
                         continue;
                     }
-                    let ln = en - st;
+                    let ln = raw_en - st;
                     let off = cds_offsets[i].max(0) as usize;
                     if off.saturating_add(ln) > total_nt {
                         continue;
                     }
                     let dst = std::slice::from_raw_parts_mut(dst_p.ptr().add(off), ln);
-                    if strands[i] >= 0 {
-                        crate::soa::simd::copy_uppercase_simd(&s_raw[st..en], dst);
+                    if raw_en <= p_len {
+                        if strands[i] >= 0 {
+                            crate::soa::simd::copy_uppercase_simd(&s_raw[st..raw_en], dst);
+                        } else {
+                            reverse_complement_slice(&s_raw[st..raw_en], dst, comp_upper);
+                        }
+                    } else if strands[i] >= 0 {
+                        let mut written = 0usize;
+                        let mut cur = st;
+                        while written < ln {
+                            let chunk = (p_len - cur).min(ln - written);
+                            crate::soa::simd::copy_uppercase_simd(
+                                &s_raw[cur..cur + chunk],
+                                &mut dst[written..written + chunk],
+                            );
+                            written += chunk;
+                            cur = 0;
+                        }
                     } else {
-                        reverse_complement_slice(&s_raw[st..en], dst, comp_upper);
+                        wrap_tmp.clear();
+                        wrap_tmp.reserve(ln);
+                        let mut written = 0usize;
+                        let mut cur = st;
+                        while written < ln {
+                            let chunk = (p_len - cur).min(ln - written);
+                            wrap_tmp.extend_from_slice(&s_raw[cur..cur + chunk]);
+                            written += chunk;
+                            cur = 0;
+                        }
+                        reverse_complement_slice(&wrap_tmp, dst, comp_upper);
                     }
                 }
             });

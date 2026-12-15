@@ -1,15 +1,14 @@
 r"""Plan7 Profile-HMM SoA containers (`HmmProfile`, `HmmProfiles`, `HmmHits`, `Domains`) and `HmmAligner` backed by vendored HMMER 3.4."""
 
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import field
 from enum import IntEnum
 from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
-from baclib.arrow import Arrow
-from baclib.interval import Interval, Intervals, Strand
+from baclib.interval import Interval, Intervals
 from baclib.native.hmm import HmmerBankHandle, NativeHmm
 from baclib.seq.align.anchors import Anchors
 from baclib.seq.align.cigar import Cigar, Cigars
@@ -53,6 +52,17 @@ class HmmProfile(View["HmmProfiles"]):
 
     __slots__ = ()
     _batch: HmmProfiles
+    _view_fields: ClassVar[tuple[str, ...]] = (
+        "id",
+        "accession",
+        "match_emissions",
+        "insert_emissions",
+        "transitions",
+        "entry_insert_emissions",
+        "entry_transitions",
+        "compo",
+        "stats",
+    )
     id: Column[bytes] = Column("ids", bytes)
     accession: Column[bytes] = Column("accessions", bytes)
     entry_insert_emissions: Column[Types.Float32Array] = Column("entry_insert_emissions")
@@ -149,7 +159,6 @@ class HmmProfile(View["HmmProfiles"]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class HmmProfiles(RaggedBatch[HmmProfile]):
     r"""Ragged Structure-of-Arrays (SoA) batch of Plan7 Profile-HMMs (HMMER 3.4 compatible)."""
 
@@ -190,58 +199,67 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
 
     def __post_init__(self) -> None:
         n = len(self.offsets)
-        me = np.ascontiguousarray(self.match_emissions, dtype=np.float32)
-        tr = np.ascontiguousarray(self.transitions, dtype=np.float32)
-        if me.size == 0:
+        me = self.match_emissions
+        tr = self.transitions
+        if me.size == 0 and me.shape != (0, 20):
             me = np.empty((0, 20), dtype=np.float32)
-        if tr.size == 0:
+            object.__setattr__(self, "match_emissions", me)
+        if tr.size == 0 and tr.shape != (0, 7):
             tr = np.empty((0, 7), dtype=np.float32)
+            object.__setattr__(self, "transitions", tr)
         tot = len(me)
-        if me.ndim != 2 or me.shape[1] != 20 or tr.ndim != 2 or tr.shape != (tot, 7):
+        if me.shape[1] != 20 or tr.shape != (tot, 7):
             raise ValueError(f"Expected match_emissions (L, 20) and transitions (L, 7), got {me.shape} and {tr.shape}.")
 
-        if self.insert_emissions.size == 0:
+        ie = self.insert_emissions
+        if ie.size == 0 and (tot > 0 or ie.shape != (0, 20)):
             ie = np.empty((0, 20), dtype=np.float32) if tot == 0 else np.tile(self.AMINO_BG, (tot, 1))
-        else:
-            ie = np.ascontiguousarray(self.insert_emissions, dtype=np.float32)
-        if ie.ndim != 2 or ie.shape != (tot, 20):
+            object.__setattr__(self, "insert_emissions", ie)
+        if ie.shape != (tot, 20):
             raise ValueError(f"Expected insert_emissions ({tot}, 20), got {ie.shape}.")
 
-        et = (
-            np.empty((0, 7), dtype=np.float32)
-            if self.entry_transitions.size == 0 and n == 0
-            else np.ascontiguousarray(self.entry_transitions, dtype=np.float32).reshape(n, 7)
-        )
-        if self.entry_insert_emissions.size == 0:
-            eie = np.empty((0, 20), dtype=np.float32) if n == 0 else np.tile(self.AMINO_BG, (n, 1))
-        else:
-            eie = np.ascontiguousarray(self.entry_insert_emissions, dtype=np.float32).reshape(n, 20)
+        et = self.entry_transitions
+        if et.size == 0 and n == 0:
+            if et.shape != (0, 7):
+                object.__setattr__(self, "entry_transitions", np.empty((0, 7), dtype=np.float32))
+        elif et.shape != (n, 7):
+            object.__setattr__(self, "entry_transitions", et.reshape(n, 7))
 
-        if self.compo.size == 0:
-            cp = np.empty((0, 20), dtype=np.float32) if n == 0 else np.full((n, 20), np.nan, dtype=np.float32)
-        else:
-            cp = np.ascontiguousarray(self.compo, dtype=np.float32).reshape(n, 20)
+        eie = self.entry_insert_emissions
+        if eie.size == 0:
+            if n > 0 or eie.shape != (0, 20):
+                object.__setattr__(
+                    self,
+                    "entry_insert_emissions",
+                    np.empty((0, 20), dtype=np.float32) if n == 0 else np.tile(self.AMINO_BG, (n, 1)),
+                )
+        elif eie.shape != (n, 20):
+            object.__setattr__(self, "entry_insert_emissions", eie.reshape(n, 20))
 
-        if self.stats.size == 0 and n == 0:
-            st = np.empty((0, 12), dtype=np.float32)
-        else:
-            st_raw = np.ascontiguousarray(self.stats, dtype=np.float32)
-            if st_raw.shape == (n, 8) or (n > 0 and st_raw.size == n * 8 and st_raw.size != n * 12):
-                st = np.full((n, 12), np.nan, dtype=np.float32)
-                st[:, :8] = st_raw.reshape(n, 8)
-            else:
-                st = st_raw.reshape(n, 12)
+        cp = self.compo
+        if cp.size == 0:
+            if n > 0 or cp.shape != (0, 20):
+                object.__setattr__(
+                    self,
+                    "compo",
+                    np.empty((0, 20), dtype=np.float32) if n == 0 else np.full((n, 20), np.nan, dtype=np.float32),
+                )
+        elif cp.shape != (n, 20):
+            object.__setattr__(self, "compo", cp.reshape(n, 20))
 
-        acc = np.zeros(n, dtype="|S1") if len(self.accessions) == 0 and n > 0 else self.accessions
-        object.__setattr__(self, "accessions", acc)
-        object.__setattr__(self, "match_emissions", me)
-        object.__setattr__(self, "insert_emissions", ie)
-        object.__setattr__(self, "transitions", tr)
-        object.__setattr__(self, "entry_insert_emissions", eie)
-        object.__setattr__(self, "entry_transitions", et)
-        object.__setattr__(self, "compo", cp)
-        object.__setattr__(self, "stats", st)
-        self._freeze_arrays()
+        st_raw = self.stats
+        if st_raw.size == 0 and n == 0:
+            if st_raw.shape != (0, 12):
+                object.__setattr__(self, "stats", np.empty((0, 12), dtype=np.float32))
+        elif st_raw.shape == (n, 8) or (n > 0 and st_raw.size == n * 8 and st_raw.size != n * 12):
+            st = np.full((n, 12), np.nan, dtype=np.float32)
+            st[:, :8] = st_raw.reshape(n, 8)
+            object.__setattr__(self, "stats", st)
+        elif st_raw.shape != (n, 12):
+            object.__setattr__(self, "stats", st_raw.reshape(n, 12))
+
+        if len(self.accessions) == 0 and n > 0:
+            object.__setattr__(self, "accessions", np.zeros(n, dtype="|S1"))
 
     @classmethod
     def empty(cls) -> Self:
@@ -260,32 +278,6 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
             e20.copy(),
             e20.copy(),
         )
-
-    @classmethod
-    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
-        ie_k = f"{prefix}insert_emissions"
-        eie_k = f"{prefix}entry_insert_emissions"
-        cp_k = f"{prefix}compo"
-        if ie_k in cols and eie_k in cols and cp_k in cols:
-            return super()._from_arrow_columns(cols, prefix=prefix)
-        patched = dict(cols)
-        n_rec = len(cols[f"{prefix}ids"]) if f"{prefix}ids" in cols else 0
-        if ie_k not in patched and f"{prefix}match_emissions" in patched:
-            me_col = patched[f"{prefix}match_emissions"]
-            if isinstance(me_col, Arrow.Column):
-                tot = len(me_col.values)
-                ie_vals = np.empty((0, 20), dtype=np.float32) if tot == 0 else np.tile(cls.AMINO_BG, (tot, 1))
-                patched[ie_k] = Arrow.Column(me_col.offsets, me_col.lengths, ie_vals, binary=False)
-            else:
-                tot = len(me_col)
-                patched[ie_k] = np.empty((0, 20), dtype=np.float32) if tot == 0 else np.tile(cls.AMINO_BG, (tot, 1))
-        if eie_k not in patched:
-            patched[eie_k] = np.empty((0, 20), dtype=np.float32) if n_rec == 0 else np.tile(cls.AMINO_BG, (n_rec, 1))
-        if cp_k not in patched:
-            patched[cp_k] = (
-                np.empty((0, 20), dtype=np.float32) if n_rec == 0 else np.full((n_rec, 20), np.nan, dtype=np.float32)
-            )
-        return super()._from_arrow_columns(patched, prefix=prefix)
 
     def _needs_calibration(self) -> bool:
         if len(self) == 0:
@@ -490,7 +482,6 @@ class HmmHit(View["HmmHits"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class HmmHits(Batch[HmmHit]):
     r"""First-class SoA batch of HMMER 3.4 Plan7 Profile-HMM domain hits with envelopes, sequence/domain scores, $E$-values, and `Cigars`."""
 
@@ -526,74 +517,6 @@ class HmmHits(Batch[HmmHit]):
                 object.__setattr__(self, "seq_evalues", self.evalues.copy())
             if len(self.c_evalues) == 0:
                 object.__setattr__(self, "c_evalues", self.evalues.copy())
-        self._freeze_arrays()
-
-    @classmethod
-    def _from_native(cls, unpacked: tuple[Any, ...]) -> Self:
-        (
-            q_idx,
-            t_idx,
-            bit_scores,
-            null2_bits,
-            pvalues,
-            evalues,
-            mean_post,
-            scores,
-            matches,
-            mismatches,
-            gaps,
-            q_starts,
-            q_ends,
-            t_starts,
-            t_ends,
-            cigar_ops,
-            cigar_offsets,
-            cigar_lengths,
-            env_starts,
-            env_ends,
-            seq_bit_scores,
-            seq_evalues,
-            c_evalues,
-        ) = unpacked
-        n = len(bit_scores)
-        if n == 0:
-            return cls.empty()
-        unstranded = np.full(n, int(Strand.UNSTRANDED), dtype=np.int8)
-        return cls(
-            query_indices=q_idx,
-            target_indices=t_idx,
-            bit_scores=bit_scores,
-            null2_bits=null2_bits,
-            pvalues=pvalues,
-            evalues=evalues,
-            mean_posteriors=mean_post,
-            scores=scores,
-            matches=matches,
-            mismatches=mismatches,
-            gaps=gaps,
-            query_intervals=Intervals(q_starts, q_ends, unstranded),
-            target_intervals=Intervals(t_starts, t_ends, unstranded.copy()),
-            cigars=Cigars(cigar_ops, cigar_offsets, cigar_lengths),
-            envelope_intervals=Intervals(env_starts, env_ends, unstranded.copy()),
-            seq_bit_scores=seq_bit_scores,
-            seq_evalues=seq_evalues,
-            c_evalues=c_evalues,
-        )
-
-    @classmethod
-    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
-        env_p, tgt_p = f"{prefix}envelope_intervals.", f"{prefix}target_intervals."
-        sbs_k, sev_k, cev_k = f"{prefix}seq_bit_scores", f"{prefix}seq_evalues", f"{prefix}c_evalues"
-        has_env = any(k.startswith(env_p) for k in cols)
-        if has_env and sbs_k in cols and sev_k in cols and cev_k in cols:
-            return super()._from_arrow_columns(cols, prefix=prefix)
-        patched = dict(cols)
-        if not has_env:
-            patched.update({f"{env_p}{k[len(tgt_p) :]}": v for k, v in cols.items() if k.startswith(tgt_p)})
-        for dst_k, src_k in ((sbs_k, f"{prefix}bit_scores"), (sev_k, f"{prefix}evalues"), (cev_k, f"{prefix}evalues")):
-            if dst_k not in patched and src_k in patched:
-                patched[dst_k] = patched[src_k]
-        return super()._from_arrow_columns(patched, prefix=prefix)
 
     def to_alignments(self) -> PairwiseAlignments:
         r"""Convert `self` into [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] (`scores = round(2 * bit_scores)`)."""
@@ -771,7 +694,6 @@ class Domain(View["Domains"]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class Domains(RaggedBatch[Domain]):
     r"""Ragged Structure-of-Arrays (SoA) batch of N-to-C non-overlapping protein domain architectures."""
 
@@ -797,7 +719,6 @@ class Domains(RaggedBatch[Domain]):
 
 
 # 3. Vendored HMMER 3.4 SIMD Plan7 Search & Multi-Domain Alignment Engine (`HmmAligner`) -------------------------------
-@dataclass(frozen=True, slots=True)
 class HmmAligner(Struct):
     r"""SIMD Plan7 Profile-HMM homology search and stochastic multi-domain aligner powered by vendored HMMER 3.4."""
 
@@ -837,7 +758,7 @@ class HmmAligner(Struct):
         eff_cig = self.emit_cigar if emit_cigar is None else bool(emit_cigar)
         eff_z = len(targets) if db_size is None else max(1, int(db_size))
         bank = hmms._get_bank(seed=self.seed)
-        unpacked = NativeHmm.hmm_align(
+        return NativeHmm.hmm_align(
             hmms,
             targets,
             bank_ptr=bank.ptr,
@@ -860,8 +781,8 @@ class HmmAligner(Struct):
             multi_domain=multi_domain,
             emit_cigar=eff_cig,
             seed=self.seed,
+            out_cls=HmmHits,
         )
-        return HmmHits._from_native(unpacked)
 
     def __call__(
         self,

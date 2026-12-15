@@ -23,7 +23,7 @@ class _BaseFastqIO:
 class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
     r"""High-performance stateful FASTQ stream iterator and parallel SIMD batch loader."""
 
-    __slots__ = ("_truncate_id", "_uppercase", "_phred_offset")
+    __slots__ = ("_truncate_id", "_uppercase", "_phred_offset", "_buf", "_eof", "_rem")
 
     def __init__(
         self,
@@ -39,6 +39,9 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         self._truncate_id = bool(truncate_id)
         self._uppercase = bool(uppercase)
         self._phred_offset = int(phred_offset)
+        self._buf = bytearray()
+        self._eof = False
+        self._rem: Reads | None = None
         super().__init__(handle, chunk_size=chunk_size)
 
     @classmethod
@@ -210,64 +213,123 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
             return Reads.empty()
         return Reads.from_parts(ids_l, seqs_l, quals_l, normalize=False, uppercase=False, phred_offset=phred_offset)
 
-    def _iter_records(self) -> Iterator[Read]:
-        buf = bytearray()
+    def _pull_chunk_batch(self, max_recs: int = 0, max_bp: int = 0) -> Reads | None:
+        if self._rem is not None and len(self._rem) > 0:
+            out = self._rem
+            self._rem = None
+            return out
+        buf = self._buf
         while True:
-            chunk = self._handle.read(self._chunk_size)
-            eof = not chunk
-            if chunk:
-                buf.extend(chunk)
+            if not self._eof and not buf:
+                chunk = self._handle.read(self._chunk_size)
+                if not chunk:
+                    self._eof = True
+                else:
+                    buf.extend(chunk)
             if not buf:
-                break
-            u8_view = np.frombuffer(buf, dtype=np.uint8)
-            res_c, consumed = NativeIO.fastq_parse_4line_chunk(
-                u8_view,
-                self._truncate_id,
-                self._uppercase,
-                self._phred_offset,
-                0,
-                0,
-                eof,
-            )
-            del u8_view
-            if res_c[0]:
-                if consumed > 0:
-                    del buf[:consumed]
-                elif eof:
-                    buf.clear()
-                batch_c = self._tuple_to_reads(res_c)
-                if len(batch_c) > 0:
-                    yield from batch_c
-            else:
-                ids_l, seqs_l, quals_l = self._consume_records_from_buffer(
-                    buf,
-                    eof=eof,
-                    truncate_id=self._truncate_id,
-                    uppercase=self._uppercase,
+                return None
+            while True:
+                u8_view = np.frombuffer(buf, dtype=np.uint8)
+                res_c, consumed = NativeIO.fastq_parse_4line_chunk(
+                    u8_view,
+                    self._truncate_id,
+                    self._uppercase,
+                    self._phred_offset,
+                    max_recs,
+                    max_bp,
+                    self._eof,
                 )
-                if ids_l:
-                    yield from Reads.from_parts(
-                        ids_l, seqs_l, quals_l, normalize=False, uppercase=False, phred_offset=self._phred_offset
+                del u8_view
+                if res_c[0]:
+                    if consumed > 0:
+                        del buf[:consumed]
+                    elif self._eof:
+                        buf.clear()
+                    batch_c = self._tuple_to_reads(res_c)
+                    if len(batch_c) > 0:
+                        return batch_c
+                else:
+                    ids_l, seqs_l, quals_l = self._consume_records_from_buffer(
+                        buf,
+                        eof=self._eof,
+                        truncate_id=self._truncate_id,
+                        uppercase=self._uppercase,
+                        limit=max_recs if max_recs > 0 else None,
                     )
-            if eof:
-                break
+                    if ids_l:
+                        return Reads.from_parts(
+                            ids_l, seqs_l, quals_l, normalize=False, uppercase=False, phred_offset=self._phred_offset
+                        )
+                if self._eof:
+                    return None
+                chunk = self._handle.read(self._chunk_size)
+                if not chunk:
+                    self._eof = True
+                else:
+                    buf.extend(chunk)
+
+    def iter_batches(self, batch_size: int = 4096) -> Iterator[Reads]:
+        r"""Stream vectorized Rust SIMD [`Reads`][baclib.seq.models.Reads] batches of up to `batch_size` records."""
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+        target = int(batch_size)
+        acc: list[Reads] = []
+        acc_n = 0
+        while (batch := self._pull_chunk_batch()) is not None:
+            pos = 0
+            n_b = len(batch)
+            while pos < n_b:
+                need = target - acc_n
+                take = min(need, n_b - pos)
+                sub = batch if (pos == 0 and take == n_b) else batch[pos : pos + take]
+                pos += take
+                if acc_n == 0 and take == target:
+                    if pos < n_b:
+                        self._rem = batch[pos:]
+                    yield sub
+                    if self._rem is not None:
+                        batch = self._rem
+                        self._rem = None
+                        pos, n_b = 0, len(batch)
+                    continue
+                acc.append(sub)
+                acc_n += take
+                if acc_n == target:
+                    out = acc[0] if len(acc) == 1 else Reads.concat(acc)
+                    acc.clear()
+                    acc_n = 0
+                    if pos < n_b:
+                        self._rem = batch[pos:]
+                    yield out
+                    if self._rem is not None:
+                        batch = self._rem
+                        self._rem = None
+                        pos, n_b = 0, len(batch)
+        if acc:
+            yield acc[0] if len(acc) == 1 else Reads.concat(acc)
+
+    def _iter_records(self) -> Iterator[Read]:
+        while (batch := self._pull_chunk_batch()) is not None:
+            n = len(batch)
+            for i in range(n):
+                self._rem = batch[i + 1 :] if i + 1 < n else None
+                yield batch[i]
 
     def load(self, limit: int | None = None, *, max_bases: int | None = None) -> Reads:
         if (limit is not None and limit <= 0) or (max_bases is not None and max_bases <= 0):
             return Reads.empty()
-        if limit is None and max_bases is None and (self._raw_bytes is not None or isinstance(self._handle, BytesIO)):
-            return self.parse_bytes(
-                self._read_all_bytes(),
-                truncate_id=self._truncate_id,
-                uppercase=self._uppercase,
-                phred_offset=self._phred_offset,
-                limit=limit,
-            )
-
-        target = int(limit) if limit is not None else (1 << 60)
-        bp_cap = min(int(max_bases), 2_000_000_000) if max_bases is not None else 2_000_000_000
-        if limit is None and max_bases is None:
+        is_fresh = not self._eof and not self._buf and self._rem is None and not self._stream_started
+        if limit is None and max_bases is None and is_fresh:
+            if self._raw_bytes is not None or isinstance(self._handle, BytesIO):
+                self._eof = True
+                return self.parse_bytes(
+                    self._read_all_bytes(),
+                    truncate_id=self._truncate_id,
+                    uppercase=self._uppercase,
+                    phred_offset=self._phred_offset,
+                )
             raw_all = self._read_all_bytes()
+            self._eof = True
             if memoryview(raw_all).nbytes < 3_800_000_000:
                 return self.parse_bytes(
                     raw_all,
@@ -275,143 +337,40 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                     uppercase=self._uppercase,
                     phred_offset=self._phred_offset,
                 )
-            buf = bytearray(raw_all)
-        else:
-            buf = bytearray()
+            self._buf = bytearray(raw_all)
 
+        target = int(limit) if limit is not None else (1 << 60)
+        bp_cap = min(int(max_bases), 2_000_000_000) if max_bases is not None else 2_000_000_000
         batches: list[Reads] = []
         acc_recs = 0
         acc_bp = 0
         while acc_recs < target and acc_bp < bp_cap:
-            chunk = self._handle.read(self._chunk_size)
-            eof = not chunk
-            if chunk:
-                buf.extend(chunk)
-            if not buf:
-                break
             rem = target - acc_recs
             rem_bp = max(bp_cap - acc_bp, 1)
-            u8_view = np.frombuffer(buf, dtype=np.uint8)
-            res_c, consumed = NativeIO.fastq_parse_4line_chunk(
-                u8_view,
-                self._truncate_id,
-                self._uppercase,
-                self._phred_offset,
-                0 if rem >= (1 << 59) else rem,
-                rem_bp,
-                eof,
-            )
-            del u8_view
-            if res_c[0]:
-                if consumed > 0:
-                    del buf[:consumed]
-                elif eof:
-                    buf.clear()
-                batch_c = self._tuple_to_reads(res_c)
-                if len(batch_c) > 0:
-                    cum_bp = np.cumsum(batch_c.lengths, dtype=np.int64) + acc_bp
-                    if cum_bp[-1] > bp_cap:
-                        keep_n = int(np.searchsorted(cum_bp, bp_cap, side="right"))
-                        if acc_bp == 0 and keep_n == 0:
-                            keep_n = 1
-                        if keep_n > 0:
-                            sub = batch_c[:keep_n]
-                            batches.append(sub)
-                        break
-                    batches.append(batch_c)
-                    acc_recs += len(batch_c)
-                    acc_bp = int(cum_bp[-1])
-            else:
-                ids_l, seqs_l, quals_l = self._consume_records_from_buffer(
-                    buf,
-                    eof=eof,
-                    truncate_id=self._truncate_id,
-                    uppercase=self._uppercase,
-                    limit=rem,
-                )
-                if ids_l:
-                    keep_ids: list[bytes] = []
-                    keep_seqs: list[bytes] = []
-                    keep_quals: list[bytes] = []
-                    hit_cap = False
-                    for rid, rs, rq in zip(ids_l, seqs_l, quals_l, strict=True):
-                        if acc_bp > 0 and acc_bp + len(rs) > bp_cap:
-                            hit_cap = True
-                            break
-                        keep_ids.append(rid)
-                        keep_seqs.append(rs)
-                        keep_quals.append(rq)
-                        acc_bp += len(rs)
-                    if keep_ids:
-                        batches.append(
-                            Reads.from_parts(
-                                keep_ids,
-                                keep_seqs,
-                                keep_quals,
-                                normalize=False,
-                                uppercase=False,
-                                phred_offset=self._phred_offset,
-                            )
-                        )
-                        acc_recs += len(keep_ids)
-                    if hit_cap:
-                        break
-            if eof:
+            batch_c = self._pull_chunk_batch(0 if rem >= (1 << 59) else rem, rem_bp)
+            if batch_c is None:
                 break
+            if len(batch_c) > rem:
+                self._rem = batch_c[rem:]
+                batch_c = batch_c[:rem]
+            cum_bp = np.cumsum(batch_c.lengths, dtype=np.int64) + acc_bp
+            if cum_bp[-1] > bp_cap:
+                keep_n = int(np.searchsorted(cum_bp, bp_cap, side="right"))
+                if acc_bp == 0 and keep_n == 0:
+                    keep_n = 1
+                if keep_n < len(batch_c):
+                    tail = batch_c[keep_n:]
+                    self._rem = tail if self._rem is None else Reads.concat((tail, self._rem))
+                if keep_n > 0:
+                    batches.append(batch_c[:keep_n])
+                break
+            batches.append(batch_c)
+            acc_recs += len(batch_c)
+            acc_bp = int(cum_bp[-1])
 
         if not batches:
             return Reads.empty()
         return batches[0] if len(batches) == 1 else Reads.concat(batches)
-
-    # Paired-End Loader -------------------------------------------------------------------------------------------------
-    @classmethod
-    def _load_one_source(
-        cls,
-        src: str | Path | Buffer | IO[bytes],
-        *,
-        limit: int | None,
-        kwargs: dict[str, Any],
-    ) -> Reads:
-        if isinstance(src, (str, Path)):
-            with cls.from_file(src, **kwargs) as rdr:
-                return rdr.load(limit=limit)
-        if isinstance(src, (bytes, bytearray, memoryview, Buffer)):
-            return cls.parse_bytes(
-                src,
-                truncate_id=kwargs.get("truncate_id", True),
-                uppercase=kwargs.get("uppercase", True),
-                phred_offset=kwargs.get("phred_offset", 33),
-                limit=limit,
-            )
-        return cls(src, **kwargs).load(limit=limit)
-
-    @classmethod
-    def read_paired(
-        cls,
-        r1: str | Path | Buffer | IO[bytes],
-        r2: str | Path | Buffer | IO[bytes] | None = None,
-        *,
-        verify_mate_ids: bool = True,
-        limit: int | None = None,
-        **kwargs: Any,
-    ) -> tuple[Reads, Reads]:
-        r"""Load paired-end reads from twin `(r1, r2)` sources or a single interleaved stream (`r2=None`)."""
-        if r2 is None:
-            interleaved = cls._load_one_source(r1, limit=(None if limit is None else int(limit) * 2), kwargs=kwargs)
-            if len(interleaved) % 2 != 0:
-                raise ValueError(f"Interleaved FASTQ stream has an odd number of reads ({len(interleaved)}).")
-            idx1 = np.arange(0, len(interleaved), 2, dtype=np.int64)
-            idx2 = np.arange(1, len(interleaved), 2, dtype=np.int64)
-            reads1, reads2 = interleaved[idx1], interleaved[idx2]
-        else:
-            reads1 = cls._load_one_source(r1, limit=limit, kwargs=kwargs)
-            reads2 = cls._load_one_source(r2, limit=limit, kwargs=kwargs)
-            if len(reads1) != len(reads2):
-                raise ValueError(f"Mate count mismatch: R1 has {len(reads1)} reads, R2 has {len(reads2)} reads.")
-
-        if verify_mate_ids and len(reads1) > 0 and (bad := NativeIO.fastq_verify_mate_ids(reads1.ids, reads2.ids)) >= 0:
-            raise ValueError(f"Paired-end mate ID mismatch at index {bad}: {reads1.ids[bad]!r} vs {reads2.ids[bad]!r}.")
-        return reads1, reads2
 
     # Native `libz` / BGZF + `BloomFilter` Streaming Read Sieve ---------------------------------------------------------
     @staticmethod
@@ -420,7 +379,9 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
             return None
         path = Path(src)
         name_low = path.name.lower()
-        if name_low.endswith((".fastq", ".fq", ".fastq.gz", ".fq.gz")):
+        if name_low.endswith(
+            (".fastq", ".fq", ".fastq.gz", ".fq.gz", ".fastq.zst", ".fq.zst", ".fastq.zstd", ".fq.zstd")
+        ):
             return path
         return None
 
@@ -746,50 +707,3 @@ class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
 
     def _format_batch_buffer(self, batch: Seqs[Any]) -> Buffer:
         return self._format_batch_impl(batch, as_buffer=True)
-
-    @classmethod
-    def _write_one_dest(
-        cls,
-        dest: str | Path | IO[bytes],
-        batch: Reads | Seqs[Any],
-        kwargs: dict[str, Any],
-    ) -> int:
-        if isinstance(dest, (str, Path)):
-            with cls.from_file(dest, **kwargs) as wrt:
-                return wrt.write(batch)
-        return cls(dest, **kwargs).write(batch)
-
-    @classmethod
-    def write_paired(
-        cls,
-        r1_dest: str | Path | IO[bytes],
-        reads1: Reads | Seqs[Any],
-        reads2: Reads | Seqs[Any],
-        r2_dest: str | Path | IO[bytes] | None = None,
-        **kwargs: Any,
-    ) -> int:
-        r"""Write paired-end reads to twin `(r1_dest, r2_dest)` targets or an interleaved stream (`r2_dest=None`)."""
-        if len(reads1) != len(reads2):
-            raise ValueError(f"Mate count mismatch: reads1 has {len(reads1)} reads, reads2 has {len(reads2)} reads.")
-        if r2_dest is None:
-            n = len(reads1)
-            if n == 0:
-                return cls._write_one_dest(r1_dest, Reads.empty(), kwargs)
-            b1 = (
-                reads1
-                if isinstance(reads1, Reads)
-                else Reads.from_seqs(reads1, default_qual=kwargs.get("default_qual", 40))
-            )
-            b2 = (
-                reads2
-                if isinstance(reads2, Reads)
-                else Reads.from_seqs(reads2, default_qual=kwargs.get("default_qual", 40))
-            )
-            cat = Reads.concat([b1, b2])
-            order = np.empty(2 * n, dtype=np.int64)
-            order[0::2] = np.arange(n, dtype=np.int64)
-            order[1::2] = np.arange(n, 2 * n, dtype=np.int64)
-            return cls._write_one_dest(r1_dest, cat[order], kwargs)
-        w1 = cls._write_one_dest(r1_dest, reads1, kwargs)
-        w2 = cls._write_one_dest(r2_dest, reads2, kwargs)
-        return w1 + w2

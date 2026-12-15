@@ -1,9 +1,9 @@
 r"""CSR-native bidirected gene/feature synteny graphs (`GeneNode`, `GeneEdge`, `Genome`, `Genomes`) and `AnnotatedSeq(s)`."""
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Sequence
+from dataclasses import field
 from enum import IntEnum
-from typing import Any, ClassVar, Self, cast
+from typing import Any, ClassVar, Self
 
 import numpy as np
 
@@ -42,6 +42,7 @@ class GeneEdge(Edge, total_bits=64):
     MAX_DISTANCE: ClassVar[int] = DISTANCE.max_val
     MAX_WEIGHT: ClassVar[int] = WEIGHT.max_val
     OPPOSITE_FRAME_DELTA: ClassVar[int] = 3
+    _match_mask: ClassVar[int] = int(SRC_3P.mask | TGT_3P.mask)
 
     def __new__(
         cls,
@@ -207,128 +208,126 @@ class Genome[B: Genomes = Any](Graph[B]):
     _node_cls: ClassVar[type[Any]] = GeneNode
     _edge_cls: ClassVar[type[Edge]] = GeneEdge
     _type_mask: ClassVar[int] = int(GeneNode.ID.mask)
+    name: Column[bytes] = Column("names", bytes)
+    length_bp: Column[int] = Column("lengths_bp", int)
+    is_circular: Column[bool] = Column("circular", bool)
 
     @property
     def contig_indices(self) -> Types.UInt32Array:
         return self._node_slice(self._batch.contig_indices)
 
     @property
+    def intervals(self) -> Intervals:
+        return self._node_batch_slice(self._batch.intervals)
+
+    @property
+    def seqs(self) -> Seqs:
+        return self._node_batch_slice(self._batch.seqs)
+
+    @property
     def features(self) -> Features:
-        if len(self._batch.features) == 0:
-            return Features.empty()
-        n_s, n_e = self._node_span()
-        return self._batch.features[n_s:n_e]
+        return self._node_batch_slice(self._batch.features)
 
 
-@dataclass(slots=True, frozen=True)
 class Genomes[T: Genome = Genome](Graphs[T]):
     r"""CSR-native Structure-of-Arrays (SoA) batch of bidirected gene/feature synteny graphs."""
 
-    _node_fields: ClassVar[tuple[str, ...]] = ("contig_indices",)
-    _shared_fields: ClassVar[tuple[str, ...]] = ("features",)
+    _node_fields: ClassVar[tuple[str, ...]] = ("contig_indices", "intervals", "seqs", "features")
+    _record_fields: ClassVar[tuple[str, ...]] = ("names", "lengths_bp", "circular")
     _view_type: ClassVar[type[Any] | None] = Genome
     _type_mask: ClassVar[int] = int(GeneNode.ID.mask)
 
     contig_indices: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
     features: Features = field(default_factory=Features.empty)
+    intervals: Intervals = field(default_factory=Intervals.empty)
+    seqs: Seqs = field(default_factory=Seqs.empty)
+    names: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)
+    lengths_bp: Types.Int64Array = field(default_factory=lambda: Types.EMPTY_I64)
+    circular: Types.BoolArray = field(default_factory=lambda: Types.EMPTY_BOOL)
 
     def __post_init__(self) -> None:
-        if (nv := len(self.node_types)) > 0 and len(self.contig_indices) == 0:
-            object.__setattr__(self, "contig_indices", np.zeros(nv, dtype=np.uint32))
-        self._freeze_arrays()
+        if (nv := len(self.node_types)) > 0:
+            if len(self.contig_indices) == 0:
+                object.__setattr__(self, "contig_indices", np.zeros(nv, dtype=np.uint32))
+            if len(self.intervals) == 0 and len(self.features) == nv:
+                object.__setattr__(self, "intervals", self.features.intervals)
+        for fname, child in (("intervals", self.intervals), ("seqs", self.seqs), ("features", self.features)):
+            if len(child) != 0 and len(child) != nv:
+                raise ValueError(f"Genomes.{fname} length ({len(child)}) must match node_types ({nv}) or be empty.")
+        if (ng := max(len(self.node_offsets) - 1, 0)) > 0:
+            for fname, dt in (("names", "|S1"), ("lengths_bp", np.int64), ("circular", np.bool_)):
+                val = getattr(self, fname)
+                if len(val) == 0:
+                    object.__setattr__(self, fname, np.zeros(ng, dtype=dt))
+                elif len(val) != ng:
+                    raise ValueError(f"Genomes.{fname} length ({len(val)}) must match batch length ({ng}).")
+        super().__post_init__()
+
+    @property
+    def active_intervals(self) -> Intervals:
+        return self._active_node_batch(self.intervals)
+
+    @property
+    def active_seqs(self) -> Seqs:
+        return self._active_node_batch(self.seqs)
 
     @property
     def active_features(self) -> Features:
-        if len(self.features) == 0 or len(self.node_offsets) <= 1:
-            return Features.empty()
-        s, e = int(self.node_offsets[0]), int(self.node_offsets[-1])
-        return self.features if (s == 0 and e == len(self.features)) else self.features[s:e]
+        return self._active_node_batch(self.features)
 
-    def _empty_preserving_shared(self) -> Self:
-        return self.empty()
+    def _infer_partial_5p(self, nt_seqs: Seqs, stop_mask_64: Types.UInt8Array) -> Types.BoolArray:
+        is_part = GeneNode.IS_PARTIAL.extract_array(self.active_node_types) != np.uint32(0)
+        if not bool(np.any(is_part)) or len(ivs := self.active_intervals) != len(nt_seqs):
+            return is_part
+        part_5p, p_idx = is_part.copy(), np.flatnonzero(is_part)
+        lens, offs = nt_seqs.lengths[p_idx], nt_seqs.offsets[p_idx]
+        has_stop = np.zeros(len(p_idx), dtype=np.bool_)
+        if bool(np.any(full3 := (lens >= 3) & ((lens % 3) == 0))):
+            f_pos = np.flatnonzero(full3)
+            last_off, lut = offs[f_pos] + lens[f_pos] - 3, Alphabet.DNA.kmer_lut
+            b0 = lut[nt_seqs.seqs[last_off]].astype(np.int32)
+            b1 = lut[nt_seqs.seqs[last_off + 1]].astype(np.int32)
+            b2 = lut[nt_seqs.seqs[last_off + 2]].astype(np.int32)
+            if bool(np.any(ok3 := (b0 < 4) & (b1 < 4) & (b2 < 4))):
+                has_stop[f_pos[ok3]] = stop_mask_64[(b0[ok3] << 4) | (b1[ok3] << 2) | b2[ok3]] != 0
+        part_5p[p_idx[(~has_stop) & (ivs.strands[p_idx] >= 0) & (ivs.starts[p_idx] > 0)]] = False
+        return part_5p
 
-    def _container_eq(self, other: object) -> bool:
-        if type(self) is not type(other) or not isinstance(other, Genomes) or len(self) != len(other):
-            return False
-        if not (
-            np.array_equal(self.node_lengths, other.node_lengths)
-            and np.array_equal(self.nnz_lengths, other.nnz_lengths)
-        ):
-            return False
-        n_s1, n_e1 = int(self.node_offsets[0]), int(self.node_offsets[-1])
-        n_s2, n_e2 = int(other.node_offsets[0]), int(other.node_offsets[-1])
-        e_s1, e_e1 = int(self.edge_indptr[n_s1]), int(self.edge_indptr[n_e1])
-        e_s2, e_e2 = int(other.edge_indptr[n_s2]), int(other.edge_indptr[n_e2])
-        return (
-            np.array_equal(self.node_types[n_s1:n_e1], other.node_types[n_s2:n_e2])
-            and np.array_equal(self.edge_indptr[n_s1 : n_e1 + 1] - e_s1, other.edge_indptr[n_s2 : n_e2 + 1] - e_s2)
-            and np.array_equal(self.edge_types[e_s1:e_e1], other.edge_types[e_s2:e_e2])
-            and np.array_equal(self.edge_targets[e_s1:e_e1] - n_s1, other.edge_targets[e_s2:e_e2] - n_s2)
-            and np.array_equal(self.contig_indices[n_s1:n_e1], other.contig_indices[n_s2:n_e2])
-            and self.active_features == other.active_features
-        )
-
-    @staticmethod
-    def _placeholder_features(n: int) -> Features:
-        if n <= 0:
-            return Features.empty()
-        z, keys = np.zeros(n, dtype=np.int32), np.full(n, int(FeatureKey.CDS), dtype=np.uint8)
-        return Features(keys, Intervals(z, z.copy(), np.ones(n, dtype=np.int8)), Qualifiers.empty(), z.copy(), z.copy())
-
-    @classmethod
-    def concat(cls, batches: Iterable[Self], *, _copy_single: bool = False) -> Self:
-        bl = [b for b in batches if len(b) > 0]
-        if not bl:
-            return cls.empty()
-        if len(bl) == 1 and not _copy_single:
-            return bl[0]
-        nt, no, ip, tg, et = cls._concat_soa_base(bl)
-        spans = [(b, int(b.node_offsets[0]), int(b.node_offsets[-1])) for b in bl]
-        non_empty = [(b, s, e) for b, s, e in spans if e > s]
-        c_idx = np.concatenate([b.contig_indices[s:e] for b, s, e in non_empty]) if non_empty else Types.EMPTY_U32
-        feats = (
-            Features.concat(
-                [b.features[s:e] if len(b.features) > 0 else cls._placeholder_features(e - s) for b, s, e in non_empty]
+    def translate(self, code: GeneticCode | None = None, *, to_stop: bool = True, init_met: bool = True) -> Seqs:
+        r"""Translate active node coding DNA [`Seqs`][baclib.seq.models.Seqs] into protein sequences."""
+        if (m := len(nt_seqs := self.active_seqs)) == 0:
+            return Seqs.empty()
+        tbl_ids: Types.Int32Array | None = None
+        if code is None and len(af := self.active_features) == m:
+            tt_q = AnnotatedSeqs._first_qualifier_indices(af, (b"transl_table",))
+            if bool(np.any(tt_q >= 0)):
+                tbl_ids = np.full(m, 11, dtype=np.int32)
+                tt_locs = np.flatnonzero(tt_q >= 0)
+                parsed = AnnotatedSeqs._parse_uint_qualifiers(af.qualifiers, tt_q[tt_locs])
+                ok = (parsed == 1) | (parsed == 4) | (parsed == 11)
+                tbl_ids[tt_locs[ok]] = parsed[ok]
+        uniq = np.unique(tbl_ids) if tbl_ids is not None else np.empty(0, dtype=np.int32)
+        if len(uniq) <= 1:
+            eff = GeneticCode.from_table(int(uniq[0])) if len(uniq) == 1 else (code or GeneticCode.BACTERIAL)
+            prots = nt_seqs.translate(code=eff, to_stop=to_stop)
+            return (
+                eff.patch_initiator_met(nt_seqs, prots, self._infer_partial_5p(nt_seqs, eff.stop_mask_64))
+                if init_met
+                else prots
             )
-            if any(len(b.features) > 0 for b, _, _ in non_empty)
-            else Features.empty()
-        )
-        return cls(nt, no, ip, tg, et, c_idx, feats)
-
-    def _subgraph_nested_fields(
-        self, new_node_offsets: Types.UInt32Array, kept_global_nodes: Types.Int64Array
-    ) -> dict[str, Any]:
-        del new_node_offsets
-        if len(self.features) == 0 or len(kept_global_nodes) == 0:
-            return {"features": Features.empty()}
-        return {"features": self.features[kept_global_nodes.astype(np.int32)]}
-
-    def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
-        norm = self.concat([self], _copy_single=True) if int(self.node_offsets[0]) > 0 else self
-        cols = Graphs._to_arrow_columns(cast(Any, norm), prefix=prefix)
-        if len(af := norm.active_features) > 0 and len(af) == norm.total_nodes:
-            n_offs, n_lens = norm.node_offsets[:-1].astype(np.int32), np.diff(norm.node_offsets).astype(np.int32)
-            for k, v in af._to_arrow_columns().items():
-                cols[f"{prefix}features.{k}"] = Arrow.Column(n_offs, n_lens, v, binary=False)
-        return cols
-
-    @classmethod
-    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
-        base = Graphs._from_arrow_columns(cols, prefix=prefix)
-        fp = f"{prefix}features."
-        f_cols = {
-            k[len(fp) :]: (v.values if isinstance(v, Arrow.Column) else v) for k, v in cols.items() if k.startswith(fp)
-        }
-        feats = Features._from_arrow_columns(f_cols) if f_cols else Features.empty()
-        c_raw = cols.get(f"{prefix}contig_indices")
-        c_idx = (
-            Arrow.coerce_column(c_raw.values if isinstance(c_raw, Arrow.Column) else c_raw, np.dtype(np.uint32))
-            if c_raw is not None
-            else np.zeros(len(base.node_types), dtype=np.uint32)
-        )
-        return cls(
-            base.node_types, base.node_offsets, base.edge_indptr, base.edge_targets, base.edge_types, c_idx, feats
-        )
+        assert tbl_ids is not None
+        parts: list[tuple[Types.Int32Array, Seqs]] = []
+        for tbl in uniq:
+            t_code, idx = GeneticCode.from_table(int(tbl)), np.flatnonzero(tbl_ids == tbl).astype(np.int32)
+            sub_nt = nt_seqs[idx]
+            sub_aa = sub_nt.translate(code=t_code, to_stop=to_stop)
+            if init_met:
+                sub_aa = t_code.patch_initiator_met(
+                    sub_nt, sub_aa, self._infer_partial_5p(nt_seqs, t_code.stop_mask_64)[idx]
+                )
+            parts.append((idx, sub_aa))
+        merged = Seqs.concat([p[1] for p in parts])[np.argsort(np.concatenate([p[0] for p in parts])).astype(np.int32)]
+        return Seqs(ids=nt_seqs.ids, seqs=merged.seqs, offsets=merged.offsets, lengths=merged.lengths)
 
     @property
     def ids(self) -> Types.UInt32Array:
@@ -389,7 +388,8 @@ class Genomes[T: Genome = Genome](Graphs[T]):
         e_s, e_e = int(self.edge_indptr[n_s]), int(self.edge_indptr[n_e])
         n_offs, ip = self.node_offsets - np.uint32(n_s), self.edge_indptr[n_s : n_e + 1] - np.uint32(e_s)
         tg, et = self.edge_targets[e_s:e_e] - np.uint32(n_s), self.edge_types[e_s:e_e]
-        return type(self)(new_nt, n_offs, ip, tg, et, self.contig_indices[n_s:n_e].copy(), self.active_features)
+        kept_g = np.arange(n_s, n_e, dtype=np.int64)
+        return self._rebuild_subgraph(new_nt, n_offs, ip, tg, et, kept_g)
 
     def with_ids(self, ids: Iterable[int] | np.ndarray[Any, Any] | Any, *, assign_singletons: bool = True) -> Self:
         n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
@@ -424,6 +424,58 @@ class Genomes[T: Genome = Genome](Graphs[T]):
         r"""Retain only intra-contig synteny CSR arcs (`IS_CROSS_CONTIG=0`)."""
         return self if (len(self) == 0 or self.total_nodes == 0) else self.filter_edges(~self.is_cross_contig_edges)
 
+    @staticmethod
+    def _rollup_record_metadata(
+        n_asm: int,
+        asm_c_offs: Types.UInt32Array,
+        names: Sequence[bytes] | Types.BytesArray | None,
+        lengths_bp: Sequence[int] | Types.Int64Array | None,
+        record_circular: Sequence[bool] | Types.BoolArray | None,
+        c_lens: Types.Int64Array | None,
+        c_circ: Types.BoolArray | None,
+    ) -> tuple[Types.BytesArray, Types.Int64Array, Types.BoolArray]:
+        nc = int(asm_c_offs[-1]) if len(asm_c_offs) > 0 else 0
+        s_a, e_a = asm_c_offs[:-1].astype(np.int64), asm_c_offs[1:].astype(np.int64)
+        if names is None:
+            out_names = np.zeros(n_asm, dtype="|S1")
+        else:
+            raw_n = (
+                names
+                if (isinstance(names, np.ndarray) and names.dtype.kind == "S")
+                else np.array(list(names), dtype="S")
+            )
+            raw_n = raw_n.astype("|S1") if raw_n.dtype.itemsize == 0 else raw_n
+            if len(raw_n) == n_asm:
+                out_names = np.ascontiguousarray(raw_n)
+            elif len(raw_n) == nc:
+                out_names = np.zeros(n_asm, dtype=raw_n.dtype)
+                if bool(np.any(has_c := (e_a > s_a) & (s_a < nc))):
+                    out_names[has_c] = raw_n[s_a[has_c]]
+            else:
+                raise ValueError(f"names length ({len(raw_n)}) must match genomes ({n_asm}) or contigs ({nc}).")
+
+        if lengths_bp is not None:
+            out_lens = np.ascontiguousarray(lengths_bp, dtype=np.int64).ravel()
+            if len(out_lens) != n_asm:
+                raise ValueError(f"lengths_bp length ({len(out_lens)}) must match genomes ({n_asm}).")
+        elif c_lens is not None and len(c_lens) > 0:
+            csum = np.cumulative_sum(c_lens, dtype=np.int64, include_initial=True)
+            out_lens = csum[np.minimum(e_a, len(c_lens))] - csum[np.minimum(s_a, len(c_lens))]
+        else:
+            out_lens = np.zeros(n_asm, dtype=np.int64)
+
+        if record_circular is not None:
+            out_circ = np.ascontiguousarray(record_circular, dtype=np.bool_).ravel()
+            if len(out_circ) != n_asm:
+                raise ValueError(f"record_circular length ({len(out_circ)}) must match genomes ({n_asm}).")
+        elif c_circ is not None and len(c_circ) > 0:
+            s_c, e_c = np.minimum(s_a, len(c_circ)), np.minimum(e_a, len(c_circ))
+            csum_c = np.cumulative_sum(c_circ.astype(np.int64), dtype=np.int64, include_initial=True)
+            out_circ = (e_c > s_c) & ((csum_c[e_c] - csum_c[s_c]) == (e_c - s_c))
+        else:
+            out_circ = np.zeros(n_asm, dtype=np.bool_)
+        return out_names, out_lens, out_circ
+
     @classmethod
     def _build_projected_batch(
         cls,
@@ -432,6 +484,10 @@ class Genomes[T: Genome = Genome](Graphs[T]):
         asm_contig_offsets: Types.UInt32Array,
         *,
         features: Features | None = None,
+        seqs: Seqs | None = None,
+        names: Sequence[bytes] | Types.BytesArray | None = None,
+        lengths_bp: Sequence[int] | Types.Int64Array | None = None,
+        record_circular: Sequence[bool] | Types.BoolArray | None = None,
         ids: Any | None = None,
         is_partial: Any = None,
         is_frameshifted: Any = None,
@@ -441,29 +497,52 @@ class Genomes[T: Genome = Genome](Graphs[T]):
     ) -> Self:
         if (n_asm := max(len(asm_contig_offsets) - 1, 0)) == 0:
             return cls.empty()
+        rec_meta = cls._rollup_record_metadata(
+            n_asm,
+            asm_contig_offsets,
+            names,
+            lengths_bp,
+            record_circular,
+            proj_kwargs.get("contig_lengths"),
+            proj_kwargs.get("circular"),
+        )
         if (n := len(intervals)) == 0:
             e = Types.EMPTY_U32
-            return cls(e, np.zeros(n_asm + 1, dtype=np.uint32), Types.ZERO_INDPTR_U32.copy(), e, e)
+            no = np.zeros(n_asm + 1, dtype=np.uint32)
+            return cls(
+                e,
+                no,
+                Types.ZERO_INDPTR_U32.copy(),
+                e,
+                e,
+                names=rec_meta[0],
+                lengths_bp=rec_meta[1],
+                circular=rec_meta[2],
+            )
         if len(contig_indices) != n:
             raise ValueError(f"contig_indices length ({len(contig_indices)}) must match intervals ({n}).")
-        starts = np.ascontiguousarray(intervals.starts, dtype=np.int64)
-        ends = np.ascontiguousarray(intervals.ends, dtype=np.int64)
-        strands = np.ascontiguousarray(intervals.strands, dtype=np.int8)
+        if seqs is not None and len(seqs) != 0 and len(seqs) != n:
+            raise ValueError(f"seqs length ({len(seqs)}) must match intervals ({n}).")
         id_arr = np.zeros(n, dtype=np.uint32) if ids is None else cls._coerce_id_array(ids, n, assign_singletons=True)
-        flags = (
+        order, g_offs, nt, ip, tg, et = NativeSeq.genomes_build_projected(
+            np.ascontiguousarray(intervals.starts, dtype=np.int64),
+            np.ascontiguousarray(intervals.ends, dtype=np.int64),
+            np.ascontiguousarray(intervals.strands, dtype=np.int8),
+            id_arr,
             cls._norm_flag(is_partial, n),
             cls._norm_flag(is_frameshifted, n),
             cls._norm_flag(is_split, n),
             cls._norm_flag(is_pseudo, n),
+            contig_indices,
+            asm_contig_offsets,
+            **proj_kwargs,
         )
-        order, g_offs, nt, ip, tg, et = NativeSeq.genomes_build_projected(
-            starts, ends, strands, id_arr, *flags, contig_indices, asm_contig_offsets, **proj_kwargs
-        )
-        sorted_cidx = contig_indices[order] if len(order) > 0 else Types.EMPTY_U32
-        sorted_feats = (
-            features[order.astype(np.int32)] if (features is not None and len(order) > 0) else Features.empty()
-        )
-        return cls(nt, g_offs, ip, tg, et, sorted_cidx, sorted_feats)
+        o_i32, has_o = order.astype(np.int32), len(order) > 0
+        s_cidx = contig_indices[order] if has_o else Types.EMPTY_U32
+        s_ivs = intervals[o_i32] if has_o else Intervals.empty()
+        s_seqs = seqs[o_i32] if (seqs is not None and len(seqs) > 0 and has_o) else Seqs.empty()
+        s_feats = features[o_i32] if (features is not None and len(features) > 0 and has_o) else Features.empty()
+        return cls(nt, g_offs, ip, tg, et, s_cidx, s_feats, s_ivs, s_seqs, *rec_meta)
 
     @staticmethod
     def _resolve_offsets_to_contigs(
@@ -477,25 +556,30 @@ class Genomes[T: Genome = Genome](Graphs[T]):
         if len(g_offs) < 2 or int(g_offs[0]) != 0 or int(g_offs[-1]) != n:
             raise ValueError(f"genome_offsets must start at 0 and end at {n}, got {g_offs}.")
         ng = len(g_offs) - 1
+        c_offs = None if c_offs_in is None else np.ascontiguousarray(c_offs_in, dtype=np.int64).ravel()
         if c_idx_in is not None:
             c_idx = np.ascontiguousarray(c_idx_in, dtype=np.uint32).ravel()
             if len(c_idx) != n:
                 raise ValueError(f"contig_indices length ({len(c_idx)}) must match intervals ({n}).")
             nc = len(c_lens_in) if c_lens_in is not None else (max(int(np.max(c_idx)) + 1, ng) if n > 0 else ng)
-            return c_idx, (np.arange(nc + 1, dtype=np.uint32) if ng == nc else np.array([0, nc], dtype=np.uint32)), nc
-
-        c_offs = (
-            g_offs.astype(np.int64) if c_offs_in is None else np.ascontiguousarray(c_offs_in, dtype=np.int64).ravel()
-        )
-        if len(c_offs) < 2 or int(c_offs[0]) != 0 or int(c_offs[-1]) != n:
-            raise ValueError(f"contig_offsets must start at 0 and end at {n}, got {c_offs}.")
-        nc = len(c_offs) - 1
-        c_idx = RaggedBatch.expand_offsets_u32(c_offs[:-1].astype(np.int32), np.diff(c_offs).astype(np.int32))
+        else:
+            c_offs = g_offs.astype(np.int64) if c_offs is None else c_offs
+            if len(c_offs) < 2 or int(c_offs[0]) != 0 or int(c_offs[-1]) != n:
+                raise ValueError(f"contig_offsets must start at 0 and end at {n}, got {c_offs}.")
+            nc = len(c_offs) - 1
+            c_idx = RaggedBatch.expand_offsets_u32(c_offs[:-1].astype(np.int32), np.diff(c_offs).astype(np.int32))
         if ng == 1:
             return c_idx, np.array([0, nc], dtype=np.uint32), nc
-        if ng == nc and np.array_equal(c_offs, g_offs.astype(np.int64)):
+        if ng == nc and (c_offs is None or np.array_equal(c_offs, g_offs.astype(np.int64))):
             return c_idx, np.arange(nc + 1, dtype=np.uint32), nc
-        a_offs = np.searchsorted(c_offs, g_offs.astype(np.int64), side="left").astype(np.uint32)
+        if c_offs is not None:
+            a_offs = np.searchsorted(c_offs, g_offs.astype(np.int64), side="left").astype(np.uint32)
+            a_offs[-1] = np.uint32(nc)
+            return c_idx, a_offs, nc
+        a_offs = np.zeros(ng + 1, dtype=np.uint32)
+        for g in range(ng):
+            gs, ge = int(g_offs[g]), int(g_offs[g + 1])
+            a_offs[g + 1] = max(a_offs[g], np.uint32(int(np.max(c_idx[gs:ge])) + 1)) if ge > gs else a_offs[g]
         a_offs[-1] = np.uint32(nc)
         return c_idx, a_offs, nc
 
@@ -512,7 +596,12 @@ class Genomes[T: Genome = Genome](Graphs[T]):
         contig_lengths: Any = None,
         **kwargs: Any,
     ) -> Self:
-        if (n := len(intervals)) == 0 and genome_offsets is None:
+        if (
+            (n := len(intervals)) == 0
+            and genome_offsets is None
+            and contig_lengths is None
+            and kwargs.get("names") is None
+        ):
             return cls.empty()
         c_idx, asm_offs, nc = cls._resolve_offsets_to_contigs(
             n, contig_indices, contig_offsets, genome_offsets, contig_lengths
@@ -673,7 +762,6 @@ class AnnotatedSeq(View["AnnotatedSeqs"]):
         return int(self._batch.seqs.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
     r"""Ragged Structure-of-Arrays (SoA) batch pairing [`Seqs`][baclib.seq.models.Seqs], `circular` flags, and [`Features`][baclib.seq.models.Features]."""
 
@@ -942,6 +1030,19 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         merged = Seqs.concat([b[1] for b in blocks])[np.argsort(order).astype(np.int32)]
         return Seqs(ids=ids, seqs=merged.seqs, offsets=merged.offsets, lengths=merged.lengths)
 
+    def _extract_feature_seqs(self, feats: Features, rec_idx: Types.UInt32Array) -> Seqs | None:
+        if len(feats) == 0 or len(self.seqs.seqs) == 0:
+            return None
+        ivs = feats.intervals
+        return self.seqs.extract(
+            rec_idx.astype(np.int32),
+            ivs.starts,
+            ivs.ends,
+            ivs.strands,
+            new_ids=self._resolve_feature_ids(feats, rec_idx, self.ID_QUALIFIER_PRIORITY),
+            alphabet=Alphabet.DNA,
+        )
+
     def to_genomes(
         self,
         *,
@@ -963,11 +1064,21 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
             else (c_offs.astype(np.uint32) if per_record else np.array([0, total_v], dtype=np.uint32))
         )
         if total_v == 0:
-            e = Types.EMPTY_U32
-            return Genomes(e, g_offs, Types.ZERO_INDPTR_U32.copy(), e, e)
+            return Genomes._from_linear_inputs(
+                Intervals.empty(),
+                None,
+                names=self.seqs.ids,
+                contig_offsets=c_offs,
+                genome_offsets=g_offs,
+                circular=self.circular,
+                contig_lengths=self.seqs.lengths,
+                expand_twins=expand_twins,
+            )
         return Genomes.from_features(
             feats,
             key=None,
+            seqs=self._extract_feature_seqs(feats, rec_idx),
+            names=self.seqs.ids,
             ids=ids,
             contig_indices=rec_idx if (genome_offsets is None and not per_record) else None,
             contig_offsets=c_offs,

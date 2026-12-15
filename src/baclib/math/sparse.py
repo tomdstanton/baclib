@@ -1,18 +1,54 @@
 r"""Sparse Compressed Sparse Row matrices (`CSRMatrix`) and GraphBLAS-style Rust-backed algebraic semirings (`Semiring`)."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from enum import IntEnum
 from typing import Any, ClassVar, Literal, Never, final, overload
 
 import numpy as np
 from numpy.typing import ArrayLike
 
+from baclib.arrow import Arrow
 from baclib.native.sparse import NativeSparse
 from baclib.struct import Struct
 from baclib.types import Types
 
 
+# 0. Sparse Similarity Metric Enum -------------------------------------------------------------------------------------
+class SimilarityMetric(IntEnum):
+    r"""Normalized pairwise similarity metrics for [`CSRMatrix.normalize_similarity`][baclib.math.sparse.CSRMatrix.normalize_similarity]."""
+
+    COSINE = 0
+    JACCARD = 1
+    DICE = 2
+    MIN_CONTAINMENT = 3
+    MAX_CONTAINMENT = 4
+    ASYMMETRIC_CONTAINMENT = 5
+
+    @classmethod
+    def resolve(cls, metric: SimilarityMetric | str) -> SimilarityMetric:
+        r"""Normalize a `SimilarityMetric` enum or metric name string into a `SimilarityMetric`."""
+        if isinstance(metric, cls):
+            return metric
+        if isinstance(metric, str):
+            match metric.strip().lower():
+                case "cosine":
+                    return cls.COSINE
+                case "jaccard":
+                    return cls.JACCARD
+                case "dice":
+                    return cls.DICE
+                case "min_containment" | "containment":
+                    return cls.MIN_CONTAINMENT
+                case "max_containment":
+                    return cls.MAX_CONTAINMENT
+                case "asymmetric_containment":
+                    return cls.ASYMMETRIC_CONTAINMENT
+                case _:
+                    raise ValueError(f"Unsupported similarity metric: {metric!r}.")
+        raise ValueError(f"Unsupported similarity metric: {metric!r}.")
+
+
 # 1. Canonical Compressed Sparse Row Matrix ----------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class CSRMatrix(Struct):
     r"""Immutable $M \times N$ CSR matrix with sorted unique `int32` column indices and `float64` values."""
 
@@ -26,19 +62,13 @@ class CSRMatrix(Struct):
         nr, nc = int(self.n_rows), int(self.n_cols)
         if nr < 0 or nc < 0:
             raise ValueError(f"CSRMatrix dimensions must be non-negative, got ({nr}, {nc}).")
-        ptr = np.ascontiguousarray(self.indptr, dtype=np.int32)
-        idx = np.ascontiguousarray(self.indices, dtype=np.int32)
-        val = np.ascontiguousarray(self.values, dtype=np.float64)
-        if ptr.ndim != 1 or len(ptr) != nr + 1:
-            raise ValueError(f"CSRMatrix.indptr must have shape ({nr + 1},), got {ptr.shape}.")
-        nnz = int(ptr[nr]) if nr >= 0 else 0
-        if idx.ndim != 1 or val.ndim != 1 or len(idx) != nnz or len(val) != nnz:
+        if len(self.indptr) != nr + 1:
+            raise ValueError(f"CSRMatrix.indptr must have shape ({nr + 1},), got {self.indptr.shape}.")
+        nnz = int(self.indptr[nr])
+        if len(self.indices) != nnz or len(self.values) != nnz:
             raise ValueError(
-                f"CSRMatrix indices/values lengths ({len(idx)}, {len(val)}) must match indptr[-1] ({nnz})."
+                f"CSRMatrix indices/values lengths ({len(self.indices)}, {len(self.values)}) must match indptr[-1] ({nnz})."
             )
-        for arr, name in ((ptr, "indptr"), (idx, "indices"), (val, "values")):
-            arr.flags.writeable = False
-            object.__setattr__(self, name, arr)
         object.__setattr__(self, "n_rows", nr)
         object.__setattr__(self, "n_cols", nc)
 
@@ -56,6 +86,47 @@ class CSRMatrix(Struct):
 
     def __repr__(self) -> str:
         return f"CSRMatrix(shape=({self.n_rows}, {self.n_cols}), nnz={self.nnz})"
+
+    def __add__(self, other: CSRMatrix) -> CSRMatrix:
+        if not isinstance(other, CSRMatrix):
+            return NotImplemented
+        if self.shape != other.shape:
+            raise ValueError(f"CSRMatrix addition shape mismatch: {self.shape} vs {other.shape}.")
+        if self.nnz == 0:
+            return other
+        if other.nnz == 0:
+            return self
+        return NativeSparse.csr_ewise_add(self, other, 1.0, 1.0)
+
+    def __sub__(self, other: CSRMatrix) -> CSRMatrix:
+        if not isinstance(other, CSRMatrix):
+            return NotImplemented
+        if self.shape != other.shape:
+            raise ValueError(f"CSRMatrix subtraction shape mismatch: {self.shape} vs {other.shape}.")
+        if other.nnz == 0:
+            return self
+        return NativeSparse.csr_ewise_add(self, other, 1.0, -1.0)
+
+    def __mul__(self, other: CSRMatrix | float | np.number[Any]) -> CSRMatrix:
+        if isinstance(other, CSRMatrix):
+            if self.shape != other.shape:
+                raise ValueError(f"CSRMatrix Hadamard product shape mismatch: {self.shape} vs {other.shape}.")
+            if self.nnz == 0 or other.nnz == 0:
+                return CSRMatrix.empty(self.n_rows, self.n_cols)
+            return NativeSparse.csr_ewise_mul(self, other)
+        if isinstance(other, (int, float, np.number)):
+            s = float(other)
+            if s == 0.0 or self.nnz == 0:
+                return CSRMatrix.empty(self.n_rows, self.n_cols)
+            if s == 1.0:
+                return self
+            return NativeSparse.csr_ewise_add(self, CSRMatrix.empty(self.n_rows, self.n_cols), s, 0.0)
+        return NotImplemented
+
+    def __rmul__(self, other: float | np.number[Any]) -> CSRMatrix:
+        if isinstance(other, (int, float, np.number)):
+            return self.__mul__(other)
+        return NotImplemented
 
     @overload
     def __matmul__(self, other: CSRMatrix) -> CSRMatrix: ...
@@ -76,7 +147,7 @@ class CSRMatrix(Struct):
     def has_entry(self, row: int, col: int) -> bool:
         if not (0 <= row < self.n_rows and 0 <= col < self.n_cols):
             return False
-        return NativeSparse.csr_has_entry(self.n_rows, self.indptr, self.indices, int(row), int(col))
+        return NativeSparse.csr_has_entry(self, int(row), int(col))
 
     @classmethod
     def empty(cls, n_rows: int = 0, n_cols: int = 0) -> CSRMatrix:
@@ -118,8 +189,7 @@ class CSRMatrix(Struct):
         if len(v_arr) != len(r_arr):
             raise ValueError(f"values length ({len(v_arr)}) must match rows length ({len(r_arr)}).")
         nr, nc = max(0, int(n_rows)), max(0, int(n_cols))
-        ip, ix, vl = NativeSparse.csr_from_coo(nr, nc, r_arr, c_arr, v_arr, dup_op == "sum", drop_diagonal)
-        return cls(nr, nc, ip, ix, vl)
+        return NativeSparse.csr_from_coo(nr, nc, r_arr, c_arr, v_arr, dup_op == "sum", drop_diagonal, cls)
 
     @classmethod
     def from_dense(cls, mat: Types.Float64Array[int, int] | ArrayLike, *, tol: float = 0.0) -> CSRMatrix:
@@ -146,45 +216,96 @@ class CSRMatrix(Struct):
         return out
 
     def transpose(self) -> CSRMatrix:
-        ip, ix, vl = NativeSparse.csr_transpose(self.n_rows, self.n_cols, self.indptr, self.indices, self.values)
-        return CSRMatrix(self.n_cols, self.n_rows, ip, ix, vl)
+        return NativeSparse.csr_transpose(self)
 
     def row_sums(self) -> Types.Float64Array:
-        return NativeSparse.csr_row_sums(self.n_rows, self.indptr, self.values)
+        return NativeSparse.csr_row_sums(self)
 
     def row_maxs(self) -> Types.Float64Array:
-        return NativeSparse.csr_row_maxs(self.n_rows, self.indptr, self.values)
+        return NativeSparse.csr_row_maxs(self)
 
     def diagonal(self) -> Types.Float64Array:
-        return NativeSparse.csr_diagonal(self.n_rows, self.n_cols, self.indptr, self.indices, self.values)
+        return NativeSparse.csr_diagonal(self)
 
     def with_diagonal(self, diag: Types.Float64Array | ArrayLike) -> CSRMatrix:
-        ip, ix, vl = NativeSparse.csr_with_diagonal(
-            self.n_rows,
-            self.n_cols,
-            self.indptr,
-            self.indices,
-            self.values,
-            np.ascontiguousarray(diag, dtype=np.float64),
-        )
-        return CSRMatrix(self.n_rows, self.n_cols, ip, ix, vl)
+        return NativeSparse.csr_with_diagonal(self, np.ascontiguousarray(diag, dtype=np.float64))
 
     def normalize_rows(self) -> CSRMatrix:
-        vals = NativeSparse.csr_normalize_rows(self.n_rows, self.indptr, self.values)
-        return CSRMatrix(self.n_rows, self.n_cols, self.indptr, self.indices, vals)
+        return NativeSparse.csr_normalize_rows(self)
+
+    def scale(
+        self,
+        *,
+        row_scales: Types.Float64Array | ArrayLike | None = None,
+        col_scales: Types.Float64Array | ArrayLike | None = None,
+    ) -> CSRMatrix:
+        r"""Apply 1-pass diagonal scaling $D_r A D_c$ (`row_scales` on rows, `col_scales` on columns)."""
+        rs: Types.Float64Array | None = None
+        cs: Types.Float64Array | None = None
+        if row_scales is not None:
+            rs = np.ascontiguousarray(row_scales, dtype=np.float64).ravel()
+            if len(rs) != self.n_rows:
+                raise ValueError(f"row_scales length ({len(rs)}) must match n_rows ({self.n_rows}).")
+        if col_scales is not None:
+            cs = np.ascontiguousarray(col_scales, dtype=np.float64).ravel()
+            if len(cs) != self.n_cols:
+                raise ValueError(f"col_scales length ({len(cs)}) must match n_cols ({self.n_cols}).")
+        if rs is None and cs is None:
+            return self
+        if self.nnz == 0:
+            return CSRMatrix.empty(self.n_rows, self.n_cols)
+        return NativeSparse.csr_scale(self, rs, cs)
+
+    def normalize_similarity(
+        self,
+        row_norms: Types.Float64Array | ArrayLike | None = None,
+        col_norms: Types.Float64Array | ArrayLike | None = None,
+        *,
+        metric: SimilarityMetric | str = SimilarityMetric.COSINE,
+        threshold: float = 0.0,
+        max_keep: int = 0,
+        drop_diagonal: bool = False,
+    ) -> CSRMatrix:
+        r"""Normalize raw overlap entries into pairwise similarities with fused row-level pruning."""
+        m_id = int(SimilarityMetric.resolve(metric))
+        if row_norms is None:
+            if self.n_rows != self.n_cols:
+                raise ValueError(f"row_norms must be provided for non-square CSRMatrix of shape {self.shape}.")
+            rn = self.diagonal()
+        else:
+            rn = np.ascontiguousarray(row_norms, dtype=np.float64).ravel()
+            if len(rn) != self.n_rows:
+                raise ValueError(f"row_norms length ({len(rn)}) must match n_rows ({self.n_rows}).")
+        if col_norms is None:
+            if self.n_rows != self.n_cols:
+                raise ValueError(f"col_norms must be provided for non-square CSRMatrix of shape {self.shape}.")
+            cn = rn
+        else:
+            cn = np.ascontiguousarray(col_norms, dtype=np.float64).ravel()
+            if len(cn) != self.n_cols:
+                raise ValueError(f"col_norms length ({len(cn)}) must match n_cols ({self.n_cols}).")
+        if self.nnz == 0:
+            return CSRMatrix.empty(self.n_rows, self.n_cols)
+        return NativeSparse.csr_normalize_similarity(
+            self, rn, cn, m_id, float(threshold), max(0, int(max_keep)), bool(drop_diagonal)
+        )
+
+    def row_pair_overlaps(
+        self,
+        rows_a: Types.Int32Array | ArrayLike,
+        rows_b: Types.Int32Array | ArrayLike,
+        *,
+        weighted: bool = False,
+    ) -> Types.Float64Array:
+        r"""Compute parallel two-pointer sorted-row intersections or inner products across `(rows_a, rows_b)`."""
+        ra = np.ascontiguousarray(rows_a, dtype=np.int32).ravel()
+        rb = np.ascontiguousarray(rows_b, dtype=np.int32).ravel()
+        if len(ra) != len(rb):
+            raise ValueError(f"rows_a ({len(ra)}) and rows_b ({len(rb)}) must have matching lengths.")
+        return NativeSparse.csr_row_pair_overlaps(self, ra, rb, bool(weighted))
 
     def prune(self, threshold: float = 0.0, max_keep: int = 0, drop_diagonal: bool = False) -> CSRMatrix:
-        ip, ix, vl = NativeSparse.csr_prune(
-            self.n_rows,
-            self.n_cols,
-            self.indptr,
-            self.indices,
-            self.values,
-            float(threshold),
-            int(max_keep),
-            bool(drop_diagonal),
-        )
-        return CSRMatrix(self.n_rows, self.n_cols, ip, ix, vl)
+        return NativeSparse.csr_prune(self, float(threshold), int(max_keep), bool(drop_diagonal))
 
     def coarsen(self, row_labels: Types.Int32Array, n_groups: int) -> CSRMatrix:
         r"""Coarsen a square `(N, N)` `CSRMatrix` under `row_labels` (`P.T @ self @ P`) in 1-pass $O(N + G + \text{nnz})$."""
@@ -195,13 +316,10 @@ class CSRMatrix(Struct):
             return CSRMatrix.empty(ng, ng)
         if len(row_labels) != self.n_rows:
             raise ValueError(f"coarsen row_labels length ({len(row_labels)}) must match self.n_rows ({self.n_rows}).")
-        ip, ix, vl = NativeSparse.csr_coarsen_f64(self.n_rows, ng, self.indptr, self.indices, self.values, row_labels)
-        return CSRMatrix(ng, ng, ip, ix, vl)
+        return NativeSparse.csr_coarsen_f64(self, ng, row_labels)
 
     def connected_components(self, min_weight: float = 0.0) -> tuple[Types.Int32Array, int]:
-        return NativeSparse.csr_connected_components(
-            self.n_rows, self.indptr, self.indices, self.values, float(min_weight)
-        )
+        return NativeSparse.csr_connected_components(self, float(min_weight))
 
     def em_deconvolve(
         self,
@@ -229,11 +347,7 @@ class CSRMatrix(Struct):
                     f"em_deconvolve col_weights length ({len(w_arr)}) must match self.n_cols ({self.n_cols})."
                 )
         return NativeSparse.csr_em_deconvolve(
-            self.n_rows,
-            self.n_cols,
-            self.indptr,
-            self.indices,
-            self.values,
+            self,
             y_arr,
             w_arr,
             float(prior),
@@ -254,9 +368,75 @@ class CSRMatrix(Struct):
             tuple[Types.Int32Array, Types.Int32Array, float]: `(row_indices, col_indices, total_weight)` sorted
             ascending by `row_indices`.
         """
-        return NativeSparse.csr_max_weight_matching(
-            self.n_rows, self.n_cols, self.indptr, self.indices, self.values, bool(max_cardinality)
-        )
+        return NativeSparse.csr_max_weight_matching(self, bool(max_cardinality))
+
+    @classmethod
+    def bmat(cls, blocks: Sequence[Sequence[CSRMatrix | None]]) -> CSRMatrix:
+        r"""Assemble a 2D grid of `CSRMatrix | None` blocks into a single sorted `CSRMatrix` in 1 pass."""
+        if not blocks:
+            return cls.empty(0, 0)
+        br = len(blocks)
+        bc = len(blocks[0])
+        if bc == 0:
+            return cls.empty(0, 0)
+        for r, row in enumerate(blocks):
+            if len(row) != bc:
+                raise ValueError(f"CSRMatrix.bmat requires rectangular block grid; row {r} has {len(row)} != {bc}.")
+        row_heights: list[int | None] = [None] * br
+        col_widths: list[int | None] = [None] * bc
+        for r in range(br):
+            for c in range(bc):
+                blk = blocks[r][c]
+                if blk is None:
+                    continue
+                if row_heights[r] is None:
+                    row_heights[r] = blk.n_rows
+                elif row_heights[r] != blk.n_rows:
+                    raise ValueError(
+                        f"CSRMatrix.bmat row {r} height mismatch: expected {row_heights[r]}, got {blk.n_rows}."
+                    )
+                if col_widths[c] is None:
+                    col_widths[c] = blk.n_cols
+                elif col_widths[c] != blk.n_cols:
+                    raise ValueError(
+                        f"CSRMatrix.bmat col {c} width mismatch: expected {col_widths[c]}, got {blk.n_cols}."
+                    )
+        if any(h is None for h in row_heights):
+            bad_r = next(r for r, h in enumerate(row_heights) if h is None)
+            raise ValueError(f"CSRMatrix.bmat block row {bad_r} cannot be entirely None.")
+        if any(w is None for w in col_widths):
+            bad_c = next(c for c, w in enumerate(col_widths) if w is None)
+            raise ValueError(f"CSRMatrix.bmat block col {bad_c} cannot be entirely None.")
+        rh = [int(h) for h in row_heights if h is not None]
+        cw = [int(w) for w in col_widths if w is not None]
+        flat = [
+            blk if (blk := blocks[r][c]) is not None else cls.empty(rh[r], cw[c]) for r in range(br) for c in range(bc)
+        ]
+        return NativeSparse.csr_bmat(br, bc, flat, cls)
+
+    def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
+        return {
+            f"{prefix}shape": np.array([self.n_rows, self.n_cols], dtype=np.int32),
+            f"{prefix}indptr": self.indptr,
+            f"{prefix}indices": self.indices,
+            f"{prefix}values": self.values,
+        }
+
+    @classmethod
+    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> CSRMatrix:
+        sh_k, ip_k, idx_k, val_k = f"{prefix}shape", f"{prefix}indptr", f"{prefix}indices", f"{prefix}values"
+        if sh_k not in cols:
+            return cls.empty()
+        sh = Arrow.coerce_column(cols[sh_k], np.dtype(np.int32))
+        if len(sh) < 2:
+            return cls.empty()
+        nr, nc = int(sh[0]), int(sh[1])
+        ip = Arrow.coerce_column(cols[ip_k], np.dtype(np.int32)) if ip_k in cols else np.zeros(nr + 1, dtype=np.int32)
+        if len(ip) == 0:
+            return cls.empty(nr, nc)
+        idx = Arrow.coerce_column(cols[idx_k], np.dtype(np.int32)) if idx_k in cols else Types.EMPTY_I32
+        val = Arrow.coerce_column(cols[val_k], np.dtype(np.float64)) if val_k in cols else Types.EMPTY_F64
+        return cls(nr, nc, ip, idx, val)
 
 
 # 2. Monomorphized Rust GraphBLAS Semiring Namespaces ------------------------------------------------------------------
@@ -309,11 +489,7 @@ class Semiring:
             raise ValueError(f"spmv init length ({len(out)}) must match a.n_rows ({a.n_rows}).")
         return NativeSparse.semiring_spmv(
             cls._op_id(),
-            a.n_rows,
-            a.n_cols,
-            a.indptr,
-            a.indices,
-            a.values,
+            a,
             x_arr,
             m_arr,
             use_mask,
@@ -326,36 +502,43 @@ class Semiring:
         b_arr = np.ascontiguousarray(b, dtype=np.float64)
         if b_arr.ndim != 2 or a.n_cols != b_arr.shape[0]:
             raise ValueError("spmm dimension mismatch: b must be 2D with a.n_cols == b.shape[0].")
-        return NativeSparse.semiring_spmm(
-            cls._op_id(),
-            cls.ZERO,
-            a.n_rows,
-            a.n_cols,
-            a.indptr,
-            a.indices,
-            a.values,
-            b_arr,
-        )
+        return NativeSparse.semiring_spmm(cls._op_id(), cls.ZERO, a, b_arr)
 
     @classmethod
-    def spgemm(cls, a: CSRMatrix, b: CSRMatrix) -> CSRMatrix:
+    def spgemm(
+        cls,
+        a: CSRMatrix,
+        b: CSRMatrix,
+        *,
+        mask: CSRMatrix | None = None,
+        complement_mask: bool = False,
+        threshold: float = 0.0,
+        max_keep: int = 0,
+        drop_diagonal: bool = False,
+    ) -> CSRMatrix:
+        r"""Compute sparse matrix-matrix product $A \otimes B$ with optional fused structural masking and row pruning."""
         if a.n_cols != b.n_rows:
             raise ValueError("spgemm dimension mismatch: a.n_cols != b.n_rows.")
-        if a.n_rows == 0 or b.n_cols == 0 or len(a.values) == 0 or len(b.values) == 0:
+        if mask is not None and mask.shape != (a.n_rows, b.n_cols):
+            raise ValueError(f"spgemm mask shape {mask.shape} must match output shape ({a.n_rows}, {b.n_cols}).")
+        if (
+            a.n_rows == 0
+            or b.n_cols == 0
+            or len(a.values) == 0
+            or len(b.values) == 0
+            or (mask is not None and not complement_mask and mask.nnz == 0)
+        ):
             return CSRMatrix.empty(a.n_rows, b.n_cols)
-        ip, ix, vl = NativeSparse.semiring_spgemm(
+        return NativeSparse.semiring_spgemm(
             cls._op_id(),
-            a.n_rows,
-            b.n_cols,
-            a.indptr,
-            a.indices,
-            a.values,
-            b.n_rows,
-            b.indptr,
-            b.indices,
-            b.values,
+            a,
+            b,
+            mask,
+            bool(complement_mask),
+            float(threshold),
+            max(0, int(max_keep)),
+            bool(drop_diagonal),
         )
-        return CSRMatrix(a.n_rows, b.n_cols, ip, ix, vl)
 
 
 # 3. Built-In Algebraic Semirings --------------------------------------------------------------------------------------
@@ -389,10 +572,7 @@ class MaxPlus(Semiring):
     ) -> tuple[Types.Int32Array, float]:
         r"""Compute the topological `MaxPlus` longest path from `source` to `sink` in `dag`."""
         return NativeSparse.maxplus_dag_longest_path(
-            dag.n_rows,
-            dag.indptr,
-            dag.indices,
-            dag.values,
+            dag,
             np.ascontiguousarray(node_weights, dtype=np.float64),
             int(source),
             int(sink),

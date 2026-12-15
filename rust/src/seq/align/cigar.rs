@@ -1,7 +1,8 @@
 //! Parallel BAM-packed `u32` CIGAR codec, span queries, RLE normalization, and soft-clipping.
 
 use crate::soa::ascii::decimal_digits_u64;
-use crate::soa::buf::{BlBuf, alloc_vec_with, slice_or_empty};
+pub use crate::soa::buf::BlCigarsResult;
+use crate::soa::buf::{BlBuf, BlRaggedView, alloc_vec_with, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map_chunks};
 
 pub mod normalize;
@@ -26,24 +27,6 @@ pub(super) const CONSUMES_TARGET: [bool; 9] =
 pub(super) const CONSUMES_ALN: [bool; 9] =
     [true, true, true, false, false, false, false, true, true];
 pub(super) const SWAP_INDEL: [u32; 9] = [0, 2, 1, 3, 4, 5, 6, 7, 8];
-
-#[repr(C)]
-pub struct BlCigarsResult {
-    pub ops: BlBuf,
-    pub offsets: BlBuf,
-    pub lengths: BlBuf,
-}
-
-impl BlCigarsResult {
-    #[inline]
-    pub const fn empty() -> Self {
-        Self {
-            ops: BlBuf::empty::<u32>(),
-            offsets: BlBuf::empty::<i32>(),
-            lengths: BlBuf::empty::<i32>(),
-        }
-    }
-}
 
 const fn build_char_to_op() -> [u8; 256] {
     let mut lut = [0xFFu8; 256];
@@ -315,11 +298,7 @@ pub unsafe extern "C" fn bl_cigar_parse_spans(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_cigar_format_bytes(
-    ops_ptr: *const u32,
-    ops_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n: usize,
+    cigars: BlRaggedView,
     out_bytes: *mut BlBuf,
     out_offs: *mut BlBuf,
     out_lens: *mut BlBuf,
@@ -327,6 +306,7 @@ pub unsafe extern "C" fn bl_cigar_format_bytes(
     if out_bytes.is_null() || out_offs.is_null() || out_lens.is_null() {
         return;
     }
+    let n = cigars.n_records;
     if n == 0 {
         unsafe {
             *out_bytes = BlBuf::empty::<u8>();
@@ -335,9 +315,9 @@ pub unsafe extern "C" fn bl_cigar_format_bytes(
         }
         return;
     }
-    let ops = unsafe { slice_or_empty(ops_ptr, ops_len) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n) };
+    let ops = unsafe { cigars.data_slice::<u32>() };
+    let offsets = unsafe { cigars.offsets_slice() };
+    let lengths = unsafe { cigars.lengths_slice() };
 
     let mut b_lens = vec![0i32; n];
     let bl_p = SendMutPtr(b_lens.as_mut_ptr());
@@ -412,16 +392,13 @@ pub unsafe extern "C" fn bl_cigar_format_bytes(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_cigar_span_lengths(
-    ops_ptr: *const u32,
-    ops_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n: usize,
+    cigars: BlRaggedView,
     q_lens_ptr: *mut i32,
     t_lens_ptr: *mut i32,
     aln_lens_ptr: *mut i32,
     exact_ov_ptr: *mut i32,
 ) {
+    let n = cigars.n_records;
     if n == 0
         || (q_lens_ptr.is_null()
             && t_lens_ptr.is_null()
@@ -430,9 +407,9 @@ pub unsafe extern "C" fn bl_cigar_span_lengths(
     {
         return;
     }
-    let ops = unsafe { slice_or_empty(ops_ptr, ops_len) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n) };
+    let ops = unsafe { cigars.data_slice::<u32>() };
+    let offsets = unsafe { cigars.offsets_slice() };
+    let lengths = unsafe { cigars.lengths_slice() };
     let qp = SendMutPtr(q_lens_ptr);
     let tp = SendMutPtr(t_lens_ptr);
     let ap = SendMutPtr(aln_lens_ptr);
@@ -505,20 +482,17 @@ pub unsafe extern "C" fn bl_cigar_span_lengths(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_cigar_op_stats(
-    ops_ptr: *const u32,
-    ops_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n: usize,
+    cigars: BlRaggedView,
     counts_ptr: *mut i32,
     gap_opens_ptr: *mut i32,
 ) {
+    let n = cigars.n_records;
     if n == 0 || (counts_ptr.is_null() && gap_opens_ptr.is_null()) {
         return;
     }
-    let ops = unsafe { slice_or_empty(ops_ptr, ops_len) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n) };
+    let ops = unsafe { cigars.data_slice::<u32>() };
+    let offsets = unsafe { cigars.offsets_slice() };
+    let lengths = unsafe { cigars.lengths_slice() };
     let cp = SendMutPtr(counts_ptr);
     let gp = SendMutPtr(gap_opens_ptr);
 
@@ -551,11 +525,7 @@ pub unsafe extern "C" fn bl_cigar_op_stats(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_cigar_reverse(
-    ops_ptr: *const u32,
-    ops_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n: usize,
+    cigars: BlRaggedView,
     swap_indels: u8,
     out_ops: *mut BlBuf,
     out_offs: *mut BlBuf,
@@ -563,6 +533,7 @@ pub unsafe extern "C" fn bl_cigar_reverse(
     if out_ops.is_null() || out_offs.is_null() {
         return;
     }
+    let n = cigars.n_records;
     if n == 0 {
         unsafe {
             *out_ops = BlBuf::empty::<u32>();
@@ -570,9 +541,9 @@ pub unsafe extern "C" fn bl_cigar_reverse(
         }
         return;
     }
-    let ops = unsafe { slice_or_empty(ops_ptr, ops_len) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n) };
+    let ops = unsafe { cigars.data_slice::<u32>() };
+    let offsets = unsafe { cigars.offsets_slice() };
+    let lengths = unsafe { cigars.lengths_slice() };
     let swap = swap_indels != 0;
     let (dst_offs, tot) = lengths_to_offsets(lengths);
     let do_ref = &dst_offs;

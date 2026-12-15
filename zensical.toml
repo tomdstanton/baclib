@@ -117,7 +117,7 @@ full_output = "llms-full.txt"
 [project.plugins.llmstxt.sections]
 "Overview & Architecture" = [
   { "index.md" = "baclib Home, Core Capabilities, Quickstart, and Installation" },
-  { "architecture.md" = "Zero-copy Structure-of-Arrays (Batch, RaggedBatch, View, BitPacked) and Rust C-ABI SIMD engine (baclib_simd)" },
+  { "architecture.md" = "Zero-copy Structure-of-Arrays (Batch, RaggedBatch, View, BitPacked) and Rust C-ABI SIMD engine (baclib-core)" },
 ]
 "API Reference" = [
   { "reference/index.md" = "Overview of baclib modules across core SoA, io, seq, graph, math, phylo, and client" },

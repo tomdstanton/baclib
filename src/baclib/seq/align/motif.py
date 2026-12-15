@@ -6,7 +6,6 @@ scheduling (`select_non_overlapping`), and `Features` projection (`to_features`)
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Any, Self
 
 import numpy as np
@@ -52,7 +51,6 @@ class MotifHit(View["MotifHits"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class MotifHits(Batch[MotifHit]):
     r"""Relational Structure-of-Arrays (SoA) batch of ungapped motif matches (`FIMO`-grade statistics)."""
 
@@ -62,14 +60,6 @@ class MotifHits(Batch[MotifHit]):
     scores: Types.Float32Array
     pvalues: Types.Float32Array
     qvalues: Types.Float32Array
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "seq_indices", np.ascontiguousarray(self.seq_indices, dtype=np.uint32).ravel())
-        object.__setattr__(self, "motif_indices", np.ascontiguousarray(self.motif_indices, dtype=np.uint32).ravel())
-        object.__setattr__(self, "scores", np.ascontiguousarray(self.scores, dtype=np.float32).ravel())
-        object.__setattr__(self, "pvalues", np.ascontiguousarray(self.pvalues, dtype=np.float32).ravel())
-        object.__setattr__(self, "qvalues", np.ascontiguousarray(self.qvalues, dtype=np.float32).ravel())
-        self._freeze_arrays()
 
     def select_non_overlapping(
         self,
@@ -158,7 +148,6 @@ class MotifHits(Batch[MotifHit]):
 
 
 # Engine ---------------------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class MotifScanner(Struct):
     r"""Rust SIMD ungapped position-weight motif scanner (`SimdLut16` `4x4` dinucleotide + `TFM-PVALUE` + FIMO `qvalues`)."""
 
@@ -257,18 +246,13 @@ class MotifScanner(Struct):
         eff_both = req_both and alph.supports_canonical
         comp_lut = alph.complement_lut if eff_both else None
 
-        seq_idx, mot_idx, starts, ends, strands, scores, pvals, win_cnts = NativeAlign.motif_scan(
-            seqs_b, motifs_b, thresholds, comp_lut, eff_both
+        hits, win_cnts = NativeAlign.motif_scan(seqs_b, motifs_b, thresholds, comp_lut, eff_both, MotifHits)
+        if len(hits) == 0:
+            return hits
+        qvals = self._compute_fimo_qvalues(
+            hits.pvalues, hits.motif_indices, win_cnts, n_m, by_motif=bool(self.qvalue_by_motif)
         )
-        qvals = self._compute_fimo_qvalues(pvals, mot_idx, win_cnts, n_m, by_motif=bool(self.qvalue_by_motif))
-        return MotifHits(
-            seq_indices=seq_idx,
-            motif_indices=mot_idx,
-            intervals=Intervals(starts=starts, ends=ends, strands=strands),
-            scores=scores,
-            pvalues=pvals,
-            qvalues=qvals,
-        )
+        return hits.replace(qvalues=qvals)
 
     def __call__(
         self,

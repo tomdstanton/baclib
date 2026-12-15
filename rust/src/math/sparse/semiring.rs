@@ -1,7 +1,7 @@
 //! Monomorphized GraphBLAS `Semiring` engine (`spmv`, `spmm`, `spgemm`) over parallel built-in semirings.
 
 use crate::math::sparse::spmm::csr_spmm_f64_core;
-use crate::soa::buf::{slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlCsrView, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 
 pub mod spgemm;
@@ -10,7 +10,6 @@ pub use spgemm::*;
 
 pub trait SemiringOps: Copy {
     fn zero(self) -> f64;
-    fn is_any(self) -> bool;
     fn add(self, a: f64, b: f64) -> f64;
     fn mul(self, a: f64, b: f64) -> f64;
 }
@@ -21,10 +20,6 @@ impl SemiringOps for SrPlusTimes {
     #[inline(always)]
     fn zero(self) -> f64 {
         0.0
-    }
-    #[inline(always)]
-    fn is_any(self) -> bool {
-        false
     }
     #[inline(always)]
     fn add(self, a: f64, b: f64) -> f64 {
@@ -44,10 +39,6 @@ impl SemiringOps for SrMinPlus {
         f64::INFINITY
     }
     #[inline(always)]
-    fn is_any(self) -> bool {
-        false
-    }
-    #[inline(always)]
     fn add(self, a: f64, b: f64) -> f64 {
         if a <= b { a } else { b }
     }
@@ -65,37 +56,12 @@ impl SemiringOps for SrMaxPlus {
         f64::NEG_INFINITY
     }
     #[inline(always)]
-    fn is_any(self) -> bool {
-        false
-    }
-    #[inline(always)]
     fn add(self, a: f64, b: f64) -> f64 {
         if a >= b { a } else { b }
     }
     #[inline(always)]
     fn mul(self, a: f64, b: f64) -> f64 {
         a + b
-    }
-}
-
-#[derive(Copy, Clone)]
-pub struct SrMaxTimes;
-impl SemiringOps for SrMaxTimes {
-    #[inline(always)]
-    fn zero(self) -> f64 {
-        0.0
-    }
-    #[inline(always)]
-    fn is_any(self) -> bool {
-        false
-    }
-    #[inline(always)]
-    fn add(self, a: f64, b: f64) -> f64 {
-        if a >= b { a } else { b }
-    }
-    #[inline(always)]
-    fn mul(self, a: f64, b: f64) -> f64 {
-        a * b
     }
 }
 
@@ -107,58 +73,12 @@ impl SemiringOps for SrMaxMin {
         f64::NEG_INFINITY
     }
     #[inline(always)]
-    fn is_any(self) -> bool {
-        false
-    }
-    #[inline(always)]
     fn add(self, a: f64, b: f64) -> f64 {
         if a >= b { a } else { b }
     }
     #[inline(always)]
     fn mul(self, a: f64, b: f64) -> f64 {
         if a <= b { a } else { b }
-    }
-}
-
-#[derive(Copy, Clone)]
-pub struct SrPlusPair;
-impl SemiringOps for SrPlusPair {
-    #[inline(always)]
-    fn zero(self) -> f64 {
-        0.0
-    }
-    #[inline(always)]
-    fn is_any(self) -> bool {
-        false
-    }
-    #[inline(always)]
-    fn add(self, a: f64, b: f64) -> f64 {
-        a + b
-    }
-    #[inline(always)]
-    fn mul(self, _a: f64, _b: f64) -> f64 {
-        1.0
-    }
-}
-
-#[derive(Copy, Clone)]
-pub struct SrAnySecond;
-impl SemiringOps for SrAnySecond {
-    #[inline(always)]
-    fn zero(self) -> f64 {
-        0.0
-    }
-    #[inline(always)]
-    fn is_any(self) -> bool {
-        true
-    }
-    #[inline(always)]
-    fn add(self, a: f64, _b: f64) -> f64 {
-        a
-    }
-    #[inline(always)]
-    fn mul(self, _a: f64, b: f64) -> f64 {
-        b
     }
 }
 
@@ -177,7 +97,6 @@ fn spmv_rows<S: SemiringOps>(
     out_slice: &mut [f64],
 ) {
     let zero = sr.zero();
-    let is_any = sr.is_any();
     for i in r_lo..r_hi {
         if use_mask {
             let m = mask[i] != 0;
@@ -201,9 +120,6 @@ fn spmv_rows<S: SemiringOps>(
             let prod = sr.mul(vl[p], xj);
             acc = if !hit { prod } else { sr.add(acc, prod) };
             hit = true;
-            if is_any {
-                break;
-            }
         }
         out_slice[i - r_lo] = if hit { acc } else { zero };
     }
@@ -245,7 +161,6 @@ fn spmm_rows<S: SemiringOps>(
     out_slice: &mut [f64],
 ) {
     let zero = sr.zero();
-    let is_any = sr.is_any();
     out_slice.fill(zero);
     let mut hit = vec![0u8; d];
     for i in r_lo..r_hi {
@@ -274,7 +189,7 @@ fn spmm_rows<S: SemiringOps>(
                 if hit[col] == 0 {
                     dst[col] = sr.mul(va, bk);
                     hit[col] = 1;
-                } else if !is_any {
+                } else {
                     dst[col] = sr.add(dst[col], sr.mul(va, bk));
                 }
             }
@@ -307,25 +222,21 @@ fn spmm_par<S: SemiringOps + Sync>(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_semiring_spmv(
     op_id: i32,
-    n_rows: usize,
-    n_cols: usize,
-    ip_ptr: *const i32,
-    ix_ptr: *const i32,
-    vl_ptr: *const f64,
+    a: BlCsrView,
     x_ptr: *const f64,
     mask_ptr: *const u8,
     use_mask: u8,
     complement_mask: u8,
     out_ptr: *mut f64,
 ) {
+    let n_rows = a.n_rows;
     if n_rows == 0 || out_ptr.is_null() {
         return;
     }
-    let ip = unsafe { slice_or_empty(ip_ptr, n_rows + 1) };
-    let nnz = ip[n_rows].max(0) as usize;
-    let ix = unsafe { slice_or_empty(ix_ptr, nnz) };
-    let vl = unsafe { slice_or_empty(vl_ptr, nnz) };
-    let x = unsafe { slice_or_empty(x_ptr, n_cols) };
+    let ip = unsafe { a.indptr_slice() };
+    let ix = unsafe { a.indices_slice() };
+    let vl = unsafe { a.values_slice() };
+    let x = unsafe { slice_or_empty(x_ptr, a.n_cols) };
     let um = use_mask != 0;
     let cm = complement_mask != 0;
     let mask = unsafe { slice_or_empty(mask_ptr, if um { n_rows } else { 0 }) };
@@ -335,10 +246,7 @@ pub unsafe extern "C" fn bl_semiring_spmv(
         0 => spmv_par(SrPlusTimes, n_rows, ip, ix, vl, x, mask, um, cm, out),
         1 => spmv_par(SrMinPlus, n_rows, ip, ix, vl, x, mask, um, cm, out),
         2 => spmv_par(SrMaxPlus, n_rows, ip, ix, vl, x, mask, um, cm, out),
-        3 => spmv_par(SrMaxTimes, n_rows, ip, ix, vl, x, mask, um, cm, out),
         4 => spmv_par(SrMaxMin, n_rows, ip, ix, vl, x, mask, um, cm, out),
-        5 => spmv_par(SrPlusPair, n_rows, ip, ix, vl, x, mask, um, cm, out),
-        6 => spmv_par(SrAnySecond, n_rows, ip, ix, vl, x, mask, um, cm, out),
         _ => {}
     }
 }
@@ -346,22 +254,18 @@ pub unsafe extern "C" fn bl_semiring_spmv(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_semiring_spmm(
     op_id: i32,
-    n_rows: usize,
-    n_cols: usize,
+    a: BlCsrView,
     d: usize,
-    ip_ptr: *const i32,
-    ix_ptr: *const i32,
-    vl_ptr: *const f64,
     b_ptr: *const f64,
     out_ptr: *mut f64,
 ) {
+    let (n_rows, n_cols) = (a.n_rows, a.n_cols);
     if n_rows == 0 || d == 0 || out_ptr.is_null() {
         return;
     }
-    let ip = unsafe { slice_or_empty(ip_ptr, n_rows + 1) };
-    let nnz = ip[n_rows].max(0) as usize;
-    let ix = unsafe { slice_or_empty(ix_ptr, nnz) };
-    let vl = unsafe { slice_or_empty(vl_ptr, nnz) };
+    let ip = unsafe { a.indptr_slice() };
+    let ix = unsafe { a.indices_slice() };
+    let vl = unsafe { a.values_slice() };
     let b = unsafe { slice_or_empty(b_ptr, n_cols * d) };
     let out = unsafe { slice_mut_or_empty(out_ptr, n_rows * d) };
 
@@ -369,10 +273,7 @@ pub unsafe extern "C" fn bl_semiring_spmm(
         0 => csr_spmm_f64_core(n_rows, d, ip, ix, vl, b, n_cols, out),
         1 => spmm_par(SrMinPlus, n_rows, n_cols, d, ip, ix, vl, b, out),
         2 => spmm_par(SrMaxPlus, n_rows, n_cols, d, ip, ix, vl, b, out),
-        3 => spmm_par(SrMaxTimes, n_rows, n_cols, d, ip, ix, vl, b, out),
         4 => spmm_par(SrMaxMin, n_rows, n_cols, d, ip, ix, vl, b, out),
-        5 => spmm_par(SrPlusPair, n_rows, n_cols, d, ip, ix, vl, b, out),
-        6 => spmm_par(SrAnySecond, n_rows, n_cols, d, ip, ix, vl, b, out),
         _ => {}
     }
 }

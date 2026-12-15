@@ -1,7 +1,6 @@
 r"""BAM-packed `uint32` CIGAR primitives (`CigarOp`, `CigarStep`) and Rust-accelerated SoA containers (`Cigar`, `Cigars`)."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, ClassVar, Self
 
@@ -63,7 +62,6 @@ class Cigar(View["Cigars"]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class Cigars(RaggedBatch[Cigar]):
     r"""Ragged Structure-of-Arrays (SoA) batch of BAM-packed `uint32` CIGAR strings."""
 
@@ -134,10 +132,10 @@ class Cigars(RaggedBatch[Cigar]):
             raise ValueError(f"starts ({len(starts)}) and ends ({len(ends)}) must have equal length.")
         if len(starts) == 0:
             return cls.empty()
-        ok, ops, offsets, lengths = NativeAlign.cigar_parse_spans(buf, starts, ends)
+        ok, cigars = NativeAlign.cigar_parse_spans(buf, starts, ends, cls)
         if not ok:
             raise ValueError("Malformed CIGAR string encountered in byte buffer.")
-        return cls(ops=ops, offsets=offsets, lengths=lengths)
+        return cigars
 
     @classmethod
     def parse(cls, strings: Sequence[bytes | str] | Types.BytesArray) -> Self:
@@ -172,7 +170,7 @@ class Cigars(RaggedBatch[Cigar]):
         r"""Format all CIGARs in parallel into `(flat_u8_bytes, byte_offsets, byte_lengths)`."""
         if len(self) == 0:
             return Types.EMPTY_U8, Types.EMPTY_I32, Types.EMPTY_I32
-        return NativeAlign.cigar_format_bytes(self.ops, self.offsets, self.lengths)
+        return NativeAlign.cigar_format_bytes(self)
 
     def to_bytes_list(self) -> list[bytes]:
         r"""Materialize formatted ASCII CIGAR `bytes` strings for every record in `self`."""
@@ -184,44 +182,43 @@ class Cigars(RaggedBatch[Cigar]):
     @property
     def query_lengths(self) -> Types.Int32Array:
         r"""1D `int32` array of query bases consumed (`M, I, S, =, X`) per CIGAR."""
-        return NativeAlign.cigar_span_lengths(self.ops, self.offsets, self.lengths)[0]
+        return NativeAlign.cigar_span_lengths(self)[0]
 
     @property
     def target_lengths(self) -> Types.Int32Array:
         r"""1D `int32` array of target/reference bases consumed (`M, D, N, =, X`) per CIGAR."""
-        return NativeAlign.cigar_span_lengths(self.ops, self.offsets, self.lengths)[1]
+        return NativeAlign.cigar_span_lengths(self)[1]
 
     @property
     def alignment_lengths(self) -> Types.Int32Array:
         r"""1D `int32` array of aligned column counts (`M, I, D, =, X`) per CIGAR."""
-        return NativeAlign.cigar_span_lengths(self.ops, self.offsets, self.lengths)[2]
+        return NativeAlign.cigar_span_lengths(self)[2]
 
     @property
     def exact_overlap_lengths(self) -> Types.Int32Array:
         r"""1D `int32` array giving `L` when the CIGAR is a single `LM` or `L=` op (`0` for `0M`), or `-1` otherwise."""
-        return NativeAlign.cigar_span_lengths(self.ops, self.offsets, self.lengths)[3]
+        return NativeAlign.cigar_span_lengths(self)[3]
 
     def reverse(self, *, swap_indels: bool = True) -> Self:
         r"""Reverse CIGAR operation order per record, optionally swapping `I <-> D` for bidirected twin edges."""
         if len(self) == 0:
             return self
-        rev_ops, out_offs = NativeAlign.cigar_reverse(self.ops, self.offsets, self.lengths, bool(swap_indels))
-        return type(self)(ops=rev_ops, offsets=out_offs, lengths=self.lengths.copy())
+        return NativeAlign.cigar_reverse(self, bool(swap_indels))
 
-    # Vectorized Operation Counts, RLE Coalescing & Soft-Clipping -------------------------------------------------------
+    # Vectorized Operation Counts & RLE Coalescing ----------------------------------------------------------------------
     @property
     def op_counts(self) -> Types.Int32Array[int, int]:
         r"""2D `(len(self), 9)` `int32` matrix of total residue counts per [`CigarOp`][baclib.seq.align.cigar.CigarOp]."""
         if len(self) == 0:
             return np.empty((0, 9), dtype=np.int32)
-        return NativeAlign.cigar_op_stats(self.ops, self.offsets, self.lengths)[0]
+        return NativeAlign.cigar_op_stats(self)[0]
 
     @property
     def gap_opens(self) -> Types.Int32Array:
         r"""1D `int32` array of indel run counts (`I` + `D` operations) per CIGAR."""
         if len(self) == 0:
             return Types.EMPTY_I32
-        return NativeAlign.cigar_op_stats(self.ops, self.offsets, self.lengths)[1]
+        return NativeAlign.cigar_op_stats(self)[1]
 
     @property
     def matches(self) -> Types.Int32Array:
@@ -253,22 +250,19 @@ class Cigars(RaggedBatch[Cigar]):
         r"""Merge adjacent identical [`CigarOp`][baclib.seq.align.cigar.CigarOp] runs per record."""
         if len(self) == 0:
             return self
-        ops, offs, lens = NativeAlign.cigar_normalize(self.ops, self.offsets, self.lengths, False, False)
-        return type(self)(ops=ops, offsets=offs, lengths=lens)
+        return NativeAlign.cigar_normalize(self, False, False)
 
     def collapse_matches(self) -> Self:
         r"""Collapse extended `=` / `X` operations into classic `M` (`CigarOp.M`) and coalesce adjacent runs."""
         if len(self) == 0:
             return self
-        ops, offs, lens = NativeAlign.cigar_normalize(self.ops, self.offsets, self.lengths, True, False)
-        return type(self)(ops=ops, offsets=offs, lengths=lens)
+        return NativeAlign.cigar_normalize(self, True, False)
 
     def strip_clips(self) -> Self:
         r"""Remove soft (`S`) and hard (`H`) clipping operations and coalesce any newly adjacent runs."""
         if len(self) == 0:
             return self
-        ops, offs, lens = NativeAlign.cigar_normalize(self.ops, self.offsets, self.lengths, False, True)
-        return type(self)(ops=ops, offsets=offs, lengths=lens)
+        return NativeAlign.cigar_normalize(self, False, True)
 
     def left_normalize(
         self,
@@ -288,44 +282,28 @@ class Cigars(RaggedBatch[Cigar]):
         q_idx, t_idx = self.validate_pairs(query_indices, target_indices, len(queries), len(targets), expected_len=n)
         def_st = int(Strand.FORWARD if alphabet.supports_canonical else Strand.UNSTRANDED)
         if query_intervals is None:
-            qs = np.zeros(n, dtype=np.int32)
-            qe = np.ascontiguousarray(queries.lengths[q_idx], dtype=np.int32)
-            qst = np.full(n, def_st, dtype=np.int8)
+            q_ivs = Intervals(
+                np.zeros(n, dtype=np.int32),
+                np.ascontiguousarray(queries.lengths[q_idx], dtype=np.int32),
+                np.full(n, def_st, dtype=np.int8),
+            )
         else:
             if len(query_intervals) != n:
                 raise ValueError(f"query_intervals length ({len(query_intervals)}) must match len(self) ({n}).")
-            qs, qe, qst = query_intervals.starts, query_intervals.ends, query_intervals.strands
+            q_ivs = query_intervals
         if target_intervals is None:
-            ts = np.zeros(n, dtype=np.int32)
-            te = np.ascontiguousarray(targets.lengths[t_idx], dtype=np.int32)
+            t_ivs = Intervals(
+                np.zeros(n, dtype=np.int32),
+                np.ascontiguousarray(targets.lengths[t_idx], dtype=np.int32),
+                np.full(n, def_st, dtype=np.int8),
+            )
         else:
             if len(target_intervals) != n:
                 raise ValueError(f"target_intervals length ({len(target_intervals)}) must match len(self) ({n}).")
-            ts, te = target_intervals.starts, target_intervals.ends
-        if np.any(qst < 0) and not alphabet.supports_canonical:
+            t_ivs = target_intervals
+        if np.any(q_ivs.strands < 0) and not alphabet.supports_canonical:
             raise ValueError(
                 f"Reverse-strand CIGAR left_normalize requires a complement-capable alphabet, got {alphabet}."
             )
         comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Alphabet.DNA.complement_lut
-        ops, offs, lens = NativeAlign.cigar_left_normalize(
-            queries, targets, self.ops, self.offsets, self.lengths, q_idx, t_idx, qs, qe, qst, ts, te, comp_lut
-        )
-        return type(self)(ops=ops, offsets=offs, lengths=lens)
-
-    def with_soft_clips(
-        self,
-        q_starts: Types.Int32Array | Sequence[int],
-        q_ends: Types.Int32Array | Sequence[int],
-        query_lengths: Types.Int32Array | Sequence[int],
-    ) -> Self:
-        r"""Prepend `{q_start}S` and append `{query_length - q_end}S` soft-clipping steps onto non-empty CIGARs."""
-        n = len(self)
-        qs = np.ascontiguousarray(q_starts, dtype=np.int32).ravel()
-        qe = np.ascontiguousarray(q_ends, dtype=np.int32).ravel()
-        ql = np.ascontiguousarray(query_lengths, dtype=np.int32).ravel()
-        if len(qs) != n or len(qe) != n or len(ql) != n:
-            raise ValueError("q_starts, q_ends, and query_lengths must all match len(self).")
-        if n == 0:
-            return self
-        ops, offs, lens = NativeAlign.cigar_with_soft_clips(self.ops, self.offsets, self.lengths, qs, qe, ql)
-        return type(self)(ops=ops, offsets=offs, lengths=lens)
+        return NativeAlign.cigar_left_normalize(queries, targets, self, q_idx, t_idx, q_ivs, t_ivs, comp_lut)

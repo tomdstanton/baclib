@@ -1,7 +1,7 @@
 r"""High-performance Rust-accelerated GFA v1.0 / v1.1 (`H`, `S`, `L`, `P`, `W`) stream/batch readers & writers."""
 
 from collections.abc import Buffer, Iterator
-from io import BufferedIOBase, BytesIO, RawIOBase
+from io import BufferedIOBase, RawIOBase
 from typing import IO, ClassVar
 
 import numpy as np
@@ -234,27 +234,13 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
     def load(self, limit: int | None = None) -> Assemblies:
         if limit is not None and limit <= 0:
             return Assemblies.empty()
-        if limit is None or self._raw_bytes is not None or isinstance(self._handle, BytesIO):
+        if limit is None and not self._stream_started:
             return self.parse_bytes(
                 self._read_all_bytes(),
                 uppercase=self._uppercase,
                 expand_twins=self._expand_twins,
-                limit=limit,
             )
-        target = int(limit)
-        buf = bytearray()
-        blocks: list[bytes] = []
-        while len(blocks) < target and (chunk := self._handle.read(self._chunk_size)):
-            buf.extend(chunk)
-            blocks.extend(self._split_gfa_blocks_from_buffer(buf, eof=False, limit=target - len(blocks)))
-        if len(blocks) < target and buf:
-            blocks.extend(self._split_gfa_blocks_from_buffer(buf, eof=True, limit=target - len(blocks)))
-        if not blocks:
-            return Assemblies.empty()
-        return Assemblies.concat(
-            self._parse_single_graph_bytes(blk, uppercase=self._uppercase, expand_twins=self._expand_twins)
-            for blk in blocks
-        )
+        return super().load(limit=limit)
 
 
 class GfaWriter(_BaseGfaIO, BaseWriter[Assembly, Assemblies]):

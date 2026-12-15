@@ -1,13 +1,12 @@
 r"""CSR batch-native graph clustering (`PottsObjective`, `LeidenClusterer`, `MarkovClusterer`, and `GreedyCoverClusterer`)."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
 
 from baclib.graph.models import Graphs
+from baclib.hashing import SplitMix64
 from baclib.math.clustering import Clusters
-from baclib.math.functions import PRNG
 from baclib.native.graph import NativeGraph
 from baclib.struct import Struct
 from baclib.types import Types
@@ -21,7 +20,6 @@ class PottsObjective(IntEnum):
 
 
 # Abstract Base Class --------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class GraphClusterer(Struct, ABC):
     r"""Abstract stateless graph clustering engine partitioning a [`Graphs`][baclib.graph.models.Graphs] batch into [`Clusters`][baclib.math.clustering.Clusters]."""
 
@@ -69,8 +67,7 @@ class GraphClusterer(Struct, ABC):
 
 
 # 1. Leiden Community Detection (Traag, Waltman & van Eck, 2019) -------------------------------------------------------
-@dataclass(frozen=True, slots=True, kw_only=True)
-class LeidenClusterer(GraphClusterer):
+class LeidenClusterer(GraphClusterer, kw_only=True):
     r"""Zero-dependency 3-phase multi-level Leiden community detection engine (Traag, Waltman & van Eck, 2019)."""
 
     resolution: float = 1.0
@@ -121,14 +118,13 @@ class LeidenClusterer(GraphClusterer):
             self.n_iterations,
             self.theta,
             self.tol,
-            int(PRNG.seed_u64(self.seed)),
+            int(SplitMix64.seed_u64(self.seed)),
         )
         return Clusters(representatives=reps, members=members, offsets=offsets, lengths=lengths)
 
 
 # 2. Sparse Column-Pruned Markov Clustering (`MCL`; van Dongen, 2000) --------------------------------------------------
-@dataclass(frozen=True, slots=True, kw_only=True)
-class MarkovClusterer(GraphClusterer):
+class MarkovClusterer(GraphClusterer, kw_only=True):
     r"""Sparse column-pruned Markov Clustering engine (`MCL`; van Dongen, 2000) with scale-invariant max-neighbor self-loops."""
 
     inflation: float = 2.0
@@ -182,7 +178,6 @@ class MarkovClusterer(GraphClusterer):
 
 
 # 3. Priority / Degree-Ordered Greedy Dominating-Set Cover -------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class GreedyCoverClusterer(GraphClusterer):
     r"""Priority- or degree-ordered greedy dominating-set graph clusterer (Taylor-Butina / CD-HIT / Linclust)."""
 

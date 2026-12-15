@@ -1,11 +1,11 @@
 r"""Core NumPy array type aliases and runtime `np.dtype` annotation introspection."""
 
 import annotationlib
-import contextlib
 import copyreg
 import sys
 from collections.abc import Mapping
-from typing import Any, ClassVar, Never, TypeAliasType, TypeVar, final, get_args, get_origin
+from types import UnionType
+from typing import Any, ClassVar, Never, TypeAliasType, TypeVar, Union, final, get_args, get_origin
 
 import numpy as np
 
@@ -69,35 +69,6 @@ class Types:
         raise TypeError("Types is a static namespace class and cannot be instantiated.")
 
     @staticmethod
-    def _deref_annotation(annotation: Any, owner_cls: type[Any] | None = None) -> Any:
-        r"""Dereference `ForwardRef`, string annotations, and `Self` against `owner_cls`."""
-        if isinstance(annotation, (annotationlib.ForwardRef, str)):
-            arg = annotation.__forward_arg__ if isinstance(annotation, annotationlib.ForwardRef) else annotation
-            if owner_cls is not None:
-                if arg in ("Self", owner_cls.__name__):
-                    return owner_cls
-                if (mod := sys.modules.get(owner_cls.__module__)) is not None and hasattr(mod, arg):
-                    return getattr(mod, arg)
-            return annotation
-        if getattr(annotation, "__name__", "") == "Self" and owner_cls is not None:
-            return owner_cls
-        return annotation
-
-    @staticmethod
-    def _collect_class_hints(target_cls: type[Any]) -> dict[str, Any]:
-        r"""Collect resolved field annotations across the MRO of `target_cls`."""
-        hints: dict[str, Any] = {}
-        for mro_cls in reversed(target_cls.__mro__):
-            if mro_cls is object:
-                continue
-            try:
-                hints.update(annotationlib.get_annotations(mro_cls, format=annotationlib.Format.VALUE))
-            except Exception:
-                with contextlib.suppress(Exception):
-                    hints.update(annotationlib.get_annotations(mro_cls, format=annotationlib.Format.FORWARDREF))
-        return hints
-
-    @staticmethod
     def _resolve_scalar_dtype(
         scalar_t: Any,
         type_env: Mapping[TypeVar, Any] | None = None,
@@ -108,8 +79,6 @@ class Types:
             elif getattr(scalar_t, "__default__", None) is not None and scalar_t.__default__ is not Any:
                 scalar_t = scalar_t.__default__
         match scalar_t:
-            case t if t is np.bytes_:
-                return np.dtype("S")
             case type() as t if issubclass(t, np.generic) and t not in Types._ABSTRACT_NP_GENERICS:
                 return np.dtype(t)
             case _:
@@ -173,6 +142,43 @@ class Types:
                 return np.dtype(np.float64), ndim
             case _:
                 return None
+
+    @classmethod
+    def extract_array_specs(
+        cls,
+        annotation: Any,
+        owner_cls: type[Any] | None = None,
+    ) -> tuple[tuple[np.dtype[Any], ...], int, bool] | None:
+        r"""Resolve `annotation` into `(allowed_dtypes, ndim, allow_none)` if it is purely an array or array union."""
+        ann = annotation
+        if isinstance(ann, (annotationlib.ForwardRef, str)):
+            arg = ann.__forward_arg__ if isinstance(ann, annotationlib.ForwardRef) else ann
+            mod = sys.modules.get(owner_cls.__module__) if owner_cls is not None else None
+            if mod is None or not hasattr(mod, arg):
+                return None
+            ann = getattr(mod, arg)
+        if (single := cls._extract_ndarray_spec(ann)) is not None:
+            return (single[0],), single[1], False
+        if get_origin(ann) in (UnionType, Union):
+            dtypes: list[np.dtype[Any]] = []
+            ndim: int | None = None
+            allow_none = False
+            for part in get_args(ann):
+                if part is type(None):
+                    allow_none = True
+                    continue
+                spec = cls._extract_ndarray_spec(part)
+                if spec is None:
+                    return None
+                if ndim is None:
+                    ndim = spec[1]
+                elif ndim != spec[1]:
+                    return None
+                if spec[0] not in dtypes:
+                    dtypes.append(spec[0])
+            if dtypes and ndim is not None:
+                return tuple(dtypes), ndim, allow_none
+        return None
 
     @staticmethod
     def _pickle_type_alias(alias: TypeAliasType) -> tuple[Any, ...]:

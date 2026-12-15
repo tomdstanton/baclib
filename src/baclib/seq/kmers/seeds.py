@@ -9,7 +9,7 @@ Pipeline: `Seeds -> Anchors -> Chains -> PairwiseAlignments`.
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from typing import Any, ClassVar, Self
 
 import numpy as np
@@ -76,7 +76,6 @@ class Seed(View["Seeds"]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class Seeds(RaggedBatch[Seed]):
     r"""Ragged Structure-of-Arrays (SoA) container for per-sequence strand-aware positional seeds.
 
@@ -141,7 +140,6 @@ class Seeds(RaggedBatch[Seed]):
 
 
 # Seeder Hierarchy -----------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class SeederBase(Struct, ABC):
     r"""Abstract base class for positional sequence seeders (`MinimizerSeeder`, `SyncmerSeeder`, `RandstrobeSeeder`)."""
 
@@ -203,7 +201,6 @@ class SeederBase(Struct, ABC):
         return self.extract(seqs)
 
 
-@dataclass(frozen=True, slots=True)
 class MinimizerSeeder(SeederBase):
     r"""Windowed $(w, k)$-minimizer seeder (`minimap2`-style)."""
 
@@ -224,13 +221,9 @@ class MinimizerSeeder(SeederBase):
 
     def _extract_seeds(self, batch: Seqs[Any]) -> Seeds:
         hk, seq_hasher = self._resolve_hasher(canonical=self.canonical)
-        h, p, st, offs, lens = NativeSeq.extract_minimizers(
-            batch, self.k, self.w, self.canonical, hk, self.alphabet, seq_hasher
-        )
-        return Seeds(h, p, st, offs, lens)
+        return NativeSeq.extract_minimizers(batch, self.k, self.w, self.canonical, hk, self.alphabet, seq_hasher, Seeds)
 
 
-@dataclass(frozen=True, slots=True)
 class SyncmerSeeder(SeederBase):
     r"""Open syncmer $(k, s)$-seeder (Edgar, 2021)."""
 
@@ -246,11 +239,9 @@ class SyncmerSeeder(SeederBase):
 
     def _extract_seeds(self, batch: Seqs[Any]) -> Seeds:
         hk, seq_hasher = self._resolve_hasher()
-        h, p, st, offs, lens = NativeSeq.extract_syncmers(batch, self.k, self.s, hk, self.alphabet, seq_hasher)
-        return Seeds(h, p, st, offs, lens)
+        return NativeSeq.extract_syncmers(batch, self.k, self.s, hk, self.alphabet, seq_hasher, Seeds)
 
 
-@dataclass(frozen=True, slots=True)
 class RandstrobeSeeder(SeederBase):
     r"""Syncmer-linked order-2 randstrobe seeder (Sahlin, 2021 / `strobealign`)."""
 
@@ -270,13 +261,11 @@ class RandstrobeSeeder(SeederBase):
 
     def _extract_seeds(self, batch: Seqs[Any]) -> Seeds:
         hk, seq_hasher = self._resolve_hasher()
-        h, p, st, offs, lens = NativeSeq.extract_randstrobes(
-            batch, self.k, self.s, self.w_min, self.w_max, hk, self.alphabet, seq_hasher
+        return NativeSeq.extract_randstrobes(
+            batch, self.k, self.s, self.w_min, self.w_max, hk, self.alphabet, seq_hasher, Seeds
         )
-        return Seeds(h, p, st, offs, lens)
 
 
-@dataclass(frozen=True, slots=True)
 class ProfileSeeder(Struct):
     r"""Branch-and-bound k-mer neighborhood seeder over `Motifs` and `Profiles` (`MMseqs2`-style).
 
@@ -321,7 +310,7 @@ class ProfileSeeder(Struct):
             if (seq_hasher is not None and is_canon)
             else None
         )
-        h, p, st, offs, lens = NativeAlign.profile_extract_seeds(
+        inst = NativeAlign.profile_extract_seeds(
             proj.log_odds,
             proj.offsets,
             proj.lengths,
@@ -336,9 +325,8 @@ class ProfileSeeder(Struct):
             sym_seeds=sym_seeds,
             comp_sym_seeds=comp_sym_seeds,
             sort_by_hash=self.sort_by_hash,
+            out_cls=Seeds,
         )
-        inst = Seeds(h, p, st, offs, lens)
-        object.__setattr__(inst, "_is_canonical", is_canon)
         return inst.to_sorted() if self.sort_by_hash else inst
 
     def __call__(self, motifs: Motifs[Any], /) -> Seeds:

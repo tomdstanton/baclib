@@ -1,17 +1,33 @@
 r"""Typed zero-copy Rust wrappers (`NativeGraph`) for `baclib.graph` CSR primitives, clustering, and `Pathways`."""
 
 import ctypes
+from collections.abc import Sequence
 from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib.native.loader import BlBuf, BlCsrResult, BlGreedyClustersResult, Native
+from baclib.native.loader import BlBuf, BlCsrResult, BlCsrView, BlGreedyClustersResult, Native
 from baclib.types import Types
+
+
+class BlGraphMatchingsResult(ctypes.Structure):
+    r"""C-ABI output struct for `bl_faq_match_csr` and `bl_graphs_faq_match_pairs`."""
+
+    _fields_ = (
+        ("scores", BlBuf),
+        ("edge_scores", BlBuf),
+        ("node_scores", BlBuf),
+        ("iterations", BlBuf),
+        ("query_nodes", BlBuf),
+        ("target_nodes", BlBuf),
+        ("offsets", BlBuf),
+        ("lengths", BlBuf),
+    )
 
 
 @final
 class NativeGraph:
-    r"""Static namespace wrapping `baclib_simd` CSR graph primitives, `LeidenClusterer`, `MarkovClusterer`, `GreedyCoverClusterer`, and `Pathways`."""
+    r"""Static namespace wrapping `baclib-core` CSR graph primitives, `LeidenClusterer`, `MarkovClusterer`, `GreedyCoverClusterer`, and `Pathways`."""
 
     _bound_lib: ClassVar[ctypes.CDLL | None] = None
 
@@ -25,6 +41,7 @@ class NativeGraph:
         p_csr = ctypes.POINTER(BlCsrResult)
         p_buf = ctypes.POINTER(BlBuf)
         p_cl = ctypes.POINTER(BlGreedyClustersResult)
+        p_gm = ctypes.POINTER(BlGraphMatchingsResult)
         return (
             ("bl_graphs_greedy_cover", [sz, vp, sz, vp, sz, vp, vp, u8, u8, p_cl], None),
             ("bl_graphs_slice_csr", [sz, sz, vp, sz, vp, vp, sz, u8, u8, u8, i32, u32, p_csr, p_buf], None),
@@ -42,6 +59,67 @@ class NativeGraph:
             (
                 "bl_graphs_cluster_mcl",
                 [vp, sz, vp, sz, vp, vp, sz, i32, u32, f64, f64, sz, f64, sz, f64, p_cl],
+                None,
+            ),
+            (
+                "bl_faq_match_csr",
+                [vp, vp, vp, sz, u8, BlCsrView, vp, vp, sz, sz, f64, u8, f64, f64, u8, p_gm],
+                None,
+            ),
+            (
+                "bl_graphs_faq_match_pairs",
+                [
+                    vp,
+                    sz,
+                    vp,
+                    sz,
+                    vp,
+                    sz,
+                    vp,
+                    vp,
+                    sz,
+                    vp,
+                    sz,
+                    vp,
+                    sz,
+                    vp,
+                    sz,
+                    vp,
+                    sz,
+                    vp,
+                    vp,
+                    sz,
+                    vp,
+                    sz,
+                    vp,
+                    vp,
+                    sz,
+                    u8,
+                    BlCsrView,
+                    u8,
+                    BlCsrView,
+                    u8,
+                    BlCsrView,
+                    vp,
+                    sz,
+                    vp,
+                    sz,
+                    i32,
+                    u32,
+                    i32,
+                    u32,
+                    u32,
+                    u32,
+                    u8,
+                    sz,
+                    f64,
+                    u8,
+                    f64,
+                    f64,
+                    f64,
+                    u8,
+                    p_gm,
+                ],
                 None,
             ),
             ("bl_dnf_evaluate", [sz, vp, vp, sz, vp, sz, vp, sz, vp], None),
@@ -419,3 +497,161 @@ class NativeGraph:
             Native.ptr(out),
         )
         return out
+
+    # Sparse Attributed Graph Matching (`SparseFAQ`) -------------------------------------------------------------------
+    @classmethod
+    def faq_match_csr(
+        cls,
+        a_channels: Sequence[Any],
+        b_channels: Sequence[Any],
+        channel_weights: Types.Float64Array,
+        similarity: Any | None,
+        seed_rows: Types.Int32Array | None,
+        seed_cols: Types.Int32Array | None,
+        *,
+        max_iter: int,
+        tol: float,
+        max_cardinality: bool,
+        min_gain: float,
+        node_weight: float,
+        score_only: bool,
+        out_cls: type[Any],
+    ) -> Any:
+        n_ch = len(a_channels)
+        a_views = (BlCsrView * n_ch)(*(Native.csr_view(m) for m in a_channels))
+        b_views = (BlCsrView * n_ch)(*(Native.csr_view(m) for m in b_channels))
+        cw_c = np.ascontiguousarray(channel_weights, dtype=np.float64)
+        has_seeds = seed_rows is not None and seed_cols is not None and len(seed_rows) > 0
+        sr_c = np.ascontiguousarray(seed_rows, dtype=np.int32) if has_seeds else Types.EMPTY_I32
+        sc_c = np.ascontiguousarray(seed_cols, dtype=np.int32) if has_seeds else Types.EMPTY_I32
+        res = BlGraphMatchingsResult()
+        cls._lib().bl_faq_match_csr(
+            ctypes.addressof(a_views),
+            ctypes.addressof(b_views),
+            Native.ptr(cw_c),
+            n_ch,
+            int(similarity is not None),
+            Native.csr_view(similarity),
+            Native.ptr(sr_c) if has_seeds else 0,
+            Native.ptr(sc_c) if has_seeds else 0,
+            len(sr_c) if has_seeds else 0,
+            max(1, int(max_iter)),
+            float(tol),
+            int(max_cardinality),
+            float(min_gain),
+            float(node_weight),
+            int(score_only),
+            ctypes.byref(res),
+        )
+        n_rows = int(res.scores.len)
+        qi = np.zeros(n_rows, dtype=np.uint32)
+        ti = np.zeros(n_rows, dtype=np.uint32)
+        qi.flags.writeable = False
+        ti.flags.writeable = False
+        return Native.take_struct(res, out_cls, query_indices=qi, target_indices=ti)
+
+    @classmethod
+    def graphs_faq_match_pairs(
+        cls,
+        q_node_offsets: Types.UInt32Array,
+        q_node_types: Types.UInt32Array,
+        q_edge_indptr: Types.UInt32Array,
+        q_edge_targets: Types.UInt32Array,
+        q_edge_types: Types.UInt32Array,
+        q_labels: Types.UInt32Array | None,
+        t_node_offsets: Types.UInt32Array,
+        t_node_types: Types.UInt32Array,
+        t_edge_indptr: Types.UInt32Array,
+        t_edge_targets: Types.UInt32Array,
+        t_edge_types: Types.UInt32Array,
+        t_labels: Types.UInt32Array | None,
+        pair_q: Types.UInt32Array,
+        pair_t: Types.UInt32Array,
+        *,
+        similarity: Any | None,
+        label_similarity: Any | None,
+        seeds: Any | None,
+        q_node_weights: Types.Float64Array | None,
+        t_node_weights: Types.Float64Array | None,
+        q_weight_shift: int,
+        q_weight_max: int,
+        t_weight_shift: int,
+        t_weight_max: int,
+        node_mask: int,
+        edge_mask: int,
+        ignore_zero_labels: bool,
+        max_iter: int,
+        tol: float,
+        max_cardinality: bool,
+        min_gain: float,
+        node_weight: float,
+        edge_weight: float,
+        score_only: bool,
+        out_cls: type[Any],
+    ) -> Any:
+        pq_c = np.ascontiguousarray(pair_q, dtype=np.uint32)
+        pt_c = np.ascontiguousarray(pair_t, dtype=np.uint32)
+        pq_c.flags.writeable = False
+        pt_c.flags.writeable = False
+        has_ql = q_labels is not None and len(q_labels) > 0
+        has_tl = t_labels is not None and len(t_labels) > 0
+        ql_c = np.ascontiguousarray(q_labels, dtype=np.uint32) if has_ql else Types.EMPTY_U32
+        tl_c = np.ascontiguousarray(t_labels, dtype=np.uint32) if has_tl else Types.EMPTY_U32
+        has_qnw = q_node_weights is not None and len(q_node_weights) > 0
+        has_tnw = t_node_weights is not None and len(t_node_weights) > 0
+        qnw_c = np.ascontiguousarray(q_node_weights, dtype=np.float64) if has_qnw else Types.EMPTY_F64
+        tnw_c = np.ascontiguousarray(t_node_weights, dtype=np.float64) if has_tnw else Types.EMPTY_F64
+        res = BlGraphMatchingsResult()
+        cls._lib().bl_graphs_faq_match_pairs(
+            Native.ptr(q_node_offsets),
+            max(len(q_node_offsets) - 1, 0),
+            Native.ptr(q_node_types),
+            len(q_node_types),
+            Native.ptr(q_edge_indptr),
+            len(q_edge_indptr),
+            Native.ptr(q_edge_targets),
+            Native.ptr(q_edge_types),
+            len(q_edge_targets),
+            Native.ptr(ql_c) if has_ql else 0,
+            len(ql_c) if has_ql else 0,
+            Native.ptr(t_node_offsets),
+            max(len(t_node_offsets) - 1, 0),
+            Native.ptr(t_node_types),
+            len(t_node_types),
+            Native.ptr(t_edge_indptr),
+            len(t_edge_indptr),
+            Native.ptr(t_edge_targets),
+            Native.ptr(t_edge_types),
+            len(t_edge_targets),
+            Native.ptr(tl_c) if has_tl else 0,
+            len(tl_c) if has_tl else 0,
+            Native.ptr(pq_c),
+            Native.ptr(pt_c),
+            len(pq_c),
+            int(similarity is not None),
+            Native.csr_view(similarity),
+            int(label_similarity is not None),
+            Native.csr_view(label_similarity),
+            int(seeds is not None),
+            Native.csr_view(seeds),
+            Native.ptr(qnw_c) if has_qnw else 0,
+            len(qnw_c) if has_qnw else 0,
+            Native.ptr(tnw_c) if has_tnw else 0,
+            len(tnw_c) if has_tnw else 0,
+            int(q_weight_shift),
+            int(q_weight_max),
+            int(t_weight_shift),
+            int(t_weight_max),
+            int(node_mask) & 0xFFFFFFFF,
+            int(edge_mask) & 0xFFFFFFFF,
+            int(ignore_zero_labels),
+            max(1, int(max_iter)),
+            float(tol),
+            int(max_cardinality),
+            float(min_gain),
+            float(node_weight),
+            float(edge_weight),
+            int(score_only),
+            ctypes.byref(res),
+        )
+        return Native.take_struct(res, out_cls, query_indices=pq_c, target_indices=pt_c)

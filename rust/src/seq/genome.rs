@@ -515,7 +515,7 @@ pub unsafe extern "C" fn bl_genomes_build_projected(
                             0,
                             tail_node[ls],
                             if s_bp > 0 {
-                                (s_bp - ends[tail_node[ls]]).max(0)
+                                s_bp - ends[tail_node[ls]]
                             } else {
                                 0
                             },
@@ -649,11 +649,7 @@ pub unsafe extern "C" fn bl_genomes_build_projected(
                                 (h, starts[h].max(0), strands[h] < 0)
                             } else {
                                 let tl = tail_node[lt];
-                                let mb = if t_bp > 0 {
-                                    (t_bp - ends[tl]).max(0)
-                                } else {
-                                    0
-                                };
+                                let mb = if t_bp > 0 { t_bp - ends[tl] } else { 0 };
                                 (tl, mb, strands[tl] >= 0)
                             };
                             let gap = m_a + net_shift + m_b;

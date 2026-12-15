@@ -126,41 +126,6 @@ pub unsafe extern "C" fn bl_fnv1a64_batch(keys_ptr: *const u64, n: usize, out_pt
     });
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_fnv1a64_bytes(data_ptr: *const u8, len: usize) -> u64 {
-    let bytes = unsafe { slice_or_empty(data_ptr, len) };
-    fnv1a64_span(bytes)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_fnv1a64_ragged(
-    data_ptr: *const u8,
-    data_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n: usize,
-    out_ptr: *mut u64,
-) {
-    if n == 0 || out_ptr.is_null() {
-        return;
-    }
-    let data = unsafe { slice_or_empty(data_ptr, data_len) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n) };
-    let dst = SendMutPtr(out_ptr);
-    parallel_for(n, 1024, |s, e| {
-        for i in s..e {
-            let off = unsafe { *offsets.get_unchecked(i) }.max(0) as usize;
-            let ln = unsafe { *lengths.get_unchecked(i) }.max(0) as usize;
-            let end = off.saturating_add(ln).min(data.len());
-            let span = if off < end { &data[off..end] } else { &[] };
-            unsafe {
-                *dst.ptr().add(i) = fnv1a64_span(span);
-            }
-        }
-    });
-}
-
 // 2. Open-Addressed `BytesIndex` --------------------------------------------------------------------------------------
 
 #[inline(always)]

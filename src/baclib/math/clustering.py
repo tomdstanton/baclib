@@ -1,7 +1,6 @@
 r"""Ragged Structure-of-Arrays partition containers (`Cluster`, `Clusters`)."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import ClassVar
 
 import numpy as np
@@ -39,7 +38,6 @@ class Cluster(View["Clusters"]):
         return int(self._batch.lengths[self._index])
 
 
-@dataclass(slots=True, frozen=True)
 class Clusters(RaggedBatch[Cluster]):
     r"""Ragged Structure-of-Arrays (SoA) container for partitions of items or graph vertices."""
 
@@ -78,10 +76,7 @@ class Clusters(RaggedBatch[Cluster]):
         lbl = np.ascontiguousarray(labels, dtype=np.int32)
         if len(lbl) == 0:
             return cls.empty()
-        reps, members, offsets, lengths = Native.clusters_from_labels(lbl)
+        r_arr: Types.Int32Array | None = None
         if representatives is not None:
             r_arr = np.ascontiguousarray(representatives, dtype=np.int32)
-            if len(r_arr) != len(offsets):
-                raise ValueError(f"representatives length ({len(r_arr)}) must match n_clusters ({len(offsets)}).")
-            return cls(representatives=r_arr, members=members, offsets=offsets, lengths=lengths)
-        return cls(representatives=reps, members=members, offsets=offsets, lengths=lengths)
+        return Native.clusters_from_labels(lbl, cls, representatives=r_arr)

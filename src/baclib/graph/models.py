@@ -1,8 +1,7 @@
 """Core CSR-native graph representations, bitfield packing, and vectorized SoA containers."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any, ClassVar, Self, get_origin
+from typing import Any, ClassVar, Self
 
 import numpy as np
 
@@ -10,8 +9,7 @@ from baclib.arrow import Arrow
 from baclib.bitfield import BitField, BitPacked
 from baclib.math.sparse import CSRMatrix
 from baclib.native.graph import NativeGraph
-from baclib.native.sparse import NativeSparse
-from baclib.struct import Batch, Column, Struct, View
+from baclib.struct import Batch, Column, RaggedBatch, Struct, View
 from baclib.types import Types
 
 
@@ -33,6 +31,7 @@ class Edge(BitPacked, total_bits=64):
     WEIGHT = BitField(shift=1, width=31)
     SOURCE = BitField(shift=32, width=16)
     TARGET = BitField(shift=48, width=16)
+    _match_mask: ClassVar[int] = 0
 
     def __new__(
         cls,
@@ -96,12 +95,8 @@ class Graph[B: Graphs[Any] = Any](View[B]):
     _edge_cls: ClassVar[type[Edge]] = Edge
     _type_mask: ClassVar[int] = 0xFFFFFFFF
 
-    @classmethod
-    def _init_struct_metadata(cls) -> None:
-        super()._init_struct_metadata()
-        if "_CSR_VIEW_FIELDS" in cls.__dict__:
-            cls._view_fields = cls._CSR_VIEW_FIELDS
-            return
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
         seen_graph = False
         extra: list[str] = []
         for base in reversed(cls.__mro__):
@@ -169,6 +164,12 @@ class Graph[B: Graphs[Any] = Any](View[B]):
         n_s, n_e = self._node_span()
         return arr[n_s:n_e]
 
+    def _node_batch_slice[C: Batch[Any]](self, child: C) -> C:
+        if len(child) == 0:
+            return child.empty()
+        n_s, n_e = self._node_span()
+        return child[n_s:n_e]
+
     @property
     def node_types(self) -> Types.UInt32Array:
         return self._node_slice(self._batch.node_types)
@@ -195,7 +196,6 @@ class Graph[B: Graphs[Any] = Any](View[B]):
         return b.edge_types[int(b.edge_indptr[n_s]) : int(b.edge_indptr[n_e])]
 
 
-@dataclass(slots=True, frozen=True)
 class Graphs[T: Graph = Graph](Batch[T]):
     r"""CSR-native Structure-of-Arrays (SoA) container for batched graph datasets."""
 
@@ -206,8 +206,16 @@ class Graphs[T: Graph = Graph](Batch[T]):
         "edge_targets",
         "edge_types",
     )
+    _IS_GRAPH_BATCH: ClassVar[bool] = True
     _node_fields: ClassVar[tuple[str, ...]] = ()
+    _node_fields_set: ClassVar[frozenset[str]] = frozenset()
+    _edge_fields: ClassVar[tuple[str, ...]] = ()
+    _edge_fields_set: ClassVar[frozenset[str]] = frozenset()
+    _aux_indptr_fields: ClassVar[tuple[tuple[str, str], ...]] = ()
+    _aux_indptr_set: ClassVar[frozenset[str]] = frozenset()
+    _aux_child_set: ClassVar[frozenset[str]] = frozenset()
     _record_fields: ClassVar[tuple[str, ...]] = ()
+    _record_nested_fields: ClassVar[dict[str, type[Any]]] = {}
     _shared_fields: ClassVar[tuple[str, ...]] = ()
     _empty_field_shapes: ClassVar[dict[str, tuple[int, ...]]] = {}
     _view_type: ClassVar[type[Any] | None] = Graph
@@ -224,33 +232,84 @@ class Graphs[T: Graph = Graph](Batch[T]):
     edge_types: Types.UInt32Array
 
     @classmethod
-    def _resolve_field_spec(cls, annotation: Any, field_name: str) -> tuple[np.dtype[Any], int] | type[Any]:
-        ann = Types._deref_annotation(annotation, cls)
-        orig = get_origin(ann) or ann
-        if isinstance(orig, type) and issubclass(orig, Struct) and not issubclass(orig, Batch):
-            return orig
-        return Batch._resolve_field_spec.__func__(cls, annotation, field_name)
-
-    @classmethod
     def _init_struct_metadata(cls) -> None:
-        Batch._init_struct_metadata.__func__(cls)
+        super()._init_struct_metadata()
         if (vc := cls._view_type) is not None:
             if "_node_cls" not in cls.__dict__ and (vn := getattr(vc, "_node_cls", Node)) is not Node:
                 cls._node_cls = vn
             if "_edge_cls" not in cls.__dict__ and (ve := getattr(vc, "_edge_cls", Edge)) is not Edge:
                 cls._edge_cls = ve
+        cls._node_fields_set = frozenset(cls._node_fields)
+        cls._edge_fields_set = frozenset(cls._edge_fields)
+        cls._aux_indptr_set = frozenset(ip for ip, _ in cls._aux_indptr_fields)
+        cls._aux_child_set = frozenset(ch for _, ch in cls._aux_indptr_fields)
         if "__dataclass_fields__" in cls.__dict__ and "_record_fields" not in cls.__dict__:
             cls._record_fields = tuple(
                 f
                 for f in cls._field_dtypes
-                if f not in cls._GRAPH_FIELDS and f not in cls._node_fields and f not in cls._shared_fields_set
+                if f not in cls._GRAPH_FIELDS
+                and f not in cls._node_fields_set
+                and f not in cls._edge_fields_set
+                and f not in cls._aux_indptr_set
+                and f not in cls._shared_fields_set
             )
+        cls._record_nested_fields = {
+            f: c
+            for f, c in cls._nested_fields.items()
+            if f not in cls._node_fields_set
+            and f not in cls._edge_fields_set
+            and f not in cls._aux_child_set
+            and f not in cls._shared_fields_set
+        }
 
     def _edge_weight_spec(self, *, use_weights: bool = True) -> tuple[int, int]:
         return self._edge_cls.weight_spec(use_weights=use_weights)
 
     def __len__(self) -> int:
         return len(self.node_offsets) - 1
+
+    def _active_node_batch[C: Batch[Any]](self, child: C) -> C:
+        if len(child) == 0 or len(self.node_offsets) <= 1:
+            return child.empty()
+        s, e = int(self.node_offsets[0]), int(self.node_offsets[-1])
+        return child if (s == 0 and e == len(child)) else child[s:e]
+
+    @staticmethod
+    def _zero_field_array(owner_cls: type[Any], field_name: str, n: int) -> np.ndarray[Any, Any]:
+        dt = owner_cls._field_dtypes[field_name]
+        if dt.kind == "S" and dt.itemsize == 0:
+            dt = np.dtype("|S1")
+        sh = owner_cls._empty_field_shapes.get(field_name) or ((0,) * owner_cls._field_ndims.get(field_name, 1))
+        return np.zeros((n, *sh[1:]), dtype=dt)
+
+    @classmethod
+    def _placeholder_node_batch(cls, child_cls: type[Batch[Any]], n: int) -> Any:
+        if n <= 0:
+            return child_cls.empty()
+        kw: dict[str, Any] = {}
+        if issubclass(child_cls, RaggedBatch):
+            kw["offsets"] = np.zeros(n, dtype=np.int32)
+            kw["lengths"] = np.zeros(n, dtype=np.int32)
+            for rf in child_cls._ragged_array_fields:
+                kw[rf] = cls._zero_field_array(child_cls, rf, 0)
+            for rf, sub_c in child_cls._ragged_nested_fields.items():
+                kw[rf] = sub_c.empty()
+            for rf in child_cls._record_fields:
+                kw[rf] = cls._zero_field_array(child_cls, rf, n)
+            for rf, sub_c in child_cls._record_nested_fields.items():
+                kw[rf] = cls._placeholder_node_batch(sub_c, n)
+        else:
+            for rf in child_cls._field_dtypes:
+                if rf not in child_cls._shared_fields_set:
+                    kw[rf] = cls._zero_field_array(child_cls, rf, n)
+            for rf, sub_c in child_cls._nested_fields.items():
+                if rf not in child_cls._shared_fields_set:
+                    kw[rf] = cls._placeholder_node_batch(sub_c, n)
+        if child_cls._shared_fields:
+            proto = child_cls.empty()
+            for sf in child_cls._shared_fields:
+                kw[sf] = getattr(proto, sf)
+        return child_cls(**kw)
 
     def _container_eq(self, other: object) -> bool:
         if type(self) is not type(other) or not isinstance(other, Graphs) or len(self) != len(other):
@@ -269,15 +328,37 @@ class Graphs[T: Graph = Graph](Batch[T]):
             and np.array_equal(self.edge_types[e_s1:e_e1], other.edge_types[e_s2:e_e2])
             and np.array_equal(self.edge_targets[e_s1:e_e1] - n_s1, other.edge_targets[e_s2:e_e2] - n_s2)
             and all(
-                np.array_equal(getattr(self, f)[n_s1:n_e1], getattr(other, f)[n_s2:n_e2]) for f in self._node_fields
+                Struct._arrays_equal(getattr(self, f)[n_s1:n_e1], getattr(other, f)[n_s2:n_e2])
+                if f in self._field_dtypes
+                else self._active_node_batch(getattr(self, f)) == other._active_node_batch(getattr(other, f))
+                for f in self._node_fields
             )
-            and all(np.array_equal(getattr(self, f), getattr(other, f)) for f in self._record_fields)
             and all(
-                np.array_equal(getattr(self, f), getattr(other, f))
+                Struct._arrays_equal(getattr(self, f)[e_s1:e_e1], getattr(other, f)[e_s2:e_e2])
+                if f in self._field_dtypes
+                else (
+                    (getattr(self, f)[e_s1:e_e1] if len(getattr(self, f)) > 0 else getattr(self, f))
+                    == (getattr(other, f)[e_s2:e_e2] if len(getattr(other, f)) > 0 else getattr(other, f))
+                )
+                for f in self._edge_fields
+            )
+            and all(
+                np.array_equal(np.diff(getattr(self, ip_f)), np.diff(getattr(other, ip_f)))
+                and getattr(self, ch_f)[int(getattr(self, ip_f)[0]) : int(getattr(self, ip_f)[-1])]
+                == getattr(other, ch_f)[int(getattr(other, ip_f)[0]) : int(getattr(other, ip_f)[-1])]
+                for ip_f, ch_f in self._aux_indptr_fields
+            )
+            and all(Struct._arrays_equal(getattr(self, f), getattr(other, f)) for f in self._record_fields)
+            and all(
+                Struct._arrays_equal(getattr(self, f), getattr(other, f))
                 for f in self._shared_fields
                 if f in self._field_dtypes
             )
-            and all(getattr(self, f) == getattr(other, f) for f in self._nested_fields)
+            and all(
+                getattr(self, f) == getattr(other, f)
+                for f in self._nested_fields
+                if f not in self._node_fields_set and f not in self._edge_fields_set and f not in self._aux_child_set
+            )
         )
 
     # Properties -------------------------------------------------------------------------------------------------------
@@ -365,10 +446,29 @@ class Graphs[T: Graph = Graph](Batch[T]):
         tg: Types.UInt32Array,
         et: Types.UInt32Array,
         kept_global: Types.Int64Array,
+        kept_edges: Types.Int64Array | None = None,
     ) -> Self:
         kw: dict[str, Any] = dict(zip(self._GRAPH_FIELDS, (nt, no, ip, tg, et), strict=True))
+        kept_i32 = kept_global.astype(np.int32, copy=False)
         for f in self._node_fields:
-            kw[f] = getattr(self, f)[kept_global]
+            if f in self._field_dtypes:
+                kw[f] = getattr(self, f)[kept_global]
+            else:
+                child = getattr(self, f)
+                kw[f] = child.empty() if (len(child) == 0 or len(kept_i32) == 0) else child[kept_i32]
+        ke_i32 = kept_edges.astype(np.int32, copy=False) if kept_edges is not None else None
+        for f in self._edge_fields:
+            if f in self._field_dtypes:
+                kw[f] = getattr(self, f)[kept_edges] if kept_edges is not None else getattr(self, f)
+            else:
+                child = getattr(self, f)
+                if ke_i32 is None:
+                    kw[f] = child
+                else:
+                    kw[f] = child.empty() if (len(child) == 0 or len(ke_i32) == 0) else child[ke_i32]
+        for ip_f, ch_f in self._aux_indptr_fields:
+            kw[ip_f] = getattr(self, ip_f)
+            kw[ch_f] = getattr(self, ch_f)
         for f in self._record_fields:
             kw[f] = getattr(self, f)
         for f in self._shared_fields:
@@ -390,8 +490,9 @@ class Graphs[T: Graph = Graph](Batch[T]):
         new_ip = np.cumulative_sum(mask, dtype=np.uint32, include_initial=True)[old_ptr]
         new_no, new_tg = self.node_offsets - np.uint32(n_s), self.edge_targets[e_s:e_e][mask] - np.uint32(n_s)
         kept_g = np.arange(n_s, n_e, dtype=np.int64)
+        kept_e = np.flatnonzero(mask).astype(np.int64) + e_s
         return self._rebuild_subgraph(
-            self.node_types[n_s:n_e].copy(), new_no, new_ip, new_tg, self.edge_types[e_s:e_e][mask], kept_g
+            self.node_types[n_s:n_e].copy(), new_no, new_ip, new_tg, self.edge_types[e_s:e_e][mask], kept_g, kept_e
         )
 
     def add_edges(
@@ -488,10 +589,10 @@ class Graphs[T: Graph = Graph](Batch[T]):
             r2 = np.ascontiguousarray(np.concatenate((row_ids, csr.indices)), dtype=np.int32)
             c2 = np.ascontiguousarray(np.concatenate((csr.indices, row_ids)), dtype=np.int32)
             v2 = np.ascontiguousarray(np.concatenate((csr.values, csr.values)), dtype=np.float64)
-            sym_ip, sym_ix, sym_vl = NativeSparse.csr_from_coo(n, n, r2, c2, v2, False, False)
-            sym_rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(sym_ip))
-            keep = (sym_rows <= sym_ix) & (sym_vl > 0.0)
-            u_idx, v_idx, weights = sym_rows[keep], sym_ix[keep], sym_vl[keep]
+            sym = CSRMatrix.from_coo(n, n, r2, c2, v2, dup_op="max")
+            sym_rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(sym.indptr))
+            keep = (sym_rows <= sym.indices) & (sym.values > 0.0)
+            u_idx, v_idx, weights = sym_rows[keep], sym.indices[keep], sym.values[keep]
         if len(u_idx) == 0:
             return cls.from_coo(n, Types.EMPTY_U32, Types.EMPTY_U32, node_types=node_types, directed=directed)
         w_int = np.clip(np.rint(weights * float(weight_scale)), 1.0, float(Edge.WEIGHT.max_val)).astype(np.uint32)
@@ -543,15 +644,19 @@ class Graphs[T: Graph = Graph](Batch[T]):
         return cls._make_single(nt, ip, dst[order], et[order])
 
     @classmethod
-    def _default_extra_fields(cls, n_nodes: int, n_recs: int) -> dict[str, Any]:
+    def _default_extra_fields(cls, n_nodes: int, n_recs: int, n_edges: int = 0) -> dict[str, Any]:
         kw: dict[str, Any] = {}
-        for f, n in (*((k, n_nodes) for k in cls._node_fields), *((k, n_recs) for k in cls._record_fields)):
-            sh = cls._empty_field_shapes.get(f) or ((0,) * cls._field_ndims.get(f, 1))
-            kw[f] = np.zeros((n, *sh[1:]), dtype=cls._field_dtypes[f])
+        for f, n in (
+            *((k, n_nodes) for k in cls._node_fields if k in cls._field_dtypes),
+            *((k, n_edges) for k in cls._edge_fields if k in cls._field_dtypes),
+            *((k, n_recs) for k in cls._record_fields),
+        ):
+            kw[f] = cls._zero_field_array(cls, f, n)
+        for ip_f, _ in cls._aux_indptr_fields:
+            kw[ip_f] = np.zeros(n_recs + 1, dtype=cls._field_dtypes[ip_f])
         for f in cls._shared_fields:
             if f in cls._field_dtypes:
-                sh = cls._empty_field_shapes.get(f) or ((0,) * cls._field_ndims.get(f, 1))
-                kw[f] = np.empty(sh, dtype=cls._field_dtypes[f])
+                kw[f] = cls._zero_field_array(cls, f, 0)
         for f, child_cls in cls._nested_fields.items():
             kw[f] = child_cls.empty()
         return kw
@@ -561,7 +666,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         cls, nt: Types.UInt32Array, ip: Types.UInt32Array, tg: Types.UInt32Array, et: Types.UInt32Array
     ) -> Self:
         base = dict(zip(cls._GRAPH_FIELDS, (nt, np.array([0, len(nt)], dtype=np.uint32), ip, tg, et), strict=True))
-        return cls(**base, **cls._default_extra_fields(len(nt), 1))
+        return cls(**base, **cls._default_extra_fields(len(nt), 1, len(tg)))
 
     @classmethod
     def empty(cls) -> Self:
@@ -597,14 +702,30 @@ class Graphs[T: Graph = Graph](Batch[T]):
         kw: dict[str, Any] = dict(zip(cls._GRAPH_FIELDS, cls._concat_soa_base(bl), strict=True))
         spans = [(b, s, e) for b in bl if (e := int(b.node_offsets[-1])) > (s := int(b.node_offsets[0]))]
         for f in cls._node_fields:
-            kw[f] = np.concatenate([getattr(b, f)[s:e] for b, s, e in spans]) if spans else getattr(bl[0], f)[:0]
+            if f in cls._field_dtypes:
+                kw[f] = np.concatenate([getattr(b, f)[s:e] for b, s, e in spans]) if spans else getattr(bl[0], f)[:0]
+            else:
+                child_cls = cls._nested_fields[f]
+                kw[f] = (
+                    child_cls.concat(
+                        [
+                            c[s:e] if len(c := getattr(b, f)) > 0 else cls._placeholder_node_batch(child_cls, e - s)
+                            for b, s, e in spans
+                        ]
+                    )
+                    if (spans and any(len(getattr(b, f)) > 0 for b, _, _ in spans))
+                    else child_cls.empty()
+                )
         for f in cls._record_fields:
             kw[f] = np.concatenate([getattr(b, f) for b in bl])
         for f in cls._shared_fields:
             if f in cls._field_dtypes:
                 kw[f] = getattr(bl[0], f)
         for f, child_cls in cls._nested_fields.items():
-            kw[f] = getattr(bl[0], f) if f in cls._shared_fields_set else child_cls.concat([getattr(b, f) for b in bl])
+            if f not in cls._node_fields_set:
+                kw[f] = (
+                    getattr(bl[0], f) if f in cls._shared_fields_set else child_cls.concat([getattr(b, f) for b in bl])
+                )
         return cls(**kw)
 
     @classmethod
@@ -671,7 +792,8 @@ class Graphs[T: Graph = Graph](Batch[T]):
             if f in self._field_dtypes:
                 kw[f] = getattr(self, f)
         for f in self._nested_fields:
-            kw[f] = getattr(self, f) if f in self._shared_fields_set else getattr(self, f)[start:stop]
+            if f not in self._node_fields_set:
+                kw[f] = getattr(self, f) if f in self._shared_fields_set else getattr(self, f)[start:stop]
         return type(self)(**kw)
 
     def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
@@ -686,7 +808,11 @@ class Graphs[T: Graph = Graph](Batch[T]):
         self, new_node_offsets: Types.UInt32Array, kept_global_nodes: Types.Int64Array
     ) -> dict[str, Any]:
         del new_node_offsets, kept_global_nodes
-        return {f: getattr(self, f) for f in self._nested_fields}
+        return {
+            f: getattr(self, f)
+            for f in self._nested_fields
+            if f not in self._node_fields_set and f not in self._edge_fields_set and f not in self._aux_child_set
+        }
 
     def subgraph(
         self,
@@ -745,8 +871,9 @@ class Graphs[T: Graph = Graph](Batch[T]):
         e_csum = np.cumulative_sum(valid_e, dtype=np.uint32, include_initial=True)
         kept_deg = e_csum[old_ptr[kept_loc + 1]] - e_csum[old_ptr[kept_loc]]
         new_ip = np.cumulative_sum(kept_deg, dtype=np.uint32, include_initial=True)
+        kept_e = np.flatnonzero(valid_e).astype(np.int64) + e_s
         return self._rebuild_subgraph(
-            self.node_types[kept_global], new_offs, new_ip, old_to_new[col_v[valid_e]], et[valid_e], kept_global
+            self.node_types[kept_global], new_offs, new_ip, old_to_new[col_v[valid_e]], et[valid_e], kept_global, kept_e
         )
 
     def _resolve_node_mask(self, node_mask: int | None = None) -> np.uint32:
@@ -757,9 +884,14 @@ class Graphs[T: Graph = Graph](Batch[T]):
             m = int(getattr(self._view_type, "_type_mask", 0xFFFFFFFF))
         return np.uint32(m & 0xFFFFFFFF)
 
-    def _quotient_single_batch(
-        self, mask_u32: np.uint32, accumulate_weights: bool, w_shift: int, w_max: int
-    ) -> QuotientGraphs:
+    def _resolve_edge_mask(self, edge_mask: int | None = None) -> np.uint32:
+        m = self._edge_cls._match_mask if edge_mask is None else int(edge_mask)
+        return np.uint32(m & 0xFFFFFFFF)
+
+    def quotient(self, node_mask: int | None = None, *, accumulate_weights: bool = False) -> QuotientGraphs:
+        mask_u32 = self._resolve_node_mask(node_mask)
+        acc_w = bool(accumulate_weights)
+        w_shift, w_max = self._edge_weight_spec(use_weights=acc_w)
         n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
         total_v, src_cnt = n_e - n_s, np.array([len(self)], dtype=np.uint32)
         if total_v == 0:
@@ -782,21 +914,17 @@ class Graphs[T: Graph = Graph](Batch[T]):
                 et_k = et[keep]
                 vals = (
                     np.maximum((et_k >> np.uint32(w_shift)) & np.uint32(w_max), np.uint32(1)).astype(np.float64)
-                    if (accumulate_weights and w_shift >= 0)
+                    if (acc_w and w_shift >= 0)
                     else np.ones(len(et_k), dtype=np.float64)
                 )
                 u_q = np.ascontiguousarray(inv_idx[u_loc[keep]], dtype=np.int32)
                 v_q = np.ascontiguousarray(inv_idx[v_loc[keep]], dtype=np.int32)
-                c_ip, c_ix, c_vl = NativeSparse.csr_from_coo(num_q, num_q, u_q, v_q, vals, True, False)
-                w_pack = np.clip(np.rint(c_vl), 1.0, float(Edge.WEIGHT.max_val)).astype(np.uint32)
-                q_ip, q_tg = c_ip.astype(np.uint32), c_ix.astype(np.uint32)
+                c_csr = CSRMatrix.from_coo(num_q, num_q, u_q, v_q, vals, dup_op="sum")
+                w_pack = np.clip(np.rint(c_csr.values), 1.0, float(Edge.WEIGHT.max_val)).astype(np.uint32)
+                q_ip, q_tg = c_csr.indptr.astype(np.uint32), c_csr.indices.astype(np.uint32)
                 q_ty = Edge.WEIGHT.pack_array(w_pack) | np.uint32(Edge.DIRECTED.encode(1))
         no = np.array([0, num_q], dtype=np.uint32)
         return QuotientGraphs(q_nodes, no, q_ip, q_tg, q_ty, q_nc, q_gc, src_cnt)
-
-    def quotient(self, node_mask: int | None = None, *, accumulate_weights: bool = False) -> QuotientGraph:
-        w_sh, w_mx = self._edge_weight_spec(use_weights=accumulate_weights)
-        return self._quotient_single_batch(self._resolve_node_mask(node_mask), bool(accumulate_weights), w_sh, w_mx)[0]
 
     @classmethod
     def _concat_soa_base(
@@ -847,7 +975,10 @@ class Graphs[T: Graph = Graph](Batch[T]):
         return Arrow.Column(offs, lens, val, binary=False)
 
     def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
-        norm = self.concat([self], _copy_single=True) if int(self.node_offsets[0]) > 0 else self
+        has_slack = len(self.node_offsets) > 1 and (
+            int(self.node_offsets[0]) > 0 or int(self.node_offsets[-1]) < len(self.node_types)
+        )
+        norm = self.concat([self], _copy_single=True) if has_slack else self
         n_g = len(norm)
         n_offs = norm.node_offsets[:-1].astype(np.int32)
         n_lens = np.diff(norm.node_offsets).astype(np.int32)
@@ -860,34 +991,53 @@ class Graphs[T: Graph = Graph](Batch[T]):
             f"{prefix}edge_types": Arrow.Column(e_offs, e_lens, norm.edge_types, binary=False),
         }
         for f in self._node_fields:
-            cols[f"{prefix}{f}"] = Arrow.Column(n_offs, n_lens, getattr(norm, f), binary=False)
+            if f in self._field_dtypes:
+                cols[f"{prefix}{f}"] = Arrow.Column(n_offs, n_lens, getattr(norm, f), binary=False)
+        for f in self._edge_fields:
+            if f in self._field_dtypes:
+                cols[f"{prefix}{f}"] = Arrow.Column(e_offs, e_lens, getattr(norm, f), binary=False)
         for f in self._record_fields:
             cols[f"{prefix}{f}"] = getattr(norm, f)
         for f in self._shared_fields:
             if f in self._field_dtypes:
                 cols[f"{prefix}{f}"] = self._wrap_shared_arrow_col(n_g, getattr(norm, f))
+        aux_ip_by_child = {ch_f: ip_f for ip_f, ch_f in self._aux_indptr_fields}
         for f in self._nested_fields:
             child = getattr(norm, f)
-            if f in self._shared_fields_set:
-                for ck, cv in child._to_arrow_columns().items():
+            if f in self._node_fields_set:
+                if len(child) > 0 and len(child) == norm.total_nodes:
+                    for ck, cv in Arrow.to_columns(child).items():
+                        cols[f"{prefix}{f}.{ck}"] = Arrow.Column(n_offs, n_lens, cv, binary=False)
+            elif f in self._edge_fields_set:
+                if len(child) > 0 and len(child) == norm.total_nnz:
+                    for ck, cv in Arrow.to_columns(child).items():
+                        cols[f"{prefix}{f}.{ck}"] = Arrow.Column(e_offs, e_lens, cv, binary=False)
+            elif f in aux_ip_by_child:
+                ip_arr = getattr(norm, aux_ip_by_child[f])
+                p_offs = ip_arr[:-1].astype(np.int32)
+                p_lens = np.diff(ip_arr).astype(np.int32)
+                if len(child) > 0:
+                    for ck, cv in Arrow.to_columns(child).items():
+                        cols[f"{prefix}{f}.{ck}"] = Arrow.Column(p_offs, p_lens, cv, binary=False)
+            elif f in self._shared_fields_set:
+                for ck, cv in Arrow.to_columns(child).items():
                     cols[f"{prefix}{f}.{ck}"] = self._wrap_shared_arrow_col(n_g, cv)
             elif isinstance(child, Batch) and len(child) == n_g:
-                cols.update(child._to_arrow_columns(prefix=f"{prefix}{f}."))
+                cols.update(Arrow.to_columns(child, prefix=f"{prefix}{f}."))
         return cols
 
     @classmethod
     def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
+        def unwrap(raw: Any, dt: np.dtype[Any]) -> np.ndarray[Any, Any]:
+            return Arrow.coerce_column(raw.values if isinstance(raw, Arrow.Column) else raw, dt)
+
         nt_raw = cols[f"{prefix}node_types"]
-        deg_raw = cols[f"{prefix}node_degrees"]
-        tg_raw = cols[f"{prefix}edge_targets"]
-        et_raw = cols[f"{prefix}edge_types"]
         n_lens = nt_raw.lengths if isinstance(nt_raw, Arrow.Column) else np.array([len(nt_raw)], dtype=np.int32)
-        nt = Arrow.coerce_column(nt_raw.values if isinstance(nt_raw, Arrow.Column) else nt_raw, np.dtype(np.uint32))
-        degs = Arrow.coerce_column(
-            deg_raw.values if isinstance(deg_raw, Arrow.Column) else deg_raw, np.dtype(np.uint32)
+        nt, degs = unwrap(nt_raw, np.dtype(np.uint32)), unwrap(cols[f"{prefix}node_degrees"], np.dtype(np.uint32))
+        tg, et = (
+            unwrap(cols[f"{prefix}edge_targets"], np.dtype(np.uint32)),
+            unwrap(cols[f"{prefix}edge_types"], np.dtype(np.uint32)),
         )
-        tg = Arrow.coerce_column(tg_raw.values if isinstance(tg_raw, Arrow.Column) else tg_raw, np.dtype(np.uint32))
-        et = Arrow.coerce_column(et_raw.values if isinstance(et_raw, Arrow.Column) else et_raw, np.dtype(np.uint32))
         no = (
             np.cumulative_sum(n_lens.astype(np.uint32), dtype=np.uint32, include_initial=True)
             if len(n_lens) > 0
@@ -895,29 +1045,30 @@ class Graphs[T: Graph = Graph](Batch[T]):
         )
         ip = np.cumulative_sum(degs, dtype=np.uint32, include_initial=True) if len(degs) > 0 else Types.ZERO_INDPTR_U32
         kw: dict[str, Any] = dict(zip(cls._GRAPH_FIELDS, (nt, no, ip, tg, et), strict=True))
-        kw.update(cls._default_extra_fields(len(nt), len(n_lens)))
-        for f in cls._node_fields:
-            if f"{prefix}{f}" in cols:
-                v = cols[f"{prefix}{f}"]
-                kw[f] = Arrow.coerce_column(v.values if isinstance(v, Arrow.Column) else v, cls._field_dtypes[f])
-        for f in cls._record_fields:
-            if f"{prefix}{f}" in cols:
-                kw[f] = Arrow.coerce_column(cols[f"{prefix}{f}"], cls._field_dtypes[f])
-        for f in cls._shared_fields:
+        kw.update(cls._default_extra_fields(len(nt), len(n_lens), len(tg)))
+        for f in (*cls._node_fields, *cls._edge_fields, *cls._record_fields, *cls._shared_fields):
             if f in cls._field_dtypes and f"{prefix}{f}" in cols:
-                kw[f] = Arrow.coerce_column(cols[f"{prefix}{f}"], cls._field_dtypes[f])
+                kw[f] = unwrap(cols[f"{prefix}{f}"], cls._field_dtypes[f])
+        aux_ip_by_child = {ch_f: ip_f for ip_f, ch_f in cls._aux_indptr_fields}
+        nested_wrapped = cls._shared_fields_set | cls._node_fields_set | cls._edge_fields_set | aux_ip_by_child.keys()
         for f, child_cls in cls._nested_fields.items():
             sub_prefix = f"{prefix}{f}."
-            if any(ck.startswith(sub_prefix) for ck in cols):
-                if f in cls._shared_fields_set:
-                    sub_cols = {
-                        ck[len(sub_prefix) :]: (cv.values if isinstance(cv, Arrow.Column) and not cv.binary else cv)
-                        for ck, cv in cols.items()
-                        if ck.startswith(sub_prefix)
-                    }
-                    kw[f] = child_cls._from_arrow_columns(sub_cols)
-                else:
-                    kw[f] = child_cls._from_arrow_columns(cols, prefix=sub_prefix)
+            if not any(ck.startswith(sub_prefix) for ck in cols):
+                continue
+            if f not in nested_wrapped:
+                kw[f] = Arrow.from_columns(child_cls, cols, prefix=sub_prefix)
+                continue
+            sub_cols: dict[str, Any] = {}
+            for ck, cv in cols.items():
+                if ck.startswith(sub_prefix):
+                    if f in aux_ip_by_child and isinstance(cv, Arrow.Column):
+                        kw[aux_ip_by_child[f]] = np.cumulative_sum(
+                            cv.lengths.astype(np.uint32), dtype=np.uint32, include_initial=True
+                        )
+                    sub_cols[ck[len(sub_prefix) :]] = (
+                        cv.values if isinstance(cv, Arrow.Column) and not cv.binary else cv
+                    )
+            kw[f] = Arrow.from_columns(child_cls, sub_cols)
         return cls(**kw)
 
 
@@ -935,7 +1086,6 @@ class QuotientGraph[B: QuotientGraphs[Any] = Any](Graph[B]):
         return self._node_slice(self._batch.graph_counts)
 
 
-@dataclass(slots=True, frozen=True)
 class QuotientGraphs[T: QuotientGraph = QuotientGraph](Graphs[T]):
     r"""CSR-native Structure-of-Arrays (SoA) batch container for [`QuotientGraph`][baclib.graph.models.QuotientGraph]s."""
 

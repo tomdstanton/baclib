@@ -16,7 +16,7 @@ from baclib.types import Types
 
 
 class BlBuf(ctypes.Structure):
-    r"""C-ABI owned vector buffer `(ptr, len, cap, elem_size, elem_align)` returned by `baclib_simd`."""
+    r"""C-ABI owned vector buffer `(ptr, len, cap, elem_size, elem_align)` returned by `baclib-core`."""
 
     _fields_ = (
         ("ptr", ctypes.c_void_p),
@@ -37,6 +37,60 @@ class BlSeqsView(ctypes.Structure):
         ("lengths", ctypes.c_void_p),
         ("n_seqs", ctypes.c_size_t),
     )
+
+
+class BlRaggedView(ctypes.Structure):
+    r"""Zero-copy C-ABI borrow over a `RaggedBatch` primary data tape and `(offsets, lengths)`."""
+
+    _fields_ = (
+        ("data", ctypes.c_void_p),
+        ("data_len", ctypes.c_size_t),
+        ("offsets", ctypes.c_void_p),
+        ("lengths", ctypes.c_void_p),
+        ("n_records", ctypes.c_size_t),
+    )
+
+
+class BlIntervalsView(ctypes.Structure):
+    r"""Zero-copy C-ABI borrow over an `Intervals` Structure-of-Arrays container."""
+
+    _fields_ = (
+        ("starts", ctypes.c_void_p),
+        ("ends", ctypes.c_void_p),
+        ("strands", ctypes.c_void_p),
+        ("len", ctypes.c_size_t),
+    )
+
+
+class BlCsrView(ctypes.Structure):
+    r"""Zero-copy C-ABI borrow over a `CSRMatrix` container."""
+
+    _fields_ = (
+        ("n_rows", ctypes.c_size_t),
+        ("n_cols", ctypes.c_size_t),
+        ("indptr", ctypes.c_void_p),
+        ("indices", ctypes.c_void_p),
+        ("values", ctypes.c_void_p),
+        ("nnz", ctypes.c_size_t),
+    )
+
+
+class BlIntervalsResult(ctypes.Structure):
+    r"""C-ABI output block matching `Intervals` (`starts`, `ends`, `strands`)."""
+
+    _fields_ = (("starts", BlBuf), ("ends", BlBuf), ("strands", BlBuf))
+
+
+class BlCigarsResult(ctypes.Structure):
+    r"""C-ABI output block matching `Cigars` (`ops`, `offsets`, `lengths`)."""
+
+    _fields_ = (("ops", BlBuf), ("offsets", BlBuf), ("lengths", BlBuf))
+
+
+class BlAllelesResult(ctypes.Structure):
+    r"""C-ABI output block matching `Alleles` (`values`, `offsets`, `lengths`)."""
+
+    _fields_ = (("values", BlBuf), ("offsets", BlBuf), ("lengths", BlBuf))
 
 
 class BlCsrResult(ctypes.Structure):
@@ -92,9 +146,7 @@ class BlIntervalsMergeResult(ctypes.Structure):
     _fields_ = (
         ("n_intervals", ctypes.c_size_t),
         ("seq_ids", BlBuf),
-        ("starts", BlBuf),
-        ("ends", BlBuf),
-        ("strands", BlBuf),
+        ("intervals", BlIntervalsResult),
     )
 
 
@@ -142,6 +194,8 @@ class Native:
         np.dtype(np.uint64): Types.EMPTY_U64,
         np.dtype(np.float32): Types.EMPTY_F32,
         np.dtype(np.float64): Types.EMPTY_F64,
+        np.dtype(np.bytes_): Types.EMPTY_BYTES,
+        np.dtype("|S1"): Types.EMPTY_BYTES,
     }
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Never:
@@ -151,11 +205,11 @@ class Native:
     def _lib_filenames() -> tuple[str, str]:
         match sys.platform:
             case "darwin":
-                return "libbaclib_simd.dylib", "_baclib_simd.dylib"
+                return "libbaclib_core.dylib", "_baclib_core.dylib"
             case "win32":
-                return "baclib_simd.dll", "_baclib_simd.dll"
+                return "baclib_core.dll", "_baclib_core.dll"
             case _:
-                return "libbaclib_simd.so", "_baclib_simd.so"
+                return "libbaclib_core.so", "_baclib_core.so"
 
     @staticmethod
     def _find_cargo() -> str:
@@ -164,7 +218,7 @@ class Native:
         fallback = Path.home() / ".cargo" / "bin" / ("cargo.exe" if sys.platform == "win32" else "cargo")
         if fallback.is_file():
             return str(fallback)
-        raise RuntimeError("`cargo` executable not found; install Rust (>= 1.85) to build baclib_simd.")
+        raise RuntimeError("`cargo` executable not found; install Rust (>= 1.85) to build baclib-core.")
 
     @classmethod
     def _maybe_rebuild_dev_lib(cls, native_dir: Path, dst_lib: Path, built_name: str) -> None:
@@ -235,7 +289,7 @@ class Native:
 
     @classmethod
     def _bind_signatures(cls, lib: ctypes.CDLL) -> None:
-        vp, sz, u8, i32, f64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_int32, ctypes.c_double
+        vp, sz, u8, i32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_int32
         p_buf = ctypes.POINTER(BlBuf)
         p_cl = ctypes.POINTER(BlGreedyClustersResult)
 
@@ -246,12 +300,10 @@ class Native:
             ("bl_ragged_gather_bytes", [vp, sz, sz, vp, sz, vp, vp, vp, sz, sz, vp], None),
             ("bl_bucket_by_u32", [vp, sz, sz, p_buf, p_buf], None),
             ("bl_ragged_reduce_f64", [vp, sz, sz, vp, vp, sz, i32, vp], None),
-            ("bl_ragged_reduce_bwd_f64", [vp, vp, sz, sz, vp, vp, sz, i32, vp], None),
             ("bl_ragged_compress_bytes", [vp, sz, sz, vp, vp, sz, vp, sz, u8, p_buf, p_buf, p_buf], None),
             ("bl_arrow_pack_fixed_bytes", [vp, vp, sz, vp, sz, sz, vp], None),
             ("bl_arrow_unpack_fixed_bytes", [vp, sz, sz, u8, p_buf, p_buf, p_buf], None),
             ("bl_arrow_decode_binary_view", [vp, sz, vp, sz, p_buf, p_buf, p_buf], None),
-            ("bl_radix_sort_u64", [vp, vp, vp, sz, u8, vp, vp, vp], None),
             ("bl_radix_sort_u64_i8", [vp, vp, vp, vp, sz, u8, u8, vp, vp, vp, vp], None),
             ("bl_find_sorted_ranges_u64", [vp, sz, vp, sz, vp, vp], None),
             ("bl_clusters_from_labels", [vp, sz, p_cl], None),
@@ -259,22 +311,17 @@ class Native:
             ("bl_format_f32_fixed", [vp, sz, sz, p_buf, p_buf, p_buf], None),
             (
                 "bl_intervals_overlaps",
-                [vp, vp, vp, vp, u8, sz, vp, vp, vp, vp, u8, sz, u8, ctypes.POINTER(BlIntervalPairsResult)],
+                [BlIntervalsView, vp, BlIntervalsView, vp, u8, ctypes.POINTER(BlIntervalPairsResult)],
                 None,
             ),
             (
                 "bl_intervals_merge",
-                [vp, vp, vp, vp, u8, sz, i32, u8, ctypes.POINTER(BlIntervalsMergeResult)],
-                None,
-            ),
-            (
-                "bl_intervals_ragged_stats",
-                [sz, vp, u8, vp, vp, vp, sz, vp, vp, sz, f64, vp, vp, vp],
+                [BlIntervalsView, vp, i32, u8, ctypes.POINTER(BlIntervalsMergeResult)],
                 None,
             ),
             (
                 "bl_intervals_select_non_overlapping",
-                [vp, vp, vp, vp, u8, vp, sz, i32, u8, p_buf],
+                [BlIntervalsView, vp, vp, i32, u8, p_buf],
                 None,
             ),
         )
@@ -323,6 +370,46 @@ class Native:
         )
 
     @classmethod
+    def ragged_view(cls, batch: Any, data: np.ndarray[Any, Any] | None = None) -> BlRaggedView:
+        r"""Construct a zero-copy `BlRaggedView` descriptor over a `RaggedBatch`."""
+        if batch is None:
+            return BlRaggedView(data=0, data_len=0, offsets=0, lengths=0, n_records=0)
+        arr = getattr(batch, batch._ragged_fields[0]) if data is None else data
+        return BlRaggedView(
+            data=cls.ptr(arr),
+            data_len=len(arr),
+            offsets=cls.ptr(batch.offsets),
+            lengths=cls.ptr(batch.lengths),
+            n_records=len(batch.offsets),
+        )
+
+    @classmethod
+    def intervals_view(cls, intervals: Any) -> BlIntervalsView:
+        r"""Construct a zero-copy `BlIntervalsView` descriptor over an `Intervals` batch."""
+        if intervals is None:
+            return BlIntervalsView(starts=0, ends=0, strands=0, len=0)
+        return BlIntervalsView(
+            starts=cls.ptr(intervals.starts),
+            ends=cls.ptr(intervals.ends),
+            strands=cls.ptr(intervals.strands),
+            len=len(intervals.starts),
+        )
+
+    @classmethod
+    def csr_view(cls, csr: Any) -> BlCsrView:
+        r"""Construct a zero-copy `BlCsrView` descriptor over a `CSRMatrix`."""
+        if csr is None:
+            return BlCsrView(n_rows=0, n_cols=0, indptr=0, indices=0, values=0, nnz=0)
+        return BlCsrView(
+            n_rows=int(csr.n_rows),
+            n_cols=int(csr.n_cols),
+            indptr=cls.ptr(csr.indptr),
+            indices=cls.ptr(csr.indices),
+            values=cls.ptr(csr.values),
+            nnz=len(csr.values),
+        )
+
+    @classmethod
     def take_array(cls, buf: BlBuf, dtype: Any) -> np.ndarray[Any, Any]:
         r"""Adopt an owned `BlBuf` as a zero-copy read-only `np.ndarray` tied to Python GC."""
         dt = np.dtype(dtype)
@@ -365,6 +452,29 @@ class Native:
             return ctypes.string_at(int(buf.ptr), n)
         finally:
             lib.bl_free_buf(ctypes.byref(buf))
+
+    @classmethod
+    def take_struct(cls, res: ctypes.Structure, out_cls: type[Any], **scalars: Any) -> Any:
+        r"""Drain field-aligned `BlBuf` and nested `ctypes.Structure` blocks directly into `out_cls._from_native`."""
+        slots: dict[str, Any] = dict(scalars)
+        for fname, allowed, _ndim, _allow_none in out_cls._init_array_specs:
+            if fname in slots:
+                if isinstance((unused := getattr(res, fname, None)), BlBuf) and unused.ptr:
+                    cls.lib().bl_free_buf(ctypes.byref(unused))
+                continue
+            buf: BlBuf = getattr(res, fname)
+            dt = (
+                allowed[0]
+                if len(allowed) == 1
+                else next((d for d in allowed if d.itemsize == int(buf.elem_size)), allowed[0])
+            )
+            if dt.kind == "S" and dt.itemsize == 0:
+                dt = np.dtype(f"|S{max(int(buf.elem_size), 1)}")
+            slots[fname] = cls.take_array(buf, dt)
+        for fname, child_cls in getattr(out_cls, "_nested_fields", {}).items():
+            if fname not in slots:
+                slots[fname] = cls.take_struct(getattr(res, fname), child_cls)
+        return out_cls._from_native(**slots)
 
     @classmethod
     def take_csr(
@@ -411,16 +521,24 @@ class Native:
     def clusters_from_labels(
         cls,
         labels: Types.Int32Array,
-        n_items: int | None = None,
-    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
-        r"""Group a 1D `int32` label vector into `(representatives, members, offsets, lengths)` in $O(N)$."""
+        out_cls: type[Any],
+        *,
+        representatives: Types.Int32Array | None = None,
+    ) -> Any:
+        r"""Group a 1D `int32` label vector into a `Clusters` batch in $O(N)$."""
         l_c = np.ascontiguousarray(labels, dtype=np.int32).ravel()
-        n = len(l_c) if n_items is None else min(max(0, int(n_items)), len(l_c))
-        if n == 0:
-            return Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32
+        if len(l_c) == 0:
+            return out_cls.empty()
         res = BlGreedyClustersResult()
-        cls.lib().bl_clusters_from_labels(cls.ptr(l_c), n, ctypes.byref(res))
-        return cls.take_clusters(res)
+        cls.lib().bl_clusters_from_labels(cls.ptr(l_c), len(l_c), ctypes.byref(res))
+        if representatives is not None:
+            if len(representatives) != int(res.n_clusters):
+                cls.take_clusters(res)
+                raise ValueError(
+                    f"representatives length ({len(representatives)}) must match n_clusters ({int(res.n_clusters)})."
+                )
+            return cls.take_struct(res, out_cls, representatives=representatives)
+        return cls.take_struct(res, out_cls)
 
     @classmethod
     def format_prefixed_ids(
@@ -475,28 +593,6 @@ class Native:
         return cls.take_array(d_buf, np.uint8), cls.take_array(o_buf, np.int32), cls.take_array(l_buf, np.int32)
 
     # 1. Parallel Radix Sort & Sorted Range Queries --------------------------------------------------------------------
-    @classmethod
-    def radix_sort_u64(
-        cls,
-        keys: Types.UInt64Array,
-        vals1: Types.UInt32Array,
-        vals2: Types.UInt32Array,
-    ) -> tuple[Types.UInt64Array, Types.UInt32Array, Types.UInt32Array]:
-        r"""Parallel 8-pass LSD radix sort over `uint64` keys and up to two `uint32` satellite arrays."""
-        n = len(keys)
-        if n == 0:
-            return Types.EMPTY_U64, Types.EMPTY_U32, Types.EMPTY_U32
-        k_c = np.ascontiguousarray(keys, dtype=np.uint64)
-        v1_c = np.ascontiguousarray(vals1, dtype=np.uint32)
-        has_v2 = len(vals2) == n
-        v2_c = np.ascontiguousarray(vals2, dtype=np.uint32) if has_v2 else Types.EMPTY_U32
-        out_k, out_1 = np.empty(n, dtype=np.uint64), np.empty(n, dtype=np.uint32)
-        out_2 = np.empty(n, dtype=np.uint32) if has_v2 else Types.EMPTY_U32
-        cls.lib().bl_radix_sort_u64(
-            cls.ptr(k_c), cls.ptr(v1_c), cls.ptr(v2_c), n, int(has_v2), cls.ptr(out_k), cls.ptr(out_1), cls.ptr(out_2)
-        )
-        return out_k, out_1, out_2
-
     @classmethod
     def radix_sort_u64_i8(
         cls,
@@ -672,38 +768,6 @@ class Native:
         return out
 
     @classmethod
-    def ragged_reduce_bwd_f64(
-        cls,
-        values: Types.Float64Array[int, int],
-        grad_out: Types.Float64Array[int, int],
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-        mode_id: int,
-    ) -> Types.Float64Array[int, int]:
-        r"""Backward pass for `ragged_reduce_f64`."""
-        total_rows = int(values.shape[0])
-        dim = int(values.shape[1]) if values.ndim == 2 else 0
-        grad_in = np.zeros((total_rows, dim), dtype=np.float64)
-        if total_rows == 0 or dim == 0 or len(offsets) == 0:
-            return grad_in
-        v_c = np.ascontiguousarray(values, dtype=np.float64)
-        go_c = np.ascontiguousarray(grad_out, dtype=np.float64)
-        o_c = np.ascontiguousarray(offsets, dtype=np.int32)
-        l_c = np.ascontiguousarray(lengths, dtype=np.int32)
-        cls.lib().bl_ragged_reduce_bwd_f64(
-            cls.ptr(v_c),
-            cls.ptr(go_c),
-            total_rows,
-            dim,
-            cls.ptr(o_c),
-            cls.ptr(l_c),
-            len(o_c),
-            int(mode_id),
-            cls.ptr(grad_in),
-        )
-        return grad_in
-
-    @classmethod
     def ragged_compress(
         cls,
         data: np.ndarray[Any, Any],
@@ -825,44 +889,22 @@ class Native:
         )
         return cls.take_array(o_buf, np.int32), cls.take_array(l_buf, np.int32), cls.take_array(d_buf, np.uint8)
 
-    # 4. Multi-Contig `Intervals` Spatial Tree, Window Reductions, & Exact Weighted Scheduling ------------------------
+    # 4. Multi-Contig `Intervals` Spatial Tree & Exact Weighted Scheduling ---------------------------------------------
     @classmethod
     def intervals_overlaps(
         cls,
-        starts_a: Types.Int32Array,
-        ends_a: Types.Int32Array,
-        strands_a: Types.Int8Array,
+        a: Any,
         seq_ids_a: Types.Int32Array | None,
-        starts_b: Types.Int32Array,
-        ends_b: Types.Int32Array,
-        strands_b: Types.Int8Array,
+        b: Any,
         seq_ids_b: Types.Int32Array | None,
         strand_aware: bool,
     ) -> tuple[Types.Int32Array, Types.Int32Array]:
-        has_a = seq_ids_a is not None
-        has_b = seq_ids_b is not None
-        ca = np.ascontiguousarray(seq_ids_a, dtype=np.int32) if has_a else Types.EMPTY_I32
-        cb = np.ascontiguousarray(seq_ids_b, dtype=np.int32) if has_b else Types.EMPTY_I32
-        sa_c = np.ascontiguousarray(starts_a, dtype=np.int32)
-        ea_c = np.ascontiguousarray(ends_a, dtype=np.int32)
-        sta_c = np.ascontiguousarray(strands_a, dtype=np.int8)
-        sb_c = np.ascontiguousarray(starts_b, dtype=np.int32)
-        eb_c = np.ascontiguousarray(ends_b, dtype=np.int32)
-        stb_c = np.ascontiguousarray(strands_b, dtype=np.int8)
         res = BlIntervalPairsResult()
         cls.lib().bl_intervals_overlaps(
-            cls.ptr(sa_c),
-            cls.ptr(ea_c),
-            cls.ptr(sta_c),
-            cls.ptr(ca) if has_a else 0,
-            int(has_a),
-            len(sa_c),
-            cls.ptr(sb_c),
-            cls.ptr(eb_c),
-            cls.ptr(stb_c),
-            cls.ptr(cb) if has_b else 0,
-            int(has_b),
-            len(sb_c),
+            cls.intervals_view(a),
+            cls.ptr(seq_ids_a) if seq_ids_a is not None else 0,
+            cls.intervals_view(b),
+            cls.ptr(seq_ids_b) if seq_ids_b is not None else 0,
             int(bool(strand_aware)),
             ctypes.byref(res),
         )
@@ -871,108 +913,38 @@ class Native:
     @classmethod
     def intervals_merge(
         cls,
-        starts: Types.Int32Array,
-        ends: Types.Int32Array,
-        strands: Types.Int8Array,
+        intervals: Any,
         seq_ids: Types.Int32Array | None,
         max_gap: int,
         strand_aware: bool,
-    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int8Array]:
-        has_c = seq_ids is not None
-        cc = np.ascontiguousarray(seq_ids, dtype=np.int32) if has_c else Types.EMPTY_I32
-        s_c = np.ascontiguousarray(starts, dtype=np.int32)
-        e_c = np.ascontiguousarray(ends, dtype=np.int32)
-        st_c = np.ascontiguousarray(strands, dtype=np.int8)
+        out_cls: type[Any],
+    ) -> tuple[Any, Types.Int32Array]:
         res = BlIntervalsMergeResult()
         cls.lib().bl_intervals_merge(
-            cls.ptr(s_c),
-            cls.ptr(e_c),
-            cls.ptr(st_c),
-            cls.ptr(cc) if has_c else 0,
-            int(has_c),
-            len(s_c),
+            cls.intervals_view(intervals),
+            cls.ptr(seq_ids) if seq_ids is not None else 0,
             int(max_gap),
             int(bool(strand_aware)),
             ctypes.byref(res),
         )
-        return (
-            cls.take_array(res.seq_ids, np.int32),
-            cls.take_array(res.starts, np.int32),
-            cls.take_array(res.ends, np.int32),
-            cls.take_array(res.strands, np.int8),
-        )
-
-    @classmethod
-    def intervals_ragged_stats(
-        cls,
-        starts: Types.Int32Array,
-        ends: Types.Int32Array,
-        seq_ids: Types.Int32Array | None,
-        values: Types.Float64Array,
-        tgt_offsets: Types.Int32Array,
-        tgt_lengths: Types.Int32Array,
-        min_value: float,
-    ) -> tuple[Types.Float64Array, Types.Float64Array, Types.Float64Array]:
-        n = len(starts)
-        means = np.zeros(n, dtype=np.float64)
-        breadths = np.zeros(n, dtype=np.float64)
-        mins = np.zeros(n, dtype=np.float64)
-        if n == 0 or len(values) == 0 or len(tgt_offsets) == 0:
-            return means, breadths, mins
-        has_c = seq_ids is not None
-        cc = np.ascontiguousarray(seq_ids, dtype=np.int32) if has_c else Types.EMPTY_I32
-        s_c = np.ascontiguousarray(starts, dtype=np.int32)
-        e_c = np.ascontiguousarray(ends, dtype=np.int32)
-        v_c = np.ascontiguousarray(values, dtype=np.float64).ravel()
-        to_c = np.ascontiguousarray(tgt_offsets, dtype=np.int32)
-        tl_c = np.ascontiguousarray(tgt_lengths, dtype=np.int32)
-        cls.lib().bl_intervals_ragged_stats(
-            n,
-            cls.ptr(cc) if has_c else 0,
-            int(has_c),
-            cls.ptr(s_c),
-            cls.ptr(e_c),
-            cls.ptr(v_c),
-            len(v_c),
-            cls.ptr(to_c),
-            cls.ptr(tl_c),
-            len(to_c),
-            float(min_value),
-            cls.ptr(means),
-            cls.ptr(breadths),
-            cls.ptr(mins),
-        )
-        return means, breadths, mins
+        return cls.take_struct(res.intervals, out_cls), cls.take_array(res.seq_ids, np.int32)
 
     @classmethod
     def intervals_select_non_overlapping(
         cls,
-        starts: Types.Int32Array,
-        ends: Types.Int32Array,
-        strands: Types.Int8Array,
+        intervals: Any,
         seq_ids: Types.Int32Array | None,
         scores: Types.Float64Array,
         max_overlap: int,
         strand_aware: bool,
     ) -> Types.Int32Array:
-        n = len(starts)
-        if n == 0:
+        if len(intervals) == 0:
             return Types.EMPTY_I32
-        has_c = seq_ids is not None
-        cc = np.ascontiguousarray(seq_ids, dtype=np.int32) if has_c else Types.EMPTY_I32
-        s_c = np.ascontiguousarray(starts, dtype=np.int32)
-        e_c = np.ascontiguousarray(ends, dtype=np.int32)
-        st_c = np.ascontiguousarray(strands, dtype=np.int8)
-        sc_c = np.ascontiguousarray(scores, dtype=np.float64).ravel()
         idx_buf = BlBuf()
         cls.lib().bl_intervals_select_non_overlapping(
-            cls.ptr(s_c),
-            cls.ptr(e_c),
-            cls.ptr(st_c),
-            cls.ptr(cc) if has_c else 0,
-            int(has_c),
-            cls.ptr(sc_c),
-            n,
+            cls.intervals_view(intervals),
+            cls.ptr(seq_ids) if seq_ids is not None else 0,
+            cls.ptr(scores),
             max(0, int(max_overlap)),
             int(bool(strand_aware)),
             ctypes.byref(idx_buf),

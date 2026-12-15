@@ -1,7 +1,7 @@
 r"""Variant Call Format (`VCF` v4.2/v4.3) streaming and Structure-of-Arrays `Variants` I/O."""
 
 from collections.abc import Buffer, Iterator, Sequence
-from io import BufferedIOBase, BytesIO, RawIOBase
+from io import BufferedIOBase, RawIOBase
 from typing import IO, Any, ClassVar
 
 import numpy as np
@@ -303,7 +303,12 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
 
     def _iter_records(self) -> Iterator[Variant]:
         if self._seqs is None:
-            yield from self.load()
+            yield from self.parse_bytes(
+                self._read_all_bytes(),
+                seqs=self._seqs,
+                pass_only=self._pass_only,
+                default_qual=self._default_qual,
+            )
             return
         for block in self._iter_line_chunks():
             yield from self.parse_bytes(
@@ -317,13 +322,12 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
         r"""Load the `VCF` stream into a contiguous `Variants` SoA batch."""
         if limit is not None and limit <= 0:
             return Variants.empty()
-        if limit is None or self._raw_bytes is not None or isinstance(self._handle, BytesIO) or self._seqs is None:
+        if limit is None and not self._stream_started:
             return self.parse_bytes(
                 self._read_all_bytes(),
                 seqs=self._seqs,
                 pass_only=self._pass_only,
                 default_qual=self._default_qual,
-                limit=limit,
             )
         return super().load(limit=limit)
 

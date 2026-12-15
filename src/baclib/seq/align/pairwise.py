@@ -2,7 +2,7 @@ r"""Pairwise sequence alignment SIMD engines (`block-aligner` & `WFA2`) and rela
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import field
 from enum import IntEnum
 from typing import Any, Literal, Self, overload
 
@@ -10,7 +10,6 @@ import numpy as np
 
 from baclib.interval import Interval, Intervals, Strand
 from baclib.native.align import NativeAlign
-from baclib.native.loader import Native
 from baclib.seq.align.anchors import Anchors
 from baclib.seq.align.chaining import Chains
 from baclib.seq.align.cigar import Cigar, Cigars
@@ -99,7 +98,6 @@ class PairwiseAlignment(View["PairwiseAlignments"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class PairwiseAlignments(Batch[PairwiseAlignment]):
     r"""First-class relational Structure-of-Arrays (SoA) batch for pairwise alignments with `Intervals`, `Cigars`, and `mapq`."""
 
@@ -118,42 +116,6 @@ class PairwiseAlignments(Batch[PairwiseAlignment]):
         n = len(self.scores)
         if n > 0 and len(self.cigars) == 0:
             object.__setattr__(self, "cigars", Cigars.unannotated(n))
-        self._freeze_arrays()
-
-    @classmethod
-    def _from_native(cls, unpacked: tuple[Any, ...]) -> Self:
-        (
-            q_idx,
-            t_idx,
-            scores,
-            matches,
-            mismatches,
-            gaps,
-            mapq,
-            q_starts,
-            q_ends,
-            q_strands,
-            t_starts,
-            t_ends,
-            t_strands,
-            cigar_ops,
-            cigar_offsets,
-            cigar_lengths,
-        ) = unpacked
-        if len(scores) == 0:
-            return cls.empty()
-        return cls(
-            query_indices=q_idx,
-            target_indices=t_idx,
-            scores=scores,
-            matches=matches,
-            mismatches=mismatches,
-            gaps=gaps,
-            mapq=mapq,
-            query_intervals=Intervals(q_starts, q_ends, q_strands),
-            target_intervals=Intervals(t_starts, t_ends, t_strands),
-            cigars=Cigars(ops=cigar_ops, offsets=cigar_offsets, lengths=cigar_lengths),
-        )
 
     @property
     def has_cigars(self) -> bool:
@@ -262,7 +224,6 @@ class PairwiseAlignments(Batch[PairwiseAlignment]):
 
 
 # Engine ---------------------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class PairwiseAligner(Struct):
     r"""High-performance batched pairwise sequence aligner powered by Farrar striped SIMD, `block-aligner`, and `WFA2`."""
 
@@ -357,16 +318,16 @@ class PairwiseAligner(Struct):
                     return PairwiseAlignments.empty()
                 if np.any(guide.strands < 0) and not alph.supports_canonical:
                     raise ValueError(f"Reverse-strand Anchors require a complement-capable alphabet, got {alph}.")
-                unpacked = NativeAlign.align_batched(
+                return NativeAlign.align_batched(
                     queries,
                     targets,
                     n_pairs,
                     True,
                     True,
-                    Native.ptr(guide.query_indices),
-                    Native.ptr(guide.target_indices),
-                    Native.ptr(guide.offsets),
-                    Native.ptr(guide.strands),
+                    guide.query_indices,
+                    guide.target_indices,
+                    guide.offsets,
+                    guide.strands,
                     eff_mat.lut,
                     comp_lut,
                     int(self.gap_open),
@@ -378,8 +339,8 @@ class PairwiseAligner(Struct):
                     eff_cigar,
                     False,
                     def_st,
+                    PairwiseAlignments,
                 )
-                return PairwiseAlignments._from_native(unpacked)
             case None:
                 has_idx = query_indices is not None or target_indices is not None
                 q_arr, t_arr = SubstitutionMatrix.validate_pairs(
@@ -388,19 +349,17 @@ class PairwiseAligner(Struct):
                 n_pairs = len(q_arr)
                 if n_pairs == 0:
                     return PairwiseAlignments.empty()
-                q_ptr = Native.ptr(q_arr) if has_idx else 0
-                t_ptr = Native.ptr(t_arr) if has_idx else 0
 
-                unpacked = NativeAlign.align_batched(
+                return NativeAlign.align_batched(
                     queries,
                     targets,
                     n_pairs,
                     has_idx,
                     False,
-                    q_ptr,
-                    t_ptr,
-                    0,
-                    0,
+                    q_arr if has_idx else None,
+                    t_arr if has_idx else None,
+                    None,
+                    None,
                     eff_mat.lut,
                     comp_lut,
                     int(self.gap_open),
@@ -412,8 +371,8 @@ class PairwiseAligner(Struct):
                     eff_cigar,
                     eff_both,
                     def_st,
+                    PairwiseAlignments,
                 )
-                return PairwiseAlignments._from_native(unpacked)
 
     @overload
     def scores(
@@ -473,8 +432,8 @@ class PairwiseAligner(Struct):
                 True,
                 n_q * n_t,
                 False,
-                0,
-                0,
+                None,
+                None,
                 eff_mat.lut,
                 comp_lut,
                 int(self.gap_open),
@@ -490,8 +449,6 @@ class PairwiseAligner(Struct):
         out_1d = np.zeros(n_pairs, dtype=np.int32)
         if n_pairs == 0:
             return out_1d
-        q_ptr = Native.ptr(q_arr) if has_idx else 0
-        t_ptr = Native.ptr(t_arr) if has_idx else 0
 
         NativeAlign.align_scores(
             queries,
@@ -499,8 +456,8 @@ class PairwiseAligner(Struct):
             False,
             n_pairs,
             has_idx,
-            q_ptr,
-            t_ptr,
+            q_arr if has_idx else None,
+            t_arr if has_idx else None,
             eff_mat.lut,
             comp_lut,
             int(self.gap_open),
@@ -568,7 +525,7 @@ class PairwiseAligner(Struct):
 
         def_st = int(Strand.FORWARD if alph.supports_canonical else Strand.UNSTRANDED)
         comp_lut = alph.complement_lut if alph.supports_canonical else Alphabet.DNA.complement_lut
-        unpacked = NativeAlign.align_search(
+        return NativeAlign.align_search(
             queries,
             targets,
             q_floors,
@@ -588,8 +545,8 @@ class PairwiseAligner(Struct):
             eff_cigar,
             eff_both,
             def_st,
+            PairwiseAlignments,
         )
-        return PairwiseAlignments._from_native(unpacked)
 
     def align_chains(
         self,
@@ -612,7 +569,7 @@ class PairwiseAligner(Struct):
         is_st = alph.supports_canonical
         comp_lut = alph.complement_lut if is_st else Alphabet.DNA.complement_lut
 
-        unpacked = NativeAlign.align_chains(
+        return NativeAlign.align_chains(
             queries,
             targets,
             chains,
@@ -626,5 +583,5 @@ class PairwiseAligner(Struct):
             eff_cigar,
             bool(split_on_zdrop),
             is_st,
+            PairwiseAlignments,
         )
-        return PairwiseAlignments._from_native(unpacked)

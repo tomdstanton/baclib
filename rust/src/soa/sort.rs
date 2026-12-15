@@ -278,32 +278,6 @@ pub fn find_sorted_ranges_u64_into(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_radix_sort_u64(
-    keys_ptr: *const u64,
-    vals1_ptr: *const u32,
-    vals2_ptr: *const u32,
-    n: usize,
-    has_v2: u8,
-    out_k_ptr: *mut u64,
-    out_1_ptr: *mut u32,
-    out_2_ptr: *mut u32,
-) {
-    if n == 0 {
-        return;
-    }
-    let keys = unsafe { slice_or_empty(keys_ptr, n) };
-    let vals1 = unsafe { slice_or_empty(vals1_ptr, n) };
-    let v2_len = if has_v2 != 0 { n } else { 0 };
-    let vals2 = unsafe { slice_or_empty(vals2_ptr, v2_len) };
-    let out_k = unsafe { slice_mut_or_empty(out_k_ptr, n) };
-    let out_1 = unsafe { slice_mut_or_empty(out_1_ptr, n) };
-    let out_2 = unsafe { slice_mut_or_empty(out_2_ptr, v2_len) };
-    unsafe {
-        radix_sort_u64_into(keys, vals1, vals2, out_k, out_1, out_2);
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_radix_sort_u64_i8(
     keys_ptr: *const u64,
     vals1_ptr: *const u32,

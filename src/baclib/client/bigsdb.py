@@ -2,7 +2,6 @@
 
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
 import numpy as np
@@ -30,7 +29,6 @@ class BigsdbDatabase(View["BigsdbDatabases"]):
         self._bind_row(names=bytes(name), descriptions=bytes(description), db_types=bytes(db_type), hrefs=bytes(href))
 
 
-@dataclass(frozen=True, slots=True)
 class BigsdbDatabases(Batch[BigsdbDatabase]):
     """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb database configurations."""
 
@@ -138,7 +136,6 @@ class BigsdbScheme(View["BigsdbSchemes"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class BigsdbSchemes(Batch[BigsdbScheme]):
     """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb sequence-typing schemes."""
 
@@ -240,7 +237,6 @@ class BigsdbLocus(View["BigsdbLoci"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class BigsdbLoci(Batch[BigsdbLocus]):
     """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb locus metadata records."""
 
@@ -358,7 +354,6 @@ class SchemeProfile(View["SchemeProfiles"]):
         return self._batch.field_keys
 
 
-@dataclass(frozen=True, slots=True)
 class SchemeProfiles(Batch[SchemeProfile]):
     """Columnar SoA allelic profile matrix `(N, L)` with shared `loci` `(L,)` and `field_keys` `(F,)` headers."""
 
@@ -376,14 +371,13 @@ class SchemeProfiles(Batch[SchemeProfile]):
     def __post_init__(self) -> None:
         for fname in ("profile_ids", "alleles", "field_values", "loci", "field_keys"):
             arr = getattr(self, fname)
-            if isinstance(arr, np.ndarray) and arr.dtype.kind == "S" and arr.dtype.itemsize == 0:
+            if arr.dtype.kind == "S" and arr.dtype.itemsize == 0:
                 object.__setattr__(self, fname, arr.astype("|S1"))
         n, n_loci, n_fields = len(self.profile_ids), len(self.loci), len(self.field_keys)
-        if self.alleles.ndim != 2 or self.alleles.shape != (n, n_loci):
+        if self.alleles.shape != (n, n_loci):
             raise ValueError(f"alleles shape {self.alleles.shape} must match (N={n}, L={n_loci}).")
-        if self.field_values.ndim != 2 or self.field_values.shape != (n, n_fields):
+        if self.field_values.shape != (n, n_fields):
             raise ValueError(f"field_values shape {self.field_values.shape} must match (N={n}, F={n_fields}).")
-        self._freeze_arrays()
 
     @staticmethod
     def _to_1d_bytes_array(vals: Sequence[bytes | str] | Types.BytesArray) -> Types.BytesArray:
@@ -514,7 +508,6 @@ class BigsdbIsolate(View["BigsdbIsolates"]):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class BigsdbIsolates(Batch[BigsdbIsolate]):
     """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb isolate provenance and assembly records."""
 
@@ -639,7 +632,6 @@ class AlleleHit(View["AlleleHits"]):
         return self._batch.intervals[self._index]
 
 
-@dataclass(frozen=True, slots=True)
 class AlleleHits(Batch[AlleleHit]):
     """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb allele sequence-match calls."""
 
@@ -867,13 +859,26 @@ class BIGSdbClient(Client):
         endpoint = f"db/{db_q}/schemes/{int(scheme_id)}/loci" if scheme_id is not None else f"db/{db_q}/loci"
         return BigsdbLoci.from_raw_payload(self.get_json(endpoint, params=params))
 
-    def get_locus(self, database: bytes | str, locus: bytes | str) -> BigsdbLocus:
-        """Fetch detailed metadata for a single `locus` as a [`BigsdbLocus`][baclib.client.bigsdb.BigsdbLocus] view."""
-        res = self.get_json(f"db/{self._quote_token(database, 'database')}/loci/{self._quote_token(locus, 'locus')}")
-        batch = BigsdbLoci.from_raw_items((res,))
-        if len(batch) == 0:
-            raise ValueError(f"Invalid BIGSdb locus response for {database!r} / {locus!r}.")
-        return batch[0]
+    def fetch_loci(
+        self,
+        database: bytes | str,
+        loci: bytes | str | Sequence[bytes | str] | Types.BytesArray,
+    ) -> BigsdbLoci:
+        """Concurrently fetch detailed metadata for one or more `loci` into a [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch."""
+        raw_seq: Sequence[Any] = (
+            (loci,)
+            if isinstance(loci, (bytes, str, np.bytes_))
+            else (loci.tolist() if isinstance(loci, np.ndarray) else loci)
+        )
+        clean_loci = [tok for loc in raw_seq if (tok := self._to_str(loc).strip())]
+        if not clean_loci:
+            return BigsdbLoci.empty()
+        db_q = self._quote_token(database, "database")
+        payloads = self.map_concurrent(
+            lambda loc: self.get_json(f"db/{db_q}/loci/{self._quote_token(loc, 'locus')}"),
+            clean_loci,
+        )
+        return BigsdbLoci.from_raw_items(payloads)
 
     # Allele FASTA & Profile Matrices ----------------------------------------------------------------------------------
     def stream_locus_alleles(
@@ -960,13 +965,22 @@ class BIGSdbClient(Client):
         )
         return BigsdbIsolates.from_raw_payload(res)
 
-    def fetch_isolate(self, database: bytes | str, isolate_id: int) -> BigsdbIsolate:
-        """Fetch provenance and assembly statistics for `isolate_id` as a [`BigsdbIsolate`][baclib.client.bigsdb.BigsdbIsolate] view."""
-        res = self.get_json(f"db/{self._quote_token(database, 'database')}/isolates/{int(isolate_id)}")
-        batch = BigsdbIsolates.from_raw_items((res,))
-        if len(batch) == 0:
-            raise ValueError(f"Invalid BIGSdb isolate response for {database!r} / {isolate_id}.")
-        return batch[0]
+    def fetch_isolates(
+        self,
+        database: bytes | str,
+        isolate_ids: int | Sequence[int] | Types.Int32Array | Types.UInt32Array,
+    ) -> BigsdbIsolates:
+        """Concurrently fetch provenance and assembly statistics for one or more `isolate_ids` into a [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch."""
+        if isinstance(isolate_ids, (int, np.integer)):
+            id_list = [int(isolate_ids)]
+        else:
+            raw_seq = isolate_ids.tolist() if isinstance(isolate_ids, np.ndarray) else isolate_ids
+            id_list = [int(iid) for iid in raw_seq]
+        if not id_list:
+            return BigsdbIsolates.empty()
+        db_q = self._quote_token(database, "database")
+        payloads = self.map_concurrent(lambda iid: self.get_json(f"db/{db_q}/isolates/{iid}"), id_list)
+        return BigsdbIsolates.from_raw_items(payloads)
 
     def stream_isolate_contigs(
         self,

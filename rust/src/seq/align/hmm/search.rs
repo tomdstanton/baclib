@@ -541,19 +541,30 @@ pub unsafe extern "C" fn bl_hmm_align(
             matches: BlBuf::from_vec(matches),
             mismatches: BlBuf::from_vec(mismatches),
             gaps: BlBuf::from_vec(gaps),
-            q_starts: BlBuf::from_vec(qs),
-            q_ends: BlBuf::from_vec(qe),
-            t_starts: BlBuf::from_vec(ts),
-            t_ends: BlBuf::from_vec(te),
-            env_starts: BlBuf::from_vec(es),
-            env_ends: BlBuf::from_vec(ee),
-            cigar_ops: if do_cigar != 0 {
-                BlBuf::from_vec(all_ops)
-            } else {
-                BlBuf::empty::<u32>()
+            query_intervals: crate::soa::buf::BlIntervalsResult::from_vecs(
+                qs,
+                qe,
+                vec![0i8; total_hits],
+            ),
+            target_intervals: crate::soa::buf::BlIntervalsResult::from_vecs(
+                ts,
+                te,
+                vec![0i8; total_hits],
+            ),
+            envelope_intervals: crate::soa::buf::BlIntervalsResult::from_vecs(
+                es,
+                ee,
+                vec![0i8; total_hits],
+            ),
+            cigars: crate::soa::buf::BlCigarsResult {
+                ops: if do_cigar != 0 {
+                    BlBuf::from_vec(all_ops)
+                } else {
+                    BlBuf::empty::<u32>()
+                },
+                offsets: BlBuf::from_vec(cig_offs),
+                lengths: BlBuf::from_vec(cig_lens),
             },
-            cigar_offsets: BlBuf::from_vec(cig_offs),
-            cigar_lengths: BlBuf::from_vec(cig_lens),
         };
     }
 }

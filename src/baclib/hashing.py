@@ -2,20 +2,17 @@ r"""Non-cryptographic 64-bit hash functions, byte-span tables, and cache-line bl
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Buffer, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable
 from typing import Any, ClassVar, Self, overload
 
 import numpy as np
 
-from baclib.math.sparse import CSRMatrix
 from baclib.native.hash import NativeHash
-from baclib.struct import RaggedBatch, Struct
+from baclib.struct import Struct
 from baclib.types import Types
 
 
 # 1. Non-Cryptographic 64-Bit Hashers ----------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class HasherBase(Struct, ABC):
     r"""Abstract base class for stateless 64-bit integer hash functions."""
 
@@ -55,13 +52,18 @@ class HasherBase(Struct, ABC):
         return self.hash(x)
 
 
-@dataclass(frozen=True, slots=True)
 class SplitMix64(HasherBase):
     r"""Stateless 64-bit SplitMix64 invertible integer mixer (Steele et al., 2014)."""
 
     GOLDEN_GAMMA: ClassVar[np.uint64] = np.uint64(0x9E3779B97F4A7C15)
     MIX1: ClassVar[np.uint64] = np.uint64(0xBF58476D1CE4E5B9)
     MIX2: ClassVar[np.uint64] = np.uint64(0x94D049BB133111EB)
+
+    @staticmethod
+    def seed_u64(seed: int) -> np.uint64:
+        r"""Sanitize a signed Python `seed` integer into a non-zero `np.uint64` PRNG state."""
+        val = int(seed) & HasherBase.MASK64
+        return np.uint64(val) if val != 0 else SplitMix64.GOLDEN_GAMMA
 
     @classmethod
     def _kernel(cls, x: np.uint64) -> np.uint64:
@@ -77,7 +79,6 @@ class SplitMix64(HasherBase):
         return NativeHash.splitmix64_batch(keys)
 
 
-@dataclass(frozen=True, slots=True)
 class Wang64(HasherBase):
     r"""Stateless 64-bit Thomas Wang invertible integer hash used in `minimap2` (Li, 2018)."""
 
@@ -99,9 +100,8 @@ class Wang64(HasherBase):
         return NativeHash.wang64_batch(keys)
 
 
-@dataclass(frozen=True, slots=True)
 class FNV1a64(HasherBase):
-    r"""Stateless 64-bit Fowler-Noll-Vo (FNV-1a) integer and variable-length byte-buffer hash function."""
+    r"""Stateless 64-bit Fowler-Noll-Vo (FNV-1a) integer hash function."""
 
     OFFSET_BASIS: ClassVar[np.uint64] = np.uint64(0xCBF29CE484222325)
     PRIME: ClassVar[np.uint64] = np.uint64(0x100000001B3)
@@ -121,30 +121,7 @@ class FNV1a64(HasherBase):
     def _hash_array(cls, keys: Types.UInt64Array) -> Types.UInt64Array:
         return NativeHash.fnv1a64_batch(keys)
 
-    @classmethod
-    def hash_bytes(cls, data: Types.UInt8Array | Buffer) -> int:
-        r"""Compute a 64-bit FNV-1a hash over a 1D `uint8` buffer or byte string."""
-        arr = (
-            np.ascontiguousarray(data, dtype=np.uint8)
-            if isinstance(data, np.ndarray)
-            else np.frombuffer(data, dtype=np.uint8)
-        )
-        return NativeHash.fnv1a64_bytes(arr)
 
-    @classmethod
-    def hash_ragged(
-        cls,
-        data: Types.UInt8Array,
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-    ) -> Types.UInt64Array:
-        r"""Compute 64-bit FNV-1a hashes in parallel for a ragged `uint8` buffer indexed by `(offsets, lengths)`."""
-        if len(offsets) == 0:
-            return Types.EMPTY_U64
-        return NativeHash.fnv1a64_ragged(data, offsets, lengths)
-
-
-@dataclass(frozen=True, slots=True)
 class RollingHasherBase(HasherBase, ABC):
     r"""Abstract base class for stateless recursive split-rotation (`srol`) rolling 64-bit hash functions."""
 
@@ -181,17 +158,12 @@ class RollingHasherBase(HasherBase, ABC):
 
 
 # 2. Open-Addressed `BytesIndex` & `UInt64Index` -----------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
 class BytesIndex(Struct):
     r"""Open-addressed 64-bit hash table over a fixed-width 1D `BytesArray` backed by Rust [`FNV1a64`][baclib.hashing.FNV1a64]."""
 
     raw: Types.UInt8Array[int, int]
     slots: Types.Int32Array
     strip_whitespace: bool = False
-
-    def __post_init__(self) -> None:
-        self.raw.flags.writeable = False
-        self.slots.flags.writeable = False
 
     @classmethod
     def build(
@@ -259,7 +231,6 @@ class BytesIndex(Struct):
         return idx
 
 
-@dataclass(frozen=True, slots=True)
 class UInt64Index(Struct):
     r"""Immutable open-addressed `uint64 -> uint32` hash table backed by Rust [`SplitMix64`][baclib.hashing.SplitMix64] probing."""
 
@@ -268,16 +239,10 @@ class UInt64Index(Struct):
     slots: Types.Int32Array
 
     def __post_init__(self) -> None:
-        k_c = np.ascontiguousarray(self.keys, dtype=np.uint64)
-        v_c = np.ascontiguousarray(self.values, dtype=np.uint32)
-        s_c = np.ascontiguousarray(self.slots, dtype=np.int32)
-        if len(k_c) != len(v_c):
-            raise ValueError(f"UInt64Index keys ({len(k_c)}) and values ({len(v_c)}) lengths must match.")
-        if len(s_c) == 0 or (len(s_c) & (len(s_c) - 1)) != 0:
-            raise ValueError(f"UInt64Index slots length ({len(s_c)}) must be a positive power of two.")
-        for arr, name in ((k_c, "keys"), (v_c, "values"), (s_c, "slots")):
-            arr.flags.writeable = False
-            object.__setattr__(self, name, arr)
+        if len(self.keys) != len(self.values):
+            raise ValueError(f"UInt64Index keys ({len(self.keys)}) and values ({len(self.values)}) lengths must match.")
+        if len(self.slots) == 0 or (len(self.slots) & (len(self.slots) - 1)) != 0:
+            raise ValueError(f"UInt64Index slots length ({len(self.slots)}) must be a positive power of two.")
 
     @classmethod
     def empty(cls) -> Self:
@@ -311,8 +276,7 @@ class UInt64Index(Struct):
             v_arr = np.fromiter((int(v) for v in values), dtype=np.uint32)
         if len(v_arr) != n:
             raise ValueError(f"UInt64Index.build keys ({n}) and values ({len(v_arr)}) must have equal length.")
-        uk, uv, slots = NativeHash.u64_index_build(k_arr, v_arr)
-        return cls(keys=uk, values=uv, slots=slots)
+        return NativeHash.u64_index_build(k_arr, v_arr, cls)
 
     def __len__(self) -> int:
         return len(self.keys)
@@ -342,7 +306,6 @@ class UInt64Index(Struct):
 
 
 # 3. 512-Bit Cache-Line Blocked `BloomFilter` & 4-Bit `CountingBloomFilter` --------------------------------------------
-@dataclass(frozen=True, slots=True)
 class BloomFilter(Struct):
     r"""Immutable 512-bit (`8 x uint64`) cache-line blocked Bloom filter."""
 
@@ -354,14 +317,12 @@ class BloomFilter(Struct):
     k_hashes: int = 4
 
     def __post_init__(self) -> None:
-        w = np.ascontiguousarray(self.words, dtype=np.uint64)
-        if w.ndim != 1 or len(w) % 8 != 0:
-            raise ValueError(f"BloomFilter words must be 1D with length divisible by 8, got {w.shape}.")
-        if not (1 <= int(self.k_hashes) <= 16):
+        if len(self.words) % 8 != 0:
+            raise ValueError(f"BloomFilter words must be 1D with length divisible by 8, got {self.words.shape}.")
+        k = int(self.k_hashes)
+        if not (1 <= k <= 16):
             raise ValueError(f"k_hashes must be in [1, 16], got {self.k_hashes}.")
-        w.flags.writeable = False
-        object.__setattr__(self, "words", w)
-        object.__setattr__(self, "k_hashes", int(self.k_hashes))
+        object.__setattr__(self, "k_hashes", k)
 
     @classmethod
     def _optimal_params(cls, expected_items: int, fpr: float, slots_per_block: int) -> tuple[int, int]:
@@ -431,7 +392,6 @@ class BloomFilter(Struct):
         )
 
 
-@dataclass(frozen=True, slots=True)
 class CountingBloomFilter(Struct):
     r"""Immutable cache-line blocked 4-bit saturating (`0..15`) counting Bloom filter."""
 
@@ -441,14 +401,14 @@ class CountingBloomFilter(Struct):
     k_hashes: int = 4
 
     def __post_init__(self) -> None:
-        w = np.ascontiguousarray(self.words, dtype=np.uint64)
-        if w.ndim != 1 or len(w) % 8 != 0:
-            raise ValueError(f"CountingBloomFilter words must be 1D with length divisible by 8, got {w.shape}.")
-        if not (1 <= int(self.k_hashes) <= 16):
+        if len(self.words) % 8 != 0:
+            raise ValueError(
+                f"CountingBloomFilter words must be 1D with length divisible by 8, got {self.words.shape}."
+            )
+        k = int(self.k_hashes)
+        if not (1 <= k <= 16):
             raise ValueError(f"k_hashes must be in [1, 16], got {self.k_hashes}.")
-        w.flags.writeable = False
-        object.__setattr__(self, "words", w)
-        object.__setattr__(self, "k_hashes", int(self.k_hashes))
+        object.__setattr__(self, "k_hashes", k)
 
     @property
     def n_blocks(self) -> int:
@@ -484,149 +444,3 @@ class CountingBloomFilter(Struct):
         if self.n_blocks == 0:
             return np.zeros(len(arr), dtype=np.uint8)
         return NativeHash.cbf_counts_batch(self.words, arr, self.n_blocks, self.k_hashes)
-
-
-# 4. Colored 64-Bit Equivalence Classes & Set Deconvolution -----------------------------------------------------------
-@dataclass(frozen=True, slots=True)
-class EquivalenceClasses(Struct):
-    r"""Colored 64-bit hash equivalence-class index (`UInt64Index` + `CSRMatrix` compatibility) for set membership & EM deconvolution."""
-
-    hash_index: UInt64Index
-    compatibility: CSRMatrix
-    class_counts: Types.UInt32Array
-
-    def __post_init__(self) -> None:
-        cc = np.ascontiguousarray(self.class_counts, dtype=np.uint32).ravel()
-        if len(cc) != self.compatibility.n_rows:
-            raise ValueError(
-                f"class_counts length ({len(cc)}) must match compatibility.n_rows ({self.compatibility.n_rows})."
-            )
-        cc.flags.writeable = False
-        object.__setattr__(self, "class_counts", cc)
-
-    @property
-    def n_classes(self) -> int:
-        r"""Number of distinct target-subset equivalence classes."""
-        return self.compatibility.n_rows
-
-    @property
-    def n_targets(self) -> int:
-        r"""Number of indexed target sets/sequences."""
-        return self.compatibility.n_cols
-
-    @staticmethod
-    def _unpack_ragged_queries(
-        queries: Any,
-        offsets: Types.Int32Array | None,
-        lengths: Types.Int32Array | None,
-    ) -> tuple[Types.UInt64Array, Types.Int32Array, Types.Int32Array]:
-        if offsets is not None and lengths is not None:
-            return (
-                np.ascontiguousarray(queries, dtype=np.uint64).ravel(),
-                np.ascontiguousarray(offsets, dtype=np.int32).ravel(),
-                np.ascontiguousarray(lengths, dtype=np.int32).ravel(),
-            )
-        if hasattr(queries, "hashes") and hasattr(queries, "offsets") and hasattr(queries, "lengths"):
-            return queries.hashes, queries.offsets, queries.lengths
-        parts = [
-            np.ascontiguousarray(s, dtype=np.uint64).ravel()
-            if isinstance(s, np.ndarray)
-            else np.fromiter(s, dtype=np.uint64)
-            for s in queries
-        ]
-        if not parts:
-            return Types.EMPTY_U64, Types.EMPTY_I32, Types.EMPTY_I32
-        lens = np.array([len(p) for p in parts], dtype=np.int32)
-        offs = RaggedBatch.lengths_to_offsets(lens)
-        flat = np.concatenate(parts) if int(np.sum(lens)) > 0 else Types.EMPTY_U64
-        return flat, offs, lens
-
-    @classmethod
-    def from_ragged(
-        cls,
-        hashes: Types.UInt64Array,
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-        *,
-        target_weights: Types.Float64Array | Types.Float32Array | Sequence[float] | None = None,
-    ) -> Self:
-        r"""Build `EquivalenceClasses` from ragged `(hashes, offsets, lengths)` across `len(offsets)` targets."""
-        n_t = len(offsets)
-        w_arr: Types.Float64Array | None = None
-        if target_weights is not None:
-            w_arr = np.ascontiguousarray(target_weights, dtype=np.float64).ravel()
-            if len(w_arr) != n_t:
-                raise ValueError(f"target_weights length ({len(w_arr)}) must match n_targets ({n_t}).")
-        uk, uv, slots, nr, nc, ip, ix, vl, c_cnts = NativeHash.equiv_classes_build(
-            hashes, offsets, lengths, target_weights=w_arr
-        )
-        return cls(
-            hash_index=UInt64Index(keys=uk, values=uv, slots=slots),
-            compatibility=CSRMatrix(nr, nc, ip, ix, vl),
-            class_counts=c_cnts,
-        )
-
-    @classmethod
-    def from_sets(
-        cls,
-        sets: Sequence[Types.UInt64Array | Iterable[int]] | Any,
-        *,
-        target_weights: Types.Float64Array | Types.Float32Array | Sequence[float] | None = None,
-    ) -> Self:
-        r"""Build `EquivalenceClasses` from any ragged hash batch (`Seeds`, `Sketches`) or sequence of `uint64` sets."""
-        h, offs, lens = cls._unpack_ragged_queries(sets, None, None)
-        return cls.from_ragged(h, offs, lens, target_weights=target_weights)
-
-    def count_queries(
-        self,
-        queries: Any,
-        *,
-        offsets: Types.Int32Array | None = None,
-        lengths: Types.Int32Array | None = None,
-        intersect: bool = True,
-        min_hits: int = 1,
-    ) -> tuple[Types.Float64Array, Types.Float64Array, int]:
-        r"""Classify `queries` into equivalence classes, returning `(ec_counts, target_hits, mapped_queries)`."""
-        q_h, q_o, q_l = self._unpack_ragged_queries(queries, offsets, lengths)
-        return NativeHash.equiv_classes_count_reads(
-            self.hash_index.keys,
-            self.hash_index.values,
-            self.hash_index.slots,
-            self.compatibility.indptr,
-            self.compatibility.indices,
-            self.compatibility.n_rows,
-            self.compatibility.n_cols,
-            q_h,
-            q_o,
-            q_l,
-            intersect=bool(intersect),
-            min_hits=max(1, int(min_hits)),
-        )
-
-    def deconvolve(
-        self,
-        queries: Any,
-        *,
-        offsets: Types.Int32Array | None = None,
-        lengths: Types.Int32Array | None = None,
-        intersect: bool = True,
-        min_hits: int = 1,
-        col_weights: Types.Float64Array | Types.Float32Array | Sequence[float] | None = None,
-        prior: float = 1.0,
-        max_iter: int = 200,
-        tol: float = 1e-7,
-        min_weight: float = 0.0,
-    ) -> tuple[Types.Float64Array, Types.Float64Array, Types.Float64Array]:
-        r"""Classify `queries` and deconvolve target abundances via SQUAREM EM, returning `(proportions, assigned, target_hits)`."""
-        ec_counts, target_hits, _ = self.count_queries(
-            queries, offsets=offsets, lengths=lengths, intersect=intersect, min_hits=min_hits
-        )
-        props, assigned, _ = self.compatibility.em_deconvolve(
-            ec_counts,
-            col_weights=col_weights,
-            prior=prior,
-            max_iter=max_iter,
-            tol=tol,
-            min_weight=min_weight,
-        )
-        return props, assigned, target_hits

@@ -1,17 +1,13 @@
-//! CIGAR RLE normalization, soft-clip attachment, and canonical indel left-alignment.
+//! CIGAR RLE normalization and canonical indel left-alignment.
 
-use crate::soa::buf::{BlSeqsView, slice_or_empty};
+use crate::soa::buf::{BlIntervalsView, BlRaggedView, BlSeqsView, slice_or_empty};
 use crate::soa::pool::parallel_map_chunks;
 
 use super::*;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_cigar_normalize(
-    ops_ptr: *const u32,
-    ops_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n: usize,
+    cigars: BlRaggedView,
     collapse_eqx: u8,
     strip_clip: u8,
     out: *mut BlCigarsResult,
@@ -19,15 +15,16 @@ pub unsafe extern "C" fn bl_cigar_normalize(
     if out.is_null() {
         return;
     }
+    let n = cigars.n_records;
     if n == 0 {
         unsafe {
             *out = BlCigarsResult::empty();
         }
         return;
     }
-    let ops = unsafe { slice_or_empty(ops_ptr, ops_len) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n) };
+    let ops = unsafe { cigars.data_slice::<u32>() };
+    let offsets = unsafe { cigars.offsets_slice() };
+    let lengths = unsafe { cigars.lengths_slice() };
     let col_eqx = collapse_eqx != 0;
     let st_clip = strip_clip != 0;
 
@@ -69,68 +66,6 @@ pub unsafe extern "C" fn bl_cigar_normalize(
                     op_c = OP_M;
                 }
                 push_coalesced(&mut rec_buf, ln, op_c);
-            }
-            l_lens.push(rec_buf.len() as i32);
-            l_ops.extend_from_slice(&rec_buf);
-        }
-        (l_ops, l_lens)
-    });
-
-    unsafe {
-        *out = assemble_cigar_chunks(parts, n);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_cigar_with_soft_clips(
-    ops_ptr: *const u32,
-    ops_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    q_starts_ptr: *const i32,
-    q_ends_ptr: *const i32,
-    q_lens_ptr: *const i32,
-    n: usize,
-    out: *mut BlCigarsResult,
-) {
-    if out.is_null() {
-        return;
-    }
-    if n == 0 {
-        unsafe {
-            *out = BlCigarsResult::empty();
-        }
-        return;
-    }
-    let ops = unsafe { slice_or_empty(ops_ptr, ops_len) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n) };
-    let q_starts = unsafe { slice_or_empty(q_starts_ptr, n) };
-    let q_ends = unsafe { slice_or_empty(q_ends_ptr, n) };
-    let q_lens = unsafe { slice_or_empty(q_lens_ptr, n) };
-
-    let parts = parallel_map_chunks(n, 256, |is, ie| {
-        let mut l_ops: Vec<u32> = Vec::with_capacity((ie - is) * 3);
-        let mut l_lens: Vec<i32> = Vec::with_capacity(ie - is);
-        let mut rec_buf: Vec<u32> = Vec::new();
-
-        for i in is..ie {
-            let span = cigar_span(ops, offsets, lengths, i).unwrap_or(&[]);
-            if span.is_empty() {
-                l_lens.push(0);
-                continue;
-            }
-            let lead = q_starts[i];
-            let trail = q_lens[i].saturating_sub(q_ends[i]);
-            rec_buf.clear();
-            if lead > 0 {
-                push_coalesced(&mut rec_buf, lead as u32, OP_S);
-            }
-            for &w in span {
-                push_coalesced(&mut rec_buf, step_len(w), step_op(w));
-            }
-            if trail > 0 {
-                push_coalesced(&mut rec_buf, trail as u32, OP_S);
             }
             l_lens.push(rec_buf.len() as i32);
             l_ops.extend_from_slice(&rec_buf);
@@ -345,24 +280,18 @@ pub fn left_normalize_cigar_into(
 pub unsafe extern "C" fn bl_cigar_left_normalize(
     queries: BlSeqsView,
     targets: BlSeqsView,
-    ops_ptr: *const u32,
-    ops_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n: usize,
+    cigars: BlRaggedView,
     q_idx_ptr: *const u32,
     t_idx_ptr: *const u32,
-    q_starts_ptr: *const i32,
-    q_ends_ptr: *const i32,
-    q_strands_ptr: *const i8,
-    t_starts_ptr: *const i32,
-    t_ends_ptr: *const i32,
+    q_intervals: BlIntervalsView,
+    t_intervals: BlIntervalsView,
     comp_lut_ptr: *const u8,
     out: *mut BlCigarsResult,
 ) {
     if out.is_null() {
         return;
     }
+    let n = cigars.n_records;
     if n == 0 || comp_lut_ptr.is_null() {
         unsafe {
             *out = BlCigarsResult::empty();
@@ -370,16 +299,16 @@ pub unsafe extern "C" fn bl_cigar_left_normalize(
         return;
     }
     let comp_lut: &[u8; 256] = unsafe { &*(comp_lut_ptr as *const [u8; 256]) };
-    let ops = unsafe { slice_or_empty(ops_ptr, ops_len) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n) };
+    let ops = unsafe { cigars.data_slice::<u32>() };
+    let offsets = unsafe { cigars.offsets_slice() };
+    let lengths = unsafe { cigars.lengths_slice() };
     let q_idx = unsafe { slice_or_empty(q_idx_ptr, n) };
     let t_idx = unsafe { slice_or_empty(t_idx_ptr, n) };
-    let q_starts = unsafe { slice_or_empty(q_starts_ptr, n) };
-    let q_ends = unsafe { slice_or_empty(q_ends_ptr, n) };
-    let q_strands = unsafe { slice_or_empty(q_strands_ptr, n) };
-    let t_starts = unsafe { slice_or_empty(t_starts_ptr, n) };
-    let t_ends = unsafe { slice_or_empty(t_ends_ptr, n) };
+    let q_starts = unsafe { q_intervals.starts_slice() };
+    let q_ends = unsafe { q_intervals.ends_slice() };
+    let q_strands = unsafe { q_intervals.strands_slice() };
+    let t_starts = unsafe { t_intervals.starts_slice() };
+    let t_ends = unsafe { t_intervals.ends_slice() };
 
     let parts = parallel_map_chunks(n, 256, |is, ie| {
         let mut stack: Vec<(u32, u32)> = Vec::new();

@@ -6,7 +6,6 @@ vectorized interval collections via [`Intervals`][baclib.interval.Intervals].
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from enum import IntEnum
 from typing import Self, overload
 
@@ -86,7 +85,6 @@ class Interval(View["Intervals"]):
         return int(self._batch.ends[self._index] - self._batch.starts[self._index])
 
 
-@dataclass(frozen=True, slots=True)
 class Intervals(Batch[Interval]):
     r"""A high-performance Structure-of-Arrays (SoA) collection of genomic intervals.
 
@@ -129,9 +127,7 @@ class Intervals(Batch[Interval]):
             cb = np.ascontiguousarray(seq_ids_other, dtype=np.int32).ravel()
             if len(cb) != len(other):
                 raise ValueError(f"seq_ids_other length ({len(cb)}) must match len(other) ({len(other)}).")
-        return Native.intervals_overlaps(
-            self.starts, self.ends, self.strands, ca, other.starts, other.ends, other.strands, cb, bool(strand_aware)
-        )
+        return Native.intervals_overlaps(self, ca, other, cb, bool(strand_aware))
 
     @overload
     def merge(
@@ -167,36 +163,8 @@ class Intervals(Batch[Interval]):
             c_arr = np.ascontiguousarray(seq_ids, dtype=np.int32).ravel()
             if len(c_arr) != len(self):
                 raise ValueError(f"seq_ids length ({len(c_arr)}) must match len(self) ({len(self)}).")
-        out_c, out_s, out_e, out_st = Native.intervals_merge(
-            self.starts, self.ends, self.strands, c_arr, int(max_gap), bool(strand_aware)
-        )
-        merged = type(self)(starts=out_s, ends=out_e, strands=out_st)
+        merged, out_c = Native.intervals_merge(self, c_arr, int(max_gap), bool(strand_aware), type(self))
         return merged if seq_ids is None else (merged, out_c)
-
-    def ragged_stats(
-        self,
-        values: Types.Float64Array | Types.Float32Array | Sequence[float],
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-        *,
-        seq_ids: Types.Int32Array | Types.UInt32Array | Sequence[int] | None = None,
-        min_value: float = 1.0,
-    ) -> tuple[Types.Float64Array, Types.Float64Array, Types.Float64Array]:
-        r"""Compute `(means, breadths, mins)` over ragged per-sequence signals across intervals in parallel."""
-        c_arr: Types.Int32Array | None = None
-        if seq_ids is not None:
-            c_arr = np.ascontiguousarray(seq_ids, dtype=np.int32).ravel()
-            if len(c_arr) != len(self):
-                raise ValueError(f"seq_ids length ({len(c_arr)}) must match len(self) ({len(self)}).")
-        return Native.intervals_ragged_stats(
-            self.starts,
-            self.ends,
-            c_arr,
-            np.ascontiguousarray(values, dtype=np.float64),
-            np.ascontiguousarray(offsets, dtype=np.int32),
-            np.ascontiguousarray(lengths, dtype=np.int32),
-            float(min_value),
-        )
 
     def select_non_overlapping(
         self,
@@ -217,12 +185,4 @@ class Intervals(Batch[Interval]):
             c_arr = np.ascontiguousarray(seq_ids, dtype=np.int32).ravel()
             if len(c_arr) != len(self):
                 raise ValueError(f"seq_ids length ({len(c_arr)}) must match len(self) ({len(self)}).")
-        return Native.intervals_select_non_overlapping(
-            self.starts,
-            self.ends,
-            self.strands,
-            c_arr,
-            sc_arr,
-            int(max_overlap),
-            bool(strand_aware),
-        )
+        return Native.intervals_select_non_overlapping(self, c_arr, sc_arr, int(max_overlap), bool(strand_aware))

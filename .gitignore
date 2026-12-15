@@ -215,4 +215,4 @@ __marimo__/
 .bacon-locations
 /rust/target/
 src/baclib/_version.py
-src/baclib/native/_baclib_simd.*
+src/baclib/native/_baclib_core.*

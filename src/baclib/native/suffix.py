@@ -109,64 +109,33 @@ class NativeSuffix:
         lib = Native.lib()
         return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
-    @staticmethod
-    def _unpack_matches(
-        res: BlExactMatchesResult,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-    ]:
-        return (
-            Native.take_array(res.query_indices, np.uint32),
-            Native.take_array(res.target_indices, np.uint32),
-            Native.take_array(res.q_starts, np.int32),
-            Native.take_array(res.t_starts, np.int32),
-            Native.take_array(res.lengths, np.int32),
-            Native.take_array(res.strands, np.int8),
-        )
-
     @classmethod
-    def build_u8(
-        cls, tokens: Types.UInt8Array, doc_offsets: Types.Int32Array, *, zero_is_stopper: bool
-    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.UInt8Array]:
+    def build(
+        cls,
+        tokens: Types.UInt8Array | Types.UInt32Array,
+        doc_offsets: Types.Int32Array,
+        *,
+        zero_is_stopper: bool,
+        out_cls: type[Any],
+        **scalars: Any,
+    ) -> Any:
         res = BlSuffixBuildResult()
         cls._lib().bl_suffix_build(
             Native.ptr(tokens),
             len(tokens),
-            1,
+            int(tokens.dtype.itemsize),
             Native.ptr(doc_offsets),
             len(doc_offsets),
             int(bool(zero_is_stopper)),
             ctypes.byref(res),
         )
-        return (
-            Native.take_array(res.sa, np.int32),
-            Native.take_array(res.lcp, np.int32),
-            Native.take_array(res.bwt, np.uint8),
-        )
-
-    @classmethod
-    def build_u32(
-        cls, tokens: Types.UInt32Array, doc_offsets: Types.Int32Array, *, zero_is_stopper: bool
-    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.UInt32Array]:
-        res = BlSuffixBuildResult()
-        cls._lib().bl_suffix_build(
-            Native.ptr(tokens),
-            len(tokens),
-            4,
-            Native.ptr(doc_offsets),
-            len(doc_offsets),
-            int(bool(zero_is_stopper)),
-            ctypes.byref(res),
-        )
-        return (
-            Native.take_array(res.sa, np.int32),
-            Native.take_array(res.lcp, np.int32),
-            Native.take_array(res.bwt, np.uint32),
+        return Native.take_struct(
+            res,
+            out_cls,
+            tokens=tokens,
+            doc_offsets=doc_offsets,
+            zero_is_stopper=bool(zero_is_stopper),
+            **scalars,
         )
 
     @classmethod
@@ -225,15 +194,9 @@ class NativeSuffix:
         q_lengths: Types.Int32Array,
         query_rc: bool,
         max_occurrences: int,
+        out_cls: type[Any],
         comp_lut: Types.UInt8Array | None = None,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-    ]:
+    ) -> Any:
         res = BlExactMatchesResult()
         cls._lib().bl_suffix_locate(
             Native.ptr(tokens),
@@ -256,7 +219,7 @@ class NativeSuffix:
             Native.ptr(comp_lut) if comp_lut is not None and len(comp_lut) == 256 else 0,
             ctypes.byref(res),
         )
-        return cls._unpack_matches(res)
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def repeats(
@@ -273,7 +236,8 @@ class NativeSuffix:
         min_occurrences: int,
         min_docs: int,
         mode: int,
-    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlRepeatsResult()
         cls._lib().bl_suffix_repeats(
             Native.ptr(sa),
@@ -292,12 +256,7 @@ class NativeSuffix:
             int(mode),
             ctypes.byref(res),
         )
-        return (
-            Native.take_array(res.sa_starts, np.int32),
-            Native.take_array(res.sa_lengths, np.int32),
-            Native.take_array(res.depths, np.int32),
-            Native.take_array(res.doc_counts, np.int32),
-        )
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def matches(
@@ -321,15 +280,9 @@ class NativeSuffix:
         max_occurrences: int,
         query_rc: bool,
         cross_doc_only: bool,
+        out_cls: type[Any],
         comp_lut: Types.UInt8Array | None = None,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-    ]:
+    ) -> Any:
         res = BlExactMatchesResult()
         cls._lib().bl_suffix_matches(
             Native.ptr(tokens),
@@ -358,7 +311,7 @@ class NativeSuffix:
             Native.ptr(comp_lut) if comp_lut is not None and len(comp_lut) == 256 else 0,
             ctypes.byref(res),
         )
-        return cls._unpack_matches(res)
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def expand_repeats(
@@ -371,14 +324,8 @@ class NativeSuffix:
         sa_starts: Types.Int32Array,
         sa_lengths: Types.Int32Array,
         depths: Types.Int32Array,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-    ]:
+        out_cls: type[Any],
+    ) -> Any:
         res = BlExactMatchesResult()
         cls._lib().bl_suffix_expand_repeats(
             Native.ptr(sa),
@@ -393,4 +340,4 @@ class NativeSuffix:
             len(sa_starts),
             ctypes.byref(res),
         )
-        return cls._unpack_matches(res)
+        return Native.take_struct(res, out_cls)

@@ -179,7 +179,7 @@ class TestAssembliesAndGenomeProjection:
         assert stamped.ids.tolist() == [10, 20, 30]
         assert len(stamped.features) == 3
         q = stamped.quotient()
-        assert q.num_nodes == 3
+        assert len(q) == 1 and q.total_nodes == 3
 
     def test_orfs_and_annotated_seqs_projection_on_assemblies(self) -> None:
         cds_a = b"ATG" + b"GCT" * 32 + b"TAA"

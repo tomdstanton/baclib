@@ -1,7 +1,7 @@
 r"""Sequence-specific recursive split-rotation (`srol`) rolling hashers (`SeqHasherBase`, `NtHash2`, `AAHash`)."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import field
 from typing import ClassVar
 
 import numpy as np
@@ -14,8 +14,7 @@ from baclib.types import Types
 
 
 # Classes --------------------------------------------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True, eq=False)
-class SeqHasherBase(RollingHasherBase, ABC):
+class SeqHasherBase(RollingHasherBase, ABC, eq=False):
     r"""Abstract base class for stateless, table-driven recursive sequence rolling hashers (`NtHash2`, `AAHash`).
 
     Maps each valid ASCII character byte (including lowercase and alphabet aliases) to a non-zero 64-bit
@@ -108,8 +107,7 @@ class SeqHasherBase(RollingHasherBase, ABC):
         return NativeHash.splitmix64_batch(cls._srol1_array(keys))
 
 
-@dataclass(frozen=True, slots=True, eq=False)
-class NtHash2(SeqHasherBase):
+class NtHash2(SeqHasherBase, eq=False):
     r"""Recursive split-rotation (`srol`) nucleotide rolling hasher (`ntHash2`; Kazemi et al., 2022)."""
 
     SEEDS: ClassVar[Types.UInt64Array] = Types._locked(
@@ -142,8 +140,7 @@ class NtHash2(SeqHasherBase):
         return self.SEEDS.copy()
 
 
-@dataclass(frozen=True, slots=True, eq=False)
-class AAHash(SeqHasherBase):
+class AAHash(SeqHasherBase, eq=False):
     r"""Multi-level substitution-aware recursive amino acid rolling hasher (`aaHash`; Wong et al., 2023)."""
 
     BASE_SEEDS: ClassVar[Types.UInt64Array] = Types._locked(

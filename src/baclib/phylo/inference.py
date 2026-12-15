@@ -2,7 +2,6 @@ r"""Stateless phylogenetic distance-matrix inference engines (`TreeInferrer`, `U
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -13,7 +12,6 @@ from baclib.struct import Struct
 from baclib.types import Types
 
 
-@dataclass(frozen=True, slots=True)
 class TreeInferrer(Struct, ABC):
     r"""Abstract stateless distance-matrix phylogenetic tree inference engine producing [`PhyloTrees`][baclib.phylo.models.PhyloTrees]."""
 
@@ -60,7 +58,6 @@ class TreeInferrer(Struct, ABC):
         return self.infer(dist_matrix, taxon_ids=taxon_ids, ranks=ranks)
 
 
-@dataclass(frozen=True, slots=True)
 class UPGMA(TreeInferrer):
     r"""Stateless Unweighted Pair Group Method with Arithmetic Mean (UPGMA) ultrametric tree inference engine."""
 
@@ -78,7 +75,6 @@ class UPGMA(TreeInferrer):
         return PhyloTrees._make_single(nt, indptr, targets, etypes)
 
 
-@dataclass(frozen=True, slots=True)
 class NeighborJoining(TreeInferrer):
     r"""Stateless Saitou-Nei Neighbor-Joining additive phylogenetic tree inference engine."""
 
@@ -100,7 +96,6 @@ class NeighborJoining(TreeInferrer):
         return PhyloTrees._make_single(nt, indptr, targets, etypes)
 
 
-@dataclass(frozen=True, slots=True)
 class RobinsonFouldsKernel(Struct):
     r"""Zobrist-hashed Robinson-Foulds symmetric clade-bipartition distance engine over [`PhyloTrees`][baclib.phylo.models.PhyloTrees]."""
 
