@@ -76,9 +76,7 @@ def tokenize_padded(batch: Seqs, max_len: int = 512) -> tuple[jax.Array, jax.Arr
     row_idx = Seqs.expand_offsets_u32(Seqs.lengths_to_offsets(clipped_lens), clipped_lens)
     starts_per_tok = np.repeat(batch.offsets - s, clipped_lens)
     # Keep prefix up to max_len per sequence
-    src_pos = np.arange(len(row_idx), dtype=np.int32) - np.repeat(
-        Seqs.lengths_to_offsets(clipped_lens), clipped_lens
-    )
+    src_pos = np.arange(len(row_idx), dtype=np.int32) - np.repeat(Seqs.lengths_to_offsets(clipped_lens), clipped_lens)
     out[row_idx, src_pos] = flat_toks[starts_per_tok + src_pos]
     mask = np.arange(max_len, dtype=np.int32)[None, :] < clipped_lens[:, None]
     return jax.device_put(out), jax.device_put(mask)
@@ -130,9 +128,7 @@ def pack_seed_bag(seqs: Seqs) -> tuple[jax.Array, jax.Array, jax.Array]:
 
 
 @jax.jit
-def embed_bag(
-    bucket_ids: jax.Array, signs: jax.Array, seg_ids: jax.Array, table: jax.Array
-) -> jax.Array:
+def embed_bag(bucket_ids: jax.Array, signs: jax.Array, seg_ids: jax.Array, table: jax.Array) -> jax.Array:
     weighted = table[bucket_ids] * signs[:, None]
     pooled = jax.ops.segment_sum(weighted, seg_ids, num_segments=BATCH_SIZE + 1)[:BATCH_SIZE]
     return pooled / jnp.maximum(jnp.linalg.norm(pooled, axis=-1, keepdims=True), 1e-6)
@@ -213,6 +209,7 @@ from jax.experimental.sparse import BCSR
 from baclib.interval import Intervals
 from baclib.math.sparse import CSRMatrix
 
+
 # 1. Zero-reformat CSRMatrix -> JAX BCSR
 def csr_to_jax(csr: CSRMatrix) -> BCSR:
     return BCSR(
@@ -223,6 +220,7 @@ def csr_to_jax(csr: CSRMatrix) -> BCSR:
         ),
         shape=csr.shape,
     )
+
 
 # 2. Register a numeric baclib Batch directly as a JAX PyTree (works inside @jax.jit / jax.vmap)
 jax.tree_util.register_dataclass(
@@ -238,6 +236,6 @@ Whilst the core architecture of `baclib` was painstakingly designed by a [human]
 kernels and some of the NumPy math were developed with the help of LLM agents with a large amount of scrutiny and
 micro-management.
 
-[author1](tomdstanton.com)
-[docs](ttps://tomdstanton.github.io/baclib)
+[author1]: https://tomdstanton.com
+[docs]: https://baclib.github.io/baclib/
 

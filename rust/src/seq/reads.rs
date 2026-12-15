@@ -138,7 +138,7 @@ unsafe fn reads_qc_avx2_prefix(qs: &[u8], err_f32: &[f32; 256]) -> (usize, f64, 
         for blk in 0..4 {
             let sub8 = unsafe { _mm_loadl_epi64(qp.add(j + blk * 8) as *const __m128i) };
             let idx8 = _mm256_cvtepu8_epi32(sub8);
-            let ef = _mm256_i32gather_ps::<4>(ep, idx8);
+            let ef = unsafe { _mm256_i32gather_ps::<4>(ep, idx8) };
             ee_acc = _mm256_add_pd(ee_acc, _mm256_cvtps_pd(_mm256_castps256_ps128(ef)));
             ee_acc = _mm256_add_pd(ee_acc, _mm256_cvtps_pd(_mm256_extractf128_ps(ef, 1)));
         }

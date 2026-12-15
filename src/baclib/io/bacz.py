@@ -741,7 +741,7 @@ class BaczCodec:
         if getattr(obj_cls, "_IS_COLUMNAR_BATCH", False):
             sample = obj if len(obj) > 0 else obj_cls.empty()
             schema = cls.build_batch_schema(obj_cls, sample)
-            shared_meta, extra_meta = cls.capture_batch_meta(sample)
+            shared_meta, extra_meta = cls.capture_batch_meta(obj)
             if hasattr(obj, "_genetic_code"):
                 extra_meta["_genetic_code"] = obj._genetic_code
             n_rows = len(obj)

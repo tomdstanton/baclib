@@ -162,12 +162,13 @@ class BatchWriter[B: Batch[Any]]:
         if type(batch) is not self.batch_type:
             raise TypeError(f"Expected batch of exact type {self.batch_type.__name__}, got {type(batch).__name__}.")
         n = len(batch)
-        if n == 0:
-            return 0
         if not self._has_meta:
-            self._schema = BaczCodec.build_batch_schema(self.batch_type, batch)
+            sample = batch if n > 0 else self.batch_type.empty()
+            self._schema = BaczCodec.build_batch_schema(self.batch_type, sample)
             self._shared_meta, self._extra_meta = BaczCodec.capture_batch_meta(batch)
             self._has_meta = True
+        if n == 0:
+            return 0
         self._pending.append(batch)
         self._pending_rows += n
         self.n_rows += n

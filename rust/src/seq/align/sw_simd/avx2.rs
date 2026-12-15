@@ -158,8 +158,8 @@ unsafe fn score_u8_avx2(
             let h_open = _mm256_subs_epu8(h, v_oe);
             unsafe {
                 *e_vecs.get_unchecked_mut(seg) =
-                    _mm256_max_epu8(h_open, _mm256_subs_epu8(v_e, v_ext))
-            };
+                    _mm256_max_epu8(h_open, _mm256_subs_epu8(v_e, v_ext));
+            }
             v_f = _mm256_max_epu8(a_open, _mm256_subs_epu8(v_f, v_ext));
         }
 
@@ -178,8 +178,8 @@ unsafe fn score_u8_avx2(
                 let e_old = unsafe { *e_vecs.get_unchecked(k) };
                 unsafe {
                     *e_vecs.get_unchecked_mut(k) =
-                        _mm256_max_epu8(e_old, _mm256_subs_epu8(h_new, v_oe))
-                };
+                        _mm256_max_epu8(e_old, _mm256_subs_epu8(h_new, v_oe));
+                }
                 v_max = _mm256_max_epu8(v_max, h_new);
 
                 v_f = _mm256_subs_epu8(v_f, v_ext);
@@ -284,8 +284,8 @@ unsafe fn score_i16_avx2(
                 _mm256_storeu_si256(
                     e_ptr.add(off) as *mut __m256i,
                     _mm256_max_epi16(e_old, h_open),
-                )
-            };
+                );
+            }
             v_col_max = _mm256_max_epi16(v_col_max, h_new);
 
             v_f = _mm256_max_epi16(_mm256_subs_epi16(v_f, v_ext), v_zero);

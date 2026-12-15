@@ -305,3 +305,12 @@ def test_batch_store_nested_ragged_shared_and_records(tmp_path: Path) -> None:
         assert c_store[b"PF00593"] == cat[b"PF00593"]
         assert c_store[_DemoCatalog.Index.GAMMA] == cat[_DemoCatalog.Index.GAMMA]
         assert c_store[[b"NF007792", b"PF00001"]] == cat[[b"NF007792", b"PF00001"]]
+
+    # 0-row batches with custom `_shared_fields` must retain shared metadata across `.to_bytes()` and `BatchWriter`.
+    empty_aa = Motifs.empty(alphabet=Alphabet.AMINO)
+    assert Motifs.from_bytes(empty_aa.to_bytes()) == empty_aa
+    empty_aa_path = tmp_path / "empty_aa_motifs.bacz"
+    with BatchWriter(empty_aa_path, Motifs) as writer:
+        assert writer.write(empty_aa) == 0
+    with BatchStore.open(empty_aa_path, Motifs) as empty_aa_store:
+        assert empty_aa_store.to_batch() == empty_aa

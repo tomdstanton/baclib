@@ -57,12 +57,8 @@ pub fn reverse_complement_slice(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 256]
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") {
-            reverse_bytes_simd(src, dst);
-            let mapper = SimdAsciiLut::new(comp_lut);
             unsafe {
-                let ptr = dst.as_ptr();
-                let src_alias = std::slice::from_raw_parts(ptr, n);
-                mapper.map_slice_avx2(src_alias, dst);
+                reverse_complement_avx2(src, dst, comp_lut);
             }
             return;
         }
@@ -73,6 +69,81 @@ pub fn reverse_complement_slice(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 256]
             let b = *src.get_unchecked(n - 1 - i);
             *dst.get_unchecked_mut(i) = *comp_lut.get_unchecked(b as usize);
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn reverse_complement_avx2(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 256]) {
+    let n = src.len();
+    let lp = comp_lut.as_ptr();
+    let q0 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lp as *const __m128i) });
+    let q1 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lp.add(16) as *const __m128i) });
+    let q2 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lp.add(32) as *const __m128i) });
+    let q3 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lp.add(48) as *const __m128i) });
+    let q4 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lp.add(64) as *const __m128i) });
+    let q5 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lp.add(80) as *const __m128i) });
+    let q6 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lp.add(96) as *const __m128i) });
+    let q7 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lp.add(112) as *const __m128i) });
+    let v_0f = _mm256_set1_epi8(0x0F);
+    let rev16 = _mm256_setr_epi8(
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6,
+        5, 4, 3, 2, 1, 0,
+    );
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let raw = unsafe { _mm256_loadu_si256(sp.add(n - 32 - i) as *const __m256i) };
+        let r = _mm256_shuffle_epi8(raw, rev16);
+        let v = _mm256_permute2x128_si256(r, r, 0x01);
+        if _mm256_movemask_epi8(v) == 0 {
+            let nib = _mm256_and_si256(v, v_0f);
+            let m4 = _mm256_slli_epi16(v, 3);
+            let m5 = _mm256_slli_epi16(v, 2);
+            let m6 = _mm256_slli_epi16(v, 1);
+            let p01 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(q0, nib),
+                _mm256_shuffle_epi8(q1, nib),
+                m4,
+            );
+            let p23 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(q2, nib),
+                _mm256_shuffle_epi8(q3, nib),
+                m4,
+            );
+            let p45 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(q4, nib),
+                _mm256_shuffle_epi8(q5, nib),
+                m4,
+            );
+            let p67 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(q6, nib),
+                _mm256_shuffle_epi8(q7, nib),
+                m4,
+            );
+            let lo = _mm256_blendv_epi8(p01, p23, m5);
+            let hi = _mm256_blendv_epi8(p45, p67, m5);
+            let res = _mm256_blendv_epi8(lo, hi, m6);
+            unsafe {
+                _mm256_storeu_si256(dp.add(i) as *mut __m256i, res);
+            }
+        } else {
+            for k in 0..32 {
+                unsafe {
+                    let b = *sp.add(n - 1 - (i + k));
+                    *dp.add(i + k) = *comp_lut.get_unchecked(b as usize);
+                }
+            }
+        }
+        i += 32;
+    }
+    while i < n {
+        unsafe {
+            let b = *sp.add(n - 1 - i);
+            *dp.add(i) = *comp_lut.get_unchecked(b as usize);
+        }
+        i += 1;
     }
 }
 
