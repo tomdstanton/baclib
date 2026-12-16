@@ -8,7 +8,7 @@ from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib.native.loader import BlBuf, Native
+from baclib._native.loader import BlBuf, Native
 from baclib.types import Types
 
 

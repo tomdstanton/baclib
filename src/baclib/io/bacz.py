@@ -9,8 +9,8 @@ from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib.native.loader import Native
-from baclib.native.zstd import NativeZstd
+from baclib._native.loader import Native
+from baclib._native.zstd import NativeZstd
 from baclib.types import Types
 
 

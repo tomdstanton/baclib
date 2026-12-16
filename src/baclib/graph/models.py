@@ -5,10 +5,10 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
+from baclib._native.graph import NativeGraph
 from baclib.arrow import Arrow
 from baclib.bitfield import BitField, BitPacked
 from baclib.math.sparse import CSRMatrix
-from baclib.native.graph import NativeGraph
 from baclib.struct import Batch, Column, RaggedBatch, Struct, View
 from baclib.types import Types
 

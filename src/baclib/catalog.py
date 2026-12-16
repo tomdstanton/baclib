@@ -1,3 +1,5 @@
+r"""Indexed reference record catalogs (`Records`, `Record`, and `RecordIndex`)."""
+
 from collections.abc import Sequence
 from dataclasses import field
 from enum import IntEnum

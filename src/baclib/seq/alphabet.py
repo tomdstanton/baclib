@@ -18,7 +18,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 
-from baclib.native.seq import NativeSeq
+from baclib._native.seq import NativeSeq
 from baclib.struct import Struct
 from baclib.types import Types
 

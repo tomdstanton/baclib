@@ -5,9 +5,9 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
+from baclib._native.phylo import NativePhylo
 from baclib.bitfield import BitField
 from baclib.graph.models import Edge, Graph, Graphs, Node
-from baclib.native.phylo import NativePhylo
 from baclib.phylo.ranks import TaxonomicRank
 from baclib.types import Types
 

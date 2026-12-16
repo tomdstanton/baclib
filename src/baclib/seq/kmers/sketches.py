@@ -12,8 +12,8 @@ from typing import ClassVar, overload
 
 import numpy as np
 
+from baclib._native.seq import NativeSeq
 from baclib.hashing import HasherBase, SplitMix64
-from baclib.native.seq import NativeSeq
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2, SeqHasherBase
 from baclib.seq.kmers.seeds import SeederBase

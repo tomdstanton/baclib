@@ -5,7 +5,7 @@ from typing import Any, Literal, Never, final
 import numpy as np
 from numpy.typing import ArrayLike
 
-from baclib.native.math import NativeMath
+from baclib._native.math import NativeMath
 from baclib.types import Types
 
 

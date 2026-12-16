@@ -6,8 +6,8 @@ from typing import ClassVar
 
 import numpy as np
 
+from baclib._native.hash import NativeHash
 from baclib.hashing import HasherBase, RollingHasherBase, SplitMix64
-from baclib.native.hash import NativeHash
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.types import Types

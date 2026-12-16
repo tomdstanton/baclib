@@ -14,11 +14,11 @@ from typing import Any
 
 import numpy as np
 
+from baclib._native.seq import NativeSeq
 from baclib.graph.clustering import GraphClusterer, GreedyCoverClusterer, LeidenClusterer
 from baclib.graph.models import Graphs
 from baclib.math.clustering import Clusters
 from baclib.math.sparse import CSRMatrix
-from baclib.native.seq import NativeSeq
 from baclib.seq.align.anchors import AnchorFinder, Anchors
 from baclib.seq.align.chaining import Chainer
 from baclib.seq.align.pairwise import AlignMode, PairwiseAligner, PairwiseAlignments

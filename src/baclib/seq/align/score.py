@@ -7,9 +7,9 @@ from typing import Any, ClassVar, Self, overload
 
 import numpy as np
 
+from baclib._native.align import NativeAlign
+from baclib._native.seq import NativeSeq
 from baclib.interval import Intervals, Strand
-from baclib.native.align import NativeAlign
-from baclib.native.seq import NativeSeq
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.alphabet import Alphabet, GeneticCode, ResidueScale
 from baclib.seq.models import Seqs

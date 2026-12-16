@@ -8,10 +8,10 @@ from typing import Any, ClassVar, Self, cast
 
 import numpy as np
 
+from baclib._native.loader import Native
 from baclib.bitfield import BitField
 from baclib.client.base import Client
 from baclib.graph.models import Edge, Graph, Graphs, Node
-from baclib.native.loader import Native
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.motifs import Motifs
 from baclib.struct import Batch, Column, View

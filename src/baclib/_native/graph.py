@@ -6,7 +6,7 @@ from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib.native.loader import BlBuf, BlCsrResult, BlCsrView, BlGreedyClustersResult, Native
+from baclib._native.loader import BlBuf, BlCsrResult, BlCsrView, BlGreedyClustersResult, Native
 from baclib.types import Types
 
 

@@ -3,8 +3,8 @@ r"""HMMER3 ASCII Plan7 Profile-HMM (`.hmm`) streaming and Structure-of-Arrays `H
 from collections.abc import Buffer, Iterator
 from typing import ClassVar
 
+from baclib._native.hmm import NativeHmm
 from baclib.io.base import BaseReader, BaseWriter, BioFormat
-from baclib.native.hmm import NativeHmm
 from baclib.seq.align.hmm import HmmProfile, HmmProfiles
 
 

@@ -2,6 +2,7 @@ r"""CSR `Graphs`, native 3-phase `LeidenClusterer`, sparse `MarkovClusterer` (`M
 
 import numpy as np
 
+from baclib._native.graph import NativeGraph
 from baclib.graph.clustering import (
     GraphClusterer,
     GreedyCoverClusterer,
@@ -20,7 +21,6 @@ from baclib.graph.pathway import (
     ReactionEdge,
     TransitionRole,
 )
-from baclib.native.graph import NativeGraph
 
 
 class TestGraphsAndCommunityDetection:

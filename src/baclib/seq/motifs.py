@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
-from baclib.native.align import NativeAlign
+from baclib._native.align import NativeAlign
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs

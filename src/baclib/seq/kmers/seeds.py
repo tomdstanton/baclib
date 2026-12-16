@@ -14,10 +14,10 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
+from baclib._native.align import NativeAlign
+from baclib._native.loader import Native
+from baclib._native.seq import NativeSeq
 from baclib.hashing import BloomFilter, FNV1a64, HasherBase, SplitMix64, Wang64
-from baclib.native.align import NativeAlign
-from baclib.native.loader import Native
-from baclib.native.seq import NativeSeq
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2, SeqHasherBase
 from baclib.seq.models import Seqs

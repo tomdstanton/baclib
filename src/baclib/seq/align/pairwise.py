@@ -8,8 +8,8 @@ from typing import Any, Literal, Self, overload
 
 import numpy as np
 
+from baclib._native.align import NativeAlign
 from baclib.interval import Interval, Intervals, Strand
-from baclib.native.align import NativeAlign
 from baclib.seq.align.anchors import Anchors
 from baclib.seq.align.chaining import Chains
 from baclib.seq.align.cigar import Cigar, Cigars

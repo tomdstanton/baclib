@@ -7,8 +7,8 @@ from typing import Any, ClassVar, Literal, Never, final, overload
 import numpy as np
 from numpy.typing import ArrayLike
 
+from baclib._native.sparse import NativeSparse
 from baclib.arrow import Arrow
-from baclib.native.sparse import NativeSparse
 from baclib.struct import Struct
 from baclib.types import Types
 

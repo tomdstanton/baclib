@@ -1,3 +1,5 @@
+r"""Zero-copy Structure-of-Arrays primitives (`Struct`, `Batch`, `RaggedBatch`, `View`, `Column`, `Embedder`)."""
+
 import annotationlib
 import inspect
 import sys
@@ -9,10 +11,10 @@ from typing import Any, ClassVar, Self, TypeAliasType, TypeVar, dataclass_transf
 
 import numpy as np
 
+from baclib._native.loader import Native
+from baclib._native.zstd import NativeZstd
 from baclib.arrow import Arrow
 from baclib.io.bacz import BaczCodec
-from baclib.native.loader import Native
-from baclib.native.zstd import NativeZstd
 from baclib.types import Types
 
 

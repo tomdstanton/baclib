@@ -6,10 +6,10 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
+from baclib._native.loader import Native
+from baclib._native.variants import NativeVariants
 from baclib.arrow import Arrow
 from baclib.interval import Intervals
-from baclib.native.loader import Native
-from baclib.native.variants import NativeVariants
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet

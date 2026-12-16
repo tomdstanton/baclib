@@ -10,9 +10,9 @@ from typing import Any, Self
 
 import numpy as np
 
+from baclib._native.align import NativeAlign
+from baclib._native.loader import Native
 from baclib.interval import Interval, Intervals
-from baclib.native.align import NativeAlign
-from baclib.native.loader import Native
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
 from baclib.seq.motifs import Motif, Motifs
 from baclib.struct import Batch, Column, RaggedBatch, Struct, View

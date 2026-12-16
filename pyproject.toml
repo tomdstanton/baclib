@@ -96,7 +96,7 @@ include = [
     "THIRD_PARTY_NOTICES.md",
     "CHANGELOG.md",
 ]
-exclude = ["src/baclib/native/_baclib_core.*", "rust/target"]
+exclude = ["src/baclib/_native/_baclib_core.*", "rust/target"]
 
 [tool.uv]
 default-groups = ["dev"]

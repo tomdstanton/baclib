@@ -427,7 +427,7 @@ class _BaseIO:
 class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
     r"""Abstract base class for chunked binary stream readers and SoA batch loaders.
 
-    Subclasses declare `_EXTENSIONS` and implement [`_iter_records`][baclib.io.base.BaseReader._iter_records]
+    Subclasses declare `_EXTENSIONS` and implement `_iter_records`
     (and optionally override [`load`][baclib.io.base.BaseReader.load] for vectorized batch loading).
 
     Args:
@@ -590,9 +590,8 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
 class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
     r"""Abstract base class for binary stream writers and one-shot byte/file serializers.
 
-    Subclasses declare `_EXTENSIONS` and implement [`_format_scalar`][baclib.io.base.BaseWriter._format_scalar]
-    (plus optional [`_header`][baclib.io.base.BaseWriter._header] and vectorized
-    [`_format_batch`][baclib.io.base.BaseWriter._format_batch]).
+    Subclasses declare `_EXTENSIONS` and implement `_format_scalar`
+    (plus optional `_header` and vectorized `_format_batch`).
 
     Args:
         handle: Open writable binary stream (`IO[bytes]`).

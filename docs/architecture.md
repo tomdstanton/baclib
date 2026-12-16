@@ -12,4 +12,4 @@ icon: lucide/cpu
 
 - **Sole Python Runtime Dependency**: `numpy>=2.4` (zero `numba`, `llvmlite`, or `scipy`).
 - **Binary-First SoA Storage**: Identifiers, sequences, qualities, qualifiers, CIGARs, and profile tensors live in contiguous `uint8` / fixed-stride buffers with zero Python object loops on hot paths.
-- **1-to-1 Subsystem Mirroring**: `src/baclib/{io,seq,graph,math,phylo,client,native}` mirrors `rust/src/{soa,hash,io,seq,graph,math,phylo}`.
+- **1-to-1 Subsystem Mirroring**: `src/baclib/{io,seq,graph,math,phylo,client,_native}` mirrors `rust/src/{soa,hash,io,seq,graph,math,phylo}`.

@@ -7,9 +7,9 @@ from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
+from baclib._native.align import NativeAlign
+from baclib._native.loader import Native
 from baclib.interval import Strand
-from baclib.native.align import NativeAlign
-from baclib.native.loader import Native
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.kmers.seeds import MinimizerSeeder, Seeds

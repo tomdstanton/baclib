@@ -7,9 +7,9 @@ from typing import Any, ClassVar, Literal
 import numpy as np
 from numpy.typing import ArrayLike
 
+from baclib._native.graph import NativeGraph
 from baclib.graph.models import Graphs
 from baclib.math.sparse import CSRMatrix
-from baclib.native.graph import NativeGraph
 from baclib.struct import Column, RaggedBatch, Struct, View
 from baclib.types import Types
 

@@ -39,11 +39,11 @@ audit:
     cd rust && cargo shear
     cargo deny --manifest-path rust/Cargo.toml -L error check --hide-inclusion-graph licenses bans sources
 
-# Build release `cdylib` and install atomically into `src/baclib/native/`
+# Build release `cdylib` and install atomically into `src/baclib/_native/`
 build-simd:
     cargo build --release --manifest-path rust/Cargo.toml --quiet --message-format=short
-    cp rust/target/release/libbaclib_core.dylib src/baclib/native/_baclib_core.dylib.tmp
-    mv -f src/baclib/native/_baclib_core.dylib.tmp src/baclib/native/_baclib_core.dylib
+    cp rust/target/release/libbaclib_core.dylib src/baclib/_native/_baclib_core.dylib.tmp
+    mv -f src/baclib/_native/_baclib_core.dylib.tmp src/baclib/_native/_baclib_core.dylib
 
 # Python formatting, lint (`ruff`), and typecheck (`ty`)
 py-lint:
@@ -59,8 +59,20 @@ arch:
 py-test *ARGS:
     .venv/bin/python -m pytest {{ARGS}}
 
-# Full Rust + Python CI verification gate
-ci: fmt-check lint test audit build-simd py-lint arch py-test
+# Build strict Zensical Python API site + strict `rustdoc` into `site/rust/`
+docs-check:
+    .venv/bin/zensical build --clean --strict
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --manifest-path rust/Cargo.toml --quiet
+    rm -rf site/rust
+    cp -R rust/target/doc site/rust
+    printf '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=baclib_core/index.html"><title>baclib_core Rust API</title>\n' > site/rust/index.html
+
+# Live-reload local Zensical documentation server
+docs-serve *ARGS:
+    .venv/bin/zensical serve {{ARGS}}
+
+# Full Rust + Python + Docs CI verification gate
+ci: fmt-check lint test audit build-simd py-lint arch docs-check py-test
 
 # Launch interactive `bacon` watcher (writes `.bacon-locations` automatically)
 bacon job="clippy-all":

@@ -10,12 +10,12 @@ from typing import IO, Any, Self, cast, overload
 
 import numpy as np
 
+from baclib._native.loader import Native
+from baclib._native.zstd import NativeZstd, ZstdReaderHandle
 from baclib.catalog import RecordIndex, Records
 from baclib.hashing import BytesIndex
 from baclib.io.bacz import BaczCodec
 from baclib.io.zstd import SeekableZstdFile
-from baclib.native.loader import Native
-from baclib.native.zstd import NativeZstd, ZstdReaderHandle
 from baclib.struct import Batch, RaggedBatch, Struct
 from baclib.types import Types
 

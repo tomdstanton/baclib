@@ -28,5 +28,5 @@ just py-test
 ## Architectural Guidelines
 
 - Keep hot-path data in contiguous Structure-of-Arrays (SoA) NumPy buffers (`Batch`, `RaggedBatch`, `View`, `BitPacked`).
-- Implement compute-intensive kernels in Rust (`rust/src/`) exposed through `@final class Native*` wrappers in `src/baclib/native/` (`numpy>=2.4` is the sole Python runtime dependency).
+- Implement compute-intensive kernels in Rust (`rust/src/`) exposed through `@final class Native*` wrappers in `src/baclib/_native/` (`numpy>=2.4` is the sole Python runtime dependency).
 - Keep all `__init__.py` files empty (`0` bytes), use Rust 2024 `parent.rs` + `parent/child.rs` layout (`0` `mod.rs` files), and enforce file-size caps via `just arch` (`rust/src/**/*.rs <= 1,000` LOC, `src/baclib/**/*.py <= 1,100` LOC, `tests/*.py <= 350` LOC, and `ast-grep scan` via `sgconfig.yml`).

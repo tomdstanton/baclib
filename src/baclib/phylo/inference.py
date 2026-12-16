@@ -6,7 +6,7 @@ from collections.abc import Sequence
 import numpy as np
 from numpy.typing import ArrayLike
 
-from baclib.native.phylo import NativePhylo
+from baclib._native.phylo import NativePhylo
 from baclib.phylo.models import PhyloTree, PhyloTrees
 from baclib.struct import Struct
 from baclib.types import Types

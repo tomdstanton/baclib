@@ -6,8 +6,8 @@ from typing import IO, Any, ClassVar
 
 import numpy as np
 
+from baclib._native.io import NativeIO
 from baclib.io.base import BaseReader, BaseWriter, BioFormat
-from baclib.native.io import NativeIO
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.motifs import Motif, Motifs
 

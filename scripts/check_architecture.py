@@ -88,7 +88,7 @@ def _check_ffi_and_struct_invariants(root: Path, errors: list[str]) -> None:
         if py_file.name in ("_version.py", "__init__.py"):
             continue
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        is_native = py_file.parent == (root / "src/baclib/native")
+        is_native = py_file.parent == (root / "src/baclib/_native")
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
@@ -119,13 +119,13 @@ def _check_ffi_and_struct_invariants(root: Path, errors: list[str]) -> None:
 
     for sym, rs_file in sorted(rust_exports.items()):
         if sym not in native_bl_calls:
-            errors.append(f"{rs_file}: Rust FFI export `{sym}` has 0 callers in `src/baclib/native/*.py`")
+            errors.append(f"{rs_file}: Rust FFI export `{sym}` has 0 callers in `src/baclib/_native/*.py`")
 
     for sym, py_file in sorted(native_bl_specs.items()):
         if sym not in rust_exports:
             errors.append(f"{py_file}: bound C-ABI symbol `{sym}` does not exist in `rust/src/**/*.rs`")
         elif sym not in native_bl_calls:
-            errors.append(f"{py_file}: bound C-ABI symbol `{sym}` is never invoked in `src/baclib/native/*.py`")
+            errors.append(f"{py_file}: bound C-ABI symbol `{sym}` is never invoked in `src/baclib/_native/*.py`")
 
     for py_file, cls_name, method_name, lineno in native_methods:
         if method_name not in all_attr_refs:

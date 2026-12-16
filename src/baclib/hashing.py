@@ -7,7 +7,7 @@ from typing import Any, ClassVar, Self, overload
 
 import numpy as np
 
-from baclib.native.hash import NativeHash
+from baclib._native.hash import NativeHash
 from baclib.struct import Struct
 from baclib.types import Types
 

@@ -6,9 +6,9 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
+from baclib._native.align import NativeAlign
 from baclib.bitfield import BitField, BitPacked
 from baclib.interval import Intervals, Strand
-from baclib.native.align import NativeAlign
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs
 from baclib.struct import RaggedBatch, View

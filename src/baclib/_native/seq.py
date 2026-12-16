@@ -5,7 +5,7 @@ from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib.native.loader import (
+from baclib._native.loader import (
     BlBuf,
     BlCsrResult,
     BlGreedyClustersResult,

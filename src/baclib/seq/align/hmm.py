@@ -8,8 +8,8 @@ from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
+from baclib._native.hmm import HmmerBankHandle, NativeHmm
 from baclib.interval import Interval, Intervals
-from baclib.native.hmm import HmmerBankHandle, NativeHmm
 from baclib.seq.align.anchors import Anchors
 from baclib.seq.align.cigar import Cigar, Cigars
 from baclib.seq.align.pairwise import PairwiseAlignments

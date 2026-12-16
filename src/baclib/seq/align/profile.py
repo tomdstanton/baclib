@@ -5,9 +5,9 @@ from typing import Any, Literal
 
 import numpy as np
 
+from baclib._native.align import NativeAlign
 from baclib.hashing import SplitMix64
 from baclib.interval import Strand
-from baclib.native.align import NativeAlign
 from baclib.seq.align.anchors import AnchorFinder, AnchorMode, Anchors
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.pairwise import AlignMode, PairwiseAlignments

@@ -5,8 +5,8 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from baclib._native.align import NativeAlign
 from baclib.interval import Interval, Intervals
-from baclib.native.align import NativeAlign
 from baclib.seq.align.anchors import Anchors
 from baclib.seq.models import Seqs
 from baclib.struct import Column, RaggedBatch, Struct, View

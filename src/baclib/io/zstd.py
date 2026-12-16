@@ -11,7 +11,7 @@ from typing import IO, Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib.native.zstd import NativeZstd, ZstdEncoderHandle, ZstdReaderHandle
+from baclib._native.zstd import NativeZstd, ZstdEncoderHandle, ZstdReaderHandle
 from baclib.types import Types
 
 

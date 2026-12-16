@@ -5,7 +5,7 @@ from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib.native.loader import BlAllelesResult, BlBuf, BlRaggedView, BlSeqsView, Native
+from baclib._native.loader import BlAllelesResult, BlBuf, BlRaggedView, BlSeqsView, Native
 from baclib.types import Types
 
 

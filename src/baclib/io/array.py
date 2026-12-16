@@ -7,7 +7,7 @@ from typing import Any, Self
 
 import numpy as np
 
-from baclib.native.zstd import NativeZstd, NpyReaderHandle, NpyWriterHandle
+from baclib._native.zstd import NativeZstd, NpyReaderHandle, NpyWriterHandle
 from baclib.struct import Struct
 from baclib.types import Types
 

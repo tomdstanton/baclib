@@ -6,9 +6,9 @@ from typing import Any, Self
 
 import numpy as np
 
+from baclib._native.loader import Native
+from baclib._native.orf import NativeOrf
 from baclib.interval import Interval, Intervals
-from baclib.native.loader import Native
-from baclib.native.orf import NativeOrf
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.genome import Genomes
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs

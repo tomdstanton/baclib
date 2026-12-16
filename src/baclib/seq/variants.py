@@ -6,8 +6,8 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
-from baclib.native.loader import Native
-from baclib.native.variants import NativeVariants
+from baclib._native.loader import Native
+from baclib._native.variants import NativeVariants
 from baclib.seq.align.pairwise import PairwiseAlignments
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.genome import AnnotatedSeqs

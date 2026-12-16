@@ -7,9 +7,9 @@ from typing import Any, Literal, Self
 
 import numpy as np
 
+from baclib._native.loader import Native
+from baclib._native.suffix import NativeSuffix
 from baclib.interval import Intervals, Strand
-from baclib.native.loader import Native
-from baclib.native.suffix import NativeSuffix
 from baclib.struct import Batch, Column, RaggedBatch, Struct, View
 from baclib.types import Types
 

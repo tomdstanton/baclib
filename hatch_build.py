@@ -68,7 +68,7 @@ class RustSimdBuildHook(BuildHookInterface[Any]):
         if not src_lib.is_file():
             raise FileNotFoundError(f"Expected compiled Rust library at {src_lib}")
 
-        dst_lib = root / "src" / "baclib" / "native" / dst_name
+        dst_lib = root / "src" / "baclib" / "_native" / dst_name
         dst_lib.parent.mkdir(parents=True, exist_ok=True)
         tmp_dst = dst_lib.with_name(f"{dst_lib.name}.tmp.{os.getpid()}")
         shutil.copy2(src_lib, tmp_dst)
@@ -78,4 +78,4 @@ class RustSimdBuildHook(BuildHookInterface[Any]):
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{plat}"
         force_inc = build_data.setdefault("force_include", {})
-        force_inc[str(dst_lib)] = f"baclib/native/{dst_name}"
+        force_inc[str(dst_lib)] = f"baclib/_native/{dst_name}"

@@ -28,6 +28,11 @@ cc = { version = "1", default-features = false }
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+bare_urls = "warn"
+
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 perf = { level = "warn", priority = -1 }

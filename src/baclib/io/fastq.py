@@ -7,9 +7,9 @@ from typing import IO, Any, ClassVar
 
 import numpy as np
 
+from baclib._native.io import NativeIO
 from baclib.hashing import BloomFilter
 from baclib.io.base import BaseReader, BaseWriter, BioFormat
-from baclib.native.io import NativeIO
 from baclib.seq.hashing import NtHash2, SeqHasherBase
 from baclib.seq.models import Read, Reads, Seq, Seqs
 from baclib.types import Types

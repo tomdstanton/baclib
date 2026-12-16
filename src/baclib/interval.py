@@ -11,7 +11,7 @@ from typing import Self, overload
 
 import numpy as np
 
-from baclib.native.loader import Native
+from baclib._native.loader import Native
 from baclib.struct import Batch, Column, View
 from baclib.types import Types
 

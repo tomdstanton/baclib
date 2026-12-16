@@ -7,12 +7,12 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
+from baclib._native.loader import Native
+from baclib._native.seq import NativeSeq
 from baclib.arrow import Arrow
 from baclib.bitfield import BitField
 from baclib.graph.models import Edge, Graph, Graphs, Node
 from baclib.interval import Intervals, Strand
-from baclib.native.loader import Native
-from baclib.native.seq import NativeSeq
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seq, Seqs
 from baclib.struct import Column, RaggedBatch, View

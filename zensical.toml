@@ -14,9 +14,11 @@ nav = [
     { "Home" = "index.md" },
     { "Architecture" = "architecture.md" },
   ] },
-  { "API Reference" = [
-    { "Overview" = "reference/index.md" },
+  { "Tutorials" = [
+    { "ML with JAX" = "tutorials/jax.md" },
   ] },
+  { "Python API" = "reference" },
+  { "Rust API" = "https://baclib.github.io/baclib/rust/baclib_core/index.html" },
   { "Community" = [
     "citation.md",
     "conduct.md",
@@ -109,6 +111,24 @@ enabled = true
 [project.plugins.glightbox]
 enabled = true
 
+[project.plugins.privacy]
+enabled = true
+
+[project.plugins.social]
+enabled = true
+
+[project.plugins.social.cards_layout_options]
+background_color = "#0f172a"
+color = "#f8fafc"
+font_family = "Inter"
+
+[project.plugins.git-revision-date-localized]
+enabled = true
+type = "timeago"
+fallback_to_build_date = true
+strict = false
+exclude = ["index.md", "reference/**"]
+
 [project.plugins.llmstxt]
 enabled = true
 markdown_description = "baclib: High-performance zero-copy Structure-of-Arrays (SoA) and Rust SIMD Python library for bacterial genomics, gene prediction, sequence alignment, Profile-HMMs, motif scanning, assembly graphs, pathways, phylogenetics, and async repository clients."
@@ -119,8 +139,11 @@ full_output = "llms-full.txt"
   { "index.md" = "baclib Home, Core Capabilities, Quickstart, and Installation" },
   { "architecture.md" = "Zero-copy Structure-of-Arrays (Batch, RaggedBatch, View, BitPacked) and Rust C-ABI SIMD engine (baclib-core)" },
 ]
-"API Reference" = [
-  { "reference/index.md" = "Overview of baclib modules across core SoA, io, seq, graph, math, phylo, and client" },
+"Tutorials" = [
+  { "tutorials/jax.md" = "Out-of-core sequence DataLoaders, strobemer bags, synteny GNNs, and zero-reformat CSR/PyTree workflows with JAX" },
+]
+"Python API" = [
+  "reference/**/*.md",
 ]
 "Community" = [
   { "citation.md" = "How to cite baclib in academic publications" },
@@ -129,12 +152,24 @@ full_output = "llms-full.txt"
   { "releases.md" = "Version history and changelog" },
 ]
 
+[project.plugins.api-autonav]
+enabled = true
+modules = ["src/baclib"]
+nav_section_title = "Python API"
+api_root_uri = "reference"
+exclude_private = true
+
 [project.plugins.mkdocstrings]
 enabled = true
 default_handler = "python"
+enable_inventory = true
 
 [project.plugins.mkdocstrings.handlers.python]
 paths = ["src"]
+inventories = [
+  "https://docs.python.org/3/objects.inv",
+  "https://numpy.org/doc/stable/objects.inv",
+]
 
 [project.plugins.mkdocstrings.handlers.python.options]
 docstring_style = "google"
@@ -146,6 +181,7 @@ show_symbol_type_toc = true
 separate_signature = true
 show_signature_annotations = true
 signature_crossrefs = true
+backlinks = "tree"
 members_order = "source"
 group_by_category = true
 summary = true
@@ -182,3 +218,4 @@ pymdownx.tabbed.alternate_style = true
 pymdownx.tabbed.combine_header_slug = true
 pymdownx.tasklist.custom_checkbox = true
 pymdownx.tilde = {}
+zensical.extensions.preview = { targets = { include = ["*"] } }

@@ -7,11 +7,11 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
+from baclib._native.graph import NativeGraph
 from baclib.arrow import Arrow
 from baclib.bitfield import BitField
 from baclib.graph.models import Edge, Graph, Graphs, Node
 from baclib.hashing import BytesIndex
-from baclib.native.graph import NativeGraph
 from baclib.struct import Column, Struct
 from baclib.types import Types
 

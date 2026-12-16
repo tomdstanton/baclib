@@ -151,6 +151,7 @@ venv.bak/
 
 # mkdocs documentation
 /site
+docs/overrides/announcement.html
 
 # mypy
 .mypy_cache/
@@ -215,4 +216,4 @@ __marimo__/
 .bacon-locations
 /rust/target/
 src/baclib/_version.py
-src/baclib/native/_baclib_core.*
+src/baclib/_native/_baclib_core.*

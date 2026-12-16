@@ -6,9 +6,9 @@ from typing import IO, ClassVar
 
 import numpy as np
 
+from baclib._native.io import NativeIO
 from baclib.io.base import BaseReader, BaseWriter, BioFormat
 from baclib.math.sparse import CSRMatrix
-from baclib.native.io import NativeIO
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.assembly import Assemblies, Assembly, ContigPaths
 from baclib.seq.models import Seqs

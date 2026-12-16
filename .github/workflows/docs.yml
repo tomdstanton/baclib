@@ -7,7 +7,6 @@ on:
     branches: [main, master]
     paths:
       - "docs/**"
-      - "scripts/**"
       - "src/**"
       - "rust/**"
       - "zensical.toml"
@@ -60,12 +59,21 @@ jobs:
         run: uv sync --frozen --python 3.14 --group docs
 
       - name: Fetch latest announcement from baclib/.github
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: uv run --no-sync python scripts/fetch_announcement.py
+        uses: tomdstanton/fetch-announcement@v1
+        with:
+          repository: baclib/.github
 
       - name: Build documentation with Zensical
         run: uv run --no-sync zensical build --clean --strict
+
+      - name: Build Rust API documentation (rustdoc)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --no-deps --manifest-path rust/Cargo.toml
+          rm -rf site/rust
+          cp -R rust/target/doc site/rust
+          printf '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=baclib_core/index.html"><title>baclib_core Rust API</title>\n' > site/rust/index.html
 
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request'

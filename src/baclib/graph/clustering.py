@@ -4,10 +4,10 @@ from abc import ABC, abstractmethod
 from enum import IntEnum
 from typing import Any
 
+from baclib._native.graph import NativeGraph
 from baclib.graph.models import Graphs
 from baclib.hashing import SplitMix64
 from baclib.math.clustering import Clusters
-from baclib.native.graph import NativeGraph
 from baclib.struct import Struct
 from baclib.types import Types
 

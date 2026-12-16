@@ -1,3 +1,5 @@
+r"""Structure-of-Arrays biological sequence, read, and feature containers (`Seqs`, `Reads`, `Features`, `Qualifiers`)."""
+
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import field
 from enum import IntEnum
@@ -5,10 +7,10 @@ from typing import Any, ClassVar, Self, overload
 
 import numpy as np
 
+from baclib._native.loader import Native
+from baclib._native.seq import NativeSeq
 from baclib.hashing import BytesIndex
 from baclib.interval import Interval, Intervals, Strand
-from baclib.native.loader import Native
-from baclib.native.seq import NativeSeq
 from baclib.seq.alphabet import Alphabet, AlphabetSniffer, GeneticCode
 from baclib.struct import Column, RaggedBatch, View
 from baclib.suffix import SuffixArray

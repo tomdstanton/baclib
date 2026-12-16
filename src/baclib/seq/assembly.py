@@ -6,10 +6,10 @@ from typing import Any, ClassVar, Self, cast
 
 import numpy as np
 
+from baclib._native.loader import Native
 from baclib.bitfield import BitField
 from baclib.graph.models import Edge, Graph, Graphs, Node
 from baclib.math.sparse import CSRMatrix
-from baclib.native.loader import Native
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.genome import AnnotatedSeqs, Genomes
 from baclib.seq.models import FeatureKey, Features, Seqs

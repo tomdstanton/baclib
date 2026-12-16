@@ -6,9 +6,9 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from baclib._native.loader import Native
+from baclib._native.orf import NativeOrf
 from baclib.interval import Interval, Intervals
-from baclib.native.loader import Native
-from baclib.native.orf import NativeOrf
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
 from baclib.seq.orf import Orf, OrfFinder, Orfs
@@ -164,7 +164,7 @@ class Genes(Orfs[Gene]):
 class TrainingInfo(Struct):
     r"""Immutable single-genome Prodigal training profile serializable via `.save()` / `TrainingInfo.load()`.
 
-    Args:
+    Attributes:
         translation_table (int): NCBI genetic code translation table (`1` or `11`).
         gc (float): Fractional GC content (`[0.0, 1.0]`) of the training sequence batch.
         uses_sd (bool): Whether the trained start model uses Shine-Dalgarno RBS motifs.
@@ -190,7 +190,7 @@ class TrainingInfo(Struct):
 class GeneFinder(Struct):
     r"""Parallel SIMD-accelerated prokaryotic gene caller powered by Prodigal v2.6.3.
 
-    Args:
+    Attributes:
         meta (bool): Run in metagenomic mode using pre-trained profiles instead of single-genome training.
         closed (bool): Consider sequence ends closed, preventing genes from running off contig edges.
         mask (bool): Prevent genes from running across runs of unknown nucleotides (Ns).

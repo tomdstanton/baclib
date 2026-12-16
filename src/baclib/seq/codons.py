@@ -8,9 +8,9 @@ from typing import Any, ClassVar, Self, overload
 
 import numpy as np
 
+from baclib._native.codons import NativeCodons
 from baclib.arrow import Arrow
 from baclib.hashing import BytesIndex
-from baclib.native.codons import NativeCodons
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.models import Seqs

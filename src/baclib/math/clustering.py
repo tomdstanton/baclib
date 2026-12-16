@@ -5,7 +5,7 @@ from typing import ClassVar
 
 import numpy as np
 
-from baclib.native.loader import Native
+from baclib._native.loader import Native
 from baclib.struct import Column, RaggedBatch, View
 from baclib.types import Types
 
