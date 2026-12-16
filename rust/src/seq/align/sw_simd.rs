@@ -90,7 +90,9 @@ impl Default for StripedQueryProfile {
 pub struct SwScratch {
     h_u8: Vec<SimdU8>,
     e_u8: Vec<SimdU8>,
+    #[cfg(target_arch = "aarch64")]
     h2_u8: Vec<SimdU8>,
+    #[cfg(target_arch = "aarch64")]
     e2_u8: Vec<SimdU8>,
     h_i16: Vec<i16>,
     e_i16: Vec<i16>,
@@ -112,7 +114,9 @@ impl SwScratch {
         Self {
             h_u8: Vec::with_capacity(64),
             e_u8: Vec::with_capacity(64),
+            #[cfg(target_arch = "aarch64")]
             h2_u8: Vec::with_capacity(64),
+            #[cfg(target_arch = "aarch64")]
             e2_u8: Vec::with_capacity(64),
             h_i16: Vec::with_capacity(128 * I16_LANES),
             e_i16: Vec::with_capacity(128 * I16_LANES),
@@ -133,6 +137,7 @@ impl SwScratch {
         self.e_u8[..segs].fill(SimdU8::default());
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[inline]
     fn prep_u8_dual(&mut self, segs: usize) {
         self.prep_u8(segs);

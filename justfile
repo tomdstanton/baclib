@@ -11,9 +11,10 @@ default: fmt-check lint audit py-lint arch
 check:
     cargo qcheck
 
-# Strict Rust Clippy (`-D warnings`, curated perf + high-signal lints, 1-line diagnostics)
+# Strict Rust Clippy (`-D warnings`, curated perf + high-signal lints, 1-line diagnostics; cross-checks `x86_64` on Apple Silicon)
 lint:
     cargo qlint
+    [ "$(uname -s)-$(uname -m)" != "Darwin-arm64" ] || cargo clippy --manifest-path rust/Cargo.toml --target x86_64-apple-darwin --all-targets --quiet --message-format=short -- -D warnings
 
 # Run `baclib-core` Rust test suite via `cargo-nextest` (`agent` profile: 1 line when green)
 test *ARGS:
@@ -81,6 +82,7 @@ bacon job="clippy-all":
 # Install required CLI tools & stable Rust components on macOS
 bootstrap:
     rustup show active-toolchain
+    rustup target add x86_64-apple-darwin
     command -v cargo-binstall >/dev/null || brew install cargo-binstall
     command -v bacon >/dev/null || brew install bacon
     command -v cargo-deny >/dev/null || brew install cargo-deny
