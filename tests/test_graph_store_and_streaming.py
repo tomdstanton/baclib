@@ -230,7 +230,7 @@ def test_end_to_end_streaming_fasta_to_genomes_store_and_faq(tmp_path: Path) -> 
     finder = GeneFinder(meta=True)
     with BatchWriter(store_path, Genomes, row_group_size=4, frame_size=1024) as writer:
         for batch in BioIO.iter_batches(fna_zst, Seqs, batch_size=3):
-            genomes = finder.find(batch, circular=True).to_genomes(batch, circular=True, per_contig=True)
+            genomes = finder(batch, circular=True).to_genomes(batch, circular=True, per_contig=True)
             writer.write(genomes)
 
     with BatchStore.open(store_path, Genomes) as store:

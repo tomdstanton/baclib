@@ -1,12 +1,12 @@
 [project]
-site_url = "https://baclib.github.io/baclib/"
-site_name = "baclib"
+site_url = "https://tomdstanton.github.io/baclib/"
+site_name = "baclib docs"
 site_description = "High-performance zero-copy Structure-of-Arrays (SoA) and Rust SIMD Python library for bacterial genomics"
 site_author = "Tom Stanton"
 copyright = "Copyright &copy; 2026 Tom Stanton — baclib"
 
-repo_url = "https://github.com/baclib/baclib"
-repo_name = "baclib/baclib"
+repo_url = "https://github.com/tomdstanton/baclib"
+repo_name = "tomdstanton/baclib"
 edit_uri = "edit/main/docs/"
 
 nav = [
@@ -14,9 +14,7 @@ nav = [
     { "Home" = "index.md" },
     { "Architecture" = "architecture.md" },
   ] },
-  { "Tutorials" = [
-    { "ML with JAX" = "tutorials/jax.md" },
-  ] },
+  { "Tutorials" = "tutorials" },
   { "Python API" = "reference" },
   { "Rust API" = "https://baclib.github.io/baclib/rust/baclib_core/index.html" },
   { "Community" = [
@@ -27,7 +25,15 @@ nav = [
   ] },
 ]
 
-extra_css = ["stylesheets/extra.css"]
+extra_css = [
+  "stylesheets/extra.css",
+  "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css",
+]
+extra_javascript = [
+  { path = "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js", defer = true },
+  { path = "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/contrib/auto-render.min.js", defer = true },
+  { path = "javascripts/katex.js", defer = true },
+]
 
 [project.theme]
 custom_dir = "docs/overrides"
@@ -186,7 +192,8 @@ members_order = "source"
 group_by_category = true
 summary = true
 inherited_members = false
-filters = ["!^_"]
+filters = ["!^_", "^__(call|or|matmul|getitem)__$"]
+docstring_options = { returns_multiple_items = false }
 
 [project.markdown_extensions]
 abbr = {}

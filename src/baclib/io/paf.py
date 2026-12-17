@@ -1,4 +1,56 @@
-r"""Pairwise mApping Format (`PAF`) streaming and Structure-of-Arrays `PairwiseAlignments` I/O."""
+r"""Pairwise mApping Format (`PAF`) streaming readers and writers for `PairwiseAlignments`.
+
+PAF is the 12-column tab-delimited alignment format popularized by `minimap2` for long-read
+mapping, bacterial whole-genome synteny, and contig-to-reference comparisons, with optional
+SAM-style auxiliary tags (`cg:Z:`, `NM:i:`, `AS:i:`).
+
+Coordinate, strand & tag conventions:
+    - **Native 0-based half-open intervals**: Both query `[qstart, qend)` (columns 3–4) and
+      target `[tstart, tend)` (columns 8–9) coordinates are 0-based half-open in PAF and map
+      directly into [`Intervals`][baclib.interval.Intervals] without offset conversion.
+    - **Relative strand**: Column 5 (`+` $\to$ `+1`, `-` $\to$ `-1`) is stored on
+      `PairwiseAlignments.query_intervals.strands`; `target_intervals.strands` is always
+      [`Strand.FORWARD`][baclib.interval.Strand] (`+1`).
+    - **Auxiliary tags & gap inference**: [`PafReader`][baclib.io.paf.PafReader] parses
+      `cg:Z:` into packed [`Cigars`][baclib.seq.align.cigar.Cigars], `NM:i:` as edit distance,
+      and `AS:i:` as alignment score (falling back to column 10 `nmatch` when `AS:i:` is
+      absent). Gap counts are computed from CIGAR operations when available or geometrically
+      from alignment block length and spans (`max(0, 2 * alen - q_span - t_span)`).
+    - **Round-trip fidelity**: [`PafWriter`][baclib.io.paf.PafWriter] writes all 12 core
+      columns and, when `emit_tags=True`, appends `NM:i:`, `AS:i:`, and `cg:Z:` (for records
+      with CIGARs).
+
+Examples:
+    Round-trip a pairwise alignment with CIGAR operations through `PafWriter` and `PafReader`:
+
+    ```python
+    from baclib.interval import Interval, Strand
+    from baclib.io.paf import PafReader, PafWriter
+    from baclib.seq.align.cigar import Cigars
+    from baclib.seq.align.pairwise import PairwiseAlignment
+    from baclib.seq.models import Seqs
+
+    queries = Seqs.from_parts([b"read_1"], [b"ACGTACGTACGTACGT"])
+    targets = Seqs.from_parts([b"NC_000913.3"], [b"AAAAACGTACGTACGTACGTGGGG"])
+    aln = PairwiseAlignment(
+        score=30,
+        matches=15,
+        mismatches=1,
+        gaps=0,
+        query_interval=Interval(0, 16, Strand.FORWARD),
+        target_interval=Interval(4, 20, Strand.FORWARD),
+        cigar=Cigars.parse([b"10=1X5="])[0],
+        query_index=0,
+        target_index=0,
+        mapq=60,
+    ).to_batch()
+    paf_bytes = PafWriter.to_bytes(aln, queries=queries, targets=targets)
+    parsed, q_ids, q_lens, t_ids, t_lens = PafReader.parse_with_names(paf_bytes)
+    assert q_ids.tolist() == [b"read_1"] and t_ids.tolist() == [b"NC_000913.3"]
+    assert parsed[0].score == 30 and parsed[0].matches == 15 and parsed[0].mismatches == 1
+    assert parsed.cigars.to_bytes_list() == [b"10=1X5="]
+    ```
+"""
 
 from collections.abc import Buffer, Iterator, Sequence
 from io import BufferedIOBase, RawIOBase
@@ -22,7 +74,32 @@ class _BasePaf:
 
 
 class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
-    r"""Streaming and batch `PAF` (`minimap2`) reader yielding [`PairwiseAlignment`][baclib.seq.align.pairwise.PairwiseAlignment] records."""
+    r"""Streaming and batch `PAF` (`minimap2`) reader producing `PairwiseAlignments`.
+
+    Parses 12-column PAF records and optional `cg:Z:`, `NM:i:`, and `AS:i:` tags into
+    Structure-of-Arrays [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]
+    batches with native 0-based half-open query and target intervals.
+
+    When `queries` and/or `targets` [`Seqs`][baclib.seq.models.Seqs] batches are supplied,
+    sequence names in columns 1 and 6 are resolved directly to their integer row indices;
+    otherwise, indices are assigned in first-seen order and can be retrieved alongside parsed
+    alignments via [`parse_with_names`][baclib.io.paf.PafReader.parse_with_names].
+
+    Examples:
+        Parse a raw PAF line with a reverse-strand alignment and `cg:Z:` CIGAR tag:
+
+        ```python
+        from baclib.interval import Strand
+        from baclib.io.paf import PafReader
+
+        paf = b"q1\t100\t10\t90\t-\tNC_000913.3\t1000\t200\t280\t78\t80\t60\tNM:i:2\tAS:i:150\tcg:Z:40=2X38=\n"
+        alns = PafReader.parse_bytes(paf)
+        assert len(alns) == 1
+        assert int(alns.query_intervals.strands[0]) == int(Strand.REVERSE)
+        assert int(alns.target_intervals.starts[0]) == 200
+        assert alns[0].score == 150 and alns[0].mismatches == 2
+        ```
+    """
 
     __slots__ = ("_queries", "_targets")
 
@@ -34,13 +111,32 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         targets: Seqs[Any] | None = None,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
+        r"""Initialize the stateful PAF stream reader.
+
+        Args:
+            handle: Open binary stream yielding uncompressed PAF bytes.
+            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch used to map
+                column-1 query names to `query_indices`.
+            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] batch used to map
+                column-6 target names to `target_indices`.
+            chunk_size: Read buffer size in bytes for streaming chunk reads.
+        """
         self._queries = queries
         self._targets = targets
         super().__init__(handle, chunk_size=chunk_size)
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Return `True` when `peek` matches the 12-column `PAF` tab-delimited grammar."""
+        r"""Check whether leading uncompressed bytes match the 12-column PAF grammar.
+
+        Args:
+            peek: Leading uncompressed byte slice sampled from the input stream.
+
+        Returns:
+            `True` when non-comment lines have at least 12 tab-separated fields, valid `+`/`-`
+            strand in column 5, ordered 0-based bounds (`0 <= start <= end <= len`), `MAPQ` in
+            `0..255`, and well-formed `TAG:TYPE:VALUE` optional columns.
+        """
         checked = 0
         for raw_ln in peek[:8192].splitlines()[:32]:
             ln = raw_ln.strip()
@@ -83,7 +179,38 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         targets: Seqs[Any] | None = None,
         limit: int | None = None,
     ) -> tuple[PairwiseAlignments, Types.BytesArray, Types.Int32Array, Types.BytesArray, Types.Int32Array]:
-        r"""Parse `PAF` bytes into `(alignments, query_ids, query_lengths, target_ids, target_lengths)`."""
+        r"""Parse PAF bytes into alignments alongside query and target name/length tables.
+
+        Args:
+            raw: Uncompressed PAF byte buffer.
+            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch used to resolve
+                column-1 names to integer `query_indices` (auto-discovered when `None`).
+            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] batch used to resolve
+                column-6 names to integer `target_indices` (auto-discovered when `None`).
+            limit: Maximum number of PAF rows to parse, or `None` to parse all rows.
+
+        Returns:
+            5-tuple `(alignments, query_ids, query_lengths, target_ids, target_lengths)` where
+            `alignments` is a [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]
+            batch and the four arrays supply the IDs and sequence lengths indexed by
+            `query_indices` and `target_indices`.
+
+        Raises:
+            ValueError: If a non-comment PAF line contains fewer than 12 tab-separated columns.
+
+        Examples:
+            Parse PAF records without pre-loaded sequences and recover sequence IDs and lengths:
+
+            ```python
+            from baclib.io.paf import PafReader
+
+            paf = b"ctgA\t500\t0\t200\t+\tctgB\t800\t100\t300\t195\t200\t60\n"
+            alns, q_ids, q_lens, t_ids, t_lens = PafReader.parse_with_names(paf)
+            assert len(alns) == 1
+            assert q_ids.tolist() == [b"ctgA"] and int(q_lens[0]) == 500
+            assert t_ids.tolist() == [b"ctgB"] and int(t_lens[0]) == 800
+            ```
+        """
         if limit is not None and limit <= 0:
             return (
                 PairwiseAlignments.empty(),
@@ -287,7 +414,37 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         targets: Seqs[Any] | None = None,
         limit: int | None = None,
     ) -> PairwiseAlignments:
-        r"""Parse an in-memory `PAF` buffer directly into [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]."""
+        r"""Parse an in-memory PAF byte buffer into a `PairwiseAlignments` batch.
+
+        Args:
+            raw: Uncompressed PAF byte buffer.
+            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch for `query_indices`
+                resolution.
+            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] batch for `target_indices`
+                resolution.
+            limit: Maximum number of alignment records to parse, or `None` for all records.
+
+        Returns:
+            Contiguous [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]
+            Structure-of-Arrays batch.
+
+        Raises:
+            ValueError: If a non-comment PAF line contains fewer than 12 tab-separated columns.
+
+        Examples:
+            Parse PAF records mapped directly against known query and target `Seqs`:
+
+            ```python
+            from baclib.io.paf import PafReader
+            from baclib.seq.models import Seqs
+
+            queries = Seqs.from_parts([b"r1", b"r2"], [b"ACGTACGT", b"GGGGCCCC"])
+            targets = Seqs.from_parts([b"ref1"], [b"TTACGTACGTAA"])
+            paf = b"r2\t8\t0\t8\t+\tref1\t12\t2\t10\t6\t8\t40\tcg:Z:8M\n"
+            alns = PafReader.parse_bytes(paf, queries=queries, targets=targets)
+            assert int(alns.query_indices[0]) == 1 and int(alns.target_indices[0]) == 0
+            ```
+        """
         return cls.parse_with_names(raw, queries=queries, targets=targets, limit=limit)[0]
 
     def _iter_records(self) -> Iterator[PairwiseAlignment]:
@@ -298,7 +455,15 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
             yield from self.parse_bytes(block, queries=self._queries, targets=self._targets)
 
     def load(self, limit: int | None = None) -> PairwiseAlignments:
-        r"""Load the `PAF` stream into a contiguous `PairwiseAlignments` SoA batch."""
+        r"""Load the PAF stream into a contiguous `PairwiseAlignments` batch.
+
+        Args:
+            limit: Maximum number of alignment records to load, or `None` for all records.
+
+        Returns:
+            Contiguous [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]
+            batch.
+        """
         if limit is not None and limit <= 0:
             return PairwiseAlignments.empty()
         if limit is None and not self._stream_started:
@@ -307,7 +472,42 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
 
 
 class PafWriter(_BasePaf, BaseWriter[PairwiseAlignment, PairwiseAlignments]):
-    r"""Serializer for [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] into 12-column `PAF` + `NM`/`AS`/`cg` tags."""
+    r"""Serializer for `PairwiseAlignments` into 12-column `PAF` with `NM`/`AS`/`cg` tags.
+
+    Emits 0-based half-open query and target intervals directly, computes relative strand as
+    `-` when query and target strand signs differ (`+` otherwise), and resolves sequence names
+    and lengths from `queries`/`targets` or explicit `query_ids`/`target_ids` arrays (falling
+    back to `q{i}`/`t{i}` and alignment end coordinates when omitted).
+
+    Examples:
+        Serialize a pairwise alignment with explicit query/target metadata:
+
+        ```python
+        from baclib.interval import Interval, Strand
+        from baclib.io.paf import PafWriter
+        from baclib.seq.align.cigar import Cigars
+        from baclib.seq.align.pairwise import PairwiseAlignment
+
+        aln = PairwiseAlignment(
+            score=20,
+            matches=10,
+            mismatches=0,
+            gaps=0,
+            query_interval=Interval(0, 10, Strand.FORWARD),
+            target_interval=Interval(5, 15, Strand.FORWARD),
+            cigar=Cigars.parse([b"10="])[0],
+        )
+        raw = PafWriter.to_bytes(
+            aln,
+            query_ids=[b"read_1"],
+            query_lengths=[10],
+            target_ids=[b"NC_000913.3"],
+            target_lengths=[100],
+        )
+        assert raw.startswith(b"read_1\t10\t0\t10\t+\tNC_000913.3\t100\t5\t15\t10\t10\t")
+        assert b"\tcg:Z:10=\n" in raw
+        ```
+    """
 
     __slots__ = ("_q_ids", "_q_lens", "_t_ids", "_t_lens", "_emit_tags")
 
@@ -323,6 +523,21 @@ class PafWriter(_BasePaf, BaseWriter[PairwiseAlignment, PairwiseAlignments]):
         target_lengths: Sequence[int] | Types.Int32Array | None = None,
         emit_tags: bool = True,
     ) -> None:
+        r"""Initialize the stateful PAF stream writer.
+
+        Args:
+            handle: Open writable binary stream for formatted PAF output.
+            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch supplying query
+                names and sequence lengths (takes precedence over `query_ids`/`query_lengths`).
+            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] batch supplying target
+                names and sequence lengths (takes precedence over `target_ids`/`target_lengths`).
+            query_ids: Optional fallback sequence of query identifiers indexed by `query_indices`.
+            query_lengths: Optional fallback sequence of full query lengths (defaults to `qend`).
+            target_ids: Optional fallback sequence of target identifiers indexed by `target_indices`.
+            target_lengths: Optional fallback sequence of full target lengths (defaults to `tend`).
+            emit_tags: When `True`, append `NM:i:`, `AS:i:`, and (when available) `cg:Z:` tags
+                after column 12; when `False`, emit only the 12 core PAF columns.
+        """
         super().__init__(handle)
         self._q_ids: Types.BytesArray | None = (
             queries.ids

@@ -1,10 +1,48 @@
-r"""6-bit Linnaean and infraspecific taxonomic rank codes (`TaxonomicRank`) packed into `PhyloNode.RANK`."""
+r"""6-bit prokaryotic and Linnaean taxonomic rank hierarchy (`TaxonomicRank`).
+
+This module defines [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank], a compact
+`IntEnum` encoding 41 taxonomic levels, from `NO_RANK` (`0`) and `DOMAIN` (`1`) through
+canonical Linnaean ranks (`PHYLUM`, `CLASS`, `ORDER`, `FAMILY`, `GENUS`, `SPECIES`) down
+to microbial infraspecific typing levels (`SEROVAR`, `GENOTYPE`, `LINEAGE`, `CLADE`,
+`STRAIN`, `ISOLATE = 40`).
+
+Every rank fits inside the 6-bit `PhyloNode.RANK` bitfield (`0..63`) of
+[`PhyloNode`][baclib.phylo.models.PhyloNode], allowing vectorized rank filtering and
+taxonomic collapsing ([`PhyloTrees.collapse_to_rank`][baclib.phylo.models.PhyloTrees.collapse_to_rank])
+without string allocations. Because enum values increase monotonically from coarsest
+(`DOMAIN = 1`) to finest (`ISOLATE = 40`), ordinary integer comparisons directly test
+taxonomic specificity (for example, `TaxonomicRank.GENUS < TaxonomicRank.SPECIES`).
+
+Examples:
+    ```python
+    from baclib.phylo.ranks import TaxonomicRank
+
+    assert TaxonomicRank.from_str("d__") is TaxonomicRank.DOMAIN
+    assert TaxonomicRank.from_str("g__") is TaxonomicRank.GENUS
+    assert TaxonomicRank.from_str(b"subspecies") is TaxonomicRank.SUBSPECIES
+    assert TaxonomicRank.DOMAIN < TaxonomicRank.FAMILY < TaxonomicRank.SPECIES < TaxonomicRank.STRAIN
+    ```
+"""
 
 from enum import IntEnum
 
 
 class TaxonomicRank(IntEnum):
-    """6-bit Linnaean and infraspecific taxonomic rank codes (`0..40`) stored in `PhyloNode.RANK`."""
+    r"""6-bit ordered Linnaean and microbial infraspecific rank codes (`0..40`) stored in `PhyloNode.RANK`.
+
+    Values increase monotonically with taxonomic resolution from `DOMAIN = 1` to
+    `ISOLATE = 40`, with `NO_RANK = 0` reserved for unranked internal clades. Any
+    unassigned 6-bit integer in `0..63` falls back to `NO_RANK` via `_missing_`.
+
+    Examples:
+        ```python
+        from baclib.phylo.ranks import TaxonomicRank
+
+        assert TaxonomicRank.from_str("superkingdom") is TaxonomicRank.DOMAIN
+        assert TaxonomicRank.from_str("s__") is TaxonomicRank.SPECIES
+        assert TaxonomicRank(63) is TaxonomicRank.NO_RANK
+        ```
+    """
 
     NO_RANK = 0
     DOMAIN = 1
@@ -56,7 +94,29 @@ class TaxonomicRank(IntEnum):
 
     @classmethod
     def from_str(cls, raw: str | bytes | None) -> TaxonomicRank:
-        """Resolve an NCBI or GTDB rank string/prefix into a [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank]."""
+        r"""Resolve an NCBI Taxonomy name or GTDB prefix string into a [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank].
+
+        Normalizes case, whitespace, and hyphens/underscores, mapping NCBI synonyms
+        (`"superkingdom"`, `"realm"`) and GTDB prefixes (`"d__"`, `"k__"`, `"p__"`,
+        `"c__"`, `"o__"`, `"f__"`, `"g__"`, `"s__"`) as well as exact enum member names.
+        Unrecognized or empty strings return `TaxonomicRank.NO_RANK`.
+
+        Args:
+            raw: Rank label string, ASCII/UTF-8 bytes, or `None`.
+
+        Returns:
+            Matched [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank] enum member, or
+            `TaxonomicRank.NO_RANK` when unrecognized.
+
+        Examples:
+            ```python
+            from baclib.phylo.ranks import TaxonomicRank
+
+            assert TaxonomicRank.from_str("p__") is TaxonomicRank.PHYLUM
+            assert TaxonomicRank.from_str("species-group") is TaxonomicRank.SPECIES_GROUP
+            assert TaxonomicRank.from_str("unknown") is TaxonomicRank.NO_RANK
+            ```
+        """
         if not raw:
             return cls.NO_RANK
         norm = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else raw).strip().lower()

@@ -1,4 +1,55 @@
-r"""Generalized Enhanced Suffix Array (`SuffixArray`), `RepeatIntervals`, and `ExactMatches` over `uint8` and `uint32` tapes."""
+r"""Generalized Enhanced Suffix Array (`GSA-IS`, Kasai LCP, BWT), repeat discovery, and exact/maximal match search.
+
+Comparative bacterial genomics requires exact full-text indexing across concatenated replicons,
+pan-genome contigs (`NC_000913.3`, `K-12`, `Z2491`), and discrete gene-family or orthogroup
+orderings: locating CRISPR spacers or insertion sequence (IS) elements, finding conserved core
+anchors (`MUMmer`-style MEMs and MUMs) across chromosomes and plasmids, and detecting inverted
+syntenic operon blocks.
+
+[`SuffixArray`][baclib.suffix.SuffixArray] builds a **Generalized Enhanced Suffix Array (ESA)**
+over $D$ concatenated documents $T = T_0 T_1 \cdots T_{D-1}$ of total length $N$ (either `uint8`
+byte tapes or `uint32` integer token tapes) entirely in Rust:
+
+- **Suffix Array (`sa`)**: Constructed in linear $O(N)$ worst-case time via Generalized Induced
+  Sorting (`GSA-IS`; Nong, Zhang & Chan, 2009), sorting all $N$ suffixes lexicographically while
+  clamping comparisons at document boundaries (`doc_offsets`) and optional `0` stopper tokens.
+- **Boundary-clamped LCP array (`lcp`)**: Built in $O(N)$ time via Kasai's algorithm (Kasai et al.,
+  2001):
+  $$\operatorname{LCP}[i] = \operatorname{lcp}\!\bigl(T[\operatorname{SA}[i-1]\dots],\, T[\operatorname{SA}[i]\dots]\bigr), \qquad \operatorname{LCP}[0] = 0,$$
+  ensuring no shared prefix crosses a replicon boundary or stopper token.
+- **Burrows-Wheeler Transform (`bwt`)**: Preceding token $\operatorname{BWT}[i] = T[\operatorname{SA}[i] - 1]$
+  (with boundary sentinels), enabling $O(1)$ left-maximality tests during Abouelhoda bottom-up
+  repeat discovery ([`repeats`][baclib.suffix.SuffixArray.repeats]) and `MUMmer`-style
+  [`mems`][baclib.suffix.SuffixArray.mems] / [`mums`][baclib.suffix.SuffixArray.mums] streaming.
+
+Examples:
+    Index two bacterial DNA contigs for exact search, repeat discovery, and MUM anchoring, and
+    index oriented `uint32` orthogroup IDs to detect an inverted operon block:
+
+    ```python
+    import numpy as np
+    from baclib.interval import Strand
+    from baclib.suffix import SuffixArray
+
+    # 1. Byte-level Generalized Suffix Array across two contigs
+    contigs = [b"ATGCTAGCTAGCGATCGATCGA", b"TTTTAGCTAGCGATCGATCCCC"]
+    sa = SuffixArray.from_u8(contigs)
+    assert sa.count([b"AGCTAGCGATCGA"]).tolist() == [2]
+
+    hits = sa.locate([b"AGCTAGCGATCGA"])
+    assert len(hits) == 2 and sorted(hits.target_indices.tolist()) == [0, 1]
+
+    mums = sa.mums(min_length=10, cross_doc_only=True)
+    assert len(mums) == 1 and int(mums.lengths[0]) == 16
+
+    # 2. Oriented uint32 Suffix Array detecting an inverted 3-gene operon (+1,+2,+3 vs -3,-2,-1)
+    ids = np.array([1, 2, 3, 9, 3, 2, 1], dtype=np.uint32)
+    strands = np.array([1, 1, 1, 1, -1, -1, -1], dtype=np.int8)
+    osa = SuffixArray.from_oriented_u32(ids, strands, offsets=[0, 3], lengths=[3, 4], both_strands=True)
+    syn = osa.mems(min_length=3, both_strands=True, cross_doc_only=True)
+    assert len(syn) >= 1 and Strand.REVERSE in set(syn.strands.tolist())
+    ```
+"""
 
 from collections.abc import Sequence
 from dataclasses import field
@@ -15,7 +66,16 @@ from baclib.types import Types
 
 
 class RepeatMode(IntEnum):
-    r"""LCP-interval repeat filtering mode for [`SuffixArray.repeats`][baclib.suffix.SuffixArray.repeats]."""
+    r"""LCP-interval repeat filtering mode for [`SuffixArray.repeats`][baclib.suffix.SuffixArray.repeats].
+
+    Attributes:
+        SUPERMAXIMAL: Emit only supermaximal repeats (local maxima in `lcp` whose BWT characters
+            are pairwise distinct, i.e. not nested inside any longer repeat).
+        MAXIMAL: Emit all left- and right-maximal repeats (LCP-intervals with at least two distinct
+            preceding BWT tokens).
+        ALL: Emit every non-trivial LCP-interval meeting the length, occurrence, and document
+            thresholds regardless of left-maximality.
+    """
 
     SUPERMAXIMAL = 0
     MAXIMAL = 1
@@ -23,7 +83,19 @@ class RepeatMode(IntEnum):
 
 
 class ExactMatch(View["ExactMatches"]):
-    r"""Immutable zero-copy cursor over a single exact match in [`ExactMatches`][baclib.suffix.ExactMatches]."""
+    r"""Immutable zero-copy cursor over a single exact match in [`ExactMatches`][baclib.suffix.ExactMatches].
+
+    Exposes 0-based query and target coordinates, match length, and canonical strand orientation
+    without copying the backing batch arrays.
+
+    Attributes:
+        query_index: 0-based query sequence (or repeat interval) index.
+        target_index: 0-based indexed target document index.
+        q_start: 0-based inclusive match start on the query sequence.
+        t_start: 0-based inclusive match start on the forward-strand target document.
+        length: Exact match length in tokens (base pairs or genes).
+        strand: Match orientation (`Strand.FORWARD` or `Strand.REVERSE`).
+    """
 
     __slots__ = ()
     _batch: ExactMatches
@@ -54,18 +126,39 @@ class ExactMatch(View["ExactMatches"]):
 
     @property
     def q_end(self) -> int:
+        r"""0-based exclusive end coordinate on the query (`q_start + length`)."""
         return int(self._batch.q_starts[self._index] + self._batch.lengths[self._index])
 
     @property
     def t_end(self) -> int:
+        r"""0-based exclusive end coordinate on the target (`t_start + length`)."""
         return int(self._batch.t_starts[self._index] + self._batch.lengths[self._index])
 
     def __len__(self) -> int:
+        r"""Return the exact match length in tokens."""
         return int(self._batch.lengths[self._index])
 
 
 class ExactMatches(Batch[ExactMatch]):
-    r"""Structure-of-Arrays (SoA) batch of exact substring/subsequence matches, MEMs, or MUMs."""
+    r"""Structure-of-Arrays (SoA) batch of exact substring/subsequence matches, MEMs, MUMs, or repeat hits.
+
+    Stores parallel coordinate columns for query-to-target exact matches produced by
+    [`SuffixArray.locate`][baclib.suffix.SuffixArray.locate],
+    [`SuffixArray.mems`][baclib.suffix.SuffixArray.mems],
+    [`SuffixArray.mums`][baclib.suffix.SuffixArray.mums], and
+    [`RepeatIntervals.occurrences`][baclib.suffix.RepeatIntervals.occurrences]. Target coordinates
+    `[t_starts, t_ends)` are always reported in forward-strand coordinates of `target_indices`,
+    with `strands` recording whether the match occurred on the forward (`+1`) or reverse-complement
+    (`-1`) strand.
+
+    Attributes:
+        query_indices: 1D `uint32` array of 0-based query document (or repeat) indices.
+        target_indices: 1D `uint32` array of 0-based target document indices.
+        q_starts: 1D `int32` array of 0-based inclusive query start coordinates.
+        t_starts: 1D `int32` array of 0-based inclusive forward-strand target start coordinates.
+        lengths: 1D `int32` array of exact match lengths in tokens.
+        strands: 1D `int8` array of [`Strand`][baclib.interval.Strand] orientations (`+1` or `-1`).
+    """
 
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array
@@ -81,23 +174,37 @@ class ExactMatches(Batch[ExactMatch]):
 
     @property
     def q_ends(self) -> Types.Int32Array:
+        r"""1D `int32` array of 0-based exclusive query end coordinates (`q_starts + lengths`)."""
         return self.q_starts + self.lengths
 
     @property
     def t_ends(self) -> Types.Int32Array:
+        r"""1D `int32` array of 0-based exclusive target end coordinates (`t_starts + lengths`)."""
         return self.t_starts + self.lengths
 
     @property
     def query_intervals(self) -> Intervals:
+        r"""Forward-strand [`Intervals`][baclib.interval.Intervals] batch spanning `[q_starts, q_ends)`."""
         return Intervals(self.q_starts, self.q_ends, np.ones(len(self), dtype=np.int8))
 
     @property
     def target_intervals(self) -> Intervals:
+        r"""Stranded [`Intervals`][baclib.interval.Intervals] batch spanning `[t_starts, t_ends)` on target documents."""
         return Intervals(self.t_starts, self.t_ends, self.strands)
 
 
 class RepeatInterval(View["RepeatIntervals"]):
-    r"""Immutable zero-copy cursor over a single virtual suffix-tree LCP-interval in [`RepeatIntervals`][baclib.suffix.RepeatIntervals]."""
+    r"""Immutable zero-copy cursor over a single virtual suffix-tree LCP-interval in [`RepeatIntervals`][baclib.suffix.RepeatIntervals].
+
+    Represents the contiguous suffix-array range `[sa_start, sa_end)` sharing a common prefix of
+    length `depth` across `doc_count` distinct documents.
+
+    Attributes:
+        sa_start: 0-based start index in `SuffixArray.sa`.
+        sa_length: Number of suffix occurrences in this repeat interval (`>= 2`).
+        depth: Repeat length in tokens (shared LCP value of the interval).
+        doc_count: Number of distinct source documents containing this repeat.
+    """
 
     __slots__ = ()
     _batch: RepeatIntervals
@@ -116,14 +223,29 @@ class RepeatInterval(View["RepeatIntervals"]):
 
     @property
     def sa_end(self) -> int:
+        r"""0-based exclusive end index in `SuffixArray.sa` (`sa_start + sa_length`)."""
         return int(self._batch.sa_starts[self._index] + self._batch.sa_lengths[self._index])
 
     def __len__(self) -> int:
+        r"""Return the repeat string length (`depth`) in tokens."""
         return int(self._batch.depths[self._index])
 
 
 class RepeatIntervals(Batch[RepeatInterval]):
-    r"""Structure-of-Arrays (SoA) batch of LCP-intervals `[sa_start, sa_start + sa_length)` at repeat length `depths`."""
+    r"""Structure-of-Arrays (SoA) batch of virtual suffix-tree LCP-intervals representing exact repeats.
+
+    Each row $i$ encodes a compact $O(1)$-space suffix-array interval
+    $[\text{sa\_starts}[i],\; \text{sa\_starts}[i] + \text{sa\_lengths}[i])$ whose suffixes share an
+    exact repeat of length `depths[i]` appearing across `doc_counts[i]` distinct documents. Call
+    [`occurrences`][baclib.suffix.RepeatIntervals.occurrences] to expand intervals into explicit
+    genomic coordinates.
+
+    Attributes:
+        sa_starts: 1D `int32` array of 0-based start positions in `SuffixArray.sa`.
+        sa_lengths: 1D `int32` array of occurrence multiplicities per repeat interval.
+        depths: 1D `int32` array of exact repeat lengths in tokens.
+        doc_counts: 1D `int32` array of distinct indexed documents containing each repeat.
+    """
 
     sa_starts: Types.Int32Array
     sa_lengths: Types.Int32Array
@@ -131,7 +253,20 @@ class RepeatIntervals(Batch[RepeatInterval]):
     doc_counts: Types.Int32Array
 
     def occurrences(self, index: SuffixArray) -> ExactMatches:
-        r"""Materialize all occurrences of each repeat interval as [`ExactMatches`][baclib.suffix.ExactMatches] (`query_indices == repeat_id`)."""
+        r"""Materialize every locus occurrence of each repeat interval as [`ExactMatches`][baclib.suffix.ExactMatches].
+
+        Resolves each suffix-array entry inside `[sa_start, sa_start + sa_length)` back to its
+        canonical forward-strand document coordinates and strand in $O\!\left(\sum_i \text{sa\_lengths}[i] \log D\right)$
+        time via Rust, setting `query_indices` to the 0-based repeat interval ID and `q_starts` to `0`.
+
+        Args:
+            index: The [`SuffixArray`][baclib.suffix.SuffixArray] from which this `RepeatIntervals`
+                batch was generated.
+
+        Returns:
+            [`ExactMatches`][baclib.suffix.ExactMatches] batch listing every occurrence of every
+            repeat interval.
+        """
         if len(self) == 0 or len(index) == 0:
             return ExactMatches.empty()
         return NativeSuffix.expand_repeats(
@@ -147,7 +282,60 @@ class RepeatIntervals(Batch[RepeatInterval]):
 
 
 class SuffixArray(Struct):
-    r"""Generalized Induced-Sorting Enhanced Suffix Array (`GSA-IS` + boundary-clamped `LCP` + `BWT`) over `uint8` or `uint32` tapes."""
+    r"""Generalized Enhanced Suffix Array (`GSA-IS` + Kasai `LCP` + `BWT`) over `uint8` or `uint32` tapes.
+
+    Indexes $D$ concatenated documents of total length $N$ in $O(N)$ time and $O(N)$ memory using
+    Rust induced sorting (`GSA-IS`), boundary-clamped Kasai LCP construction, and BWT extraction.
+    When `both_strands=True`, the concatenated tape stores forward documents $0 \dots D-1$ followed
+    by their reverse-complement (or strand-inverted `uint32`) mirrors $D \dots 2D-1$, and all query
+    methods translate hits back to canonical forward coordinates on documents $0 \dots D-1$.
+
+    Attributes:
+        tokens: Concatenated 1D `uint8` or `uint32` token tape (length $N$, or $2N_{\text{fwd}}$
+            when `both_strands=True`).
+        doc_offsets: 1D `int32` CSR boundary array of length $D_{\text{raw}} + 1$ with
+            `doc_offsets[0] == 0` and `doc_offsets[-1] == len(tokens)`.
+        sa: 1D `int32` generalized suffix array permutation of `0..len(tokens)-1`.
+        lcp: 1D `int32` boundary-clamped Longest Common Prefix array (`lcp[0] == 0`).
+        bwt: 1D `uint8` or `uint32` Burrows-Wheeler Transform aligned 1-to-1 with `sa`.
+        n_docs: Number of logical forward documents $D$ indexed.
+        both_strands: Whether reverse-complement / strand-inverted copies of all $D$ documents are
+            co-indexed in the second half of `tokens`.
+        zero_is_stopper: If `True`, token value `0` acts as an unmatchable wildcard/masked stopper
+            that terminates prefix extensions (e.g. masked `N` bases or unassigned gene clusters).
+        oriented_u32: If `True`, `uint32` tokens encode strand in bit 0 so `token ^ 1` computes the
+            strand complement (see [`encode_oriented_u32`][baclib.suffix.SuffixArray.encode_oriented_u32]).
+        char_lut: Optional 256-byte normalization LUT applied automatically to `uint8` inputs and
+            queries (empty when unused).
+        complement_lut: Optional 256-byte reverse-complement LUT for `uint8` dual-strand indexing
+            and queries (empty when unused).
+
+    References:
+        - Nong, G., Zhang, S., & Chan, W. H. (2009). Linear suffix array construction by almost
+          pure induced-sorting (SA-IS). *DCC 2009*, 193–202.
+        - Kasai, T., Lee, G., Arimura, H., Arikawa, S., & Park, K. (2001). Linear-time
+          longest-common-prefix computation in suffix arrays and its applications. *CPM 2001*,
+          LNCS 2089, 181–192.
+        - Abouelhoda, M. I., Kurtz, S., & Ohlebusch, E. (2004). Replacing suffix trees with
+          enhanced suffix arrays. *Journal of Discrete Algorithms*, 2(1), 53–86.
+        - Kurtz, S., Phillippy, A., Delcher, A. L., et al. (2004). Versatile and open software for
+          comparing large genomes (`MUMmer3`). *Genome Biology*, 5(2), R12.
+
+    Examples:
+        Build an Enhanced Suffix Array over a bacterial sequence and discover exact repeats:
+
+        ```python
+        from baclib.suffix import SuffixArray
+
+        sa = SuffixArray.from_u8(b"ATGACCGGTTAAACCGGTTCC")
+        assert len(sa) == 21 and sa.is_u8
+        assert sa.count([b"ACCGGTT"]).tolist() == [2]
+        reps = sa.repeats(min_length=6, min_occurrences=2, mode="supermaximal")
+        assert len(reps) == 1 and int(reps.depths[0]) == 7
+        occ = reps.occurrences(sa)
+        assert sorted(occ.t_starts.tolist()) == [3, 12]
+        ```
+    """
 
     tokens: Types.UInt8Array | Types.UInt32Array
     doc_offsets: Types.Int32Array
@@ -162,10 +350,12 @@ class SuffixArray(Struct):
     complement_lut: Types.UInt8Array = field(default_factory=lambda: Types.EMPTY_U8)
 
     def __len__(self) -> int:
+        r"""Return the total number of indexed suffix positions (`len(sa)`)."""
         return len(self.sa)
 
     @property
     def is_u8(self) -> bool:
+        r"""Whether this suffix array indexes a `uint8` byte tape (`False` for `uint32` token tapes)."""
         return self.tokens.dtype == np.uint8
 
     @staticmethod
@@ -300,7 +490,37 @@ class SuffixArray(Struct):
         *,
         zero_is_stopper: bool = True,
     ) -> Types.UInt32Array:
-        r"""Pack `(ids, strands)` into involution-ready `uint32` tokens (`token ^ 1` complements strand; `0` stays stopper)."""
+        r"""Pack parallel `(ids, strands)` into involution-ready `uint32` tokens for strand-aware gene-order indexing.
+
+        Maps each non-negative token ID $g$ and strand sign $s \in \{-1, +1\}$ to:
+
+        $$
+        \operatorname{enc}(g, s) =
+        \begin{cases}
+        0 & \text{if } \text{zero\_is\_stopper} \text{ and } g = 0, \\
+        (g \ll 1) \mathbin{|} \mathbb{I}[s < 0] & \text{if } \text{zero\_is\_stopper} \text{ and } g > 0, \\
+        \bigl((g + 1) \ll 1\bigr) \mathbin{|} \mathbb{I}[s < 0] & \text{if not } \text{zero\_is\_stopper}.
+        \end{cases}
+        $$
+
+        Under this encoding, complementing any non-stopper token's strand is a single bitwise XOR
+        `token ^ 1`, while `0` remains invariant as a stopper token (representing e.g. unannotated
+        hypothetical genes that should break syntenic block extension).
+
+        Args:
+            ids: 1D non-negative integer sequence or array of discrete token/orthogroup IDs.
+            strands: 1D signed integer sequence or `int8` array of equal length (`< 0` for reverse
+                strand, `>= 0` for forward strand).
+            zero_is_stopper: If `True` (default), preserve `id == 0` as `0`; if `False`, shift all
+                IDs by `+1` so ID `0` is an ordinary matchable token.
+
+        Returns:
+            1D `uint32` array of oriented tokens ready for [`from_u32`][baclib.suffix.SuffixArray.from_u32]
+            with `oriented_u32=True`.
+
+        Raises:
+            ValueError: If `ids` and `strands` lengths differ or any entry in `ids` is negative.
+        """
         id_arr = np.ascontiguousarray(ids, dtype=np.int64).ravel()
         st_arr = np.ascontiguousarray(strands, dtype=np.int8).ravel()
         if len(id_arr) != len(st_arr):
@@ -325,7 +545,38 @@ class SuffixArray(Struct):
         char_lut: Types.UInt8Array | None = None,
         complement_lut: Types.UInt8Array | None = None,
     ) -> Self:
-        r"""Construct a Generalized Enhanced Suffix Array over `uint8` byte sequence(s)."""
+        r"""Construct a Generalized Enhanced Suffix Array over `uint8` byte sequence(s) in $O(N)$ time.
+
+        Accepts a `Seqs` ragged batch (reading `.seqs`, `.offsets`, `.lengths` automatically), raw
+        `bytes`/`bytearray`/`memoryview`, a 1D `UInt8Array` (optionally partitioned via `offsets`
+        and `lengths`), or a Python `Sequence` of byte strings. Runs Rust `GSA-IS`, Kasai LCP, and
+        BWT construction in linear time.
+
+        Args:
+            tokens: Input `Seqs` batch, `bytes`-like buffer, 1D `uint8` array, or sequence of byte
+                sequences representing $D$ documents.
+            offsets: Optional 0-based start offsets into a flat `tokens` buffer (either length $D$
+                paired with `lengths`, or a length $D + 1$ CSR boundary array starting at `0` and
+                ending at `len(tokens)` when `lengths is None`).
+            lengths: Optional 1D sequence of $D$ per-document byte lengths.
+            zero_is_stopper: If `True` (default), byte value `0` terminates prefix matches (e.g.
+                ambiguous bases mapped to `0` by `char_lut`).
+            both_strands: If `True`, co-index reverse-complement copies of all $D$ documents using
+                `complement_lut`.
+            char_lut: Optional 256-byte normalization lookup table applied to indexed bytes and all
+                subsequent queries (e.g. uppercasing ASCII DNA or masking `N` $\to$ `0`).
+            complement_lut: Optional 256-byte reverse-complement lookup table (required when
+                `both_strands=True` on construction or query).
+
+        Returns:
+            Immutable [`SuffixArray`][baclib.suffix.SuffixArray] over `uint8` tokens.
+
+        Raises:
+            ValueError: If `char_lut` or `complement_lut` length is neither `0` nor `256`, if
+                `both_strands=True` lacks a 256-entry `complement_lut`, or if `offsets`/`lengths`
+                are malformed.
+            TypeError: If `tokens` is not a supported byte-sequence container.
+        """
         c_lut = Types.EMPTY_U8 if char_lut is None else np.ascontiguousarray(char_lut, dtype=np.uint8).ravel()
         rc_lut = (
             Types.EMPTY_U8 if complement_lut is None else np.array(complement_lut, dtype=np.uint8, copy=True).ravel()
@@ -395,7 +646,31 @@ class SuffixArray(Struct):
         both_strands: bool = False,
         oriented_u32: bool = False,
     ) -> Self:
-        r"""Construct a Generalized Enhanced Suffix Array over `uint32` integer token sequence(s)."""
+        r"""Construct a Generalized Enhanced Suffix Array over `uint32` integer token sequence(s) in $O(N)$ time.
+
+        Ideal for large discrete alphabets beyond 256 symbols, such as pan-genome orthogroup IDs,
+        KEGG `KO` numbers, Pfam domain architectures, or minimizer token streams.
+
+        Args:
+            tokens: Flat 1D non-negative integer array (partitioned via `offsets`/`lengths`) or a
+                sequence of 1D integer sequences/arrays (one per document).
+            offsets: Optional 0-based document start offsets (length $D$ with `lengths`, or length
+                $D + 1$ boundary array when `lengths is None`).
+            lengths: Optional 1D sequence of $D$ document token lengths.
+            zero_is_stopper: If `True` (default), token `0` acts as an unmatchable stopper breaking
+                exact match extensions.
+            both_strands: If `True`, co-index reversed copies of every document (and XOR non-zero
+                tokens with `1` when `oriented_u32=True`).
+            oriented_u32: If `True`, treat bit 0 of each `uint32` token as a strand flag complemented
+                by `token ^ 1` (see [`encode_oriented_u32`][baclib.suffix.SuffixArray.encode_oriented_u32]).
+
+        Returns:
+            Immutable [`SuffixArray`][baclib.suffix.SuffixArray] over `uint32` tokens.
+
+        Raises:
+            ValueError: If signed input tokens contain negative values or `offsets`/`lengths` are
+                invalid.
+        """
         fwd_u32, offs, lens = cls._coerce_u32_tape(tokens, offsets, lengths)
         n_docs = len(lens)
         if n_docs == 0 or len(fwd_u32) == 0:
@@ -452,7 +727,28 @@ class SuffixArray(Struct):
         zero_is_stopper: bool = True,
         both_strands: bool = False,
     ) -> Self:
-        r"""Construct a strand-involution-capable `uint32` `SuffixArray` from parallel `(ids, strands)` arrays."""
+        r"""Construct a strand-involution-capable `uint32` `SuffixArray` from parallel `(ids, strands)` arrays.
+
+        Convenience wrapper calling [`encode_oriented_u32`][baclib.suffix.SuffixArray.encode_oriented_u32]
+        followed by [`from_u32`][baclib.suffix.SuffixArray.from_u32] with `oriented_u32=True`,
+        enabling exact detection of collinear and inverted gene-order synteny blocks across
+        bacterial chromosomes and plasmids.
+
+        Args:
+            ids: 1D non-negative gene-family / orthogroup ID array of total length $N$.
+            strands: 1D signed strand array (`+1` / `-1`) aligned 1-to-1 with `ids`.
+            offsets: Optional 0-based replicon start offsets into `ids`.
+            lengths: Optional 1D sequence of per-replicon gene counts.
+            zero_is_stopper: If `True` (default), `id == 0` stays `0` as an unmatchable stopper.
+            both_strands: If `True`, co-index strand-inverted reverse copies of all replicons.
+
+        Returns:
+            Immutable [`SuffixArray`][baclib.suffix.SuffixArray] with `oriented_u32=True`.
+
+        Raises:
+            ValueError: If `ids` and `strands` lengths mismatch, `ids` contains negatives, or
+                `offsets`/`lengths` are malformed.
+        """
         toks = cls.encode_oriented_u32(ids, strands, zero_is_stopper=zero_is_stopper)
         return cls.from_u32(
             toks,
@@ -488,7 +784,26 @@ class SuffixArray(Struct):
         *,
         both_strands: bool = False,
     ) -> Types.UInt32Array:
-        r"""Count exact occurrences of each query sequence in $O(m \log N)$ parallelized across queries."""
+        r"""Count exact occurrences of each query pattern in $O(m \log N)$ time parallelized across queries.
+
+        Performs lower- and upper-bound binary searches over `self.sa` in Rust for each query of
+        length $m$, respecting document boundaries and `zero_is_stopper`.
+
+        Args:
+            queries: Query sequence(s) matching this suffix array's width (`Seqs`, `bytes`,
+                `UInt8Array`, or sequence of byte strings for `is_u8`; integer array or sequence of
+                integer sequences for `uint32`).
+            offsets: Optional 0-based query start offsets into a flat `queries` tape.
+            lengths: Optional 1D per-query lengths.
+            both_strands: If `True`, include reverse-complement / strand-inverted matches.
+
+        Returns:
+            1D `uint32` array of length $Q$ giving total exact occurrence counts per query.
+
+        Raises:
+            ValueError: If `both_strands=True` on a forward-only `uint8` index without a 256-entry
+                `complement_lut`.
+        """
         q_toks, q_offs, q_lens, use_rc = self._prepare_queries(queries, offsets, lengths, both_strands)
         return NativeSuffix.count(
             self.tokens,
@@ -513,7 +828,25 @@ class SuffixArray(Struct):
         both_strands: bool = False,
         max_occurrences: int = 0,
     ) -> ExactMatches:
-        r"""Locate exact canonical coordinates and strands for each query sequence."""
+        r"""Locate exact canonical forward-strand coordinates and strands for each query pattern.
+
+        Locates every suffix-array hit via $O(m \log N + k)$ binary search and resolves raw tape
+        positions back to 0-based `(target_index, t_start, strand)` coordinates in parallel in Rust.
+
+        Args:
+            queries: Query sequence(s) matching this suffix array's token width (`uint8` or `uint32`).
+            offsets: Optional 0-based query start offsets into a flat `queries` tape.
+            lengths: Optional 1D per-query lengths.
+            both_strands: If `True`, also search reverse-complement / strand-inverted occurrences.
+            max_occurrences: Optional cap on reported hits per query (`0` means unlimited).
+
+        Returns:
+            [`ExactMatches`][baclib.suffix.ExactMatches] batch of all located exact hits.
+
+        Raises:
+            ValueError: If `both_strands=True` on a forward-only `uint8` index without a 256-entry
+                `complement_lut`.
+        """
         q_toks, q_offs, q_lens, use_rc = self._prepare_queries(queries, offsets, lengths, both_strands)
         return NativeSuffix.locate(
             self.tokens,
@@ -540,7 +873,33 @@ class SuffixArray(Struct):
         min_docs: int = 1,
         mode: RepeatMode | Literal["supermaximal", "maximal", "all"] = "supermaximal",
     ) -> RepeatIntervals:
-        r"""Discover exact repeats / conserved blocks in $O(N)$ via Abouelhoda bottom-up LCP-interval traversal."""
+        r"""Discover exact repeats or multi-genome conserved blocks in $O(N)$ time via LCP-interval traversal.
+
+        Runs Abouelhoda et al.'s (2004) bottom-up virtual suffix-tree stack traversal over `(sa, lcp, bwt)`
+        in Rust, returning compact [`RepeatIntervals`][baclib.suffix.RepeatIntervals] without
+        materializing quadratic pairwise match lists. Set `min_docs >= 2` to isolate blocks shared
+        across multiple bacterial genomes or replicons (e.g. core operon segments or shared plasmids).
+
+        Args:
+            min_length: Minimum repeat length (`depth`, clamped to $\ge 1$; default `2`).
+            min_occurrences: Minimum total suffix occurrences (`sa_length`, clamped to $\ge 2$;
+                default `2`).
+            min_docs: Minimum number of distinct logical source documents (`1..n_docs`) that must
+                contain the repeat (default `1`).
+            mode: Repeat maximality filter (`"supermaximal"`, `"maximal"`, `"all"`, or
+                [`RepeatMode`][baclib.suffix.RepeatMode]).
+
+        Returns:
+            [`RepeatIntervals`][baclib.suffix.RepeatIntervals] batch of qualifying LCP-intervals.
+
+        Raises:
+            ValueError: If `mode` is not a valid [`RepeatMode`][baclib.suffix.RepeatMode] or string
+                literal.
+
+        References:
+            - Abouelhoda, M. I., Kurtz, S., & Ohlebusch, E. (2004). Replacing suffix trees with
+              enhanced suffix arrays. *Journal of Discrete Algorithms*, 2(1), 53–86.
+        """
         if len(self) < 2:
             return RepeatIntervals.empty()
         mode_enum = self._resolve_repeat_mode(mode)
@@ -630,7 +989,33 @@ class SuffixArray(Struct):
         both_strands: bool = False,
         cross_doc_only: bool = False,
     ) -> ExactMatches:
-        r"""Discover Maximal Exact Matches (`MEM`s) of length `>= min_length` across or against `queries`."""
+        r"""Discover Maximal Exact Matches (`MEM`s) of length $\ge \text{min\_length}$ across or against `queries`.
+
+        A MEM is an exact match between query $Q[i : i + \ell)$ and target $T[j : j + \ell)$ that
+        cannot be extended left ($Q[i - 1] \neq T[j - 1]$ or boundary) or right
+        ($Q[i + \ell] \neq T[j + \ell]$ or boundary). Streams queries in parallel in Rust; when
+        `queries is None`, performs self-comparison across the indexed documents.
+
+        Args:
+            queries: Optional query sequence(s) matching this index's token width. When `None`,
+                compares the indexed forward documents against themselves.
+            offsets: Optional 0-based query start offsets into a flat `queries` tape.
+            lengths: Optional 1D per-query lengths.
+            min_length: Minimum match length $\ell$ in tokens (default `20`).
+            max_occurrences: Optional upper limit on target occurrences emitted per MEM seed (`0`
+                for unlimited).
+            both_strands: If `True`, discover matches on both forward and reverse-complement /
+                inverted strands.
+            cross_doc_only: If `True`, suppress intra-document matches where
+                `query_index == target_index`.
+
+        Returns:
+            [`ExactMatches`][baclib.suffix.ExactMatches] batch of discovered MEMs.
+
+        Raises:
+            ValueError: If `both_strands=True` on a forward-only `uint8` index without a 256-entry
+                `complement_lut`.
+        """
         return self._run_matches(
             queries,
             offsets,
@@ -652,7 +1037,35 @@ class SuffixArray(Struct):
         both_strands: bool = False,
         cross_doc_only: bool = True,
     ) -> ExactMatches:
-        r"""Discover Maximal Unique Matches (`MUM`s) of length `>= min_length` (`MUMmer`-style)."""
+        r"""Discover Maximal Unique Matches (`MUM`s) of length $\ge \text{min\_length}$ (`MUMmer`-style).
+
+        A MUM is a Maximal Exact Match that occurs uniquely (exactly once) in the target index
+        (or uniquely in each compared document for self-comparison), providing high-specificity
+        whole-genome alignment anchors between bacterial strains (e.g. `K-12` vs `Z2491`) while
+        filtering out multicopy rRNA operons and insertion sequences.
+
+        Args:
+            queries: Optional query sequence(s) matching this index's token width. When `None`,
+                discovers cross-document MUMs among the indexed forward documents.
+            offsets: Optional 0-based query start offsets into a flat `queries` tape.
+            lengths: Optional 1D per-query lengths.
+            min_length: Minimum MUM length $\ell$ in tokens (default `20`).
+            both_strands: If `True`, discover MUMs on both forward and reverse-complement /
+                inverted strands.
+            cross_doc_only: If `True` (default), restrict matches to distinct documents
+                (`query_index != target_index`).
+
+        Returns:
+            [`ExactMatches`][baclib.suffix.ExactMatches] batch of discovered MUM anchors.
+
+        Raises:
+            ValueError: If `both_strands=True` on a forward-only `uint8` index without a 256-entry
+                `complement_lut`.
+
+        References:
+            - Kurtz, S., Phillippy, A., Delcher, A. L., et al. (2004). Versatile and open software
+              for comparing large genomes (`MUMmer3`). *Genome Biology*, 5(2), R12.
+        """
         return self._run_matches(
             queries,
             offsets,

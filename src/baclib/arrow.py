@@ -1,4 +1,61 @@
-r"""Zero-dependency Apache Arrow C Data Interface (`ArrowSchema`, `ArrowArray`, `ArrowArrayStream`) and `Arrow` PyCapsule bridge."""
+r"""Zero-dependency Apache Arrow C Data Interface and PyCapsule zero-copy column bridge.
+
+Microbial pan-genome workflows routinely move multi-million-row tables, annotated gene coordinates,
+Profile-HMM hits, k-mer sketches, or variant calls, between `baclib`'s Structure-of-Arrays
+([`Batch`][baclib.struct.Batch] / [`RaggedBatch`][baclib.struct.RaggedBatch]) containers and
+analytical engines such as Polars, DuckDB, and PyArrow. This module implements the full Apache
+Arrow C Data Interface ([`ArrowSchema`][baclib.arrow.ArrowSchema],
+[`ArrowArray`][baclib.arrow.ArrowArray]) and C Stream Interface
+([`ArrowArrayStream`][baclib.arrow.ArrowArrayStream]) in pure `ctypes` + `numpy`, requiring **zero
+runtime dependency on `pyarrow`** while exchanging numeric, fixed-width byte, and ragged list/byte
+tape buffers without copying data.
+
+Supported Arrow C format strings:
+
+- **1D primitives**: `c`/`C` (`int8`/`uint8`), `s`/`S` (`int16`/`uint16`), `i`/`I` (`int32`/`uint32`),
+  `l`/`L` (`int64`/`uint64`), `f`/`g` (`float32`/`float64`), and bit-packed booleans `b`.
+- **Fixed-width binary**: `w:{W}` mapped zero-copy to NumPy `|S{W}` (`Types.BytesArray`).
+- **Variable-length binary / UTF-8**: `z`, `u`, `Z`, `U`, and Arrow 1.4 `vz`/`vu` (`BinaryView` /
+  `Utf8View`, decoded in Rust) mapped to [`Arrow.Column`][baclib.arrow.Arrow.Column] `(offsets, lengths, values)`.
+- **Lists**: variable-length `+l`/`+L` mapped to nested `Arrow.Column`, and 2D fixed-size lists
+  `+w:{W}` mapped zero-copy to `(N, W)` NumPy arrays.
+
+Memory safety across the C ABI is enforced via reference-counted PEP 688 buffer views
+(`_ArrowChunkOwner` / `_ArrowBuffer`) on import and pinned callback state (`_LIVE_EXPORTS`)
+released automatically when consumers invoke `ArrowArray.release` / `ArrowArrayStream.release`.
+
+Examples:
+    Round-trip a `baclib` batch (`Intervals`) through an `arrow_array_stream` PyCapsule with zero
+    copying of numeric buffers:
+
+    ```python
+    import numpy as np
+    from baclib.arrow import Arrow
+    from baclib.interval import Intervals, Strand
+
+    genes = Intervals(
+        starts=np.array([190, 337, 2801], dtype=np.int32),
+        ends=np.array([255, 2799, 3733], dtype=np.int32),
+        strands=np.array([Strand.FORWARD, Strand.FORWARD, Strand.REVERSE], dtype=np.int8),
+    )
+
+    # Export to an Arrow C Stream PyCapsule and import back without external Arrow packages
+    capsule = Arrow.export_stream(Arrow.to_columns(genes))
+    cols = Arrow.import_columns(capsule)
+    rebuilt = Arrow.from_columns(Intervals, cols)
+    assert rebuilt == genes
+    assert not cols["starts"].flags.writeable
+
+    # Pack ragged byte slices (e.g. contig accessions) into a fixed-width BytesArray
+    raw = np.frombuffer(b"dnaArecA", dtype=np.uint8)
+    packed = Arrow.pack_bytes(
+        np.array([0, 4], dtype=np.int32),
+        np.array([4, 4], dtype=np.int32),
+        raw,
+    )
+    assert packed.tolist() == [b"dnaA", b"recA"]
+    ```
+"""
 
 import ctypes
 from collections.abc import Buffer, Callable, Mapping, Sequence
@@ -12,15 +69,27 @@ from baclib.types import Types
 
 
 class ArrowSchema(ctypes.Structure):
-    r"""C ABI `struct ArrowSchema` layout per the Apache Arrow C Data Interface specification."""
+    r"""C ABI `struct ArrowSchema` layout per the Apache Arrow C Data Interface specification.
+
+    Describes a column's format string, name, metadata, nullability flags, child schemas, optional
+    dictionary schema, and C `release` destructor callback.
+    """
 
 
 class ArrowArray(ctypes.Structure):
-    r"""C ABI `struct ArrowArray` layout per the Apache Arrow C Data Interface specification."""
+    r"""C ABI `struct ArrowArray` layout per the Apache Arrow C Data Interface specification.
+
+    Holds row count, null count, logical offset, raw buffer pointers, child arrays, optional
+    dictionary array, and the C `release` destructor callback freeing producer-owned buffers.
+    """
 
 
 class ArrowArrayStream(ctypes.Structure):
-    r"""C ABI `struct ArrowArrayStream` layout per the Apache Arrow C Stream Interface specification."""
+    r"""C ABI `struct ArrowArrayStream` layout per the Apache Arrow C Stream Interface specification.
+
+    Exposes C function pointers `get_schema`, `get_next`, `get_last_error`, and `release` wrapped
+    inside an `arrow_array_stream` `PyCapsule` for streaming zero-copy table exchange.
+    """
 
 
 ArrowSchema._fields_ = [
@@ -91,11 +160,51 @@ class _ArrowBuffer(Buffer):
 
 @final
 class Arrow:
-    r"""Static namespace for zero-copy Apache Arrow C Stream PyCapsule exchange and SoA `Batch` column projection."""
+    r"""Static namespace for zero-copy Apache Arrow C Stream PyCapsule exchange and SoA `Batch` projection.
+
+    Bridges `baclib` [`Batch`][baclib.struct.Batch] and [`RaggedBatch`][baclib.struct.RaggedBatch]
+    containers with any Arrow PyCapsule producer or consumer (Polars, DuckDB, PyArrow) without
+    requiring `pyarrow` at runtime.
+
+    Attributes:
+        STREAM_CAPSULE_NAME: Canonical `PyCapsule` name `b"arrow_array_stream"` mandated by the
+            Arrow PyCapsule Interface.
+
+    Examples:
+        Export an ad-hoc dictionary of numeric and variable-length binary columns to a PyCapsule
+        and import it back:
+
+        ```python
+        import numpy as np
+        from baclib.arrow import Arrow
+
+        col_ids = Arrow.Column(
+            offsets=np.array([0, 4], dtype=np.int32),
+            lengths=np.array([4, 4], dtype=np.int32),
+            values=np.frombuffer(b"dnaArecA", dtype=np.uint8),
+            binary=True,
+        )
+        capsule = Arrow.export_stream({"locus": col_ids, "length": np.array([1404, 1062], dtype=np.int32)})
+        imported = Arrow.import_columns(capsule)
+        assert imported["length"].tolist() == [1404, 1062]
+        assert Arrow.coerce_column(imported["locus"], "S").tolist() == [b"dnaA", b"recA"]
+        ```
+    """
 
     @dataclass(frozen=True, slots=True)
     class Column:
-        r"""Arrow C variable-length list (`+l`/`+L`) or binary/UTF-8 (`z`/`u`/`vz`/`vu`) column descriptor."""
+        r"""Intermediate descriptor for Arrow variable-length list (`+l`/`+L`) or binary/UTF-8 (`z`/`u`/`vz`/`vu`) columns.
+
+        Mirrors [`RaggedBatch`][baclib.struct.RaggedBatch] tape layout by storing 0-based start
+        `offsets`, element `lengths`, and a flat `values` buffer or nested `Arrow.Column`.
+
+        Attributes:
+            offsets: 1D `int32` array of 0-based start offsets into `values`.
+            lengths: 1D `int32` array of per-row element or byte counts.
+            values: Flat 1D NumPy array (for leaf list/binary columns) or nested `Arrow.Column`.
+            binary: `True` when `values` represents a raw byte/UTF-8 tape (`z`/`u`/`vz`/`vu`);
+                `False` when representing a generic typed Arrow list (`+l`/`+L`).
+        """
 
         offsets: Types.Int32Array
         lengths: Types.Int32Array
@@ -103,6 +212,7 @@ class Arrow:
         binary: bool = False
 
         def __len__(self) -> int:
+            r"""Return the number of rows represented by this ragged column."""
             return len(self.offsets)
 
     STREAM_CAPSULE_NAME: ClassVar[bytes] = b"arrow_array_stream"
@@ -145,6 +255,7 @@ class Arrow:
     _DESTROY_CALLBACK: ClassVar[Any] = None
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Never:
+        r"""Disallow instantiation of the static `Arrow` namespace."""
         raise TypeError("Arrow is a static namespace class and cannot be instantiated.")
 
     @classmethod
@@ -186,7 +297,20 @@ class Arrow:
         lengths: Types.Int32Array,
         data: Types.UInt8Array,
     ) -> Types.BytesArray:
-        r"""Pack variable-length byte slices `(offsets, lengths, data)` into a contiguous fixed-width `|S{max_len}` `BytesArray`."""
+        r"""Pack variable-length byte slices `(offsets, lengths, data)` into a contiguous fixed-width `BytesArray`.
+
+        Dispatches to a Rust kernel that copies each slice `data[offsets[i] : offsets[i] + lengths[i]]`
+        into a zero-padded `(N, max_len)` byte matrix viewed as `|S{max_len}` in
+        $O(N \cdot \max_i \ell_i)$ time.
+
+        Args:
+            offsets: 1D `int32` array of $N$ 0-based start offsets into `data`.
+            lengths: 1D `int32` array of $N$ per-record byte lengths.
+            data: Flat 1D `uint8` byte tape holding all record bytes contiguously.
+
+        Returns:
+            Contiguous 1D `BytesArray` (`|S{max_len}`, or `|S1` when empty) of length $N$.
+        """
         n = len(offsets)
         if n == 0:
             return np.empty(0, dtype="|S1")
@@ -385,7 +509,28 @@ class Arrow:
 
     @classmethod
     def import_columns(cls, source: Any) -> dict[str, Any]:
-        r"""Import named columns from any `__arrow_c_stream__` provider with zero-copy numeric/list buffers."""
+        r"""Import named columns from any `__arrow_c_stream__` provider with zero-copy numeric and tape buffers.
+
+        Consumes the Arrow C Stream, binds single-chunk primitive/fixed-binary/byte-tape buffers
+        directly as read-only NumPy views backed by PEP 688 `_ArrowBuffer` lifetime guards,
+        decodes bit-packed booleans and Arrow 1.4 `Utf8View`/`BinaryView` (`vu`/`vz`) buffers, and
+        concatenates multi-chunk streams into contiguous arrays. Always releases the C `ArrowSchema`
+        and `ArrowArrayStream` handles before returning.
+
+        Args:
+            source: Object exposing `__arrow_c_stream__()` (such as a Polars `DataFrame`, DuckDB
+                relation, PyArrow `Table`, or `baclib` `Batch`) or a raw `arrow_array_stream`
+                `PyCapsule`.
+
+        Returns:
+            Ordered dictionary mapping column names (`str`) to read-only NumPy arrays or
+            [`Arrow.Column`][baclib.arrow.Arrow.Column] descriptors.
+
+        Raises:
+            TypeError: If `source` does not provide a valid `arrow_array_stream` `PyCapsule`, its
+                root schema is not a struct (`+s`), or a column uses an unsupported Arrow format.
+            RuntimeError: If the C stream's `get_schema` or `get_next` returns a non-zero error code.
+        """
         stream_fn = getattr(source, "__arrow_c_stream__", None)
         capsule = stream_fn() if callable(stream_fn) else source
         if not cls._CAPSULE_IS_VALID(capsule, cls.STREAM_CAPSULE_NAME):
@@ -620,7 +765,26 @@ class Arrow:
 
     @classmethod
     def export_stream(cls, columns: Mapping[str, Any]) -> object:
-        r"""Export an ordered mapping of zero-copy NumPy / `Arrow.Column` columns as an `arrow_array_stream` PyCapsule."""
+        r"""Export an ordered column mapping as a zero-copy `arrow_array_stream` `PyCapsule`.
+
+        Constructs a single-chunk `ArrowArrayStream` whose struct (`+s`) schema and child
+        `ArrowArray` nodes point directly into the supplied C-contiguous NumPy arrays and
+        [`Arrow.Column`][baclib.arrow.Arrow.Column] buffers. Backing Python objects are pinned in
+        `_LIVE_EXPORTS` until the downstream consumer invokes the C `release` callback.
+
+        Args:
+            columns: Ordered mapping of column names (`str`) to equal-length 1D/2D NumPy arrays or
+                [`Arrow.Column`][baclib.arrow.Arrow.Column] ragged descriptors.
+
+        Returns:
+            `PyCapsule` named `b"arrow_array_stream"` consumable by Polars, DuckDB, PyArrow, or
+            [`import_columns`][baclib.arrow.Arrow.import_columns].
+
+        Raises:
+            ValueError: If column lengths disagree or a NumPy array has dimensionality other than
+                1D or 2D.
+            TypeError: If a column value or NumPy dtype is unsupported for Arrow C export.
+        """
         specs = [cls._prepare_export_spec(name, val) for name, val in columns.items()]
         n_rows = specs[0][2] if specs else 0
         for (name, _), (_, _, col_len) in zip(columns.items(), specs, strict=True):
@@ -679,7 +843,22 @@ class Arrow:
     # SoA `Batch` & `RaggedBatch` Column Projection Helpers -------------------------------------------------------------
     @classmethod
     def coerce_column(cls, val: Any, dtype: Any) -> np.ndarray[Any, Any]:
-        r"""Coerce an imported Arrow column (`ndarray` or `Arrow.Column`) to target NumPy `dtype`."""
+        r"""Coerce an imported Arrow column (`np.ndarray` or `Arrow.Column`) to a target NumPy `dtype`.
+
+        Packs binary [`Arrow.Column`][baclib.arrow.Arrow.Column] instances into fixed-width `|S{W}`
+        arrays when `dtype` is byte-string (`S`), unwraps raw `uint8` tapes when `dtype` is `uint8`,
+        and casts numeric arrays without copying when dtypes already match.
+
+        Args:
+            val: Imported column value (`np.ndarray`, `Arrow.Column`, or array-like).
+            dtype: Target NumPy dtype or dtype specifier (e.g. `np.int32`, `"S"`).
+
+        Returns:
+            NumPy array matching `dtype`.
+
+        Raises:
+            TypeError: If a binary `Arrow.Column` cannot be coerced to `dtype`.
+        """
         dt = np.dtype(dtype)
         if isinstance(val, cls.Column):
             if val.binary and dt.kind == "S":
@@ -697,7 +876,21 @@ class Arrow:
 
     @classmethod
     def to_columns(cls, batch: Any, prefix: str = "") -> dict[str, Any]:
-        r"""Flatten a `Batch` or `RaggedBatch` (excluding `_shared_fields`) into an ordered Arrow column dict."""
+        r"""Flatten a [`Batch`][baclib.struct.Batch] or [`RaggedBatch`][baclib.struct.RaggedBatch] into an Arrow column dict.
+
+        Recursively projects nested batches using dotted column prefixes (`f"{prefix}{field}."`),
+        packs ragged tape fields into [`Arrow.Column`][baclib.arrow.Arrow.Column] descriptors
+        restricted to `active_bounds`, and delegates to `_to_arrow_columns` if defined on the batch
+        class.
+
+        Args:
+            batch: Concrete `Batch` or `RaggedBatch` instance to project.
+            prefix: Optional dotted key prefix prepended to emitted column names.
+
+        Returns:
+            Ordered dictionary mapping column names to NumPy arrays or `Arrow.Column` objects ready
+            for [`export_stream`][baclib.arrow.Arrow.export_stream].
+        """
         if (custom := getattr(type(batch), "_to_arrow_columns", None)) is not None:
             return custom(batch, prefix=prefix)
         if getattr(batch, "_IS_RAGGED", False):
@@ -716,7 +909,23 @@ class Arrow:
 
     @classmethod
     def from_columns(cls, batch_cls: type[Any], cols: Mapping[str, Any], prefix: str = "") -> Any:
-        r"""Reconstruct a `Batch` or `RaggedBatch` subclass `batch_cls` from flattened Arrow columns."""
+        r"""Reconstruct a [`Batch`][baclib.struct.Batch] or [`RaggedBatch`][baclib.struct.RaggedBatch] from flattened Arrow columns.
+
+        Inverse of [`to_columns`][baclib.arrow.Arrow.to_columns]: resolves nested dotted prefixes,
+        coerces every column to its registered `Struct` dtype, unpacks ragged `Arrow.Column`
+        offsets/lengths, and fills absent `_shared_fields` with empty sentinels.
+
+        Args:
+            batch_cls: Target concrete `Batch` or `RaggedBatch` subclass to instantiate.
+            cols: Mapping of column names to imported NumPy arrays or `Arrow.Column` descriptors.
+            prefix: Optional dotted column prefix for nested batch reconstruction.
+
+        Returns:
+            Reconstructed immutable instance of `batch_cls`.
+
+        Raises:
+            KeyError: If a required non-shared column is missing from `cols`.
+        """
         if (custom := getattr(batch_cls, "_from_arrow_columns", None)) is not None:
             return custom(cols, prefix=prefix)
         if getattr(batch_cls, "_IS_RAGGED", False):
@@ -742,7 +951,20 @@ class Arrow:
 
     @classmethod
     def wrap_shared_column(cls, n_rows: int, val: Any) -> Column:
-        r"""Wrap a batch-wide shared array or `Arrow.Column` into an `n_rows`-length list column (stored at row 0)."""
+        r"""Wrap a batch-wide shared array or `Arrow.Column` into an `n_rows`-length list column stored at row 0.
+
+        Allows batch-level metadata tables (such as shared contig tables or alphabet LUTs) to ride
+        inside a flat Arrow table without duplicating the payload across all `n_rows` records: row
+        `0` spans `[0, len(val))` and rows `1..n_rows-1` are empty lists.
+
+        Args:
+            n_rows: Number of rows in the enclosing Arrow table.
+            val: Shared 1D NumPy array or `Arrow.Column` payload.
+
+        Returns:
+            [`Arrow.Column`][baclib.arrow.Arrow.Column] of length `max(n_rows, 0)` carrying `val`
+            in row `0`.
+        """
         if n_rows <= 0:
             return cls.Column(Types.EMPTY_I32, Types.EMPTY_I32, val, binary=False)
         v_len = len(val)

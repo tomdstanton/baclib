@@ -1,4 +1,51 @@
-"""Binary-first DSMZ StrainInfo v2 REST API client and SoA culture-collection models."""
+"""Binary-first DSMZ StrainInfo v2 REST API client and SoA culture-collection models.
+
+Queries the public DSMZ StrainInfo v2 API (`https://api.straininfo.dsmz.de/v2`) to resolve
+microbial strain identifiers (`SI-ID`s), culture collection numbers (`DSM 30083`, `ATCC 25238`,
+`NCTC`), type-strain flags, BacDive cross-reference IDs (`bacdive_id`), NCBI Taxonomy IDs,
+PubMed/DOI citations, and linked INSDC sequence and genome accessions (`GCA_`/`GCF_`) into
+contiguous Structure-of-Arrays [`StrainPassports`][baclib.client.dsmz.StrainPassports] batches.
+
+No API key is required for public StrainInfo v2 queries. [`StrainInfoClient`][baclib.client.dsmz.StrainInfoClient]
+applies a default `polite_delay=0.05` s and up to `max_concurrency=5` concurrent requests.
+
+Examples:
+    Pack StrainInfo v2 JSON objects offline into a zero-copy `StrainPassports` batch:
+
+    ```python
+    from baclib.client.dsmz import StrainPassports
+
+    raw = [
+        {
+            "strain": {
+                "siID": 104,
+                "bdID": 4831,
+                "typeStrain": True,
+                "taxon": {"name": "Escherichia coli", "ncbi": 562},
+                "relation": {"deposit": [{"designation": "DSM 30083"}]},
+                "sequence": [{"accessionNumber": "GCF_000005845.2", "type": "genome"}],
+            }
+        }
+    ]
+    batch = StrainPassports.from_raw_dicts(raw)
+    assert len(batch) == 1
+    assert batch[0].si_id == 104
+    assert batch[0].bacdive_id == 4831
+    assert batch[0].genome_accessions == b"GCF_000005845.2"
+    ```
+
+    Query culture collection numbers and fetch full strain passports over the network:
+
+    <!-- live-network -->
+    ```python
+    from baclib.client.dsmz import StrainInfoClient
+
+    with StrainInfoClient() as client:
+        si_ids = client.search_by_cc_no(b"DSM 30083")
+        passports = client.fetch_passports(si_ids)
+        assert len(passports) >= 1
+    ```
+"""
 
 import urllib.parse
 from collections.abc import Iterable, Sequence
@@ -12,7 +59,21 @@ from baclib.types import Types
 
 
 class StrainPassport(View["StrainPassports"]):
-    """Zero-copy scalar cursor for a DSMZ StrainInfo v2 passport in a [`StrainPassports`][baclib.client.dsmz.StrainPassports] batch."""
+    """Zero-copy scalar cursor for a DSMZ StrainInfo v2 passport in [`StrainPassports`][baclib.client.dsmz.StrainPassports].
+
+    Attributes:
+        si_id: Positive StrainInfo numeric identifier (`SI-ID`).
+        taxon_name: UTF-8 taxonomic name reported for the strain.
+        ncbi_taxid: NCBI Taxonomy numeric identifier (`0` if absent).
+        bacdive_id: Linked DSMZ BacDive numeric identifier (`0` if absent).
+        type_strain: Whether the strain is marked as a taxonomic type strain.
+        designations: Semicolon-delimited (`;`) UTF-8 culture-collection numbers and strain
+            designations.
+        pmids: Semicolon-delimited ASCII PubMed IDs associated with the strain.
+        dois: Semicolon-delimited UTF-8 DOIs associated with the strain.
+        sequence_accessions: Semicolon-delimited ASCII non-genome INSDC sequence accessions.
+        genome_accessions: Semicolon-delimited ASCII genome assembly accessions (`GCA_`/`GCF_`).
+    """
 
     __slots__ = ()
     _batch: StrainPassports
@@ -56,7 +117,21 @@ class StrainPassport(View["StrainPassports"]):
 
 
 class StrainPassports(Batch[StrainPassport]):
-    """Contiguous Structure-of-Arrays batch of DSMZ StrainInfo v2 passports."""
+    """Contiguous Structure-of-Arrays (SoA) batch of DSMZ StrainInfo v2 strain passports.
+
+    Attributes:
+        si_ids: 1D `int32` array of StrainInfo numeric identifiers (`SI-ID`s).
+        taxon_names: 1D fixed-width byte array of taxonomic names.
+        ncbi_taxids: 1D `int32` array of NCBI Taxonomy IDs (`0` when unannotated).
+        bacdive_ids: 1D `int32` array of linked BacDive IDs (`0` when unlinked).
+        type_strains: 1D boolean array flagging taxonomic type strains.
+        designations: 1D fixed-width byte array of `;`-delimited strain/deposit designations.
+        pmids: 1D fixed-width byte array of `;`-delimited PubMed IDs.
+        dois: 1D fixed-width byte array of `;`-delimited literature DOIs.
+        sequence_accessions: 1D fixed-width byte array of `;`-delimited non-genome sequence
+            accessions.
+        genome_accessions: 1D fixed-width byte array of `;`-delimited genome assembly accessions.
+    """
 
     si_ids: Types.Int32Array
     taxon_names: Types.BytesArray
@@ -71,7 +146,30 @@ class StrainPassports(Batch[StrainPassport]):
 
     @classmethod
     def from_raw_dicts(cls, items: Iterable[dict[str, Any]]) -> Self:
-        """Pack an iterable of StrainInfo `/v2/data/strain/max/` JSON objects into a `StrainPassports` SoA batch."""
+        """Pack StrainInfo `/v2/data/strain/max/` JSON objects into a `StrainPassports` batch.
+
+        Deduplicates culture-collection designations, literature identifiers, and INSDC
+        accessions per strain while preserving encounter order and skipping entries without a
+        positive integer `siID`.
+
+        Args:
+            items: Iterable of JSON dictionaries returned by `/v2/data/strain/max/{ids}`.
+
+        Returns:
+            Contiguous [`StrainPassports`][baclib.client.dsmz.StrainPassports] batch (empty if
+            no valid records are present).
+
+        Examples:
+            ```python
+            from baclib.client.dsmz import StrainPassports
+
+            batch = StrainPassports.from_raw_dicts(
+                [{"siID": 1, "taxon": {"name": "Bacillus subtilis", "ncbi": 1423}, "typeStrain": True}]
+            )
+            assert batch[0].ncbi_taxid == 1423
+            assert batch[0].type_strain is True
+            ```
+        """
         si_list: list[int] = []
         tax_list: list[bytes] = []
         ncbi_list: list[int] = []
@@ -167,7 +265,27 @@ class StrainPassports(Batch[StrainPassport]):
 
 
 class StrainInfoClient(Client):
-    """Client for the public DSMZ StrainInfo v2 REST API."""
+    """Rate-limited HTTP client for the public DSMZ StrainInfo v2 REST API.
+
+    Resolves culture collection numbers, strain designations, collection codes, and taxonomic
+    names to `SI-ID`s and batch-hydrates full strain passports with linked BacDive IDs and
+    genome accessions.
+
+    Attributes:
+        DEFAULT_BASE_URL: Default DSMZ StrainInfo v2 REST API root URL
+            (`https://api.straininfo.dsmz.de/v2`).
+
+    Examples:
+        <!-- live-network -->
+        ```python
+        from baclib.client.dsmz import StrainInfoClient
+
+        with StrainInfoClient() as client:
+            ids = client.search_by_cc_no(b"ATCC 25238")
+            passports = client.fetch_passports(ids)
+            assert len(passports) >= 1
+        ```
+    """
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.straininfo.dsmz.de/v2"
 
@@ -196,23 +314,77 @@ class StrainInfoClient(Client):
         return Types.EMPTY_I32
 
     def search_by_taxon(self, taxon_name: str | bytes) -> Types.Int32Array:
-        """Return all StrainInfo IDs (`SI-ID`s) for a species or genus name as a 1D `int32` array."""
+        """Search StrainInfo IDs (`SI-ID`s) matching a species or genus name.
+
+        Args:
+            taxon_name: Taxonomic name string or UTF-8 bytes queried against
+                `search/strain/tax_name/{taxon_name}`.
+
+        Returns:
+            1D `int32` NumPy array of matching positive `SI-ID`s (empty on HTTP 404 or no match).
+        """
         return self._search_ids(f"search/strain/tax_name/{urllib.parse.quote(self._to_str(taxon_name).strip())}")
 
     def search_by_cc_no(self, cc_no: str | bytes) -> Types.Int32Array:
-        """Return matching `SI-ID`s for a culture collection number (e.g. `b"ATCC 25238"`)."""
+        """Search StrainInfo IDs (`SI-ID`s) matching a culture collection number.
+
+        Args:
+            cc_no: Culture collection catalog identifier such as `b"DSM 30083"` or
+                `b"ATCC 25238"`.
+
+        Returns:
+            1D `int32` NumPy array of matching positive `SI-ID`s.
+        """
         return self._search_ids(f"search/strain/cc_no/{urllib.parse.quote(self._to_str(cc_no).strip())}")
 
     def search_by_designation(self, designation: str | bytes) -> Types.Int32Array:
-        """Return matching `SI-ID`s for an arbitrary strain designation."""
+        """Search StrainInfo IDs (`SI-ID`s) matching a strain designation.
+
+        Args:
+            designation: Strain designation string or UTF-8 bytes queried against
+                `search/strain/des/{designation}`.
+
+        Returns:
+            1D `int32` NumPy array of matching positive `SI-ID`s.
+        """
         return self._search_ids(f"search/strain/des/{urllib.parse.quote(self._to_str(designation).strip())}")
 
     def search_by_collection(self, collection_code: str | bytes) -> Types.Int32Array:
-        """Return all `SI-ID`s deposited in a culture collection (e.g. `b"CNCTC"`, `b"NCTC"`, `b"ATCC"`)."""
+        """List all StrainInfo IDs (`SI-ID`s) deposited in a culture collection.
+
+        Args:
+            collection_code: Acronym of the culture collection (for example `b"DSM"`,
+                `b"NCTC"`, `b"ATCC"`, or `b"CNCTC"`).
+
+        Returns:
+            1D `int32` NumPy array of positive `SI-ID`s held by that collection.
+        """
         return self._search_ids(f"search/strain/cc/{urllib.parse.quote(self._to_str(collection_code).strip())}")
 
     def fetch_passports(self, si_ids: Sequence[int] | Types.Int32Array, batch_size: int = 50) -> StrainPassports:
-        """Batch-fetch [`StrainPassports`][baclib.client.dsmz.StrainPassports] for `si_ids` via `/v2/data/strain/max/{ids}`."""
+        """Batch-fetch strain passports for one or more `SI-ID`s via `/v2/data/strain/max/{ids}`.
+
+        Deduplicates positive `SI-ID`s, partitions them into chunks of `batch_size`, dispatches
+        chunks concurrently via [`Client.map_batches`][baclib.client.base.Client.map_batches],
+        and packs all responses into a single SoA batch.
+
+        Args:
+            si_ids: Sequence or 1D `int32` array of StrainInfo numeric IDs.
+            batch_size: Maximum number of `SI-ID`s combined into a single HTTP request.
+
+        Returns:
+            Contiguous [`StrainPassports`][baclib.client.dsmz.StrainPassports] batch.
+
+        Examples:
+            <!-- live-network -->
+            ```python
+            from baclib.client.dsmz import StrainInfoClient
+
+            with StrainInfoClient() as client:
+                passports = client.fetch_passports([104, 105], batch_size=25)
+                assert len(passports) >= 1
+            ```
+        """
         raw_seq = si_ids.tolist() if isinstance(si_ids, np.ndarray) else si_ids
         if not (unique_ids := list(dict.fromkeys(v for x in raw_seq if (v := int(x)) > 0))):
             return StrainPassports.empty()
@@ -229,5 +401,15 @@ class StrainInfoClient(Client):
         return StrainPassports.from_raw_dicts(d for res in batches for d in res)
 
     def fetch_taxon_passports(self, taxon_name: str | bytes, batch_size: int = 50) -> StrainPassports:
-        """Search all strains for `taxon_name` and batch-fetch their [`StrainPassports`][baclib.client.dsmz.StrainPassports]."""
+        """Search all strains for `taxon_name` and batch-fetch their full strain passports.
+
+        Args:
+            taxon_name: Species or genus name passed to
+                [`search_by_taxon`][baclib.client.dsmz.StrainInfoClient.search_by_taxon].
+            batch_size: Maximum `SI-ID`s fetched per `/v2/data/strain/max/` request.
+
+        Returns:
+            Contiguous [`StrainPassports`][baclib.client.dsmz.StrainPassports] batch for all
+            matching strains.
+        """
         return self.fetch_passports(self.search_by_taxon(taxon_name), batch_size=batch_size)

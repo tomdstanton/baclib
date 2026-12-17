@@ -1,15 +1,60 @@
-r"""ASCII-based biological alphabets, physicochemical residue scales, translation tables, and genetic codes.
+r"""ASCII biological alphabets, 256-byte lookup tables, physicochemical residue scales, and genetic codes.
 
-This module provides high-performance ASCII alphabet definitions ([`Alphabet`][baclib.seq.alphabet.Alphabet])
-with pre-computed 256-byte lookup tables for instant $O(1)$ k-mer bit-packing and reduced alphabet
-transformations, physicochemical residue property scales ([`ResidueScale`][baclib.seq.alphabet.ResidueScale]),
-and translation tables ([`GeneticCode`][baclib.seq.alphabet.GeneticCode]) for vectorised parallel protein translation.
+This module bridges low-level systems engineering and microbial genomics by compiling biological
+alphabets, amino-acid property scales, and NCBI translation tables into compact, read-only 256-byte
+lookup tables (LUTs) that stay resident in L1 CPU cache. Every ASCII byte maps in $O(1)$ time with
+zero branching for 2-bit/5-bit $k$-mer bit-packing, SIMD reverse complementation, reduced-alphabet
+protein seeding, and vectorized 6-frame translation.
 
-Classes:
-    [`Alphabet`][baclib.seq.alphabet.Alphabet]: ASCII biological alphabet representation with dual LUTs.
-    [`AlphabetSniffer`][baclib.seq.alphabet.AlphabetSniffer]: Vectorized 256-byte LUT engine inferring `DNA`, `RNA`, or `AMINO`.
-    [`ResidueScale`][baclib.seq.alphabet.ResidueScale]: Immutable physicochemical residue property scale with 256-byte `float64` LUT.
-    [`GeneticCode`][baclib.seq.alphabet.GeneticCode]: Translation table and genetic code representation.
+In bacterial, archaeal, and plastid genomes, coding sequences frequently initiate at alternative start
+codons (`GTG`, `TTG`, and more rarely `CTG`, `ATT`, `ATC`, `ATA`) that are translated as N-terminal
+formylmethionine (`M`) under NCBI Translation Table 11 (`GeneticCode.BACTERIAL`), while Mollicutes
+lineages reassign `TGA` from a stop codon (`*`) to tryptophan (`W`) under NCBI Translation Table 4
+(`GeneticCode.MYCOPLASMA`).
+
+Coordinate and LUT layout:
+    - `Alphabet.kmer_lut`: 256-entry `uint8` table mapping primary symbols (case-insensitively, plus
+      chemical aliases such as `U` $\to$ `T` in `DNA`) to dense codes $c \in \{0, \dots, K - 1\}$ and
+      all unknown/wildcard bytes (`N`, `X`, gaps) to sentinel $K$.
+    - `Alphabet.complement_lut`: 256-entry `uint8` ASCII complementation table preserving letter case
+      for complement-capable nucleotide alphabets (`DNA`, `RNA`).
+    - `GeneticCode.codon_map`: $5 \times 5 \times 5 = 125$-entry `uint8` LUT indexed by
+      $25 b_0 + 5 b_1 + b_2$ where $b_j \in \{0, 1, 2, 3\}$ encodes `{A, C, G, T}` and $b_j = 4$
+      encodes any ambiguous byte (mapping directly to `X`).
+    - `GeneticCode.start_mask_64` / `stop_mask_64`: 64-entry $(4 \times 4 \times 4)$ binary masks
+      indexed by $(b_0 \ll 4) \mid (b_1 \ll 2) \mid b_2$ for branchless ORF boundary scanning.
+
+Examples:
+    Inspect dense alphabet LUTs, sniff unknown sequence bytes, and compare bacterial Table 11 against
+    Mollicutes Table 4 translation:
+
+    ```python
+    import numpy as np
+    from baclib.seq.alphabet import Alphabet, AlphabetSniffer, GeneticCode, ResidueScale
+    from baclib.seq.models import Seqs
+
+    # Case-insensitive and U->T alias lookup in O(1)
+    assert Alphabet.DNA.kmer_lut[ord("a")] == Alphabet.DNA.kmer_lut[ord("A")] == 0
+    assert Alphabet.DNA.kmer_lut[ord("U")] == Alphabet.DNA.kmer_lut[ord("T")] == 3
+    assert Alphabet.DNA.complement_lut[ord("G")] == ord("C")
+
+    # Vectorized alphabet sniffing across DNA, RNA, and amino-acid bytes
+    assert AlphabetSniffer.DEFAULT.sniff(b"ATGGCCCGTTAA") is Alphabet.DNA
+    assert AlphabetSniffer.DEFAULT.sniff(b"AUGGCCCGUUAA") is Alphabet.RNA
+    assert AlphabetSniffer.DEFAULT.sniff(b"MKQLEDKVEELLSKNYHLENEVARLKKLV") is Alphabet.AMINO
+
+    # Table 11 treats TGA as stop (*), whereas Table 4 translates TGA as tryptophan (W)
+    cds = Seqs.from_parts([b"orf_1"], [b"GTGTGAGCTTAA"])
+    p11 = cds.translate(GeneticCode.BACTERIAL)
+    p4 = cds.translate(GeneticCode.MYCOPLASMA)
+    assert bytes(p11[0].seq) == b"V*A*"
+    assert bytes(p4[0].seq) == b"VWA*"
+    assert bytes(GeneticCode.BACTERIAL.patch_initiator_met(cds, p11)[0].seq) == b"M*A*"
+
+    # Physicochemical projection via L1-resident float64 LUT
+    hydro = ResidueScale.KYTE_DOOLITTLE.map_bytes(np.frombuffer(b"AILV", dtype=np.uint8))
+    assert float(hydro.mean()) > 3.0
+    ```
 """
 
 from collections.abc import Buffer
@@ -25,13 +70,65 @@ from baclib.types import Types
 
 # Classes --------------------------------------------------------------------------------------------------------------
 class Alphabet(Struct, eq=False):
-    r"""Predefined ASCII biological alphabet with pre-computed 256-byte lookup tables.
+    r"""Immutable ASCII biological alphabet with pre-computed 256-byte lookup tables.
 
-    Provides pre-computed 256-element `uint8` lookup tables:
-    - `kmer_lut`: Maps ASCII byte values to dense $[0 \dots K-1]$ integers (with unknown bytes mapped to $K$)
-      for on-the-fly rolling k-mer, minimizer, and syncmer bit-packing in L1 cache.
-    - `complement_lut`: 256-element ASCII byte translation table for nucleotide complementation (or empty if
-      the alphabet does not have a complement).
+    Compiles a primary symbol set of size $K$, optional Watson-Crick complements, and symbol aliases
+    into read-only 256-entry `uint8` lookup tables (`kmer_lut`, `complement_lut`, `comp_kmer_lut`).
+    Each primary symbol requires $\lceil \log_2 K \rceil$ bits (`bits_per_char`), allowing up to
+    $\lfloor 64 / \lceil \log_2 K \rceil \rfloor$ symbols to be bit-packed into a 64-bit integer word
+    (e.g., 32 bases at 2 bits/base for `DNA`/`RNA`, or 12 residues at 5 bits/residue for `AMINO`).
+
+    Predefined class singletons:
+        - `Alphabet.DNA`: 4-symbol `{A, C, G, T}` with `TGCA` complements and alias `U -> T` (`default_k=21`).
+        - `Alphabet.RNA`: 4-symbol `{A, C, G, U}` with `UGCA` complements and alias `T -> U` (`default_k=21`).
+        - `Alphabet.AMINO`: 20 canonical amino acids with aliases `U -> C`, `O -> K`, `B -> D`, `Z -> E`,
+          `J -> L` (`default_k=7`).
+        - `Alphabet.DAYHOFF`: 6-group Dayhoff physicochemical reduction (`ADKLFC`) for distant protein seeding.
+        - `Alphabet.MURPHY`: 10-group Murphy amino-acid reduction (`LFAGSPCEKH`) for sensitive homology search.
+        - `Alphabet.MMSEQS`: 12-group MMseqs2 linclust reduction (`ALIKENFCGHPW`) for fast protein clustering.
+        - `Alphabet.AMINO_BACKGROUND`: Normalized 20-element `float64` Robinson-Robinson amino-acid background
+          frequencies aligned to `Alphabet.AMINO.symbols`.
+
+    Attributes:
+        symbols: 1D `uint8` array of $K$ uppercase primary ASCII symbol bytes.
+        complement: Optional 1D `uint8` array of $K$ Watson-Crick complement bytes aligned with `symbols`
+            (empty for non-complementary alphabets such as proteins).
+        aliases: Optional `(M, 2)` `uint8` array of `(source, target)` ASCII byte alias pairs mapped to
+            the same dense index and complement as `target`.
+        default_k: Recommended default $k$-mer length for sketching and indexing (`21` for nucleotides,
+            `7` for amino-acid alphabets when omitted).
+        bits_per_char: Minimum bit-width $\lceil \log_2 K \rceil$ required to encode one primary symbol.
+        kmer_lut: Read-only 256-entry `uint8` LUT mapping ASCII bytes (case-insensitively, including
+            aliases) to dense codes $0 \dots K - 1$, and all other bytes to sentinel $K$.
+        complement_lut: Read-only 256-entry `uint8` ASCII complementation table preserving letter case
+            (maps unknowns to `N`/`n`), or empty if `complement` is empty.
+        comp_kmer_lut: Read-only 256-entry `uint8` LUT equal to `kmer_lut[complement_lut]`, fusing
+            complementation and dense encoding into a single $O(1)$ lookup (empty if non-complementary).
+
+    References:
+        - Dayhoff, M. O., Schwartz, R. M., & Orcutt, B. C. (1978). A model of evolutionary change in
+          proteins. *Atlas of Protein Sequence and Structure*, 5(3), 345–352.
+        - Robinson, A. B., & Robinson, L. R. (1991). Distribution of glutamine and asparagine residues
+          and their near neighbors in peptides and proteins. *PNAS*, 88(20), 8880–8884.
+        - Murphy, L. R., Wallqvist, A., & Levy, R. M. (2000). Simplified amino acid alphabets for
+          protein fold recognition and implications for folding. *Protein Engineering*, 13(3), 149–152.
+        - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching for
+          the analysis of massive data sets. *Nature Biotechnology*, 35(11), 1026–1028.
+
+    Examples:
+        Verify bit-width, dense encoding, and reduced-alphabet clustering across `DNA` and `MURPHY`:
+
+        ```python
+        from baclib.seq.alphabet import Alphabet
+
+        assert Alphabet.DNA.bits_per_char == 2
+        assert Alphabet.AMINO.bits_per_char == 5
+        assert Alphabet.DNA.supports_canonical and not Alphabet.AMINO.supports_canonical
+        assert ord("g") in Alphabet.DNA and ord("N") not in Alphabet.DNA
+        # Hydrophobic branched residues I, L, V collapse to the same bin in Alphabet.MURPHY
+        assert Alphabet.MURPHY.kmer_lut[ord("I")] == Alphabet.MURPHY.kmer_lut[ord("L")]
+        assert Alphabet.MURPHY.kmer_lut[ord("V")] == Alphabet.MURPHY.kmer_lut[ord("L")]
+        ```
     """
 
     symbols: Types.UInt8Array
@@ -106,7 +203,34 @@ class Alphabet(Struct, eq=False):
         default: Any,
         wildcard_value: Any = None,
     ) -> np.ndarray[Any, Any]:
-        r"""Build a read-only 256-entry case-insensitive, alias-aware ASCII lookup table for `symbol_values`."""
+        r"""Build a read-only 256-entry case-insensitive, alias-aware ASCII lookup table.
+
+        Maps every primary symbol in `self.symbols` (both uppercase and lowercase) and every configured
+        alias pair in `self.aliases` to the corresponding entry in `symbol_values` in $O(K + |\text{aliases}|)$
+        time, leaving all remaining byte positions set to `default`.
+
+        Args:
+            symbol_values: 1D array of length $K$ (`len(self)`) whose $i$-th entry corresponds to
+                `self.symbols[i]`.
+            default: Scalar fill value assigned to out-of-alphabet ASCII bytes.
+            wildcard_value: Optional override assigned to uppercase and lowercase `self.wildcard_byte`
+                (`N`/`n` for complementary alphabets, `X`/`x` otherwise). Defaults to `None` (keeps `default`).
+
+        Returns:
+            Read-only 256-element NumPy array with the same dtype as `symbol_values`.
+
+        Examples:
+            Build a 256-byte GC indicator table for `Alphabet.DNA`:
+
+            ```python
+            import numpy as np
+            from baclib.seq.alphabet import Alphabet
+
+            gc_lut = Alphabet.DNA.build_lut(np.array([0, 1, 1, 0], dtype=np.uint8), default=np.uint8(0))
+            assert gc_lut[ord("G")] == 1 and gc_lut[ord("c")] == 1
+            assert gc_lut[ord("A")] == 0 and gc_lut[ord("N")] == 0
+            ```
+        """
         lut = np.full(256, default, dtype=symbol_values.dtype)
         self._populate_lut(lut, self.symbols, self.aliases, symbol_values)
         if wildcard_value is not None:
@@ -117,7 +241,11 @@ class Alphabet(Struct, eq=False):
         return lut
 
     def __post_init__(self) -> None:
-        r"""Build and lock lookup tables and derived bit-depth metadata."""
+        r"""Validate `complement` length and populate read-only lookup tables and bit-depth metadata.
+
+        Raises:
+            ValueError: If `complement` is non-empty and its length differs from `len(symbols)`.
+        """
         n_syms = len(self.symbols)
         if len(self.complement) > 0 and len(self.complement) != n_syms:
             raise ValueError(
@@ -154,7 +282,7 @@ class Alphabet(Struct, eq=False):
 
     @property
     def supports_canonical(self) -> bool:
-        r"""Whether this alphabet supports reverse-complement canonicalization."""
+        r"""Whether this alphabet defines Watson-Crick complements and supports canonical reverse complementation."""
         return len(self.complement_lut) > 0
 
     @property
@@ -167,7 +295,14 @@ class Alphabet(Struct, eq=False):
         return len(self.symbols)
 
     def __contains__(self, item: int) -> bool:
-        r"""Check if an ASCII byte integer value is a valid member of this alphabet."""
+        r"""Return whether an integer ASCII byte value belongs to this alphabet (case-insensitively, including aliases).
+
+        Args:
+            item: Integer ASCII byte code in `[0, 255]`.
+
+        Returns:
+            `True` if `item` maps to a primary symbol index `< len(self)`, otherwise `False`.
+        """
         return 0 <= item < 256 and bool(self.kmer_lut[item] < len(self.symbols))
 
 
@@ -213,15 +348,44 @@ Alphabet.MMSEQS = Alphabet(
 
 # Sequence Alphabet Sniffing -------------------------------------------------------------------------------------------
 class AlphabetSniffer(Struct, eq=False):
-    r"""Vectorized 256-byte LUT engine inferring [`Alphabet.DNA`][baclib.seq.alphabet.Alphabet], `RNA`, or `AMINO`.
+    r"""Vectorized 256-byte LUT engine inferring `Alphabet.DNA`, `Alphabet.RNA`, or `Alphabet.AMINO`.
 
-    Classifies up to `max_bytes` of raw ASCII sequence bytes into 6 disjoint classes via a locked 256-byte LUT:
+    Distinguishes nucleotide contigs (which may include IUPAC ambiguity codes such as `R`, `Y`, `S`, `W`,
+    `K`, `M`, `B`, `D`, `H`, `V`, and `N`) from bacterial protein sequences in $O(\min(N, \text{max\_bytes}))$
+    time without string decoding or regex scanning. Each sampled byte is classified via a locked 256-entry
+    `uint8` LUT into 6 disjoint classes and aggregated with `np.bincount`:
+
     - `1`: shared core bases (`A, C, G`),
-    - `2`: `T` (DNA primary base; ~5.5% Threonine in proteins),
-    - `3`: `U` (RNA primary base; rare Selenocysteine in proteins),
-    - `4`: strict protein-only residues (`E, F, I, L, P, Q, Z, J, O` — disjoint from all 15 IUPAC nucleotide symbols),
-    - `5`: IUPAC degenerate nucleotide codes shared with canonical amino acids (`D, H, K, M, R, S, V, W, Y, B`),
+    - `2`: `T` (DNA primary base; ~5.5% threonine in proteins),
+    - `3`: `U` (RNA primary base; rare selenocysteine in proteins),
+    - `4`: strict protein-only residues (`E, F, I, L, P, Q, Z, J, O` ,  disjoint from all 15 IUPAC nucleotide codes),
+    - `5`: IUPAC degenerate nucleotide codes overlapping canonical amino acids (`D, H, K, M, R, S, V, W, Y, B`),
     - `0`: neutral/ignored bytes (`N, X, -, ., *, ?`, whitespace, digits).
+
+    If any class-4 residue occurs, or if class-5 bytes exceed `amino_ambig_threshold` of all informative
+    bytes (classes 1, 2, 3, and 5), the input is classified as [`Alphabet.AMINO`][baclib.seq.alphabet.Alphabet];
+    otherwise `U` vs `T` counts select `Alphabet.RNA` or `Alphabet.DNA`.
+
+    Attributes:
+        max_bytes: Maximum prefix length in bytes inspected per call (`>= 1`). Defaults to `65536`.
+        amino_ambig_threshold: Maximum fraction of shared IUPAC/amino-acid letters (`D, H, K, M, R, S, V, W, Y, B`)
+            tolerated before classifying a sequence without class-4 residues as `AMINO`. Defaults to `0.20`.
+        default: Fallback [`Alphabet`][baclib.seq.alphabet.Alphabet] returned for empty or all-wildcard
+            (`N`/`X`/gap) inputs. Defaults to `Alphabet.DNA`.
+        lut: Read-only 256-entry `uint8` byte-classification LUT built in `__post_init__`.
+
+    Examples:
+        Sniff IUPAC-ambiguous bacterial DNA, RNA, and short peptides:
+
+        ```python
+        from baclib.seq.alphabet import Alphabet, AlphabetSniffer
+
+        sniffer = AlphabetSniffer.DEFAULT
+        assert sniffer.sniff(b"ATGRYNNACGTACGT") is Alphabet.DNA
+        assert sniffer.sniff(b"AUGCGAUUACCG") is Alphabet.RNA
+        assert sniffer.sniff(b"MKKLLVAG") is Alphabet.AMINO
+        assert sniffer(b"NNNNN") is Alphabet.DNA
+        ```
     """
 
     max_bytes: int = 65536
@@ -232,6 +396,11 @@ class AlphabetSniffer(Struct, eq=False):
     DEFAULT: ClassVar[AlphabetSniffer]
 
     def __post_init__(self) -> None:
+        r"""Validate `max_bytes` and `amino_ambig_threshold` and populate the read-only 256-byte LUT.
+
+        Raises:
+            ValueError: If `max_bytes < 1` or `amino_ambig_threshold` lies outside `[0.0, 1.0]`.
+        """
         if self.max_bytes < 1:
             raise ValueError(f"max_bytes must be >= 1, got {self.max_bytes}.")
         if not (0.0 <= self.amino_ambig_threshold <= 1.0):
@@ -250,7 +419,19 @@ class AlphabetSniffer(Struct, eq=False):
         object.__setattr__(self, "lut", lut)
 
     def sniff(self, data: Buffer | Types.UInt8Array | Any) -> Alphabet:
-        r"""Infer [`Alphabet.DNA`][baclib.seq.alphabet.Alphabet], `Alphabet.RNA`, or `Alphabet.AMINO` from `data`."""
+        r"""Infer `Alphabet.DNA`, `Alphabet.RNA`, or `Alphabet.AMINO` from raw bytes or a sequence container.
+
+        Inspects at most `self.max_bytes` active bytes in $O(\min(N, \text{max\_bytes}))$ time. Accepts
+        `Seqs`, `Seq`, NumPy arrays, or any Python `Buffer` (`bytes`, `bytearray`, `memoryview`).
+
+        Args:
+            data: Input sequence buffer, NumPy byte array, [`Seq`][baclib.seq.models.Seq], or
+                [`Seqs`][baclib.seq.models.Seqs] container to classify.
+
+        Returns:
+            Inferred [`Alphabet`][baclib.seq.alphabet.Alphabet] singleton (`Alphabet.DNA`,
+            `Alphabet.RNA`, or `Alphabet.AMINO`), or `self.default` if no informative bytes are present.
+        """
         seqs_attr: Any = getattr(data, "seqs", None)
         bounds_attr: Any = getattr(data, "active_bounds", None)
         seq_attr: Any = getattr(data, "seq", None)
@@ -279,7 +460,14 @@ class AlphabetSniffer(Struct, eq=False):
         return Alphabet.RNA if int(counts[3]) > int(counts[2]) else Alphabet.DNA
 
     def __call__(self, data: Buffer | Types.UInt8Array | Any) -> Alphabet:
-        r"""Alias for [`sniff`][baclib.seq.alphabet.AlphabetSniffer.sniff]."""
+        r"""Infer the biological alphabet of `data` by delegating to [`sniff`][baclib.seq.alphabet.AlphabetSniffer.sniff].
+
+        Args:
+            data: Input sequence buffer, NumPy array, or sequence container.
+
+        Returns:
+            Inferred [`Alphabet`][baclib.seq.alphabet.Alphabet] singleton.
+        """
         return self.sniff(data)
 
 
@@ -288,17 +476,45 @@ AlphabetSniffer.DEFAULT = AlphabetSniffer()
 
 # Physicochemical Residue Scales ---------------------------------------------------------------------------------------
 class ResidueScale(Struct, eq=False):
-    r"""Immutable physicochemical residue property scale with a pre-computed 256-entry `float64` ASCII lookup table.
+    r"""Immutable physicochemical residue property scale with a pre-computed 256-entry `float64` LUT.
 
-    Maps each valid ASCII character byte in `alphabet` (including lowercase bytes and chemical `alphabet.aliases`)
-    to its `float64` property value in $O(1)$ time, while mapping wildcard characters (`X` for proteins, `N` for
-    nucleotides) and out-of-alphabet bytes to `unknown_value`.
+    Projects every valid ASCII byte in `alphabet` (case-insensitively, propagating chemical aliases
+    such as `U -> C` and `O -> K` in `Alphabet.AMINO`) to a scalar `float64` property value in $O(1)$
+    time via a 2 KiB L1-resident lookup table, while mapping wildcard bytes (`X`/`N`) and out-of-alphabet
+    characters to `unknown_value`. Useful for sliding-window bacterial transmembrane-helix hydropathy,
+    signal-peptide charge profiling, and structural property tracks across entire proteomes.
+
+    Predefined class singletons (ordered by `Alphabet.AMINO.symbols`):
+        - `ResidueScale.KYTE_DOOLITTLE`: Kyte-Doolittle hydropathy index (`[-4.5, +4.5]`).
+        - `ResidueScale.CHARGE`: Net side-chain charge near physiological pH (`D`/`E` $= -1.0$,
+          `K`/`R` $= +1.0$, `H` $= +0.25$).
+        - `ResidueScale.AROMATICITY`: Binary aromatic side-chain indicator (`F`, `W`, `Y` $= 1.0$).
+        - `ResidueScale.LENGTH`: Side-chain steric length in ångströms.
+        - `ResidueScale.WIDTH`: Side-chain steric width in ångströms.
 
     Attributes:
-        alphabet (Alphabet): Underlying biological [`Alphabet`][baclib.seq.alphabet.Alphabet].
-        values (Types.Float64Array): 1D `(len(alphabet),)` `float64` property values ordered by `alphabet.symbols`.
-        unknown_value (float): Value assigned to wildcard (`X`/`N`) and out-of-alphabet bytes. Defaults to `0.0`.
-        lut (Types.Float64Array): Read-only 256-entry `float64` ASCII lookup table.
+        alphabet: Underlying biological [`Alphabet`][baclib.seq.alphabet.Alphabet].
+        values: 1D `float64` array of length `len(alphabet)` ordered by `alphabet.symbols`.
+        unknown_value: Value assigned to wildcard (`X`/`N`) and out-of-alphabet bytes. Defaults to `0.0`.
+        lut: Read-only 256-entry `float64` ASCII lookup table built in `__post_init__`.
+
+    References:
+        - Kyte, J., & Doolittle, R. F. (1982). A simple method for displaying the hydropathic character
+          of a protein. *Journal of Molecular Biology*, 157(1), 105–132.
+
+    Examples:
+        Evaluate mean hydropathy and net charge of hydrophobic vs. basic peptide motifs:
+
+        ```python
+        import numpy as np
+        from baclib.seq.alphabet import ResidueScale
+
+        tm_helix = np.frombuffer(b"AILVFFIILV", dtype=np.uint8)
+        basic_tail = np.frombuffer(b"KKRRK", dtype=np.uint8)
+        assert float(ResidueScale.KYTE_DOOLITTLE.map_bytes(tm_helix).mean()) > 3.0
+        assert float(ResidueScale.CHARGE.map_bytes(basic_tail).sum()) == 5.0
+        assert ResidueScale.AROMATICITY[b"W"] == 1.0
+        ```
     """
 
     alphabet: Alphabet
@@ -313,7 +529,11 @@ class ResidueScale(Struct, eq=False):
     WIDTH: ClassVar[ResidueScale]
 
     def __post_init__(self) -> None:
-        r"""Validate `values` length and populate the read-only 256-entry `float64` lookup table."""
+        r"""Validate `values` length and build the read-only 256-entry `float64` lookup table.
+
+        Raises:
+            ValueError: If `len(self.values) != len(self.alphabet.symbols)`.
+        """
         syms = self.alphabet.symbols
         if len(self.values) != len(syms):
             raise ValueError(
@@ -324,11 +544,22 @@ class ResidueScale(Struct, eq=False):
         object.__setattr__(self, "lut", self.alphabet.build_lut(self.values, default=unk, wildcard_value=unk))
 
     def __len__(self) -> int:
-        r"""Number of primary symbols in the underlying alphabet."""
+        r"""Return the number of primary symbols defined in this scale."""
         return len(self.values)
 
     def __getitem__(self, item: int | bytes) -> float:
-        r"""Return the `float64` scale value for a single ASCII byte integer (`0..255`) or 1-byte `bytes`."""
+        r"""Return the `float64` scale value for a single ASCII byte integer (`0..255`) or 1-byte `bytes` key.
+
+        Args:
+            item: Integer ASCII code in `[0, 255]` or a 1-byte `bytes` character (e.g., `b"W"`).
+
+        Returns:
+            Scalar `float` property value from `self.lut`.
+
+        Raises:
+            ValueError: If `item` is a `bytes` object whose length is not `1`.
+            IndexError: If an integer `item` lies outside `[0, 255]`.
+        """
         match item:
             case bytes():
                 if len(item) != 1:
@@ -341,7 +572,16 @@ class ResidueScale(Struct, eq=False):
         return float(self.lut[idx])
 
     def map_bytes(self, seq_bytes: Types.UInt8Array) -> Types.Float64Array:
-        r"""Map an array of ASCII sequence bytes to `float64` property values via vectorized LUT indexing."""
+        r"""Map an array of ASCII sequence bytes to `float64` property values via vectorized LUT indexing.
+
+        Runs in $O(N)$ time with a single contiguous gather `self.lut[seq_bytes]`.
+
+        Args:
+            seq_bytes: 1D `uint8` array of ASCII sequence bytes.
+
+        Returns:
+            1D `float64` array of residue property values aligned element-wise with `seq_bytes`.
+        """
         return self.lut[seq_bytes]
 
 
@@ -457,12 +697,70 @@ ResidueScale.WIDTH = ResidueScale(
 
 # Genetic Code Class ---------------------------------------------------------------------------------------------------
 class GeneticCode(Struct, eq=False):
-    r"""Predefined genetic code table for parallel codon translation and ORF boundary scoring.
+    r"""Predefined NCBI genetic code table for parallel SIMD codon translation and ORF boundary scanning.
+
+    Compiles a 64-codon translation mapping and start-codon set into two compact read-only lookup
+    structures for branchless Rust SIMD kernels:
+
+    - A $5 \times 5 \times 5 = 125$-entry `codon_map` indexed by $i_{125} = 25 b_0 + 5 b_1 + b_2$,
+      where $b_j \in \{0, 1, 2, 3\}$ encodes `{A, C, G, T}` (with `U` aliased to `T`) and $b_j = 4$
+      encodes any ambiguous/out-of-alphabet byte, directly producing `ord("X")` without extra branches.
+    - Three 64-entry $(4 \times 4 \times 4)$ binary masks indexed by
+      $i_{64} = (b_0 \ll 4) \mid (b_1 \ll 2) \mid b_2$ (`start_mask_64`, `primary_start_mask_64`,
+      `stop_mask_64`) for deterministic 6-frame ORF boundary detection.
+
+    In microbial genomics, bacterial, archaeal, and plastid genomes follow NCBI Translation Table 11
+    (`GeneticCode.BACTERIAL`), where alternative initiator codons `GTG` and `TTG` (plus rarer
+    `CTG`/`ATT`/`ATC`/`ATA`) encode N-terminal formylmethionine (`M`) at translation initiation even
+    though they decode internally as `V`, `L`, or `I`. Mollicutes lineages (`Mycoplasma`, `Spiroplasma`)
+    follow NCBI Translation Table 4 (`GeneticCode.MYCOPLASMA`), reassigning `TGA` from stop (`*`) to
+    tryptophan (`W`).
+
+    Predefined class singletons:
+        - `GeneticCode.STANDARD`: NCBI Table 1 (universal nuclear code; primary start `ATG`).
+        - `GeneticCode.MYCOPLASMA`: NCBI Table 4 (`TGA -> W`; primary starts `ATG`/`GTG`/`TTG`).
+        - `GeneticCode.BACTERIAL`: NCBI Table 11 (bacterial, archaeal, and plant plastid code;
+          primary starts `ATG`/`GTG`/`TTG`, extended starts `TTG`/`CTG`/`ATT`/`ATC`/`ATA`/`ATG`/`GTG`).
 
     Attributes:
-        codons (Types.UInt8Array[int, int]): `(64, 4)` `uint8` matrix where each row `[b1, b2, b3, aa]` maps a
-            3-base ASCII nucleotide triplet to its translated ASCII amino acid character (`*` for stop codons).
-        starts (Types.UInt8Array[int, int]): `(N, 3)` `uint8` matrix of valid start codon ASCII triplets.
+        codons: `(64, 4)` `uint8` matrix where each row `[b0, b1, b2, aa]` maps an uppercase ASCII
+            nucleotide triplet to its translated ASCII amino-acid byte (`*` for stop codons).
+        starts: `(N, 3)` `uint8` matrix of all valid NCBI start-codon ASCII triplets for this table.
+        table_id: NCBI translation table identifier (`1`, `4`, or `11`). Defaults to `11`.
+        primary_starts: `(M, 3)` `uint8` matrix of primary initiator triplets used when alternative
+            rare starts are disabled (defaults to `ATG`, `GTG`, `TTG`).
+        codon_map: Read-only 125-entry `uint8` $(5 \times 5 \times 5)$ codon translation LUT.
+        start_mask_64: Read-only 64-entry `uint8` binary mask (`1` for all triplets in `starts`).
+        primary_start_mask_64: Read-only 64-entry `uint8` binary mask (`1` for `primary_starts`).
+        stop_mask_64: Read-only 64-entry `uint8` binary mask (`1` for stop codons translating to `*`).
+
+    References:
+        - Elzanowski, A., & Ostell, J. The Genetic Codes. National Center for Biotechnology Information
+          (NCBI Taxonomy).
+
+    Examples:
+        Resolve NCBI tables by integer ID, inspect start/stop codon masks, and translate a bacterial
+        `TTG`-initiated coding sequence with N-terminal formylmethionine patching:
+
+        ```python
+        from baclib.seq.alphabet import Alphabet, GeneticCode
+        from baclib.seq.models import Seqs
+
+        bact = GeneticCode.from_table(11)
+        myco = GeneticCode.from_table(4)
+        start_mask, stop_mask = bact.codon_masks_64(Alphabet.DNA, primary_only=True)
+        assert int(start_mask.sum()) == 3  # ATG, GTG, TTG
+        assert int(stop_mask.sum()) == 3   # TAA, TAG, TGA
+
+        _, myco_stops = myco.codon_masks_64(Alphabet.DNA)
+        assert int(myco_stops.sum()) == 2  # TAA, TAG only (TGA encodes W)
+
+        cds = Seqs.from_parts([b"recA_frag"], [b"TTGGCTGAATAA"])
+        raw_prot = cds.translate(bact, to_stop=True)
+        assert bytes(raw_prot[0].seq) == b"LAE"
+        patched = bact.patch_initiator_met(cds, raw_prot)
+        assert bytes(patched[0].seq) == b"MAE"
+        ```
     """
 
     @staticmethod
@@ -548,7 +846,22 @@ class GeneticCode(Struct, eq=False):
         *,
         primary_only: bool = False,
     ) -> tuple[Types.UInt8Array, Types.UInt8Array]:
-        r"""Return `(start_mask_64, stop_mask_64)` (`uint8` `0`/`1` arrays of length 64) mapped through `alphabet`."""
+        r"""Return 64-entry `(4x4x4)` start and stop codon masks indexed under `alphabet.kmer_lut`.
+
+        Returns pre-computed locked masks in $O(1)$ when `alphabet is Alphabet.DNA`, or remaps the
+        start and stop triplets through `alphabet.kmer_lut` for custom 4-symbol nucleotide alphabets.
+
+        Args:
+            alphabet: 4-base nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet] defining dense base
+                indices $0 \dots 3$. Defaults to `Alphabet.DNA`.
+            primary_only: If `True`, return masks over `self.primary_starts` (`ATG`/`GTG`/`TTG` for
+                Table 11 and Table 4; `ATG` for Table 1) instead of all NCBI `self.starts`.
+                Defaults to `False`.
+
+        Returns:
+            Tuple `(start_mask_64, stop_mask_64)` of read-only 64-element `uint8` arrays containing
+            `1` at valid start/stop codon indices and `0` elsewhere.
+        """
         if alphabet is Alphabet.DNA:
             return (self.primary_start_mask_64 if primary_only else self.start_mask_64), self.stop_mask_64
         start_mask = np.zeros(64, dtype=np.uint8)
@@ -563,7 +876,18 @@ class GeneticCode(Struct, eq=False):
 
     @classmethod
     def from_table(cls, table_id: int) -> GeneticCode:
-        r"""Resolve an NCBI translation table ID (`1`, `4`, or `11`) to its canonical `GeneticCode` singleton."""
+        r"""Resolve an NCBI translation table ID (`1`, `4`, or `11`) to its canonical `GeneticCode` singleton.
+
+        Args:
+            table_id: Integer NCBI genetic code table identifier (`1` = standard, `4` = Mycoplasma/Spiroplasma,
+                `11` = bacterial/archaeal/plant plastid).
+
+        Returns:
+            Canonical [`GeneticCode`][baclib.seq.alphabet.GeneticCode] singleton matching `table_id`.
+
+        Raises:
+            ValueError: If `table_id` is not one of `1`, `4`, or `11`.
+        """
         match int(table_id):
             case 1:
                 return cls.STANDARD
@@ -582,7 +906,25 @@ class GeneticCode(Struct, eq=False):
         frames: Types.Int8Array | None = None,
         to_stop: bool = False,
     ) -> tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
-        r"""Translate a ragged batch of nucleotide sequences in parallel via Rust SIMD."""
+        r"""Translate a ragged batch of nucleotide sequences into amino-acid bytes in parallel via Rust SIMD.
+
+        Processes 16 codons per SIMD iteration across Rayon worker threads in $O(\sum_i L_i / P)$ time.
+        Each codon triplet `(b0, b1, b2)` is looked up in `self.codon_map[25 * c0 + 5 * c1 + c2]`,
+        translating any codon containing an ambiguous base (`N`, IUPAC degenerate symbol) to `X`.
+
+        Args:
+            seqs: Flat concatenated `uint8` nucleotide byte buffer.
+            offsets: 1D `int32` start offsets into `seqs` for each record.
+            lengths: 1D `int32` nucleotide lengths for each record.
+            frames: Optional 1D `int8` reading-frame offset (`0`, `1`, or `2`) per sequence.
+                Defaults to `None` (frame `0` for all sequences).
+            to_stop: If `True`, terminate each sequence's translation before the first stop codon (`*`).
+                Defaults to `False`.
+
+        Returns:
+            Tuple `(prot_seqs, prot_offsets, prot_lengths)` forming the ragged `uint8` amino-acid
+            output buffer aligned 1-to-1 with the input sequences.
+        """
         if len(offsets) == 0:
             return Types.EMPTY_U8, Types.EMPTY_I32, Types.EMPTY_I32
         return NativeSeq.seqs_translate(
@@ -602,7 +944,23 @@ class GeneticCode(Struct, eq=False):
         prots: Any,
         partial_5p: Types.BoolArray | None = None,
     ) -> Any:
-        r"""Patch 5'-complete alternative initiator codons (e.g. `GTG`/`TTG`) in `prots` to N-terminal `M`."""
+        r"""Rewrite N-terminal residues of 5'-complete alternative start codons (`GTG`, `TTG`, etc.) to `M`.
+
+        In prokaryotes, alternative start codons listed in `self.starts` pair with initiator
+        fMet-tRNA during translation initiation and produce N-terminal methionine (`M`) despite
+        translating as `V`, `L`, or `I` internally. Sequences flagged as 5'-partial in `partial_5p`
+        are left unmodified because their true start codon lies upstream of the contig boundary.
+
+        Args:
+            cds_seqs: [`Seqs`][baclib.seq.models.Seqs] batch of oriented coding nucleotide sequences.
+            prots: 1-to-1 translated protein [`Seqs`][baclib.seq.models.Seqs] batch produced from `cds_seqs`.
+            partial_5p: Optional 1D boolean array flagging sequences that are truncated at their 5' end
+                and must not be patched. Defaults to `None` (all records treated as 5'-complete).
+
+        Returns:
+            Protein [`Seqs`][baclib.seq.models.Seqs] batch with qualifying N-terminal residues patched to
+            `M` (returns `prots` unchanged if no records require patching).
+        """
         if len(prots) == 0 or len(prots.seqs) == 0:
             return prots
         base_ok = (cds_seqs.lengths >= 3) & (prots.lengths >= 1)

@@ -1,4 +1,4 @@
-r"""Typed zero-copy Rust `SIMD` wrappers (`NativePhylo`) for `PhyloTrees`, `UPGMA`, `NeighborJoining`, and `RobinsonFouldsKernel`."""
+r"""Typed zero-copy Rust `SIMD` wrappers (`NativePhylo`) for `PhyloTrees`, `UPGMA`, `NeighborJoining`, and `RobinsonFoulds`."""
 
 import ctypes
 from typing import Any, ClassVar, Never, final
@@ -32,7 +32,7 @@ class NativePhylo:
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
-        vp, sz, u8, i32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_int32
+        vp, sz, u8, i32, f64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_int32, ctypes.c_double
         p_buf = ctypes.POINTER(BlBuf)
         p_tr = ctypes.POINTER(BlPhyloTreeResult)
         return (
@@ -44,8 +44,8 @@ class NativePhylo:
             ("bl_phylo_reroot_outgroup", [sz, sz, vp, sz, vp, sz, vp, vp, sz, sz, p_tr], None),
             ("bl_phylo_reroot_midpoint", [sz, sz, vp, sz, vp, sz, vp, vp, sz, p_tr], None),
             ("bl_phylo_collapse_to_rank", [vp, sz, vp, sz, vp, sz, vp, vp, sz, u8, p_buf, p_tr], None),
-            ("bl_phylo_upgma", [vp, sz, vp, vp, p_tr], None),
-            ("bl_phylo_neighbor_joining", [vp, sz, vp, vp, u8, p_tr], None),
+            ("bl_phylo_upgma", [vp, sz, vp, sz, vp, sz, vp, vp, sz, f64, p_buf, p_tr], i32),
+            ("bl_phylo_neighbor_joining", [vp, sz, vp, sz, vp, sz, vp, vp, sz, f64, u8, p_buf, p_tr], i32),
             (
                 "bl_phylo_robinson_foulds",
                 [vp, sz, vp, sz, vp, sz, vp, vp, sz, vp, sz, vp, sz, vp, sz, vp, vp, sz, u8, u8, u8, vp],
@@ -329,34 +329,96 @@ class NativePhylo:
     @classmethod
     def upgma(
         cls,
-        dist_matrix: Types.Float64Array[int, int],
-        taxon_ids: Types.UInt32Array,
-        ranks: Types.UInt8Array,
-    ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.UInt32Array, Types.UInt32Array]:
-        d_c = np.ascontiguousarray(dist_matrix, dtype=np.float64)
-        t_c = np.ascontiguousarray(taxon_ids, dtype=np.uint32)
-        r_c = np.ascontiguousarray(ranks, dtype=np.uint8)
+        node_offsets: Types.UInt32Array,
+        node_types: Types.UInt32Array,
+        edge_indptr: Types.UInt32Array,
+        edge_targets: Types.UInt32Array,
+        distances: Types.Float64Array,
+        *,
+        missing_distance: float | None = None,
+    ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.UInt32Array, Types.UInt32Array, Types.UInt32Array]:
+        n_mats = len(node_offsets) - 1
+        if n_mats <= 0:
+            return Types.ZERO_INDPTR_U32, Types.EMPTY_U32, Types.ZERO_INDPTR_U32, Types.EMPTY_U32, Types.EMPTY_U32
+        no_c = np.ascontiguousarray(node_offsets, dtype=np.uint32)
+        nt_c = np.ascontiguousarray(node_types, dtype=np.uint32)
+        ip_c = np.ascontiguousarray(edge_indptr, dtype=np.uint32)
+        tg_c = np.ascontiguousarray(edge_targets, dtype=np.uint32)
+        d_c = np.ascontiguousarray(distances, dtype=np.float64)
+        miss = float("nan") if missing_distance is None else float(missing_distance)
+        out_no = BlBuf()
         res = BlPhyloTreeResult()
-        cls._lib().bl_phylo_upgma(Native.ptr(d_c), len(d_c), Native.ptr(t_c), Native.ptr(r_c), ctypes.byref(res))
-        return cls._take_tree(res)
+        status = int(
+            cls._lib().bl_phylo_upgma(
+                Native.ptr(no_c),
+                n_mats,
+                Native.ptr(nt_c),
+                len(nt_c),
+                Native.ptr(ip_c),
+                len(ip_c),
+                Native.ptr(tg_c),
+                Native.ptr(d_c),
+                len(tg_c),
+                miss,
+                ctypes.byref(out_no),
+                ctypes.byref(res),
+            )
+        )
+        no_o = Native.take_array(out_no, np.uint32)
+        nt_o, ip_o, tg_o, et_o = cls._take_tree(res)
+        if status < 0:
+            raise ValueError(
+                "Sparse DistanceMatrices has omitted pairwise distances; pass missing_distance=... to impute missing pairs."
+            )
+        return no_o, nt_o, ip_o, tg_o, et_o
 
     @classmethod
     def neighbor_joining(
         cls,
-        dist_matrix: Types.Float64Array[int, int],
-        taxon_ids: Types.UInt32Array,
-        ranks: Types.UInt8Array,
+        node_offsets: Types.UInt32Array,
+        node_types: Types.UInt32Array,
+        edge_indptr: Types.UInt32Array,
+        edge_targets: Types.UInt32Array,
+        distances: Types.Float64Array,
         *,
         root_midpoint: bool,
-    ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.UInt32Array, Types.UInt32Array]:
-        d_c = np.ascontiguousarray(dist_matrix, dtype=np.float64)
-        t_c = np.ascontiguousarray(taxon_ids, dtype=np.uint32)
-        r_c = np.ascontiguousarray(ranks, dtype=np.uint8)
+        missing_distance: float | None = None,
+    ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.UInt32Array, Types.UInt32Array, Types.UInt32Array]:
+        n_mats = len(node_offsets) - 1
+        if n_mats <= 0:
+            return Types.ZERO_INDPTR_U32, Types.EMPTY_U32, Types.ZERO_INDPTR_U32, Types.EMPTY_U32, Types.EMPTY_U32
+        no_c = np.ascontiguousarray(node_offsets, dtype=np.uint32)
+        nt_c = np.ascontiguousarray(node_types, dtype=np.uint32)
+        ip_c = np.ascontiguousarray(edge_indptr, dtype=np.uint32)
+        tg_c = np.ascontiguousarray(edge_targets, dtype=np.uint32)
+        d_c = np.ascontiguousarray(distances, dtype=np.float64)
+        miss = float("nan") if missing_distance is None else float(missing_distance)
+        out_no = BlBuf()
         res = BlPhyloTreeResult()
-        cls._lib().bl_phylo_neighbor_joining(
-            Native.ptr(d_c), len(d_c), Native.ptr(t_c), Native.ptr(r_c), int(root_midpoint), ctypes.byref(res)
+        status = int(
+            cls._lib().bl_phylo_neighbor_joining(
+                Native.ptr(no_c),
+                n_mats,
+                Native.ptr(nt_c),
+                len(nt_c),
+                Native.ptr(ip_c),
+                len(ip_c),
+                Native.ptr(tg_c),
+                Native.ptr(d_c),
+                len(tg_c),
+                miss,
+                int(root_midpoint),
+                ctypes.byref(out_no),
+                ctypes.byref(res),
+            )
         )
-        return cls._take_tree(res)
+        no_o = Native.take_array(out_no, np.uint32)
+        nt_o, ip_o, tg_o, et_o = cls._take_tree(res)
+        if status < 0:
+            raise ValueError(
+                "Sparse DistanceMatrices has omitted pairwise distances; pass missing_distance=... to impute missing pairs."
+            )
+        return no_o, nt_o, ip_o, tg_o, et_o
 
     @classmethod
     def robinson_foulds(

@@ -205,7 +205,7 @@ class TestHmmer34AlignerAndSequenceClustering:
             AlignerClusterer(min_identity=0.9, greedy=False),
             AlignerClusterer(min_identity=0.9, graph_clusterer=MarkovClusterer(inflation=2.0)),
         ):
-            clusters = cl.cluster(seqs)
+            clusters = cl(seqs)
             assert len(clusters) == 2
             cids = clusters.cluster_ids
             assert cids[0] == cids[1] and cids[2] == cids[3] and cids[0] != cids[2]

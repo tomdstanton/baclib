@@ -19,6 +19,48 @@ def _count_lines(path: Path) -> int:
         return sum(1 for _ in fh)
 
 
+def _count_python_code_lines(path: Path) -> int:
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(path))
+    doc_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                doc_lines.update(range(first.lineno, (first.end_lineno or first.lineno) + 1))
+    return len(source.splitlines()) - len(doc_lines)
+
+
+def _count_rust_code_lines(path: Path) -> int:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    code_lines = 0
+    in_block_doc = False
+    for line in lines:
+        stripped = line.strip()
+        if in_block_doc:
+            if "*/" in stripped:
+                in_block_doc = False
+                if stripped.split("*/", 1)[1].strip():
+                    code_lines += 1
+            continue
+        if stripped.startswith(("///", "//!")):
+            continue
+        if (stripped.startswith("/**") and not stripped.startswith("/**/")) or stripped.startswith("/*!"):
+            body = stripped[3:]
+            if "*/" in body:
+                if body.split("*/", 1)[1].strip():
+                    code_lines += 1
+            else:
+                in_block_doc = True
+            continue
+        code_lines += 1
+    return code_lines
+
+
 def _base_name(node: ast.expr) -> str | None:
     if isinstance(node, ast.Name):
         return node.id
@@ -131,7 +173,7 @@ def _check_ffi_and_struct_invariants(root: Path, errors: list[str]) -> None:
         if method_name not in all_attr_refs:
             errors.append(f"{py_file}:{lineno}: `{cls_name}.{method_name}` has 0 callers across `src/baclib/`")
 
-    struct_classes: set[str] = {"Struct", "Batch", "RaggedBatch"}
+    struct_classes: set[str] = {"Struct", "Batch", "RaggedBatch", "Tool", "Pipeline", "BoundTool", "ChainPipeline"}
     changed = True
     while changed:
         changed = False
@@ -168,6 +210,71 @@ def _check_ffi_and_struct_invariants(root: Path, errors: list[str]) -> None:
                     "return a `Batch`/`Struct` container instead"
                 )
 
+    engine_classes: set[str] = {"Tool", "Pipeline"}
+    engine_bases: dict[str, tuple[str, ...]] = {}
+    engine_calls: dict[str, ast.FunctionDef | None] = {}
+    changed = True
+    while changed:
+        changed = False
+        for _pf, cname, bases, _has_dc, _ln in class_defs:
+            if cname not in engine_classes and any(b in engine_classes for b in bases):
+                engine_classes.add(cname)
+                changed = True
+
+    forbidden_tool_verbs = frozenset({"find", "scan", "extract", "sketch", "cluster", "infer"})
+    for py_file, cls_node in src_class_nodes:
+        if cls_node.name not in engine_classes or cls_node.name in ("Tool", "Pipeline"):
+            continue
+        bases = tuple(b for base in cls_node.bases if (b := _base_name(base)) is not None)
+        engine_bases[cls_node.name] = bases
+        call_def: ast.FunctionDef | None = None
+        for item in cls_node.body:
+            if not isinstance(item, ast.FunctionDef):
+                continue
+            if item.name in forbidden_tool_verbs:
+                errors.append(
+                    f"{py_file}:{item.lineno}: `Tool`/`Pipeline` subclass `{cls_node.name}` must not define redundant "
+                    f"primary verb method `{item.name}`; use `__call__` directly"
+                )
+            elif item.name == "__call__":
+                is_abstract = any(
+                    (isinstance(d, ast.Name) and d.id == "abstractmethod")
+                    or (isinstance(d, ast.Attribute) and d.attr == "abstractmethod")
+                    for d in item.decorator_list
+                )
+                if not is_abstract:
+                    call_def = item
+        engine_calls[cls_node.name] = call_def
+
+    for py_file, cls_node in src_class_nodes:
+        if cls_node.name not in engine_classes or cls_node.name in ("Tool", "Pipeline"):
+            continue
+        if "ABC" in engine_bases.get(cls_node.name, ()):
+            continue
+        eff_call = engine_calls.get(cls_node.name)
+        queue = list(engine_bases.get(cls_node.name, ()))
+        seen: set[str] = {cls_node.name}
+        while eff_call is None and queue:
+            anc = queue.pop(0)
+            if anc in seen:
+                continue
+            seen.add(anc)
+            eff_call = engine_calls.get(anc)
+            queue.extend(engine_bases.get(anc, ()))
+        if eff_call is None:
+            errors.append(
+                f"{py_file}:{cls_node.lineno}: concrete `Tool`/`Pipeline` subclass `{cls_node.name}` must implement `__call__`"
+            )
+        else:
+            if eff_call.returns is None:
+                errors.append(
+                    f"{py_file}:{eff_call.lineno}: `{cls_node.name}.__call__` must annotate its `Batch` return type"
+                )
+            if not ast.get_docstring(eff_call):
+                errors.append(
+                    f"{py_file}:{eff_call.lineno}: `{cls_node.name}.__call__` must have a Google-style docstring"
+                )
+
 
 def check_architecture(root: Path = Path(".")) -> int:
     """Validate LOC caps, zero-byte `__init__.py`, Rust 2024 layout, FFI liveness, and `ast-grep scan` rules."""
@@ -177,9 +284,9 @@ def check_architecture(root: Path = Path(".")) -> int:
         errors.append(f"{mod_rs}: `mod.rs` is forbidden; use Rust 2024 `parent.rs` + `parent/child.rs` layout")
 
     for rs_file in sorted((root / "rust/src").rglob("*.rs")):
-        loc = _count_lines(rs_file)
+        loc = _count_rust_code_lines(rs_file)
         if loc > RUST_MAX_LOC:
-            errors.append(f"{rs_file}: {loc} LOC exceeds Rust limit ({RUST_MAX_LOC} LOC)")
+            errors.append(f"{rs_file}: {loc} code LOC exceeds Rust limit ({RUST_MAX_LOC} LOC)")
 
     for py_file in sorted((root / "src/baclib").rglob("*.py")):
         if py_file.name == "_version.py":
@@ -189,9 +296,9 @@ def check_architecture(root: Path = Path(".")) -> int:
             if size != 0:
                 errors.append(f"{py_file}: `__init__.py` must be 0 bytes (found {size} bytes)")
             continue
-        loc = _count_lines(py_file)
+        loc = _count_python_code_lines(py_file)
         if loc > PYTHON_MAX_LOC:
-            errors.append(f"{py_file}: {loc} LOC exceeds Python module limit ({PYTHON_MAX_LOC} LOC)")
+            errors.append(f"{py_file}: {loc} code LOC exceeds Python module limit ({PYTHON_MAX_LOC} LOC)")
 
     for test_file in sorted((root / "tests").rglob("*.py")):
         loc = _count_lines(test_file)

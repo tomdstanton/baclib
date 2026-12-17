@@ -1,4 +1,84 @@
-r"""Plan7 Profile-HMM SoA containers (`HmmProfile`, `HmmProfiles`, `HmmHits`, `Domains`) and `HmmAligner` backed by vendored HMMER 3.4."""
+r"""Plan-7 Profile-HMM SoA containers (`HmmProfile`, `HmmProfiles`, `HmmHits`, `Domains`) and `HmmAligner` backed by vendored HMMER 3.4.
+
+This module wraps vendored, Easel-free HMMER 3.4 striped SIMD kernels inside zero-copy
+Structure-of-Arrays (SoA) containers: [`HmmProfile`][baclib.seq.align.hmm.HmmProfile] /
+[`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] for Plan-7 profile libraries,
+[`HmmHit`][baclib.seq.align.hmm.HmmHit] / [`HmmHits`][baclib.seq.align.hmm.HmmHits] for
+per-domain search hits with envelope coordinates and null-2 corrections,
+[`Domain`][baclib.seq.align.hmm.Domain] / [`Domains`][baclib.seq.align.hmm.Domains] for resolved
+N-to-C protein domain architectures, and [`HmmAligner`][baclib.seq.align.hmm.HmmAligner] for
+high-throughput Rayon-parallel multi-domain annotation.
+
+In microbial genomics, Profile-HMMs are the gold standard for annotating bacterial proteomes
+against Pfam, TIGRFAM, and NCBIFAM libraries, detecting remote catalytic domains (such as `PF00005`
+ABC transporter ATPases or `K02847` transferases), resolving multi-domain modular architectures
+(such as NRPS/PKS synthetases and two-component sensors), and enforcing curated gathering (`GA`),
+trusted (`TC`), and noise (`NC`) bit-score cutoffs.
+
+Plan-7 probabilistic model and HMMER3 statistics:
+    A Plan-7 Profile-HMM of length $M$ models match ($M_k$), insert ($I_k$), and delete ($D_k$)
+    states at each consensus column $k \in \{1, \dots, M\}$ with 7 transitions per column
+    `[MM, IM, MI, DM, II, MD, DD]` (forbidding $I \to D$ and $D \to I$ transitions) surrounded by
+    local/multihit flanking states ($N, B, E, J, C$). Candidate pairs traverse the HMMER3 SIMD
+    acceleration cascade:
+
+    1. **MSV** (Multi-Segment Ungapped Viterbi, striped `uint8` SIMD, threshold `f1`)
+    2. **Bias composition filter** (`use_bias_filter`, discounting low-complexity bias)
+    3. **Viterbi** (striped `int16` SIMD gapped DP, threshold `f2`)
+    4. **Forward / Backward** (striped `float32` log-space DP, threshold `f3`) + **null-2** bias
+       correction + stochastic domain envelope definition and maximum expected accuracy (MEA)
+       alignment.
+
+    The bias-corrected Forward log-odds bit score relative to the i.i.d. background model
+    $\mathcal{N}_1$ (`AMINO_BG`) is:
+
+    $$
+    S_{\mathrm{bits}} = \frac{\ln P(x \mid \mathcal{H}) - \ln P(x \mid \mathcal{N}_1)}{\ln 2} - \Delta_{\mathrm{null2}}
+    $$
+
+    Whereas MSV and Viterbi scores follow Gumbel extreme-value tails ($\mu, \lambda$), Forward
+    scores obey an exponential right tail $P(S \ge s) = \exp\!\bigl(-\lambda_{\mathrm{fwd}}(s - \tau_{\mathrm{fwd}})\bigr)$
+    with universal slope $\lambda_{\mathrm{fwd}} \approx \ln 2$. Given effective database size $Z$
+    (`db_size` or `len(targets)`) and the per-profile count $\mathrm{domZ}$ of sequences passing
+    domain reporting, the sequence, independent domain, and conditional domain expect values are:
+
+    $$
+    E_{\mathrm{seq}} = Z \cdot P_{\mathrm{seq}}, \qquad
+    E_{\mathrm{dom}} = Z \cdot P_{\mathrm{dom}}, \qquad
+    c\text{-}E = \mathrm{domZ} \cdot P_{\mathrm{dom}}
+    $$
+
+References:
+    - Eddy, S. R. (1998). Profile hidden Markov models. *Bioinformatics*, 14(9), 755-763.
+    - Eddy, S. R. (2008). A probabilistic model of local sequence alignment that simplifies
+      statistical significance estimation. *PLoS Computational Biology*, 4(5), e1000069.
+    - Eddy, S. R. (2011). Accelerated Profile HMM Searches. *PLoS Computational Biology*, 7(10),
+      e1002195.
+
+Examples:
+    Build a calibrated `BLOSUM62` Plan-7 Profile-HMM from a seed protein, search a small target
+    proteome, and resolve N-to-C domain architectures:
+
+    ```python
+    from baclib.seq.align.hmm import HmmAligner, HmmProfiles
+    from baclib.seq.alphabet import Alphabet
+    from baclib.seq.models import Seqs
+
+    dom = b"MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR"
+    flank = Seqs.random(Alphabet.AMINO, n_seqs=1, length=35, rng=11)[0].seq.tobytes()
+    targets = Seqs.concat([
+        Seqs.from_parts([b"exact", b"flanked"], [dom, flank + dom + flank]),
+        Seqs.random(Alphabet.AMINO, n_seqs=4, length=140, rng=23),
+    ])
+
+    hmms = HmmProfiles.from_seqs(Seqs.from_parts([b"PF_demo"], [dom]))
+    hits = HmmAligner(max_evalue=1e-4, emit_cigar=True).search(hmms, targets)
+    assert set(hits.target_indices.tolist()) == {0, 1}
+    assert float(hits[0].c_evalue) <= float(hits[0].evalue)
+    domains = hits.to_domains(len(targets))
+    assert len(domains[0]) == 1 and len(domains[1]) == 1
+    ```
+"""
 
 import math
 from collections.abc import Sequence
@@ -10,6 +90,7 @@ import numpy as np
 
 from baclib._native.hmm import HmmerBankHandle, NativeHmm
 from baclib.interval import Interval, Intervals
+from baclib.pipeline import Tool
 from baclib.seq.align.anchors import Anchors
 from baclib.seq.align.cigar import Cigar, Cigars
 from baclib.seq.align.pairwise import PairwiseAlignments
@@ -17,12 +98,17 @@ from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs
 from baclib.seq.motifs import Motifs, Profiles
-from baclib.struct import Batch, Column, RaggedBatch, Struct, View
+from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
 
 class HmmCutoff(IntEnum):
-    r"""Standard HMMER3 bit-score threshold tiers stored in `HmmProfiles.stats`."""
+    r"""Standard HMMER3 bit-score threshold tiers stored in `HmmProfiles.stats`.
+
+    Selects no profile-specific bit-score floor (`NONE = 0`), Pfam gathering threshold (`GA = 1`,
+    columns `2:4`), trusted cutoff (`TC = 2`, columns `4:6`), or noise cutoff (`NC = 3`, columns
+    `6:8`).
+    """
 
     NONE = 0
     GA = 1
@@ -31,6 +117,18 @@ class HmmCutoff(IntEnum):
 
     @classmethod
     def resolve(cls, value: HmmCutoff | str) -> HmmCutoff:
+        r"""Normalize an `HmmCutoff` or case-insensitive cutoff string into an `HmmCutoff`.
+
+        Args:
+            value: `HmmCutoff` member or string (`'none'`, `''`, `'ga'`/`'gathering'`,
+                `'tc'`/`'trusted'`, or `'nc'`/`'noise'`).
+
+        Returns:
+            Resolved `HmmCutoff` enum member.
+
+        Raises:
+            ValueError: If `value` is not a recognized cutoff tier.
+        """
         if isinstance(value, cls):
             return value
         if isinstance(value, str):
@@ -48,7 +146,13 @@ class HmmCutoff(IntEnum):
 
 # 1. Plan7 Profile-HMM Containers (`HmmProfile`, `HmmProfiles`) --------------------------------------------------------
 class HmmProfile(View["HmmProfiles"]):
-    r"""Immutable zero-copy cursor over a single Plan7 Profile-HMM of length $M$."""
+    r"""Immutable zero-copy cursor over a single Plan-7 Profile-HMM of length $M$.
+
+    Backed by a parent [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch, exposing scalar
+    identifiers (`id`, `accession`), entry/composition vectors (`entry_insert_emissions`,
+    `entry_transitions`, `compo`, `stats`), and zero-copy `(M, 20)` / `(M, 7)` emission and
+    transition matrix views.
+    """
 
     __slots__ = ()
     _batch: HmmProfiles
@@ -156,11 +260,61 @@ class HmmProfile(View["HmmProfiles"]):
         return self._batch.transitions[off : off + int(self._batch.lengths[self._index])]
 
     def __len__(self) -> int:
+        r"""Consensus model length $M$ (number of match states)."""
         return int(self._batch.lengths[self._index])
 
 
 class HmmProfiles(RaggedBatch[HmmProfile]):
-    r"""Ragged Structure-of-Arrays (SoA) batch of Plan7 Profile-HMMs (HMMER 3.4 compatible)."""
+    r"""Ragged Structure-of-Arrays (SoA) batch of Plan-7 Profile-HMMs (HMMER 3.4 compatible).
+
+    Packs match emissions (`(L, 20)`), insert emissions (`(L, 20)`), and 7-way Plan-7 state
+    transitions (`(L, 7)` ordered as `[MM, IM, MI, DM, II, MD, DD]`) across all models into
+    contiguous `float32` tapes indexed by `offsets` and `lengths`. Lazily compiles and caches a
+    native striped SIMD `HmmerBankHandle` on first alignment so repeated searches against the same
+    profile bank incur zero model-conversion overhead.
+
+    Each row of `stats` stores 12 `float32` HMMER3 statistical and threshold columns:
+    `[0: fwd_lambda, 1: fwd_tau, 2: ga_seq, 3: ga_dom, 4: tc_seq, 5: tc_dom, 6: nc_seq, 7: nc_dom,
+    8: msv_mu, 9: msv_lambda, 10: vit_mu, 11: vit_lambda]`. Legacy 8-column `stats` inputs are
+    automatically padded with `NaN` in columns `8..11` and calibrated on demand.
+
+    Attributes:
+        AMINO_BG: Default HMMER3 20-amino-acid background distribution $\mathcal{N}_1$ ordered by
+            `Alphabet.AMINO.symbols` (`ACDEFGHIKLMNPQRSTVWY`).
+        DEFAULT_ENTRY_TRANS: Default 7-element Plan-7 entry-node ($M_0 / I_0$) transition vector
+            `[MM, IM, MI, DM, II, MD, DD]`.
+        DEFAULT_COL_TRANS: Default 7-element internal column transition vector.
+        DEFAULT_END_TRANS: Default 7-element terminal column ($M_M$) transition vector.
+        ids: 1D fixed-width `bytes` array of model `NAME` identifiers.
+        accessions: 1D fixed-width `bytes` array of model `ACC` accessions (e.g., `b"PF00005.31"`).
+        match_emissions: Flat `(total_M, 20)` `float32` match-state emission probabilities.
+        transitions: Flat `(total_M, 7)` `float32` Plan-7 column transition probabilities
+            `[MM, IM, MI, DM, II, MD, DD]`.
+        entry_transitions: `(N, 7)` `float32` node-0 entry transition probabilities per model.
+        stats: `(N, 12)` `float32` calibration (`MSV`, `VITERBI`, `FORWARD`) and cutoff
+            (`GA`, `TC`, `NC`) parameters per model.
+        offsets: 1D `int32` starting row offset of each model inside `match_emissions`,
+            `insert_emissions`, and `transitions`.
+        lengths: 1D `int32` consensus model length $M$ per profile.
+        insert_emissions: Flat `(total_M, 20)` `float32` insert-state emission probabilities.
+        entry_insert_emissions: `(N, 20)` `float32` node-0 insert emission probabilities per model.
+        compo: `(N, 20)` `float32` average match-state emission composition (`COMPO`) used by the
+            HMMER3 bias filter (`NaN` until calibrated).
+
+    Examples:
+        Build a calibrated `HmmProfiles` batch from a protein sequence and extract its consensus:
+
+        ```python
+        from baclib.seq.align.hmm import HmmProfiles
+        from baclib.seq.models import Seqs
+
+        seed = Seqs.from_parts([b"recA_core"], [b"AIDENKQKALAAALGQIEKQFGKGSIMRLGEDRSMDVETISTGSLSLDIALGAGGLPMGR"])
+        hmms = HmmProfiles.from_seqs(seed)
+        assert len(hmms) == 1
+        assert hmms.stats.shape == (1, 12)
+        assert len(hmms.consensus()[0]) == len(seed[0])
+        ```
+    """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("match_emissions", "insert_emissions", "transitions")
 
@@ -263,6 +417,11 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
 
     @classmethod
     def empty(cls) -> Self:
+        r"""Construct an empty `HmmProfiles` batch with valid 20-column and 12-column shapes.
+
+        Returns:
+            Zero-length [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch.
+        """
         zi, zb = np.empty(0, dtype=np.int32), np.empty(0, dtype="|S1")
         e20, e7 = np.empty((0, 20), dtype=np.float32), np.empty((0, 7), dtype=np.float32)
         return cls(
@@ -291,7 +450,22 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
         )
 
     def calibrated(self, *, seed: int = 42) -> Self:
-        r"""Return an `HmmProfiles` batch with any missing `COMPO` or `MSV`/`VITERBI`/`FORWARD` E-value stats calibrated via HMMER 3.4."""
+        r"""Return an `HmmProfiles` batch with missing `COMPO` and E-value parameters calibrated.
+
+        Runs vendored HMMER 3.4 Monte-Carlo simulation on any model missing finite `compo` or
+        `MSV`/`VITERBI`/`FORWARD` extreme-value tail parameters in `stats`, returning `self`
+        unchanged in $O(N)$ if all models are already calibrated.
+
+        Args:
+            seed: Deterministic PRNG seed passed to HMMER 3.4 calibration simulations.
+
+        Returns:
+            Calibrated [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch with finite `compo`
+            and `stats` calibration columns (`[0, 1, 8, 9, 10, 11]`).
+
+        Raises:
+            RuntimeError: If native HMMER 3.4 profile calibration fails.
+        """
         if not self._needs_calibration():
             return self
         cp = self.compo.copy()
@@ -311,7 +485,36 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
 
     @classmethod
     def from_p7hmm(cls, data: bytes | bytearray | memoryview | str) -> Self:
-        r"""Parse one or more HMMER3 ASCII `.hmm` models into an [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch."""
+        r"""Parse one or more HMMER3 ASCII `.hmm` models into an [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch.
+
+        Losslessly parses `NAME`, `ACC`, `COMPO`, `GA`/`TC`/`NC` cutoffs, `STATS LOCAL` (`MSV`,
+        `VITERBI`, `FORWARD`), match/insert emissions, and Plan-7 transitions from concatenated
+        HMMER3 text buffers (such as Pfam-A libraries). Runs in parallel in $O(\text{bytes})$ time.
+
+        Args:
+            data: Raw HMMER3 ASCII `.hmm` bytes buffer or string containing one or more `//`-
+                delimited protein models (`ALPH amino`).
+
+        Returns:
+            Parsed [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch.
+
+        Raises:
+            ValueError: If the buffer is syntactically invalid, truncated, or contains non-amino
+                (DNA/RNA) models.
+
+        Examples:
+            Round-trip an `HmmProfiles` batch through HMMER3 ASCII `.hmm` serialization:
+
+            ```python
+            from baclib.io.hmm import HmmWriter
+            from baclib.seq.align.hmm import HmmProfiles
+            from baclib.seq.models import Seqs
+
+            hmms = HmmProfiles.from_seqs(Seqs.from_parts([b"PF_test"], [b"MKVLWAALLVTFLAGCQAKVEQAVETEPEP"]))
+            parsed = HmmProfiles.from_p7hmm(HmmWriter.to_bytes(hmms))
+            assert len(parsed) == 1 and parsed[0].id == b"PF_test"
+            ```
+        """
         raw = data.encode("ascii") if isinstance(data, str) else data
         ok, fields = NativeHmm.hmm_parse_p7hmm(raw)
         if not ok:
@@ -320,7 +523,36 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
 
     @classmethod
     def from_seqs(cls, seqs: Seqs[Any]) -> Self:
-        r"""Construct calibrated single-sequence `BLOSUM62` Plan7 Profile-HMMs for protein `seqs`."""
+        r"""Construct calibrated single-sequence `BLOSUM62` Plan-7 Profile-HMMs for protein `seqs`.
+
+        Mirrors `phmmer` single-sequence model construction inside vendored HMMER 3.4, populating
+        match/insert emissions, Plan-7 transitions, `compo`, and full `MSV`/`VITERBI`/`FORWARD`
+        statistical calibrations in parallel.
+
+        Args:
+            seqs: Protein [`Seqs`][baclib.seq.models.Seqs] batch over `Alphabet.AMINO`.
+
+        Returns:
+            Calibrated [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch with one model per
+            input sequence.
+
+        Raises:
+            ValueError: If native HMMER 3.4 single-sequence model construction fails.
+
+        Examples:
+            Build calibrated single-sequence Profile-HMMs for two bacterial proteins:
+
+            ```python
+            import numpy as np
+            from baclib.seq.align.hmm import HmmProfiles
+            from baclib.seq.models import Seqs
+
+            seqs = Seqs.from_parts([b"dnaA", b"recA"], [b"MKVLWAALLVTFLAGCQAKV", b"AIDENKQKALAAALGQIEKQ"])
+            hmms = HmmProfiles.from_seqs(seqs)
+            assert len(hmms) == 2
+            assert bool(np.all(np.isfinite(hmms.compo)))
+            ```
+        """
         if len(seqs) == 0:
             return cls.empty()
         ok, fields = NativeHmm.hmm_from_seqs(seqs)
@@ -340,7 +572,35 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
         fwd_lambda: float = math.log(2.0),
         fwd_tau: float = -3.5,
     ) -> Self:
-        r"""Convert `Alphabet.AMINO` [`Motifs`][baclib.seq.motifs.Motifs] or [`Profiles`][baclib.seq.motifs.Profiles] into Plan7 `HmmProfiles`."""
+        r"""Convert `Alphabet.AMINO` [`Motifs`][baclib.seq.motifs.Motifs] or [`Profiles`][baclib.seq.motifs.Profiles] into Plan-7 `HmmProfiles`.
+
+        Copies column probabilities into `match_emissions`. When `profiles` is a `Profiles` batch
+        carrying position-specific gap-open costs (`gap_open_ins`, `gap_open_del`), converts them
+        into per-column transition probabilities $p_{M \to I} = \exp(-\lambda\, g_{\text{ins}})$
+        and $p_{M \to D} = \exp(-\lambda\, g_{\text{del}})$ clamped to $[10^{-4}, 0.45]$;
+        otherwise applies uniform transition probabilities. Call
+        [`calibrated`][baclib.seq.align.hmm.HmmProfiles.calibrated] (or pass directly to
+        [`HmmAligner`][baclib.seq.align.hmm.HmmAligner]) to compute `MSV`/`VITERBI`/`COMPO`
+        statistics.
+
+        Args:
+            profiles: Amino-acid [`Motifs`][baclib.seq.motifs.Motifs] or
+                [`Profiles`][baclib.seq.motifs.Profiles] batch (must match `Alphabet.AMINO`).
+            p_open_ins: Uniform match-to-insert probability $P(M_k \to I_k)$ when `profiles` lacks
+                per-column gap-open penalties.
+            p_extend_ins: Insert-to-insert extension probability $P(I_k \to I_k)$.
+            p_open_del: Uniform match-to-delete probability $P(M_k \to D_{k+1})$ when `profiles`
+                lacks per-column gap-open penalties.
+            p_extend_del: Delete-to-delete extension probability $P(D_k \to D_{k+1})$.
+            fwd_lambda: Initial Forward exponential tail slope $\lambda_{\mathrm{fwd}}$.
+            fwd_tau: Initial Forward exponential tail location $\tau_{\mathrm{fwd}}$.
+
+        Returns:
+            Uncalibrated Plan-7 [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch.
+
+        Raises:
+            ValueError: If `profiles.symbols` does not equal `Alphabet.AMINO.symbols`.
+        """
         n = len(profiles)
         if n == 0:
             return cls.empty()
@@ -388,7 +648,18 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
         )
 
     def to_profiles(self, *, gap_open: int = 11) -> Profiles:
-        r"""Project match-state emissions into a [`Profiles`][baclib.seq.motifs.Profiles] batch for fast k-mer seeding (`ProfileSeeder`)."""
+        r"""Project match-state emissions into a [`Profiles`][baclib.seq.motifs.Profiles] batch for fast k-mer seeding.
+
+        Converts each model's `(M, 20)` `match_emissions` against `AMINO_BG` into a `Profiles`
+        batch suitable for [`ProfileSeeder`][baclib.seq.kmers.seeds.ProfileSeeder] prefiltering or
+        [`ProfileAligner`][baclib.seq.align.profile.ProfileAligner].
+
+        Args:
+            gap_open: Default affine gap opening cost stored on the resulting `Profiles`.
+
+        Returns:
+            Amino-acid [`Profiles`][baclib.seq.motifs.Profiles] batch with one profile per HMM.
+        """
         if len(self) == 0:
             return Profiles.empty(alphabet=Alphabet.AMINO)
         s, e = self.active_bounds
@@ -404,7 +675,13 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
         return Profiles.from_motifs(motifs, gap_open=gap_open, matrix=SubstitutionMatrix.BLOSUM62)
 
     def consensus(self) -> Seqs:
-        r"""Materialize maximum-emission consensus protein sequences as a [`Seqs`][baclib.seq.models.Seqs] batch."""
+        r"""Materialize maximum-emission consensus protein sequences as a [`Seqs`][baclib.seq.models.Seqs] batch.
+
+        Selects $\arg\max_a P(a \mid M_k)$ at every consensus column $k$.
+
+        Returns:
+            Protein [`Seqs`][baclib.seq.models.Seqs] batch sharing `self.ids` and `self.lengths`.
+        """
         if len(self) == 0:
             return Seqs.empty()
         s, e = self.active_bounds
@@ -422,7 +699,14 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
 
 # 2. Plan7 Domain Hit Containers (`HmmHit`, `HmmHits`) -----------------------------------------------------------------
 class HmmHit(View["HmmHits"]):
-    r"""Immutable zero-copy cursor over a single HMMER 3.4 Plan7 Profile-HMM domain hit."""
+    r"""Immutable zero-copy cursor over a single HMMER 3.4 Plan-7 Profile-HMM domain hit.
+
+    Backed by a parent [`HmmHits`][baclib.seq.align.hmm.HmmHits] batch, exposing domain and
+    whole-sequence bit scores (`bit_score`, `seq_bit_score`, `null2_bits`), significance statistics
+    (`pvalue`, `evalue`, `seq_evalue`, `c_evalue`, `mean_posterior`), aligned and envelope
+    intervals (`query_interval`, `target_interval`, `envelope_interval`), and optional
+    [`Cigar`][baclib.seq.align.cigar.Cigar].
+    """
 
     __slots__ = ()
     _batch: HmmHits
@@ -483,7 +767,66 @@ class HmmHit(View["HmmHits"]):
 
 
 class HmmHits(Batch[HmmHit]):
-    r"""First-class SoA batch of HMMER 3.4 Plan7 Profile-HMM domain hits with envelopes, sequence/domain scores, $E$-values, and `Cigars`."""
+    r"""Relational Structure-of-Arrays (SoA) batch of HMMER 3.4 Plan-7 Profile-HMM domain hits.
+
+    Stores one row per resolved protein domain occurrence alongside whole-sequence statistics,
+    null-2 composition bias corrections, posterior-probability domain envelopes, and optional
+    BAM-packed [`Cigars`][baclib.seq.align.cigar.Cigars]. Distinguishes independent domain
+    $E$-values (`evalues` $= Z \cdot p$) from conditional domain $E$-values
+    (`c_evalues` $= \mathrm{domZ} \cdot p$), mirroring HMMER3 `--domtblout` output.
+
+    Attributes:
+        query_indices: 1D `uint32` index of the matching profile in `HmmProfiles`.
+        target_indices: 1D `uint32` index of the hit target protein in `Seqs`.
+        bit_scores: 1D `float32` null-2-corrected per-domain Forward bit score.
+        null2_bits: 1D `float32` compositional bias correction $\Delta_{\mathrm{null2}}$ subtracted
+            from the raw Forward score (positive values discount biased composition).
+        pvalues: 1D `float64` per-domain Forward tail $P$-value.
+        evalues: 1D `float64` independent domain $E$-value ($i\text{-}E = Z \cdot p$).
+        mean_posteriors: 1D `float32` mean residue posterior alignment accuracy in `[0.0, 1.0]`.
+        scores: 1D `int32` integer half-bit score ($\operatorname{round}(2 \cdot \text{bit\_scores})$)
+            for compatibility with [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments].
+        matches: 1D `int32` count of matched consensus columns in the MEA alignment.
+        mismatches: 1D `int32` count of mismatched consensus columns in the MEA alignment.
+        gaps: 1D `int32` total inserted and deleted columns in the MEA alignment.
+        query_intervals: Aligned 0-based consensus model [`Intervals`][baclib.interval.Intervals].
+        target_intervals: Aligned 0-based target residue [`Intervals`][baclib.interval.Intervals]
+            (`ali_from..ali_to`).
+        cigars: Optional [`Cigars`][baclib.seq.align.cigar.Cigars] batch of MEA domain alignments
+            (unannotated `*` when `emit_cigar=False`).
+        envelope_intervals: 0-based target posterior-probability envelope
+            [`Intervals`][baclib.interval.Intervals] (`env_from..env_to`, enclosing
+            `target_intervals`).
+        seq_bit_scores: 1D `float32` whole-sequence Forward bit score summed over all domains of
+            the `(query_index, target_index)` pair.
+        seq_evalues: 1D `float64` whole-sequence $E$-value ($Z \cdot P_{\mathrm{seq}}$).
+        c_evalues: 1D `float64` conditional domain $E$-value ($\mathrm{domZ} \cdot p$), measuring
+            significance conditioned on the sequence already passing inclusion.
+
+    Examples:
+        Filter domain hits by curated gathering cutoffs and resolve non-overlapping architectures:
+
+        ```python
+        import numpy as np
+        from baclib.interval import Interval
+        from baclib.seq.align.hmm import HmmCutoff, HmmHit, HmmHits, HmmProfiles
+        from baclib.seq.models import Seqs
+
+        hmms = HmmProfiles.from_seqs(Seqs.from_parts([b"PF00005"], [b"MKVLWAALLVTFLAGCQAKV"]))
+        st = hmms.stats.copy()
+        st[0, 2:4] = [25.0, 20.0]  # GA sequence=25.0, domain=20.0
+        hmms = hmms.replace(stats=st)
+
+        hits = HmmHits.from_list([
+            HmmHit(0, 0, 22.0, 1e-6, 1e-5, Interval(0, 20), Interval(10, 30), seq_bit_score=24.0),
+            HmmHit(0, 1, 22.0, 1e-6, 1e-5, Interval(0, 20), Interval(10, 30), seq_bit_score=30.0),
+        ])
+        kept = hits.filter_cutoffs(hmms, HmmCutoff.GA)
+        assert kept.target_indices.tolist() == [1]
+        ```
+    """
+
+    _input_index_fields: ClassVar[tuple[str, ...]] = ("query_indices", "target_indices")
 
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array
@@ -519,7 +862,15 @@ class HmmHits(Batch[HmmHit]):
                 object.__setattr__(self, "c_evalues", self.evalues.copy())
 
     def to_alignments(self) -> PairwiseAlignments:
-        r"""Convert `self` into [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] (`scores = round(2 * bit_scores)`)."""
+        r"""Convert `self` into [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments].
+
+        Maps `scores = round(2 * bit_scores)` (half-bit integer scale), preserves edit counts,
+        aligned `query_intervals` / `target_intervals`, and `cigars`, and sets `mapq = 255`.
+
+        Returns:
+            [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch aligned
+            row-for-row with `self`.
+        """
         n = len(self)
         if n == 0:
             return PairwiseAlignments.empty()
@@ -554,7 +905,43 @@ class HmmHits(Batch[HmmHit]):
         domain: bool | None = None,
         fallback_bits: float | None = None,
     ) -> HmmHits:
-        r"""Filter hits against per-profile HMMER3 `GA`, `TC`, or `NC` sequence + domain bit-score cutoffs in `hmms.stats`."""
+        r"""Filter hits against per-profile HMMER3 `GA`, `TC`, or `NC` bit-score cutoffs in `hmms.stats`.
+
+        Matches standard Pfam/HMMER3 `--cut_ga` / `--cut_tc` / `--cut_nc` semantics: by default
+        (`domain=None`), a hit is retained only when BOTH `seq_bit_score >= cutoff_seq` and
+        `bit_score >= cutoff_dom`.
+
+        Args:
+            hmms: Source [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch providing per-
+                profile cutoff thresholds in `hmms.stats`.
+            cutoff: Cutoff tier (`HmmCutoff.GA`, `TC`, `NC`, `NONE`, or corresponding string).
+            domain: Threshold mode: `None` (default) enforces both sequence and domain cutoffs;
+                `True` enforces only the per-domain cutoff; `False` enforces only the whole-
+                sequence cutoff.
+            fallback_bits: Optional bit-score floor applied to models whose requested cutoff column
+                is `NaN` (defaults to `-inf`, i.e., no bit-score filter on unannotated models).
+
+        Returns:
+            Filtered [`HmmHits`][baclib.seq.align.hmm.HmmHits] batch satisfying the requested
+            cutoffs.
+
+        Examples:
+            Compare combined sequence+domain vs. domain-only `GA` filtering:
+
+            ```python
+            from baclib.interval import Interval
+            from baclib.seq.align.hmm import HmmCutoff, HmmHit, HmmHits, HmmProfiles
+            from baclib.seq.models import Seqs
+
+            hmms = HmmProfiles.from_seqs(Seqs.from_parts([b"PF_demo"], [b"MKVLWAALLVTFLAGCQAKV"]))
+            st = hmms.stats.copy()
+            st[0, 2:4] = [28.0, 20.0]
+            hmms = hmms.replace(stats=st)
+            hit = HmmHit(0, 0, 22.0, 1e-6, 1e-5, Interval(0, 20), Interval(0, 20), seq_bit_score=25.0).to_batch()
+            assert len(hit.filter_cutoffs(hmms, HmmCutoff.GA)) == 0
+            assert len(hit.filter_cutoffs(hmms, HmmCutoff.GA, domain=True)) == 1
+            ```
+        """
         mode = HmmCutoff.resolve(cutoff)
         if mode == HmmCutoff.NONE or len(self) == 0:
             return self
@@ -572,7 +959,22 @@ class HmmHits(Batch[HmmHit]):
         return self if bool(np.all(keep)) else self[keep]
 
     def select_non_overlapping(self, *, max_overlap: int = 18, use_envelopes: bool = False) -> HmmHits:
-        r"""Select an exact maximum-bit-score non-overlapping domain subset per `target_index` (`<= max_overlap` aa)."""
+        r"""Select an exact maximum-bit-score non-overlapping domain subset per target protein.
+
+        Solves weighted interval scheduling independently per `target_index` in $O(n \log n)$ time,
+        maximizing total `bit_scores` while permitting adjacent domains to overlap by at most
+        `max_overlap` residues (default 18 aa, matching common clan/boundary overlap tolerances).
+
+        Args:
+            max_overlap: Maximum permitted overlap in amino acids between retained domains on the
+                same target sequence.
+            use_envelopes: If `True`, resolve overlaps using `envelope_intervals` instead of
+                `target_intervals`.
+
+        Returns:
+            Filtered [`HmmHits`][baclib.seq.align.hmm.HmmHits] batch containing the optimal
+            non-overlapping domain set for every target.
+        """
         if len(self) <= 1:
             return self
         ivals = self.envelope_intervals if use_envelopes else self.target_intervals
@@ -584,7 +986,43 @@ class HmmHits(Batch[HmmHit]):
         return self[keep]
 
     def to_domains(self, n_targets: int, *, max_overlap: int = 18, use_envelopes: bool = False) -> Domains:
-        r"""Resolve overlaps per target and pack N-to-C ordered domain architectures into a `Domains` batch."""
+        r"""Resolve overlaps per target and pack N-to-C ordered architectures into [`Domains`][baclib.seq.align.hmm.Domains].
+
+        Calls [`select_non_overlapping`][baclib.seq.align.hmm.HmmHits.select_non_overlapping],
+        sorts surviving domains in N-to-C (`t_start`, `t_end`, `-bit_score`) order for every target
+        in `0..n_targets-1`, and packs them into a ragged `Domains` container (targets with zero
+        hits receive zero-length slices).
+
+        Args:
+            n_targets: Total number of target proteins in the annotated proteome (`>= 0`). Hits
+                with `target_index >= n_targets` are ignored.
+            max_overlap: Maximum permitted amino-acid overlap between adjacent domains.
+            use_envelopes: If `True`, use `envelope_intervals` rather than `target_intervals` for
+                overlap resolution and output `t_starts`/`t_ends`.
+
+        Returns:
+            [`Domains`][baclib.seq.align.hmm.Domains] batch of length `n_targets`.
+
+        Raises:
+            ValueError: If `n_targets < 0`.
+
+        Examples:
+            Pack resolved domain hits for a 2-protein proteome into an N-to-C `Domains` batch:
+
+            ```python
+            from baclib.interval import Interval
+            from baclib.seq.align.hmm import HmmHit, HmmHits
+
+            hits = HmmHits.from_list([
+                HmmHit(1, 0, 50.0, 1e-12, 1e-10, Interval(0, 40), Interval(80, 120)),
+                HmmHit(0, 0, 65.0, 1e-15, 1e-13, Interval(0, 50), Interval(5, 55)),
+            ])
+            doms = hits.to_domains(n_targets=2)
+            assert len(doms) == 2
+            assert doms[0].query_indices.tolist() == [0, 1]
+            assert len(doms[1]) == 0
+            ```
+        """
         nt = int(n_targets)
         if nt < 0:
             raise ValueError(f"n_targets must be >= 0, got {nt}.")
@@ -625,7 +1063,11 @@ class HmmHits(Batch[HmmHit]):
 
 
 class Domain(View["Domains"]):
-    r"""Immutable zero-copy cursor over a single target sequence's N-to-C ordered domain architecture."""
+    r"""Immutable zero-copy cursor over a single target protein's N-to-C ordered domain architecture.
+
+    Backed by a parent [`Domains`][baclib.seq.align.hmm.Domains] batch, exposing zero-copy 1D
+    views of each domain's profile index, bit score, $E$-value, and model/target coordinate spans.
+    """
 
     __slots__ = ()
     _batch: Domains
@@ -657,45 +1099,81 @@ class Domain(View["Domains"]):
 
     @property
     def query_indices(self) -> Types.UInt32Array:
+        r"""Zero-copy 1D `uint32` array of profile indices in N-to-C order."""
         off = int(self._batch.offsets[self._index])
         return self._batch.query_indices[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def bit_scores(self) -> Types.Float32Array:
+        r"""Zero-copy 1D `float32` array of domain bit scores in N-to-C order."""
         off = int(self._batch.offsets[self._index])
         return self._batch.bit_scores[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def evalues(self) -> Types.Float64Array:
+        r"""Zero-copy 1D `float64` array of independent domain $E$-values in N-to-C order."""
         off = int(self._batch.offsets[self._index])
         return self._batch.evalues[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def q_starts(self) -> Types.Int32Array:
+        r"""Zero-copy 1D `int32` array of 0-based profile start coordinates."""
         off = int(self._batch.offsets[self._index])
         return self._batch.q_starts[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def q_ends(self) -> Types.Int32Array:
+        r"""Zero-copy 1D `int32` array of 0-based exclusive profile end coordinates."""
         off = int(self._batch.offsets[self._index])
         return self._batch.q_ends[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def t_starts(self) -> Types.Int32Array:
+        r"""Zero-copy 1D `int32` array of 0-based target start coordinates."""
         off = int(self._batch.offsets[self._index])
         return self._batch.t_starts[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def t_ends(self) -> Types.Int32Array:
+        r"""Zero-copy 1D `int32` array of 0-based exclusive target end coordinates."""
         off = int(self._batch.offsets[self._index])
         return self._batch.t_ends[off : off + int(self._batch.lengths[self._index])]
 
     def __len__(self) -> int:
+        r"""Number of non-overlapping domains assigned to this target protein."""
         return int(self._batch.lengths[self._index])
 
 
 class Domains(RaggedBatch[Domain]):
-    r"""Ragged Structure-of-Arrays (SoA) batch of N-to-C non-overlapping protein domain architectures."""
+    r"""Ragged Structure-of-Arrays (SoA) batch of N-to-C non-overlapping protein domain architectures.
+
+    Stores one variable-length sequence of resolved domains per target protein in contiguous flat
+    arrays indexed by `offsets` and `lengths`, enabling fast vectorized architecture comparison
+    and operon/gene-neighborhood profiling across microbial proteomes.
+
+    Attributes:
+        query_indices: Flat 1D `uint32` profile indices across all target proteins.
+        bit_scores: Flat 1D `float32` per-domain Forward bit scores.
+        evalues: Flat 1D `float64` per-domain independent $E$-values.
+        q_starts: Flat 1D `int32` 0-based inclusive profile alignment start coordinates.
+        q_ends: Flat 1D `int32` 0-based exclusive profile alignment end coordinates.
+        t_starts: Flat 1D `int32` 0-based inclusive target domain start coordinates.
+        t_ends: Flat 1D `int32` 0-based exclusive target domain end coordinates.
+        offsets: 1D `int32` starting element offset for each target protein.
+        lengths: 1D `int32` domain count per target protein (`0` for unannotated proteins).
+
+    Examples:
+        Construct a `Domains` batch from a single `Domain` cursor and inspect its slice:
+
+        ```python
+        from baclib.seq.align.hmm import Domain
+
+        arch = Domain([0, 2], [45.0, 62.5], [1e-11, 1e-16], [0, 0], [50, 80], [10, 90], [60, 170])
+        batch = arch.to_batch()
+        assert len(batch) == 1 and len(batch[0]) == 2
+        assert batch[0].query_indices.tolist() == [0, 2]
+        ```
+    """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = (
         "query_indices",
@@ -719,12 +1197,73 @@ class Domains(RaggedBatch[Domain]):
 
 
 # 3. Vendored HMMER 3.4 SIMD Plan7 Search & Multi-Domain Alignment Engine (`HmmAligner`) -------------------------------
-class HmmAligner(Struct):
-    r"""SIMD Plan7 Profile-HMM homology search and stochastic multi-domain aligner powered by vendored HMMER 3.4."""
+class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
+    r"""SIMD Plan-7 Profile-HMM homology search and multi-domain aligner powered by vendored HMMER 3.4.
+
+    Executes the full HMMER 3.4 striped SIMD pipeline (`MSV -> Bias -> Viterbi -> Forward/Backward
+    -> Null-2 -> Stochastic Domain Envelope & MEA Alignment`) across Rayon threads with cached
+    profile banks (`HmmProfiles._get_bank`). Binding a target proteome via `.bind_targets(seqs)`
+    or a profile bank via `.bind_queries(hmms)` routes through `_call_bound` to
+    [`search`][baclib.seq.align.hmm.HmmAligner.search].
+
+    Time complexity is $O(N_{\mathrm{models}} \cdot N_{\mathrm{targets}} \cdot M \cdot L / W_{\text{SIMD}})$
+    in the striped `uint8` MSV filter pass, with only the fraction $f_1 \cdot f_2 \cdot f_3$ of
+    candidates reaching full `float32` Forward/Backward DP and stochastic traceback.
+
+    Attributes:
+        max_evalue: Default maximum whole-sequence $E$-value ($Z \cdot P_{\mathrm{seq}}$) for
+            reporting hits.
+        dom_evalue: Optional default maximum independent per-domain $E$-value ($Z \cdot P_{\mathrm{dom}}$);
+            defaults to `max_evalue` when `None`.
+        min_bit_score: Minimum null-2-corrected bit score floor applied to both sequence and domain
+            hits.
+        cutoff: Default HMMER3 bit-score cutoff tier ([`HmmCutoff`][baclib.seq.align.hmm.HmmCutoff])
+            applied during [`search`][baclib.seq.align.hmm.HmmAligner.search] (`NONE`, `GA`, `TC`,
+            or `NC`).
+        db_size: Effective database size $Z$ used for sequence and independent domain $E$-value
+            scaling (`E = Z * P`). When `None`, defaults to `len(targets)`.
+        f1: MSV striped SIMD prefilter $P$-value threshold (HMMER3 `--F1`, default `0.02`).
+        f2: Viterbi striped SIMD prefilter $P$-value threshold (HMMER3 `--F2`, default `1e-3`).
+        f3: Forward log-space DP $P$-value threshold (HMMER3 `--F3`, default `1e-5`).
+        use_bias_filter: If `True`, apply the HMMER3 `COMPO` biased-composition filter between MSV
+            and Viterbi.
+        use_null2: If `True`, compute and subtract the null-2 local compositional bias correction
+            $\Delta_{\mathrm{null2}}$ from sequence and domain bit scores.
+        emit_cigar: Default flag controlling whether BAM-packed MEA domain alignment CIGARs are
+            emitted in `HmmHits.cigars`.
+        seed: Deterministic PRNG seed controlling stochastic traceback and on-the-fly profile
+            calibration.
+
+    References:
+        - Eddy, S. R. (2011). Accelerated Profile HMM Searches. *PLoS Computational Biology*,
+          7(10), e1002195.
+
+    Examples:
+        Run an `HmmAligner` search with `emit_cigar=True` and inspect sequence vs. conditional
+        domain statistics:
+
+        ```python
+        from baclib.seq.align.hmm import HmmAligner, HmmProfiles
+        from baclib.seq.alphabet import Alphabet
+        from baclib.seq.models import Seqs
+
+        dom = b"MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR"
+        hmms = HmmProfiles.from_seqs(Seqs.from_parts([b"PF_demo"], [dom]))
+        targets = Seqs.concat([Seqs.from_parts([b"t0"], [dom]), Seqs.random(Alphabet.AMINO, 3, 140, rng=5)])
+        hits = HmmAligner(max_evalue=1e-4, emit_cigar=True).search(hmms, targets)
+        assert len(hits) == 1
+        assert float(hits[0].bit_score) > 100.0
+        assert len(hits[0].cigar) > 0
+        ```
+    """
+
+    streamable: ClassVar[bool] = False
 
     max_evalue: float = 1e-3
     dom_evalue: float | None = None
     min_bit_score: float = 0.0
+    cutoff: HmmCutoff = HmmCutoff.NONE
+    db_size: int | None = None
     f1: float = 0.02
     f2: float = 1e-3
     f3: float = 1e-5
@@ -732,6 +1271,11 @@ class HmmAligner(Struct):
     use_null2: bool = True
     emit_cigar: bool = False
     seed: int = 42
+
+    def __post_init__(self) -> None:
+        if self.db_size is not None and int(self.db_size) < 1:
+            raise ValueError(f"db_size must be >= 1 when specified, got {self.db_size}.")
+        object.__setattr__(self, "cutoff", HmmCutoff.resolve(self.cutoff))
 
     def _run_align(
         self,
@@ -756,7 +1300,8 @@ class HmmAligner(Struct):
         eff_dom_ev = base_dom_ev if dom_evalue is None else float(dom_evalue)
         eff_bs = self.min_bit_score if min_bit_score is None else float(min_bit_score)
         eff_cig = self.emit_cigar if emit_cigar is None else bool(emit_cigar)
-        eff_z = len(targets) if db_size is None else max(1, int(db_size))
+        eff_db = self.db_size if db_size is None else db_size
+        eff_z = len(targets) if eff_db is None else max(1, int(eff_db))
         bank = hmms._get_bank(seed=self.seed)
         return NativeHmm.hmm_align(
             hmms,
@@ -801,7 +1346,52 @@ class HmmAligner(Struct):
         multi_domain: bool = True,
         emit_cigar: bool | None = None,
     ) -> HmmHits:
-        r"""Align `queries` (`HmmProfiles`) against protein `targets` (`Seqs`) over 1-to-1, pair-list, or `Anchors` pairs."""
+        r"""Align `queries` (`HmmProfiles`) against protein `targets` (`Seqs`) over selected pairs.
+
+        Evaluates either 1-to-1 pairs (when `guide` and index arrays are omitted), explicit
+        `(query_indices, target_indices)` pairs (deduplicated internally), or pre-filtered
+        [`Anchors`][baclib.seq.align.anchors.Anchors] pairs through the vendored HMMER 3.4 SIMD
+        Plan-7 pipeline. For full all-vs-all database searches, use
+        [`search`][baclib.seq.align.hmm.HmmAligner.search].
+
+        Args:
+            queries: Query [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch.
+            targets: Target protein [`Seqs`][baclib.seq.models.Seqs] batch.
+            guide: Optional [`Anchors`][baclib.seq.align.anchors.Anchors] batch supplying
+                candidate `(query_index, target_index)` pairs.
+            query_indices: Optional 1D profile indices (only when `guide is None`).
+            target_indices: Optional 1D target sequence indices (only when `guide is None`).
+            db_size: Optional effective database size $Z$ override for $E$-value scaling (defaults
+                to `self.db_size` or `len(targets)`).
+            max_evalue: Optional whole-sequence $E$-value cutoff override.
+            dom_evalue: Optional independent domain $E$-value cutoff override.
+            min_bit_score: Optional scalar minimum bit-score floor override.
+            model_min_bits: Optional per-model `(len(queries),)` `float32` domain bit-score floors.
+            model_min_seq_bits: Optional per-model `(len(queries),)` `float32` sequence bit-score
+                floors.
+            multi_domain: If `True`, extract all non-overlapping domains per pair via HMMER3
+                stochastic domain definition; if `False`, retain only the single top domain.
+            emit_cigar: Optional override for `self.emit_cigar`.
+
+        Returns:
+            [`HmmHits`][baclib.seq.align.hmm.HmmHits] batch of passing domain hits.
+
+        Examples:
+            Evaluate specific `(profile, target)` candidate pairs with a fixed database size $Z$:
+
+            ```python
+            from baclib.seq.align.hmm import HmmAligner, HmmProfiles
+            from baclib.seq.models import Seqs
+
+            dom = b"MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR"
+            hmms = HmmProfiles.from_seqs(Seqs.from_parts([b"PF_demo"], [dom]))
+            targets = Seqs.from_parts([b"t0", b"t1"], [dom, dom])
+            hits = HmmAligner(max_evalue=1e-4)(
+                hmms, targets, query_indices=[0, 0], target_indices=[0, 1], db_size=1000
+            )
+            assert len(hits) == 2
+            ```
+        """
         if len(queries) == 0 or len(targets) == 0:
             return HmmHits.empty()
         m_dom = None if model_min_bits is None else np.ascontiguousarray(model_min_bits, dtype=np.float32).ravel()
@@ -851,13 +1441,16 @@ class HmmAligner(Struct):
             emit_cigar=emit_cigar,
         )
 
+    def _call_bound(self, queries: HmmProfiles, targets: Seqs[Any]) -> HmmHits:
+        return self.search(queries, targets)
+
     def search(
         self,
         queries: HmmProfiles | Seqs[Any] | Motifs[Any],
         targets: Seqs[Any],
         *,
         multi_domain: bool = True,
-        cutoff: HmmCutoff | Literal["none", "ga", "tc", "nc"] = HmmCutoff.NONE,
+        cutoff: HmmCutoff | Literal["none", "ga", "tc", "nc"] | None = None,
         domain_cutoff: bool | None = None,
         fallback_bits: float | None = None,
         db_size: int | None = None,
@@ -866,7 +1459,57 @@ class HmmAligner(Struct):
         min_bit_score: float | None = None,
         emit_cigar: bool | None = None,
     ) -> HmmHits:
-        r"""Search `queries` against protein `targets` via the full SIMD HMMER 3.4 `MSV -> Bias -> Vit -> Fwd -> Domaindef` pipeline."""
+        r"""Search `queries` against protein `targets` via the full SIMD HMMER 3.4 pipeline.
+
+        Accepts pre-built [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles], raw protein
+        [`Seqs`][baclib.seq.models.Seqs] (`phmmer`-style `BLOSUM62` conversion), or amino-acid
+        [`Motifs`][baclib.seq.motifs.Motifs]/[`Profiles`][baclib.seq.motifs.Profiles]. Runs the
+        full all-vs-all `MSV -> Bias -> Viterbi -> Forward/Backward -> Domaindef` cascade in
+        parallel across Rayon threads, computes independent ($Z \cdot p$) and conditional
+        ($\mathrm{domZ} \cdot p$) domain $E$-values, and optionally applies curated per-model
+        `GA`/`TC`/`NC` bit-score cutoffs.
+
+        Args:
+            queries: Query [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles], protein
+                [`Seqs`][baclib.seq.models.Seqs], or amino-acid
+                [`Motifs`][baclib.seq.motifs.Motifs].
+            targets: Target protein database [`Seqs`][baclib.seq.models.Seqs].
+            multi_domain: If `True`, report all resolved domains per `(query, target)` pair; if
+                `False`, retain only the highest-scoring domain.
+            cutoff: Optional override for `self.cutoff` (`'none'`, `'ga'`, `'tc'`, `'nc'`, or
+                [`HmmCutoff`][baclib.seq.align.hmm.HmmCutoff]).
+            domain_cutoff: Controls how `cutoff` is enforced (`None` requires both sequence and
+                domain cutoffs; `True` domain-only; `False` sequence-only).
+            fallback_bits: Optional bit-score floor for profiles whose selected cutoff tier is
+                `NaN`.
+            db_size: Optional effective database size $Z$ override (defaults to `self.db_size` or
+                `len(targets)`).
+            max_evalue: Optional whole-sequence $E$-value threshold override (when `cutoff != NONE`
+                and both `max_evalue` and `dom_evalue` are omitted, $E$-value filtering is disabled
+                on models carrying valid cutoffs, matching `hmmsearch --cut_ga`).
+            dom_evalue: Optional independent domain $E$-value threshold override.
+            min_bit_score: Optional scalar minimum bit-score floor override.
+            emit_cigar: Optional override for `self.emit_cigar`.
+
+        Returns:
+            [`HmmHits`][baclib.seq.align.hmm.HmmHits] batch sorted by
+            `(query_index, evalue, -bit_score)`.
+
+        Examples:
+            Search a raw protein sequence directly (`phmmer`-style) against a small proteome:
+
+            ```python
+            from baclib.seq.align.hmm import HmmAligner
+            from baclib.seq.alphabet import Alphabet
+            from baclib.seq.models import Seqs
+
+            seed = b"MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR"
+            q = Seqs.from_parts([b"q0"], [seed])
+            db = Seqs.concat([Seqs.from_parts([b"hit"], [seed]), Seqs.random(Alphabet.AMINO, 3, 140, rng=17)])
+            hits = HmmAligner(max_evalue=1e-5).search(q, db)
+            assert hits.target_indices.tolist() == [0]
+            ```
+        """
         if len(queries) == 0 or len(targets) == 0:
             return HmmHits.empty()
         hmms = (
@@ -874,7 +1517,7 @@ class HmmAligner(Struct):
             if isinstance(queries, HmmProfiles)
             else (HmmProfiles.from_seqs(queries) if isinstance(queries, Seqs) else HmmProfiles.from_profiles(queries))
         )
-        cut_mode = HmmCutoff.resolve(cutoff)
+        cut_mode = self.cutoff if cutoff is None else HmmCutoff.resolve(cutoff)
         m_seq_floors: Types.Float32Array | None = None
         m_dom_floors: Types.Float32Array | None = None
         eff_max_ev, eff_dom_ev = max_evalue, dom_evalue

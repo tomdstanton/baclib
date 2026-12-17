@@ -154,12 +154,12 @@ rule:
           has:
             any:
               - kind: identifier
-                regex: "^(Struct|Batch|RaggedBatch|HasherBase|RollingHasherBase|SeqHasherBase|SeederBase|SketcherBase|BaseReader|BaseWriter)$"
+                regex: "^(Struct|Batch|RaggedBatch|Tool|Pipeline|BoundTool|ChainPipeline|HasherBase|RollingHasherBase|SeqHasherBase|SeederBase|SketcherBase|SeqClusterer|GraphClusterer|TreeInferrer|BaseReader|BaseWriter)$"
               - kind: subscript
                 has:
                   field: value
                   kind: identifier
-                  regex: "^(Batch|RaggedBatch)$"
+                  regex: "^(Batch|RaggedBatch|Tool|Pipeline|BoundTool|ChainPipeline)$"
 ---
 id: native-ffi-boundary
 language: Python

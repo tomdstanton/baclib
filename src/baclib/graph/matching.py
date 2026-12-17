@@ -1,4 +1,56 @@
-r"""Sparse Attributed Graph Matching (`SparseFAQ`) and relational matching containers (`GraphMatching`, `GraphMatchings`)."""
+r"""Sparse Attributed Graph Matching (`SparseFAQ`) and relational matching containers (`GraphMatching`, `GraphMatchings`).
+
+This module implements `baclib`'s sparse quadratic assignment engine, [`SparseFAQ`][baclib.graph.matching.SparseFAQ], alongside
+its ragged Structure-of-Arrays result batch [`GraphMatchings`][baclib.graph.matching.GraphMatchings]
+and scalar view cursor [`GraphMatching`][baclib.graph.matching.GraphMatching].
+
+Given a query graph $G_1$ with adjacency channel(s) $\{A^{(c)}\}$, a target graph $G_2$
+with adjacency channel(s) $\{B^{(c)}\}$, and an optional sparse vertex-similarity matrix
+$C$, [`SparseFAQ`][baclib.graph.matching.SparseFAQ] solves the sparse attributed
+Quadratic Assignment Problem (QAP) over partial or full 1-to-1 permutation matrices
+$P \in \mathcal{P}$:
+
+$$\max_{P \in \mathcal{P}} \;\lambda_e \sum_{c} w_c \operatorname{tr}\!\left(A^{(c)} P (B^{(c)})^\top P^\top\right) + \lambda_n \operatorname{tr}\!\left(C^\top P\right)$$
+
+(equivalently $\min_{P \in \mathcal{P}} -\operatorname{tr}(A P B^\top P^\top) - \operatorname{tr}(C^\top P)$
+for a single unweighted channel). Each iteration follows the Frank–Wolfe Fast Approximate
+Quadratic assignment scheme (Vogelstein et al., 2015), projecting the sparse gradient onto
+the Birkhoff/partial-matching polytope via exact Dijkstra–Johnson Linear Assignment
+(LAP) on the active candidate support $\Omega$, followed by exact analytical step-size
+line search and final discrete rounding.
+
+In bacterial genomics, `SparseFAQ` aligns:
+
+- **Gene-neighborhood & operon synteny graphs**: matching conserved gene orders (e.g.,
+  `dnaA`–`recA` or `wzy` polysaccharide clusters) across strains while tolerating
+  insertions, inversions, and paralogs via sparse label-similarity vocabularies.
+- **Plasmid & mobile-element backbones**: pairing homologous backbone modules across
+  hundreds of plasmids in parallel using Rayon-batched candidate pairs.
+- **Metabolic pathway subgraphs**: aligning conserved enzymatic transitions across
+  pathway variants with pinned anchor metabolites (`seeds`).
+
+References:
+    Vogelstein, J. T., Conroy, J. M., Lyzinski, V., Podrazik, L. J., Kratzer, S. G.,
+    Harley, E. T., Fishkind, D. E., Vogelstein, R. J., & Priebe, C. E. (2015). Fast
+    approximate quadratic programming for graph matching. *PLOS ONE*, 10(4), e0121002.
+
+Examples:
+    ```python
+    import numpy as np
+    from baclib.graph.matching import SparseFAQ
+    from baclib.graph.models import Graphs
+
+    # Two isomorphic 3-gene operons with permuted vertex indices in the target
+    q = Graphs.from_coo(3, [0, 1], [1, 2], node_types=[10, 20, 30], directed=True)
+    t = Graphs.from_coo(3, [2, 0], [0, 1], node_types=[20, 30, 10], directed=True)
+    res = SparseFAQ()(q, t)
+    assert len(res) == 1
+    m = res[0]
+    assert np.array_equal(m.query_nodes, [0, 1, 2])
+    assert np.array_equal(m.target_nodes, [2, 0, 1])
+    assert m.edge_score > 0.0 and m.node_score > 0.0
+    ```
+"""
 
 from collections.abc import Sequence
 from dataclasses import field
@@ -10,12 +62,18 @@ from numpy.typing import ArrayLike
 from baclib._native.graph import NativeGraph
 from baclib.graph.models import Graphs
 from baclib.math.sparse import CSRMatrix
-from baclib.struct import Column, RaggedBatch, Struct, View
+from baclib.pipeline import Tool
+from baclib.struct import Column, RaggedBatch, View
 from baclib.types import Types
 
 
 class GraphMatching(View["GraphMatchings"]):
-    r"""Immutable zero-copy cursor for a single attributed graph-pair matching."""
+    r"""Immutable zero-copy scalar cursor for one attributed graph-pair matching in [`GraphMatchings`][baclib.graph.matching.GraphMatchings].
+
+    Exposes scalar alignment metadata (`query_index`, `target_index`, `score`,
+    `edge_score`, `node_score`, `iterations`) via `Column` descriptors and zero-copy local
+    matched vertex arrays (`query_nodes`, `target_nodes`).
+    """
 
     __slots__ = ()
     _batch: GraphMatchings
@@ -60,24 +118,57 @@ class GraphMatching(View["GraphMatchings"]):
 
     @property
     def query_nodes(self) -> Types.Int32Array:
-        r"""Zero-copy local query vertex indices matched to `target_nodes`."""
+        r"""Zero-copy 1D `int32` view of matched local query vertex indices."""
         off = int(self._batch.offsets[self._index])
         return self._batch.query_nodes[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def target_nodes(self) -> Types.Int32Array:
-        r"""Zero-copy local target vertex indices matched to `query_nodes`."""
+        r"""Zero-copy 1D `int32` view of matched local target vertex indices aligned with `query_nodes`."""
         off = int(self._batch.offsets[self._index])
         return self._batch.target_nodes[off : off + int(self._batch.lengths[self._index])]
 
     def __len__(self) -> int:
+        """Number of matched vertex pairs `(u, v)` in this alignment."""
         return int(self._batch.lengths[self._index])
 
 
 class GraphMatchings(RaggedBatch[GraphMatching]):
-    r"""First-class ragged Structure-of-Arrays (SoA) batch of pairwise graph matchings."""
+    r"""Ragged Structure-of-Arrays (SoA) batch of pairwise attributed graph matchings.
+
+    Stores alignment scores and matched 1-to-1 vertex correspondences produced by
+    [`SparseFAQ`][baclib.graph.matching.SparseFAQ] across an arbitrary batch of
+    `(query, target)` graph pairs. Alignment $k$ owns matched local vertex pairs
+    `(query_nodes[offsets[k]:offsets[k]+lengths[k]], target_nodes[offsets[k]:offsets[k]+lengths[k]])`
+    and can be exported directly into a graph-level similarity [`CSRMatrix`][baclib.math.sparse.CSRMatrix]
+    via [`to_csr`][baclib.graph.matching.GraphMatchings.to_csr].
+
+    Attributes:
+        query_indices: `uint32` query graph indices in `[0, n_queries)`.
+        target_indices: `uint32` target graph indices in `[0, n_targets)`.
+        scores: `float64` total QAP objective scores (`edge_scores + node_scores`).
+        edge_scores: `float64` quadratic structural edge-agreement scores.
+        node_scores: `float64` linear vertex-similarity scores.
+        iterations: `int32` number of Frank–Wolfe iterations executed per pair.
+        query_nodes: Flat concatenated `int32` tape of matched local query vertices.
+        target_nodes: Flat concatenated `int32` tape of matched local target vertices.
+        offsets: `int32` starting offset of each matching inside `query_nodes`/`target_nodes`.
+        lengths: `int32` number of matched vertex pairs per alignment.
+
+    Examples:
+        ```python
+        import numpy as np
+        from baclib.graph.matching import GraphMatching
+
+        m = GraphMatching([0, 1], [2, 0], score=5.0, edge_score=2.0, node_score=3.0)
+        batch = m.to_batch()
+        csr = batch.to_csr(n_queries=2, n_targets=2, symmetric=True)
+        assert len(m) == 2 and np.isclose(csr.to_dense()[0, 0], 5.0)
+        ```
+    """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("query_nodes", "target_nodes")
+    _input_index_fields: ClassVar[tuple[str, ...]] = ("query_indices", "target_indices")
 
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array
@@ -98,7 +189,27 @@ class GraphMatchings(RaggedBatch[GraphMatching]):
         symmetric: bool = False,
         metric: Literal["score", "edge_score", "node_score"] = "score",
     ) -> CSRMatrix:
-        r"""Convert pairwise matching scores into a `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix]."""
+        r"""Assemble pairwise matching scores into a `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
+
+        Converts graph-pair alignment outcomes into a sparse similarity matrix suitable
+        for downstream clustering with [`LeidenClusterer`][baclib.graph.clustering.LeidenClusterer]
+        or [`MarkovClusterer`][baclib.graph.clustering.MarkovClusterer]. Duplicate
+        `(query_index, target_index)` pairs are coalesced by taking the maximum score.
+
+        Args:
+            n_queries: Number of rows in the output matrix.
+            n_targets: Number of columns in the output matrix; defaults to `n_queries`.
+            symmetric: When `True`, mirror off-diagonal `(i, j)` entries to `(j, i)`
+                (requires `n_queries == n_targets`).
+            metric: Score column to populate values from: `"score"`, `"edge_score"`, or
+                `"node_score"`.
+
+        Returns:
+            Sorted `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
+
+        Raises:
+            ValueError: If `symmetric=True` with non-square shape or `metric` is invalid.
+        """
         nq = max(0, int(n_queries))
         nt = nq if n_targets is None else max(0, int(n_targets))
         if symmetric and nq != nt:
@@ -125,8 +236,56 @@ class GraphMatchings(RaggedBatch[GraphMatching]):
         return CSRMatrix.from_coo(nq, nt, rows, cols, vals, dup_op="max")
 
 
-class SparseFAQ(Struct, kw_only=True):
-    r"""Frank-Wolfe Sparse Attributed Graph Matching engine (`SparseFAQ`) for `CSRMatrix` channels and batched `Graphs`."""
+class SparseFAQ(Tool[Graphs | tuple[Graphs, Graphs], GraphMatchings]):
+    r"""Frank–Wolfe Sparse Attributed Graph Matching engine (`SparseFAQ`) for `CSRMatrix` channels and `Graphs`.
+
+    Solves the attributed Quadratic Assignment Problem over sparse candidate vertex
+    correspondences $\Omega \subseteq V_1 \times V_2$:
+
+    $$\max_{P \in \mathcal{P}(\Omega)} \;\lambda_e \sum_{c} w_c \operatorname{tr}\!\left(A^{(c)} P (B^{(c)})^\top P^\top\right) + \lambda_n \operatorname{tr}\!\left(C^\top P\right)$$
+
+    using degree-normalized warm starts, exact sparse Dijkstra–Johnson Linear Assignment
+    (LAP) direction finding, exact analytical line search, and final discrete rounding
+    (Vogelstein et al., 2015). Supports pinned 1-to-1 anchor `seeds`, multi-channel edge
+    types, partial matchings (rejecting matches below `min_gain`), and Rayon parallelism
+    across arbitrary candidate graph pairs.
+
+    Attributes:
+        max_iter: Maximum Frank–Wolfe iterations per graph pair.
+        tol: Stopping tolerance on relative/absolute iterate change.
+        max_cardinality: When `True`, force maximum-cardinality LAP projections across
+            all candidate pairs; when `False`, match only pairs with positive marginal
+            gain above `min_gain`.
+        min_gain: Minimum marginal objective gain required to include a vertex pair when
+            `max_cardinality=False`.
+        node_weight: Linear node-similarity weighting coefficient $\lambda_n \ge 0$.
+        edge_weight: Quadratic edge-agreement weighting coefficient $\lambda_e \ge 0$.
+        use_edge_weights: When `True`, unpack integer edge weights from `Graphs.edge_types`.
+        ignore_zero_labels: When `True`, treat label `0` as an unlabeled sentinel when
+            building sparse candidate sets from node labels; set `False` when `0` is a
+            valid 0-based vocabulary index with `label_similarity`.
+
+    References:
+        Vogelstein, J. T., et al. (2015). Fast approximate quadratic programming for
+        graph matching. *PLOS ONE*, 10(4), e0121002.
+
+    Examples:
+        ```python
+        import numpy as np
+        from baclib.graph.matching import SparseFAQ
+        from baclib.math.sparse import CSRMatrix
+
+        # Align a 3-node directed chain against its vertex permutation (0->2, 1->0, 2->1)
+        a = CSRMatrix.from_coo(3, 3, [0, 1], [1, 2], [1.0, 1.0])
+        b = CSRMatrix.from_coo(3, 3, [2, 0], [0, 1], [1.0, 1.0])
+        sim = CSRMatrix.from_coo(3, 3, [0, 1, 2], [2, 0, 1], [1.0, 1.0, 1.0])
+        out = SparseFAQ(max_iter=20).match_csr(a, b, similarity=sim)
+        assert np.array_equal(out[0].query_nodes, [0, 1, 2])
+        assert np.array_equal(out[0].target_nodes, [2, 0, 1])
+        ```
+    """
+
+    streamable: ClassVar[bool] = False
 
     max_iter: int = 30
     tol: float = 1e-6
@@ -279,7 +438,36 @@ class SparseFAQ(Struct, kw_only=True):
         seeds: tuple[ArrayLike, ArrayLike] | None = None,
         score_only: bool = False,
     ) -> GraphMatchings:
-        r"""Match single- or multi-channel `CSRMatrix` graphs `(a, b)` into a [`GraphMatchings`][baclib.graph.matching.GraphMatchings] batch."""
+        r"""Match single- or multi-channel [`CSRMatrix`][baclib.math.sparse.CSRMatrix] graphs `(a, b)`.
+
+        Maximizes $\sum_{c} (\text{edge\_weight} \cdot w_c)\operatorname{tr}(A^{(c)} P (B^{(c)})^\top P^\top) + \text{node\_weight} \cdot \operatorname{tr}(C^\top P)$
+        over candidate correspondences in `similarity` (or dense all-pairs when
+        `similarity=None`), holding any 1-to-1 `seeds` fixed throughout optimization.
+
+        Args:
+            a: Square `(N1, N1)` query adjacency `CSRMatrix` or sequence of equally shaped
+                channel matrices.
+            b: Square `(N2, N2)` target adjacency `CSRMatrix` or sequence of matching
+                channel count.
+            similarity: Optional `(N1, N2)` sparse node-similarity matrix $C$ defining
+                both candidate support $\Omega$ and linear vertex affinities.
+            channel_weights: Optional per-channel weights $w_c$ (multiplied by
+                `self.edge_weight`); defaults to `1.0` per channel.
+            seeds: Optional `(seed_rows, seed_cols)` tuple of 1-to-1 pinned vertex pairs
+                `(u, v)` fixed before optimization.
+            score_only: When `True`, return scores and iteration counts without allocating
+                matched vertex arrays (`query_nodes`/`target_nodes`).
+
+        Returns:
+            1-entry [`GraphMatchings`][baclib.graph.matching.GraphMatchings] batch (or
+            `GraphMatchings.empty()` if either graph has `0` vertices).
+
+        Raises:
+            TypeError: If any channel in `a` or `b` is not a `CSRMatrix`.
+            ValueError: If channel counts, channel shapes, `similarity` shape,
+                `channel_weights` length, or `seeds` injectivity constraints fail.
+            IndexError: If any seed index lies outside `[0, N1)` or `[0, N2)`.
+        """
         a_ch = self._coerce_channels(a, "a")
         b_ch = self._coerce_channels(b, "b")
         if len(a_ch) != len(b_ch):
@@ -346,13 +534,73 @@ class SparseFAQ(Struct, kw_only=True):
         edge_mask: int | None = None,
         score_only: bool = False,
     ) -> GraphMatchings:
-        r"""Run parallel Rayon-batched `SparseFAQ` matching over candidate graph pairs in `(queries, targets)`.
+        r"""Run Rayon-batched `SparseFAQ` graph matching over candidate graph pairs in `(queries, targets)`.
 
-        Supports occurrence-level continuous `similarity` (`(queries.total_nodes, targets.total_nodes)`),
-        vocabulary-level `label_similarity` (`(V_q, V_t)` indexed by integer node labels), pinned global
-        `seeds`, and per-node `query_node_weights` / `target_node_weights`. When using `0`-based vocabulary
-        indices with `label_similarity` (where label `0` is a valid vocabulary entry rather than an unlabeled
-        sentinel), instantiate `SparseFAQ(..., ignore_zero_labels=False)`.
+        Dispatches all requested `(query_idx, target_idx)` graph pairs in parallel across
+        Rayon threads using thread-local workspace scratch buffers. Supports exact
+        label-equality matching via masked `node_types` or explicit `query_labels`/
+        `target_labels`, continuous occurrence-level `similarity`, vocabulary-level
+        `label_similarity` (e.g., gene-family or domain similarity scores), pinned global
+        anchor `seeds`, and per-vertex importance weights.
+
+        Note:
+            When indexing `label_similarity` with `0`-based vocabulary IDs (where label
+            `0` is a valid family rather than an unlabeled sentinel), construct
+            `SparseFAQ(..., ignore_zero_labels=False)`.
+
+        Args:
+            queries: Query [`Graphs`][baclib.graph.models.Graphs] batch of length $N_q$.
+            targets: Optional target [`Graphs`][baclib.graph.models.Graphs] batch of
+                length $N_t$; if `None`, performs self-comparison over upper-triangular
+                pairs $i < j$ within `queries`.
+            candidates: Optional pair filter as an `(N_q, N_t)` `CSRMatrix` or
+                `(query_indices, target_indices)` tuple; defaults to all pairs (or upper
+                triangle when `targets is None`).
+            query_labels: Optional length-`queries.total_nodes` `uint32` node label IDs
+                overriding masked `queries.node_types`.
+            target_labels: Optional length-`targets.total_nodes` `uint32` node label IDs
+                (inherits `query_labels` on self-comparison if omitted).
+            similarity: Optional occurrence-level `(queries.total_nodes, targets.total_nodes)`
+                sparse node-similarity matrix (mutually exclusive with `label_similarity`).
+            label_similarity: Optional vocabulary-level `(V_q, V_t)` sparse similarity
+                matrix indexed by query/target node labels (mutually exclusive with
+                `similarity`).
+            seeds: Optional global 1-to-1 anchor pairs as a `(queries.total_nodes,
+                targets.total_nodes)` `CSRMatrix` or `(query_node_ids, target_node_ids)`
+                tuple; must be injective within every matched graph pair.
+            query_node_weights: Optional non-negative `float64` per-node multipliers of
+                length `queries.total_nodes`.
+            target_node_weights: Optional non-negative `float64` per-node multipliers of
+                length `targets.total_nodes`.
+            node_mask: Optional 32-bit bitmask applied to `node_types` when deriving
+                labels (defaults to `queries._type_mask`).
+            edge_mask: Optional 32-bit bitmask applied to `edge_types` for channel
+                compatibility (defaults to `queries._edge_cls._match_mask`).
+            score_only: When `True`, omit matched vertex tapes from the returned batch.
+
+        Returns:
+            Ragged [`GraphMatchings`][baclib.graph.matching.GraphMatchings] batch aligned
+            with the evaluated candidate graph pairs.
+
+        Raises:
+            ValueError: If both `similarity` and `label_similarity` are supplied, array
+                or matrix dimensions mismatch, weights are negative/non-finite, or `seeds`
+                violate 1-to-1 injectivity within a graph pair.
+            IndexError: If any candidate graph index or seed vertex index is out of bounds.
+
+        Examples:
+            ```python
+            import numpy as np
+            from baclib.graph.matching import SparseFAQ
+            from baclib.graph.models import Graphs
+
+            g1 = Graphs.from_coo(3, [0, 1], [1, 2], node_types=[1, 2, 3], directed=True)
+            g2 = Graphs.from_coo(3, [0, 1], [1, 2], node_types=[1, 2, 3], directed=True)
+            batch = Graphs.concat([g1, g2])
+            res = SparseFAQ().match_pairs(batch)
+            assert len(res) == 1 and res[0].query_index == 0 and res[0].target_index == 1
+            assert np.array_equal(res[0].query_nodes, [0, 1, 2])
+            ```
         """
         self_compare = targets is None
         eff_targets = queries if self_compare else targets
@@ -458,6 +706,44 @@ class SparseFAQ(Struct, kw_only=True):
         edge_mask: int | None = None,
         score_only: bool = False,
     ) -> GraphMatchings:
+        r"""Match candidate graph pairs in `(queries, targets)` via [`match_pairs`][baclib.graph.matching.SparseFAQ.match_pairs].
+
+        Canonical [`Tool`][baclib.pipeline.Tool] entrypoint executing parallel Frank–Wolfe
+        Sparse Attributed Graph Matching across all pairs specified by `candidates` (or
+        all-vs-all / upper-triangular pairs when `candidates=None`).
+
+        Args:
+            queries: Query [`Graphs`][baclib.graph.models.Graphs] batch.
+            targets: Optional target [`Graphs`][baclib.graph.models.Graphs] batch (`None`
+                compares `queries` against itself).
+            candidates: Optional `(N_q, N_t)` `CSRMatrix` or `(query_indices, target_indices)`
+                pair filter.
+            query_labels: Optional per-node `uint32` label array for `queries`.
+            target_labels: Optional per-node `uint32` label array for `targets`.
+            similarity: Optional occurrence-level sparse node-similarity matrix.
+            label_similarity: Optional vocabulary-level sparse label-similarity matrix.
+            seeds: Optional global 1-to-1 anchor node pairs.
+            query_node_weights: Optional non-negative per-node weights for `queries`.
+            target_node_weights: Optional non-negative per-node weights for `targets`.
+            node_mask: Optional 32-bit bitmask applied to `node_types`.
+            edge_mask: Optional 32-bit bitmask applied to `edge_types`.
+            score_only: When `True`, return scores without vertex-correspondence arrays.
+
+        Returns:
+            Ragged [`GraphMatchings`][baclib.graph.matching.GraphMatchings] batch of
+            pairwise graph alignments.
+
+        Examples:
+            ```python
+            from baclib.graph.matching import SparseFAQ
+            from baclib.graph.models import Graphs
+
+            q = Graphs.from_coo(2, [0], [1], node_types=[10, 20], directed=True)
+            t = Graphs.from_coo(2, [1], [0], node_types=[20, 10], directed=True)
+            matches = SparseFAQ(max_iter=15)(q, t)
+            assert len(matches) == 1 and matches[0].score > 0.0
+            ```
+        """
         return self.match_pairs(
             queries,
             targets,

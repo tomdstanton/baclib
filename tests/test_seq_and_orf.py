@@ -84,7 +84,7 @@ class TestOrfFinderAndGenomes:
         seqs = Seqs.from_parts([b"AB307_contig"], [contig])
 
         finder = OrfFinder(min_length=90, require_start=True, longest_per_stop=True, include_partial=False)
-        orfs = finder.find(seqs)
+        orfs = finder(seqs)
         assert len(orfs) >= 2
         strands = set(orfs.intervals.strands.tolist())
         assert Strand.FORWARD in strands and Strand.REVERSE in strands

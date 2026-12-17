@@ -269,7 +269,7 @@ class TestSparseFAQCtrAndPersistence:
         assert len(matchings) == 6  # C(4, 2) upper-triangle self pairs
 
         sim_csr = matchings.to_csr(len(batch), symmetric=True)
-        clusters = LeidenClusterer(resolution=1.0).cluster(Graphs.from_csr(sim_csr))
+        clusters = LeidenClusterer(resolution=1.0)(Graphs.from_csr(sim_csr))
         cids = clusters.cluster_ids
         assert cids[0] == cids[1] and cids[2] == cids[3] and cids[0] != cids[2]
 

@@ -135,7 +135,7 @@ def test_self_scores_and_aligner_build_matrix_incremental_bmat() -> None:
     # `NORMALIZED_SCORE` also works cleanly in `build_graph` and greedy `cluster`.
     g = clust.build_graph(prots)
     assert g.total_edges > 0
-    cl_greedy = clust.replace(greedy=True).cluster(prots)
+    cl_greedy = clust.replace(greedy=True)(prots)
     assert len(cl_greedy) == 3
 
     # Also test `IDENTITY`, `SCORE`, `BITSCORE`, and `include_diagonal=False`.

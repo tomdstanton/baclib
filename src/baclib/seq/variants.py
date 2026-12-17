@@ -1,4 +1,60 @@
-r"""Genomic `Variant` / `Variants` containers, deterministic CIGAR variant extraction, and `bcftools csq` `Consequences`."""
+r"""Genomic variant containers, deterministic CIGAR variant extraction, and haplotype-aware consequences.
+
+This module pairs Structure-of-Arrays (SoA) genomic variant containers
+([`Alleles`][baclib.seq.variants.Alleles], [`Variants`][baclib.seq.variants.Variants],
+[`Consequences`][baclib.seq.variants.Consequences]) with two parallel Rust SIMD kernels:
+
+1. **Deterministic CIGAR variant extraction** ([`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments]):
+   scans CIGAR alignment strings in parallel across Rayon workers, collapses SNPs/MNVs and applies
+   parsimonious VCF-style left-normalization to indels (Tan, Abecasis & Kang, 2015), aggregates
+   per-site allele depth $D_{\mathrm{alt}}$, total depth $D$, and allele frequency
+   $\mathrm{AF} = D_{\mathrm{alt}} / D$, and optionally propagates per-alignment `haplotype_ids`.
+2. **Compound haplotype functional consequence calling** ([`Variants.csq`][baclib.seq.variants.Variants.csq]
+   and [`Variants.mutated_proteins`][baclib.seq.variants.Variants.mutated_proteins]): implements
+   `bcftools csq`-style compound CDS splicing (Danecek & McCarthy, 2017). In bacterial genomics,
+   evaluating co-occurring variants jointly on the same haplotype is essential because two nearby
+   substitutions inside a single codon can yield a different residue than either SNP alone (or
+   suppress a nonsense codon), and compensatory `+1`/`-1` indels in phase-variable bacterial loci
+   restore the downstream reading frame. The engine handles reverse-strand CDSs, circular replicon
+   wrap-around across `oriC`, `/codon_start` phase offsets, and configurable 3' stop-loss
+   readthrough (`readthrough_bp`), trimming exact unchanged N-/C-terminal amino-acid runs via
+   16-byte word comparisons.
+
+References:
+    - Tan, A., Abecasis, G. R., & Kang, H. M. (2015). Unified representation of genetic variants.
+      *Bioinformatics*, 31(13), 2202–2204.
+    - Danecek, P., & McCarthy, S. A. (2017). BCFtools/csq: haplotype-aware variant consequences.
+      *Bioinformatics*, 33(13), 2037–2039.
+
+Examples:
+    Evaluate compound haplotype-aware functional consequences and mutant proteins across a bacterial
+    CDS harboring a synonymous SNP and a phased double-SNP missense codon:
+
+    ```python
+    from baclib.interval import Interval, Strand
+    from baclib.seq.genome import AnnotatedSeqs
+    from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
+    from baclib.seq.variants import ConsequenceKind, Variant, Variants
+
+    # CDS: ATG GCT GAA TAA -> M A E *
+    seqs = Seqs.from_parts([b"NC_000913.3"], [b"ATGGCTGAATAA"])
+    feats = Features.from_list(
+        [Feature(FeatureKey.CDS, Interval(0, 12, Strand.FORWARD), Qualifiers.from_mapping({b"gene": b"rpoB"}))]
+    )
+    ann = AnnotatedSeqs.from_parts(seqs, [feats], circular=False)
+
+    # Phased haplotype 0: pos 5 T->A (GCT->GCA, synonymous A) + pos 6 G->C (GAA->CAA, E->Q missense)
+    variants = Variants.from_list([
+        Variant(0, 5, b"T", b"A", haplotype_id=0),
+        Variant(0, 6, b"G", b"C", haplotype_id=0),
+    ])
+    csq, mut_prots = variants.mutated_proteins(ann)
+    assert len(csq) == 1
+    assert bool(csq.is_missense[0]) and not bool(csq.is_lof[0])
+    assert int(csq.kinds[0]) & int(ConsequenceKind.MISSENSE)
+    assert bytes(mut_prots[0].seq) == b"MAQ"
+    ```
+"""
 
 from collections.abc import Sequence
 from enum import IntFlag
@@ -18,7 +74,12 @@ from baclib.types import Types
 
 # Enums ----------------------------------------------------------------------------------------------------------------
 class ConsequenceKind(IntFlag):
-    r"""Bitmask of functional coding and non-coding variant consequences (`bcftools csq` ontology)."""
+    r"""Bitmask of functional coding and non-coding variant consequences (`bcftools csq` ontology).
+
+    Multiple flags can be bitwise-ORed on a single compound haplotype consequence (for example,
+    `FRAMESHIFT | STOP_GAINED` or `MISSENSE | STOP_LOST`). The composite flag `LOSS_OF_FUNCTION`
+    equals `FRAMESHIFT | STOP_GAINED | START_LOST | FEATURE_ABLATION`.
+    """
 
     SYNONYMOUS = 1 << 0
     MISSENSE = 1 << 1
@@ -38,7 +99,7 @@ class ConsequenceKind(IntFlag):
 
 # Variable-Length Byte-Span Container ----------------------------------------------------------------------------------
 class Allele(View["Alleles"]):
-    r"""Immutable zero-copy cursor over a variable-length nucleotide or amino-acid byte span."""
+    r"""Immutable zero-copy cursor over a single byte span in an [`Alleles`][baclib.seq.variants.Alleles] batch."""
 
     __slots__ = ()
     _batch: Alleles
@@ -61,12 +122,22 @@ class Allele(View["Alleles"]):
         return self._batch.values[off : off + int(self._batch.lengths[self._index])]
 
     def __len__(self) -> int:
-        r"""Length of the allele span in bytes/residues."""
+        r"""Return the length of this allele or residue span in bytes."""
         return int(self._batch.lengths[self._index])
 
 
 class Alleles(RaggedBatch[Allele]):
-    r"""Ragged Structure-of-Arrays (SoA) batch of variable-length `uint8` allele or residue spans."""
+    r"""Ragged Structure-of-Arrays (SoA) batch of variable-length `uint8` allele or amino-acid spans.
+
+    Packs reference alleles, alternate alleles, and trimmed wild-type/mutant amino-acid slices into
+    a contiguous `uint8` tape indexed by `int32` `offsets` and `lengths`, avoiding fixed-width
+    padding overhead when long indels or protein truncations are mixed with 1-bp SNPs.
+
+    Attributes:
+        values: Flat contiguous 1D `uint8` buffer containing all concatenated ASCII allele bytes.
+        offsets: 1D `int32` array of 0-based start offsets into `values`.
+        lengths: 1D `int32` array of byte lengths in `values` per record.
+    """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("values",)
 
@@ -76,7 +147,14 @@ class Alleles(RaggedBatch[Allele]):
 
     @classmethod
     def from_parts(cls, parts: Sequence[bytes | Types.UInt8Array]) -> Self:
-        r"""Pack a sequence of `bytes` or `uint8` arrays into a contiguous `Alleles` batch."""
+        r"""Pack a sequence of `bytes` or `uint8` arrays into a contiguous `Alleles` batch.
+
+        Args:
+            parts: Sequence of raw `bytes`, `bytearray`, `memoryview`, or `uint8` NumPy arrays.
+
+        Returns:
+            Packed [`Alleles`][baclib.seq.variants.Alleles] batch (or `cls.empty()` if `parts` is empty).
+        """
         n = len(parts)
         if n == 0:
             return cls.empty()
@@ -93,7 +171,12 @@ class Alleles(RaggedBatch[Allele]):
 
 # Functional Consequence Containers ------------------------------------------------------------------------------------
 class Consequence(View["Consequences"]):
-    r"""Immutable zero-copy cursor for a compound or standalone functional variant consequence."""
+    r"""Immutable zero-copy cursor over a single consequence row in [`Consequences`][baclib.seq.variants.Consequences].
+
+    Exposes parent `feature_index`, `haplotype_id`, [`ConsequenceKind`][baclib.seq.variants.ConsequenceKind]
+    bitmask (`kind`), 0-based `aa_pos`, `wt_length_aa`, `mut_length_aa`, `retained_fraction`,
+    trimmed `ref_aa`/`alt_aa` byte slices, and contributing `variant_indices`.
+    """
 
     __slots__ = ()
     _batch: Consequences
@@ -155,7 +238,32 @@ class Consequence(View["Consequences"]):
 
 
 class Consequences(RaggedBatch[Consequence]):
-    r"""Ragged Structure-of-Arrays (SoA) batch of `bcftools csq`-style functional consequences."""
+    r"""Ragged Structure-of-Arrays (SoA) batch of `bcftools csq`-style functional variant consequences.
+
+    Produced by [`Variants.csq`][baclib.seq.variants.Variants.csq] and
+    [`Variants.mutated_proteins`][baclib.seq.variants.Variants.mutated_proteins]. Each record links a
+    genomic feature (or `-1` for intergenic variants) and optional haplotype to its
+    [`ConsequenceKind`][baclib.seq.variants.ConsequenceKind] bitmask, trimmed amino-acid edit
+    (`ref_aa` $\to$ `alt_aa` at 0-based `aa_positions`), wild-type vs. mutant protein lengths,
+    fractional retained coding length, and the ragged slice of contributing source `variant_indices`.
+
+    Attributes:
+        feature_indices: 1D `int32` 0-based indices into `annotated_seqs.features` (`-1` if intergenic).
+        haplotype_ids: 1D `int32` haplotype identifiers (`-1` for unphased standalone consequences).
+        kinds: 1D `uint32` array of [`ConsequenceKind`][baclib.seq.variants.ConsequenceKind] bitmasks.
+        aa_positions: 1D `int32` 0-based amino-acid start coordinates of the trimmed protein change
+            (`-1` for non-coding or intergenic records).
+        wt_lengths_aa: 1D `int32` wild-type translated protein lengths in residues (excluding terminal `*`).
+        mut_lengths_aa: 1D `int32` mutant translated protein lengths in residues (excluding terminal `*`).
+        retained_fractions: 1D `float32` fraction of wild-type protein length retained in the mutant
+            product (useful for distinguishing distal C-terminal truncations from early loss-of-function).
+        ref_aa: 1-to-1 [`Alleles`][baclib.seq.variants.Alleles] batch of trimmed wild-type amino-acid spans.
+        alt_aa: 1-to-1 [`Alleles`][baclib.seq.variants.Alleles] batch of trimmed mutant amino-acid spans.
+        variant_indices: Flat concatenated 1D `int32` indices into the source [`Variants`][baclib.seq.variants.Variants]
+            batch contributing to each consequence.
+        offsets: 1D `int32` start offsets into `variant_indices` per consequence.
+        lengths: 1D `int32` counts of contributing variants per consequence.
+    """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("variant_indices",)
 
@@ -195,7 +303,7 @@ class Consequences(RaggedBatch[Consequence]):
 
 # Variant Containers ---------------------------------------------------------------------------------------------------
 class Variant(View["Variants"]):
-    r"""Immutable zero-copy cursor for a SNP, MNV, or canonical left-normalized indel."""
+    r"""Immutable zero-copy cursor over a single SNP, MNV, or left-normalized indel in [`Variants`][baclib.seq.variants.Variants]."""
 
     __slots__ = ()
     _batch: Variants
@@ -238,7 +346,43 @@ class Variant(View["Variants"]):
 
 
 class Variants(Batch[Variant]):
-    r"""Structure-of-Arrays (SoA) batch of genomic variants with symmetrical `refs`/`alts`, frequencies, depths, and haplotype IDs."""
+    r"""Structure-of-Arrays (SoA) batch of genomic SNPs, MNVs, and left-normalized indels.
+
+    Stores 0-based reference coordinates (`seq_indices`, `positions`), symmetrical variable-length
+    [`Alleles`][baclib.seq.variants.Alleles] (`refs`, `alts`), Phred-scaled call qualities, allele
+    frequencies ($\mathrm{AF} = D_{\mathrm{alt}} / D$), total/alternate read depths, and optional
+    integer `haplotype_ids` (`-1` when unphased) for compound bacterial CDS consequence calling.
+
+    Attributes:
+        seq_indices: 1D `uint32` 0-based reference sequence indices into the target `Seqs` batch.
+        positions: 1D `int32` 0-based reference start positions of each variant allele.
+        refs: 1-to-1 [`Alleles`][baclib.seq.variants.Alleles] batch of reference nucleotide alleles.
+        alts: 1-to-1 [`Alleles`][baclib.seq.variants.Alleles] batch of alternate nucleotide alleles.
+        qualities: 1D `float32` variant quality scores.
+        frequencies: 1D `float32` observed alternate allele frequencies in `[0.0, 1.0]`.
+        depths: 1D `uint32` total aligned coverage depth $D$ spanning each variant locus.
+        alt_depths: 1D `uint32` supporting alternate allele read/contig count $D_{\mathrm{alt}}$.
+        haplotype_ids: 1D `int32` phasing group identifiers (`-1` for unphased variants evaluated
+            independently during [`csq`][baclib.seq.variants.Variants.csq]).
+
+    Examples:
+        Partition a mixed variant batch into SNPs vs. indels and compute the empirical Ti/Tv ratio:
+
+        ```python
+        import numpy as np
+        from baclib.seq.variants import Variant, Variants
+
+        vs = Variants.from_list([
+            Variant(0, 10, b"A", b"G"),   # transition
+            Variant(0, 20, b"C", b"T"),   # transition
+            Variant(0, 30, b"A", b"C"),   # transversion
+            Variant(0, 40, b"AT", b"A"),  # 1-bp deletion
+        ])
+        assert int(vs.is_snp.sum()) == 3 and int(vs.is_indel.sum()) == 1
+        snps = vs[vs.is_snp]
+        assert len(snps) == 3
+        ```
+    """
 
     seq_indices: Types.UInt32Array
     positions: Types.Int32Array
@@ -274,7 +418,44 @@ class Variants(Batch[Variant]):
         min_af: float = 0.0,
         assign_haplotypes: bool = False,
     ) -> Self:
-        r"""Extract exact SNPs and left-normalized indels directly from CIGAR `alignments`."""
+        r"""Extract exact SNPs and VCF-style left-normalized indels directly from CIGAR `alignments`.
+
+        Walks each alignment's CIGAR operations in parallel across Rayon workers in
+        $O(\sum L_{\mathrm{aln}} / P)$ time, normalizes every insertion and deletion to its
+        parsimonious left-most coordinate (Tan, Abecasis & Kang, 2015), tallies reference coverage
+        $D$ and alternate support $D_{\mathrm{alt}}$, computes $\mathrm{AF} = D_{\mathrm{alt}} / D$,
+        and filters sites below `min_alt_count` or `min_af`. When `queries` is a
+        [`Reads`][baclib.seq.models.Reads] batch, base calls with numeric Phred quality below
+        `min_baseq` are ignored.
+
+        Args:
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] or quality-scored
+                [`Reads`][baclib.seq.models.Reads] batch.
+            targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch aligned against `queries`.
+            alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] with
+                populated `cigars` (`alignments.has_cigars == True`).
+            alphabet: Nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet] used for base validation
+                and reverse-strand extraction. Defaults to `Alphabet.DNA`.
+            min_baseq: Minimum numeric Phred base quality required when `queries` is `Reads`.
+                Defaults to `0`.
+            default_qual: Default quality score assigned to bases when `queries` lacks Phred scores.
+                Defaults to `30`.
+            min_alt_count: Minimum alternate-supporting observation count $D_{\mathrm{alt}}$ required
+                to emit a variant. Defaults to `1`.
+            min_af: Minimum alternate allele frequency $\mathrm{AF} \in [0.0, 1.0]$ required to emit
+                a variant. Defaults to `0.0`.
+            assign_haplotypes: If `True`, tag each emitted variant with its originating alignment
+                index as `haplotype_id` (ideal for contig-vs-reference bacterial assemblies where
+                co-occurring variants on one contig are inherently phased). Defaults to `False`.
+
+        Returns:
+            Extracted [`Variants`][baclib.seq.variants.Variants] batch sorted by target sequence and
+            reference position (or `cls.empty()` if no alignments/CIGARs are present).
+
+        Raises:
+            ValueError: If reverse-strand alignments are present and `alphabet` does not support
+                complementation.
+        """
         if len(targets) == 0 or len(alignments) == 0 or not alignments.has_cigars:
             return cls.empty()
         if np.any(alignments.query_intervals.strands < 0) and not alphabet.supports_canonical:
@@ -376,7 +557,58 @@ class Variants(Batch[Variant]):
         code: GeneticCode = GeneticCode.BACTERIAL,
         readthrough_bp: int = 300,
     ) -> Consequences:
-        r"""Evaluate `bcftools csq`-style haplotype-aware compound consequences across `annotated_seqs`."""
+        r"""Evaluate `bcftools csq`-style haplotype-aware compound consequences across `annotated_seqs`.
+
+        Overlaps `self` against all annotated features in `annotated_seqs` via interval sweep, groups
+        co-phased variants sharing the same non-negative `haplotype_id` per CDS (evaluating unphased
+        `haplotype_id < 0` variants individually), splices edits directly onto each oriented bacterial
+        CDS (respecting circular replicon wrap-around and `/codon_start` phase shifts), translates
+        wild-type and mutant sequences via Rust SIMD, and emits trimmed amino-acid diffs and
+        [`ConsequenceKind`][baclib.seq.variants.ConsequenceKind] bitmasks.
+
+        Args:
+            annotated_seqs: [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] pairing reference
+                contigs/replicons with annotated `Features` (typically parsed from GenBank or GFF3).
+            alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
+                Defaults to `Alphabet.DNA`.
+            code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] used for bacterial CDS translation
+                and start-codon recognition (`START_RETAINED` vs. `START_LOST`). Defaults to
+                `GeneticCode.BACTERIAL` (NCBI Table 11).
+            readthrough_bp: Maximum downstream nucleotide extension scanned past a disrupted terminal
+                stop codon (`STOP_LOST`) to find the next in-frame stop codon. Defaults to `300`.
+
+        Returns:
+            [`Consequences`][baclib.seq.variants.Consequences] batch describing every coding,
+            non-coding, and intergenic functional effect.
+
+        Raises:
+            ValueError: If `alphabet` does not support nucleotide complementation.
+
+        Examples:
+            Distinguish synonymous, missense, and premature stop-gained mutations on a bacterial CDS:
+
+            ```python
+            from baclib.interval import Interval, Strand
+            from baclib.seq.genome import AnnotatedSeqs
+            from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
+            from baclib.seq.variants import ConsequenceKind, Variant, Variants
+
+            # ATG CAG GCT TAA -> M Q A *
+            seqs = Seqs.from_parts([b"c1"], [b"ATGCAGGCTTAA"])
+            feats = Features.from_list(
+                [Feature(FeatureKey.CDS, Interval(0, 12, Strand.FORWARD), Qualifiers.from_mapping({b"gene": b"gyrA"}))]
+            )
+            ann = AnnotatedSeqs.from_parts(seqs, [feats])
+            vs = Variants.from_list([
+                Variant(0, 3, b"C", b"T"),  # CAG (Q) -> TAG (*) STOP_GAINED
+                Variant(0, 8, b"T", b"C"),  # GCT (A) -> GCC (A) SYNONYMOUS
+            ])
+            csq = vs.csq(ann)
+            assert len(csq) == 2
+            assert bool(csq.is_lof[0]) and int(csq.kinds[0]) == int(ConsequenceKind.STOP_GAINED)
+            assert bool(csq.is_synonymous[1])
+            ```
+        """
         csq_batch, _ = self._eval_csq(annotated_seqs, alphabet, code, readthrough_bp, emit_proteins=False)
         return csq_batch
 
@@ -388,7 +620,32 @@ class Variants(Batch[Variant]):
         code: GeneticCode = GeneticCode.BACTERIAL,
         readthrough_bp: int = 300,
     ) -> tuple[Consequences, Seqs]:
-        r"""Evaluate compound `Consequences` and materialize 1-to-1 translated mutant protein `Seqs`."""
+        r"""Evaluate compound `Consequences` and materialize 1-to-1 translated mutant protein `Seqs`.
+
+        Performs the same haplotype-aware CDS splicing as [`csq`][baclib.seq.variants.Variants.csq]
+        while returning the full translated mutant amino-acid sequence for each consequence record
+        (empty sequence for intergenic or non-coding rows). Protein IDs are resolved from feature
+        qualifiers (`protein_id` $\to$ `locus_tag` $\to$ `gene` $\to$ `ID`) with a `#h<id>` suffix
+        appended whenever `haplotype_id >= 0`.
+
+        Args:
+            annotated_seqs: [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] carrying reference
+                sequences and annotated CDS features.
+            alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
+                Defaults to `Alphabet.DNA`.
+            code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] used for translation. Defaults to
+                `GeneticCode.BACTERIAL`.
+            readthrough_bp: Maximum downstream base pairs translated past a `STOP_LOST` codon.
+                Defaults to `300`.
+
+        Returns:
+            Two-tuple `(consequences, mutant_proteins)` pairing the
+            [`Consequences`][baclib.seq.variants.Consequences] batch with 1-to-1 translated mutant
+            protein [`Seqs`][baclib.seq.models.Seqs].
+
+        Raises:
+            ValueError: If `alphabet` does not support nucleotide complementation.
+        """
         if len(self) == 0:
             return Consequences.empty(), Seqs.empty()
         csq_batch, (p_seqs, p_offs, p_lens) = self._eval_csq(

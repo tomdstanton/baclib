@@ -1,4 +1,59 @@
-r"""Browser Extensible Data (`BED3`/`BED6`) streaming and Structure-of-Arrays `Features` / `Intervals` I/O."""
+r"""Browser Extensible Data (`BED3`/`BED6+`) streaming readers and writers for `Features` and `Intervals`.
+
+BED is a compact tab-delimited interval format widely used in microbial genomics for
+genomic islands, prophage coordinates, read-depth windows, repeat masks, and target
+capture regions.
+
+Coordinate, strand & qualifier conventions:
+    - **Native 0-based half-open intervals**: BED columns 2–3 (`chromStart`, `chromEnd`) use
+      **0-based half-open** intervals `[chromStart, chromEnd)`, matching `baclib`'s
+      [`Intervals`][baclib.interval.Intervals] directly with zero coordinate translation.
+    - **Strand column (BED6+)**: Column 6 maps `+` $\to$ `+1` (`Strand.FORWARD`),
+      `-` $\to$ `-1` (`Strand.REVERSE`), and `.` $\to$ `0` (`Strand.UNSTRANDED`); BED3–BED5
+      records without a strand column default to `Strand.UNSTRANDED` (`0`).
+    - **Headers & comments**: Lines beginning with `#`, `track`, or `browser` are skipped.
+    - **Qualifiers & feature keys**: [`BedReader`][baclib.io.bed.BedReader] stores `chrom`
+      (column 1), optional `ID` (column 4), and optional `score` (column 5) in
+      [`Qualifiers`][baclib.seq.models.Qualifiers]. Recognized feature type names in column 4
+      map to [`FeatureKey`][baclib.seq.models.FeatureKey] (defaulting to `FeatureKey.REGION`).
+
+Examples:
+    Round-trip BED6 features and BED3 intervals while preserving native 0-based half-open
+    coordinates:
+
+    ```python
+    import numpy as np
+    from baclib.interval import Interval, Intervals, Strand
+    from baclib.io.bed import BedReader, BedWriter
+    from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers
+
+    feats = Features.from_list(
+        [
+            Feature(
+                FeatureKey.CDS,
+                Interval(10, 100, Strand.FORWARD),
+                Qualifiers.from_mapping({b"ID": b"dnaA", b"score": b"50"}),
+            ),
+            Feature(
+                FeatureKey.GENE,
+                Interval(200, 350, Strand.REVERSE),
+                Qualifiers.from_mapping({b"ID": b"recA", b"score": b"80"}),
+            ),
+        ]
+    )
+    bed6 = BedWriter.to_bytes(feats, seqid=b"NC_000913.3")
+    parsed, chroms = BedReader.parse_with_chroms(bed6)
+    assert chroms.tolist() == [b"NC_000913.3", b"NC_000913.3"]
+    np.testing.assert_array_equal(parsed.intervals.starts, np.array([10, 200], dtype=np.int32))
+    np.testing.assert_array_equal(parsed.intervals.strands, np.array([1, -1], dtype=np.int8))
+
+    bed3 = BedWriter.intervals_to_bytes(
+        Intervals(np.array([0], dtype=np.int32), np.array([42], dtype=np.int32), np.array([0], dtype=np.int8))
+    )
+    ivs = BedReader.parse_intervals(bed3)
+    assert (int(ivs.starts[0]), int(ivs.ends[0])) == (0, 42)
+    ```
+"""
 
 from collections.abc import Buffer, Iterator
 from io import BufferedIOBase, RawIOBase
@@ -13,7 +68,13 @@ from baclib.types import Types
 
 
 class _BaseBed:
-    r"""Shared `BED` format constants and qualifier keys."""
+    r"""Shared `BED` format constants and qualifier keys.
+
+    Attributes:
+        CHROM_KEY: Qualifier key storing BED column 1 (`chrom`).
+        ID_KEY: Qualifier key storing BED column 4 (`name`).
+        SCORE_KEY: Qualifier key storing BED column 5 (`score`).
+    """
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.BED
     CHROM_KEY: ClassVar[bytes] = b"chrom"
@@ -24,13 +85,49 @@ class _BaseBed:
 
 
 class BedReader(_BaseBed, BaseReader[Feature, Features]):
-    r"""Streaming and batch `BED3`/`BED6+` reader producing [`Features`][baclib.seq.models.Features] and [`Intervals`][baclib.interval.Intervals]."""
+    r"""Streaming and batch `BED3`–`BED12` reader producing `Features` or `Intervals`.
+
+    Parses native 0-based half-open `[chromStart, chromEnd)` rows while skipping `#` comment
+    lines and UCSC `track` / `browser` directives. Use
+    [`parse_intervals`][baclib.io.bed.BedReader.parse_intervals] to load coordinates directly
+    into [`Intervals`][baclib.interval.Intervals], or
+    [`parse_with_chroms`][baclib.io.bed.BedReader.parse_with_chroms] /
+    [`parse_bytes`][baclib.io.bed.BedReader.parse_bytes] to retain feature qualifiers and
+    chromosome names.
+
+    Examples:
+        Parse a BED6 buffer and inspect native 0-based coordinates and strands:
+
+        ```python
+        from baclib.interval import Strand
+        from baclib.io.bed import BedReader
+
+        raw = (
+            b"track name=islands\n"
+            b"NC_000913.3\t100\t250\tCDS\t90\t+\n"
+            b"NC_000913.3\t400\t600\tb0002\t.\t-\n"
+        )
+        feats = BedReader.parse_bytes(raw)
+        assert len(feats) == 2
+        assert (int(feats.intervals.starts[0]), int(feats.intervals.ends[0])) == (100, 250)
+        assert int(feats.intervals.strands[1]) == int(Strand.REVERSE)
+        ```
+    """
 
     __slots__ = ()
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Return `True` when `peek` matches the 0-based `BED3`..`BED12` tab-delimited grammar."""
+        r"""Check whether leading uncompressed bytes match the 0-based `BED3`–`BED12` grammar.
+
+        Args:
+            peek: Leading uncompressed byte slice sampled from the input stream.
+
+        Returns:
+            `True` when non-header lines contain 3–12 tab-separated fields with ordered
+            non-negative integer `chromStart <= chromEnd`, valid column-6 strand when present,
+            and do not match GFF3 (9-column) or PAF (12-column) layouts.
+        """
         checked = 0
         for raw_ln in peek[:8192].splitlines()[:32]:
             ln = raw_ln.strip()
@@ -57,7 +154,33 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
 
     @classmethod
     def parse_with_chroms(cls, raw: Buffer, *, limit: int | None = None) -> tuple[Features, Types.BytesArray]:
-        r"""Parse `BED` bytes into `(Features, per_feature_chrom_ids)`."""
+        r"""Parse BED bytes into a `(Features, per_feature_chrom_ids)` pair.
+
+        Args:
+            raw: Uncompressed BED3–BED12 byte buffer.
+            limit: Maximum number of BED rows to parse, or `None` to parse all rows.
+
+        Returns:
+            Tuple of the parsed [`Features`][baclib.seq.models.Features] batch (with native
+            0-based half-open intervals and `chrom`/`ID`/`score` qualifiers) and a 1D byte
+            array of column-1 chromosome names aligned to each feature row.
+
+        Raises:
+            ValueError: If a non-header BED line has fewer than 3 columns or an invalid
+                interval (`chromStart < 0` or `chromEnd < chromStart`).
+
+        Examples:
+            Recover per-feature chromosome IDs alongside parsed `Features`:
+
+            ```python
+            from baclib.io.bed import BedReader
+
+            raw = b"ctg1\t0\t50\treg1\t10\t+\nctg2\t20\t80\treg2\t20\t-\n"
+            feats, chroms = BedReader.parse_with_chroms(raw)
+            assert len(feats) == 2
+            assert chroms.tolist() == [b"ctg1", b"ctg2"]
+            ```
+        """
         if limit is not None and limit <= 0:
             return Features.empty(), Types.EMPTY_BYTES
         text = bytes(raw)
@@ -131,12 +254,57 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
 
     @classmethod
     def parse_bytes(cls, raw: Buffer, *, limit: int | None = None) -> Features:
-        r"""Parse an in-memory `BED` buffer directly into [`Features`][baclib.seq.models.Features]."""
+        r"""Parse an in-memory BED byte buffer into a `Features` batch.
+
+        Args:
+            raw: Uncompressed BED3–BED12 byte buffer.
+            limit: Maximum number of BED records to parse, or `None` to parse all rows.
+
+        Returns:
+            Contiguous [`Features`][baclib.seq.models.Features] Structure-of-Arrays batch.
+
+        Raises:
+            ValueError: If a BED line has fewer than 3 columns or invalid interval bounds.
+
+        Examples:
+            Load the first record from a BED buffer:
+
+            ```python
+            from baclib.io.bed import BedReader
+
+            raw = b"ctg1\t5\t25\tf1\t100\t+\nctg1\t30\t60\tf2\t50\t-\n"
+            feats = BedReader.parse_bytes(raw, limit=1)
+            assert len(feats) == 1 and int(feats.intervals.starts[0]) == 5
+            ```
+        """
         return cls.parse_with_chroms(raw, limit=limit)[0]
 
     @classmethod
     def parse_intervals(cls, raw: Buffer, *, limit: int | None = None) -> Intervals:
-        r"""Parse an in-memory `BED` buffer directly into [`Intervals`][baclib.interval.Intervals]."""
+        r"""Parse an in-memory BED byte buffer directly into `Intervals`.
+
+        Args:
+            raw: Uncompressed BED3–BED12 byte buffer.
+            limit: Maximum number of intervals to parse, or `None` to parse all rows.
+
+        Returns:
+            Contiguous 0-based half-open [`Intervals`][baclib.interval.Intervals] batch with
+            strands decoded from column 6 (`0` when absent).
+
+        Raises:
+            ValueError: If a BED line has fewer than 3 columns or invalid interval bounds.
+
+        Examples:
+            Extract intervals directly from BED3 lines:
+
+            ```python
+            from baclib.io.bed import BedReader
+
+            ivs = BedReader.parse_intervals(b"NC_000913.3\t10\t40\nNC_000913.3\t50\t90\n")
+            assert len(ivs) == 2
+            assert (int(ivs.starts[1]), int(ivs.ends[1]), int(ivs.strands[1])) == (50, 90, 0)
+            ```
+        """
         return cls.parse_with_chroms(raw, limit=limit)[0].intervals
 
     def _iter_records(self) -> Iterator[Feature]:
@@ -144,7 +312,14 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
             yield from self.parse_bytes(block)
 
     def load(self, limit: int | None = None) -> Features:
-        r"""Load the `BED` stream into a contiguous `Features` SoA batch."""
+        r"""Load the BED stream into a contiguous `Features` batch.
+
+        Args:
+            limit: Maximum number of feature records to load, or `None` for all remaining rows.
+
+        Returns:
+            Contiguous [`Features`][baclib.seq.models.Features] batch.
+        """
         if limit is not None and limit <= 0:
             return Features.empty()
         if limit is None and not self._stream_started:
@@ -153,7 +328,27 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
 
 
 class BedWriter(_BaseBed, BaseWriter[Feature, Features]):
-    r"""Serializer for [`Features`][baclib.seq.models.Features] and [`Intervals`][baclib.interval.Intervals] into `BED3`/`BED6`."""
+    r"""Serializer for `Features` and `Intervals` into `BED3` or `BED6` format.
+
+    Writes native 0-based half-open `[start, end)` intervals directly. In BED6 mode
+    (`bed6=True`, default), column 1 resolves from the feature's `chrom` qualifier (falling
+    back to `seqid`), column 4 resolves from `ID`/`Name`/`locus_tag`/`gene` (falling back to
+    the feature type name), column 5 uses `score` (default `0`), and column 6 encodes the
+    strand as `+`, `-`, or `.`.
+
+    Examples:
+        Format features as minimal 3-column BED3 records:
+
+        ```python
+        from baclib.interval import Interval, Strand
+        from baclib.io.bed import BedWriter
+        from baclib.seq.models import Feature, FeatureKey, Features
+
+        feats = Features.from_list([Feature(FeatureKey.REGION, Interval(12, 48, Strand.FORWARD))])
+        raw = BedWriter.to_bytes(feats, seqid=b"NC_000913.3", bed6=False)
+        assert raw == b"NC_000913.3\t12\t48\n"
+        ```
+    """
 
     __slots__ = ("_seqid", "_bed6")
 
@@ -164,6 +359,15 @@ class BedWriter(_BaseBed, BaseWriter[Feature, Features]):
         *,
         bed6: bool = True,
     ) -> None:
+        r"""Initialize the stateful BED stream writer.
+
+        Args:
+            handle: Open writable binary stream for formatted BED output.
+            seqid: Default column-1 chromosome/contig identifier used when a feature lacks a
+                `chrom` qualifier.
+            bed6: When `True`, emit 6-column BED6 (`chrom`, `start`, `end`, `name`, `score`,
+                `strand`); when `False`, emit 3-column BED3 (`chrom`, `start`, `end`).
+        """
         super().__init__(handle)
         self._seqid = self._norm_bytes(seqid) or b"contig_1"
         self._bed6 = bool(bed6)
@@ -214,7 +418,29 @@ class BedWriter(_BaseBed, BaseWriter[Feature, Features]):
         seqid: bytes | str = b"contig_1",
         bed6: bool = False,
     ) -> bytes:
-        r"""Format [`Intervals`][baclib.interval.Intervals] or [`Interval`][baclib.interval.Interval] directly into `BED3`/`BED6` bytes."""
+        r"""Format `Intervals` or a single `Interval` directly into `BED3` or `BED6` bytes.
+
+        Args:
+            data: [`Intervals`][baclib.interval.Intervals] batch or scalar
+                [`Interval`][baclib.interval.Interval] to serialize.
+            seqid: Column-1 chromosome/contig identifier written on every emitted row.
+            bed6: When `True`, emit 6 columns with placeholder `.` name, `0` score, and `+`/`-`/`.`
+                strand; when `False`, emit 3-column BED3.
+
+        Returns:
+            Encoded BED payload as `bytes`.
+
+        Examples:
+            Serialize a reverse-strand `Interval` as BED6 bytes:
+
+            ```python
+            from baclib.interval import Interval, Strand
+            from baclib.io.bed import BedWriter
+
+            raw = BedWriter.intervals_to_bytes(Interval(10, 50, Strand.REVERSE), seqid=b"ctg1", bed6=True)
+            assert raw == b"ctg1\t10\t50\t.\t0\t-\n"
+            ```
+        """
         ivs = data.to_batch() if isinstance(data, Interval) else data
         n = len(ivs)
         if n == 0:

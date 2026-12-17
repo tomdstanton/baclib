@@ -1,13 +1,83 @@
-r"""Position-specific `ProfileAligner` (`Profiles` / `Motifs` x `Seqs` via `block-aligner` `AAProfile`) and iterative `search`."""
+r"""Position-specific `ProfileAligner` (`Profiles` / `Motifs` x `Seqs` via `block-aligner` `AAProfile`) and iterative `search`.
+
+This module provides [`ProfileAligner`][baclib.seq.align.profile.ProfileAligner], a SIMD
+position-specific scoring matrix (PSSM) alignment engine that aligns
+[`Profiles`][baclib.seq.motifs.Profiles] or [`Motifs`][baclib.seq.motifs.Motifs] against target
+[`Seqs`][baclib.seq.models.Seqs] using `block-aligner`'s vectorized `AAProfile` kernel, and
+implements an `MMseqs2`-style iterative profile-enrichment search loop
+([`ProfileAligner.search`][baclib.seq.align.profile.ProfileAligner.search]).
+
+In microbial genomics, position-specific profiles dramatically improve sensitivity in the sequence
+"twilight zone" ($< 25\%$ pairwise identity), uncovering distant orthologs of conserved bacterial
+families, such as ABC transporter ATPases (`PF00005`), glycosyltransferases (`wzy`-associated
+loci), and outer-membrane receptors (`cirA`), by weighting each alignment column according to its
+family-specific evolutionary conservation rather than a single static substitution matrix.
+
+Mathematical model:
+    A profile of length $L_p$ replaces the static residue substitution score $S(q_i, t_j)$ with a
+    column-specific integer log-odds entry $P_{i, a}$ derived from the profile probability
+    $p_{i, a}$ and background $q_a$:
+
+    $$
+    P_{i, a} = \operatorname{round}\!\left(\frac{1}{\lambda_P} \ln \frac{p_{i, a}}{q_a}\right)
+    $$
+
+    Local affine-gap alignment computes the Smith-Waterman-Gotoh recurrence over $P_{i, t_j}$:
+
+    $$
+    H_{i,j} = \max\!\bigl\{0,\; H_{i-1,j-1} + P_{i, t_j},\; E_{i,j},\; F_{i,j}\bigr\}
+    $$
+
+    Raw scores $S$ map to Karlin-Altschul bitscores and expect values using the profile's
+    calibrated $(\lambda_P, K_P)$ parameters:
+
+    $$
+    B = \frac{\lambda_P S - \ln K_P}{\ln 2}, \qquad E = \max(1, L_p) \cdot N \cdot K_P e^{-\lambda_P S}
+    $$
+
+    During iterative `search`, hits surviving $E \le E_{\max}$ are realigned and merged via
+    [`Profiles.from_alignments`][baclib.seq.motifs.Profiles.from_alignments] using substitution-
+    matrix pseudocounts ($\beta = \text{pseudocount\_beta}$) and compositional bias correction
+    (`comp_bias`) to refine the PSSM for the next round.
+
+References:
+    - Altschul, S. F., Madden, T. L., Schäffer, A. A., et al. (1997). Gapped BLAST and PSI-BLAST:
+      a new generation of protein database search programs. *Nucleic Acids Research*, 25(17),
+      3389-3402.
+    - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching for
+      the analysis of massive data sets. *Nature Biotechnology*, 35(11), 1026-1028.
+    - Liu, D., & Steinegger, M. (2023). Block Aligner: an adaptive SIMD-accelerated aligner for
+      sequences and position-specific scoring matrices. *Bioinformatics*, 39(8), btad487.
+
+Examples:
+    Build a protein `Profiles` batch and run a 2-iteration `ProfileAligner.search` against a small
+    database containing diverged homologs and random decoys:
+
+    ```python
+    from baclib.seq.align.profile import ProfileAligner
+    from baclib.seq.alphabet import Alphabet
+    from baclib.seq.models import Seqs
+
+    p0 = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
+    p1 = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPDLRQQTEWQSGQRWELALGRFWEFLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
+    decoys = Seqs.random(Alphabet.AMINO, n_seqs=5, length=90, rng=19)
+    db = Seqs.concat([Seqs.from_parts([b"hom_0", b"hom_1"], [p0, p1]), decoys])
+    query = Seqs.from_parts([b"q0"], [p0])
+
+    hits = ProfileAligner(emit_cigar=True).search(query, db, num_iterations=2, max_evalue=1e-5)
+    assert {0, 1}.issubset(set(hits.target_indices.tolist()))
+    ```
+"""
 
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 
 from baclib._native.align import NativeAlign
 from baclib.hashing import SplitMix64
 from baclib.interval import Strand
+from baclib.pipeline import Tool
 from baclib.seq.align.anchors import AnchorFinder, AnchorMode, Anchors
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.pairwise import AlignMode, PairwiseAlignments
@@ -16,12 +86,64 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.kmers.seeds import MinimizerSeeder, ProfileSeeder
 from baclib.seq.models import Seqs
 from baclib.seq.motifs import Motifs, Profiles
-from baclib.struct import Struct
 from baclib.types import Types
 
 
-class ProfileAligner(Struct):
-    r"""Position-specific `block-aligner` SIMD PSSM aligner and iterative `MMseqs2`-style profile search engine."""
+class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
+    r"""Position-specific `block-aligner` SIMD PSSM aligner and iterative `MMseqs2`-style profile search engine.
+
+    Aligns position-specific [`Motifs`][baclib.seq.motifs.Motifs] or
+    [`Profiles`][baclib.seq.motifs.Profiles] batches against target
+    [`Seqs`][baclib.seq.models.Seqs] in parallel using `block-aligner`'s SIMD `AAProfile` kernel
+    ($O(L_p \cdot B / W_{\text{SIMD}})$ per pair). Binding target databases via `.bind_targets(db)`
+    routes through `_call_bound` to [`search`][baclib.seq.align.profile.ProfileAligner.search].
+
+    Attributes:
+        matrix: Fallback [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] supplying
+            unknown-residue scores, pseudocount conditionals, and Karlin-Altschul statistics when
+            aligning plain `Motifs` or seeding `Seqs` queries (defaults to `BLOSUM62`).
+        gap_open: Affine gap opening penalty $o \ge 0$.
+        gap_extend: Affine gap extension penalty $e \ge 1$ per residue/base.
+        k: Band half-width parameter for `BANDED` mode and anchor-guided diagonal corridors
+            (`>= 1`).
+        mode: SIMD DP execution mode (`'block'`, `'banded'`, or
+            [`AlignMode`][baclib.seq.align.pairwise.AlignMode]; `'wfa'` is not supported).
+        block_size: Initial adaptive SIMD block size for `'block'` mode (`>= 1`).
+        z_drop: Z-drop termination threshold for guided extension.
+        emit_cigar: Default flag controlling whether packed CIGAR operations are reconstructed.
+        both_strands: Default flag enabling forward and reverse-complement search on
+            complement-capable alphabets (DNA/RNA).
+
+    References:
+        - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching
+          for the analysis of massive data sets. *Nature Biotechnology*, 35(11), 1026-1028.
+        - Liu, D., & Steinegger, M. (2023). Block Aligner: an adaptive SIMD-accelerated aligner for
+          sequences and position-specific scoring matrices. *Bioinformatics*, 39(8), btad487.
+
+    Examples:
+        Align a one-hot protein profile directly against two target sequences and verify score
+        ordering:
+
+        ```python
+        import numpy as np
+        from baclib.seq.align.profile import ProfileAligner
+        from baclib.seq.alphabet import Alphabet
+        from baclib.seq.models import Seqs
+        from baclib.seq.motifs import Motifs, Profiles
+
+        p0 = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQS"
+        p1 = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPDLRQQTEWQS"
+        one_hot = np.eye(20, dtype=np.float32)[Alphabet.AMINO.kmer_lut[np.frombuffer(p0, dtype=np.uint8)]]
+        prof = Profiles.from_motifs(Motifs.from_probs([b"prof0"], [one_hot], alphabet=Alphabet.AMINO))
+        targets = Seqs.from_parts([b"t0", b"t1"], [p0, p1])
+
+        alns = ProfileAligner(emit_cigar=True)(prof, targets, query_indices=[0, 0], target_indices=[0, 1])
+        assert len(alns) == 2
+        assert int(alns.scores[0]) > int(alns.scores[1]) > 100
+        ```
+    """
+
+    streamable: ClassVar[bool] = False
 
     matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62
     gap_open: int = 11
@@ -46,7 +168,22 @@ class ProfileAligner(Struct):
         return 1.0 / max(float(eff_mat.lambda_), 1e-6)
 
     def bitscores(self, alignments: PairwiseAlignments, queries: Motifs[Any] | None = None) -> Types.Float32Array:
-        r"""Compute Karlin-Altschul bitscores $(\lambda S - \ln K) / \ln 2$ for `alignments`."""
+        r"""Compute Karlin-Altschul bitscores $(\lambda S - \ln K) / \ln 2$ for profile alignments.
+
+        Uses the calibrated `(queries.lambda_, queries.karlin_k)` parameters when `queries` is a
+        [`Profiles`][baclib.seq.motifs.Profiles] batch, falling back to `self.matrix` (projected
+        onto `queries.alphabet` when provided) otherwise.
+
+        Args:
+            alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch
+                produced by this aligner.
+            queries: Optional query [`Motifs`][baclib.seq.motifs.Motifs] or
+                [`Profiles`][baclib.seq.motifs.Profiles] batch providing profile-specific
+                Karlin-Altschul constants.
+
+        Returns:
+            1D `float32` array of bitscores aligned with `alignments`.
+        """
         if len(alignments) == 0:
             return Types.EMPTY_F32
         if isinstance(queries, Profiles):
@@ -62,7 +199,23 @@ class ProfileAligner(Struct):
         queries: Motifs[Any] | Seqs[Any],
         targets: Seqs[Any],
     ) -> Types.Float64Array:
-        r"""Compute Karlin-Altschul $E$-values for `alignments` given `queries` and `targets` lengths."""
+        r"""Compute Karlin-Altschul expect values ($E$-values) for profile alignments.
+
+        Evaluates $E = \max(1, L_q) \cdot N_{\mathrm{db}} \cdot K e^{-\lambda S}$ using
+        profile-calibrated $(\lambda, K)$ when `queries` is a
+        [`Profiles`][baclib.seq.motifs.Profiles] batch, or `self.matrix` otherwise.
+
+        Args:
+            alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch.
+            queries: Query [`Motifs`][baclib.seq.motifs.Motifs],
+                [`Profiles`][baclib.seq.motifs.Profiles], or [`Seqs`][baclib.seq.models.Seqs]
+                providing query lengths and (for `Profiles`) calibrated $(\lambda, K)$.
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch providing total database length
+                $N_{\mathrm{db}} = \sum_j L_{t_j}$.
+
+        Returns:
+            1D `float64` array of $E$-values aligned with `alignments`.
+        """
         if len(alignments) == 0:
             return Types.EMPTY_F64
         q_lens = queries.lengths[alignments.query_indices]
@@ -87,7 +240,50 @@ class ProfileAligner(Struct):
         emit_cigar: bool | None = None,
         both_strands: bool | None = None,
     ) -> PairwiseAlignments:
-        r"""Align `queries` (`Motifs` or `Profiles`) against `targets` (`Seqs`) via `block-aligner` SIMD `AAProfile`."""
+        r"""Align `queries` (`Motifs` or `Profiles`) against `targets` (`Seqs`) via SIMD `AAProfile`.
+
+        Executes parallel `block-aligner` PSSM alignment over either anchor-guided diagonal
+        corridors (`guide=Anchors`), explicit `(query_indices, target_indices)` pairs, or 1-to-1
+        pairs when indices are omitted.
+
+        Args:
+            queries: Query [`Motifs`][baclib.seq.motifs.Motifs] or
+                [`Profiles`][baclib.seq.motifs.Profiles] batch.
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
+            guide: Optional [`Anchors`][baclib.seq.align.anchors.Anchors] batch providing candidate
+                pairs, diagonal `offsets`, and pre-resolved `strands`.
+            query_indices: Optional 1D query profile indices (only when `guide is None`).
+            target_indices: Optional 1D target sequence indices (only when `guide is None`).
+            emit_cigar: Optional override for `self.emit_cigar`.
+            both_strands: Optional override for `self.both_strands` (ignored when `guide` is
+                provided).
+
+        Returns:
+            [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch of profile-
+            to-sequence alignments.
+
+        Raises:
+            ValueError: If `both_strands=True` or reverse-strand `guide` entries are passed with a
+                non-complementable alphabet, or if `(query_indices, target_indices)` are invalid.
+
+        Examples:
+            Align a sequence-derived protein profile to a homologous target and compute its
+            $E$-value:
+
+            ```python
+            from baclib.seq.align.profile import ProfileAligner
+            from baclib.seq.models import Seqs
+            from baclib.seq.motifs import Profiles
+
+            q = Seqs.from_parts([b"q"], [b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQS"])
+            t = Seqs.from_parts([b"t"], [b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPDLRQQTEWQS"])
+            prof = Profiles.from_seqs(q)
+            aligner = ProfileAligner(emit_cigar=True)
+            alns = aligner(prof, t)
+            evs = aligner.evalues(alns, prof, t)
+            assert len(alns) == 1 and float(evs[0]) < 1e-10
+            ```
+        """
         eff_cigar = self.emit_cigar if emit_cigar is None else bool(emit_cigar)
         eff_both = self.both_strands if both_strands is None else bool(both_strands)
         alph = queries.alphabet
@@ -157,6 +353,9 @@ class ProfileAligner(Struct):
                     out_cls=PairwiseAlignments,
                 )
 
+    def _call_bound(self, queries: Motifs[Any], targets: Seqs[Any]) -> PairwiseAlignments:
+        return self.search(queries, targets)
+
     def search(
         self,
         queries: Seqs[Any] | Motifs[Any],
@@ -172,7 +371,64 @@ class ProfileAligner(Struct):
         comp_bias: bool = True,
         emit_cigar: bool | None = None,
     ) -> PairwiseAlignments:
-        r"""Run `MMseqs2`-style seeded profile search with up to `num_iterations` profile-enrichment passes."""
+        r"""Run `MMseqs2`-style seeded profile search with up to `num_iterations` enrichment passes.
+
+        In each iteration, generates high-scoring neighborhood k-mer seeds from the active
+        [`Profiles`][baclib.seq.motifs.Profiles] via
+        [`ProfileSeeder`][baclib.seq.kmers.seeds.ProfileSeeder] (defaulting to the 13-class
+        `Alphabet.MMSEQS` reduced amino alphabet for proteins), joins them against indexed target
+        k-mers via [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder], aligns anchored pairs
+        with SIMD `AAProfile`, and filters hits with `score > 0` and $E \le \text{max\_evalue}$.
+        Between iterations, surviving alignments update the PSSM via
+        [`Profiles.from_alignments`][baclib.seq.motifs.Profiles.from_alignments] using
+        substitution-matrix pseudocounts (`pseudocount_beta`) and compositional bias correction
+        (`comp_bias`).
+
+        Args:
+            queries: Seed [`Seqs`][baclib.seq.models.Seqs], [`Motifs`][baclib.seq.motifs.Motifs],
+                or [`Profiles`][baclib.seq.motifs.Profiles] batch.
+            targets: Target sequence database [`Seqs`][baclib.seq.models.Seqs].
+            num_iterations: Number of search-and-enrichment passes (`>= 1`; `1` runs a single
+                profile search without profile updates).
+            max_evalue: Maximum Karlin-Altschul $E$-value required to retain a hit and incorporate
+                it into subsequent profile iterations.
+            seed_alphabet: Optional reduced [`Alphabet`][baclib.seq.alphabet.Alphabet] for k-mer
+                seeding (defaults to `Alphabet.MMSEQS` for amino queries, or the query alphabet
+                otherwise).
+            seed_k: Optional seed k-mer length (defaults to `7` for `MMSEQS`, `9` for `DNA`, `6`
+                otherwise).
+            min_seed_score: Optional minimum k-mer neighborhood score threshold for
+                [`ProfileSeeder`][baclib.seq.kmers.seeds.ProfileSeeder].
+            max_kmer_per_pos: Maximum number of high-scoring neighbor k-mers emitted per profile
+                column during seeding.
+            pseudocount_beta: Pseudocount weight $\beta$ applied during profile construction and
+                iterative enrichment.
+            comp_bias: If `True`, apply compositional bias correction to profile column scores.
+            emit_cigar: Optional override for `self.emit_cigar` on the final returned alignments.
+
+        Returns:
+            [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch of surviving
+            hits ordered by `(query_index, evalue, -score)`.
+
+        Raises:
+            ValueError: If `num_iterations < 1` or `self.both_strands=True` on a non-complementable
+                alphabet.
+
+        Examples:
+            Perform a 2-round iterative protein profile search to recover a diverged homolog:
+
+            ```python
+            from baclib.seq.align.profile import ProfileAligner
+            from baclib.seq.alphabet import Alphabet
+            from baclib.seq.models import Seqs
+
+            q_seq = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
+            hom = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPDLRQQTEWQSGQRWELALGRFWEFLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
+            db = Seqs.concat([Seqs.from_parts([b"h0", b"h1"], [q_seq, hom]), Seqs.random(Alphabet.AMINO, 4, 90, rng=7)])
+            hits = ProfileAligner().search(Seqs.from_parts([b"q"], [q_seq]), db, num_iterations=2, max_evalue=1e-4)
+            assert 0 in hits.target_indices.tolist() and 1 in hits.target_indices.tolist()
+            ```
+        """
         if num_iterations < 1:
             raise ValueError(f"num_iterations must be >= 1, got {num_iterations}.")
         if len(queries) == 0 or len(targets) == 0:

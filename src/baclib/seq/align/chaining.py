@@ -1,4 +1,77 @@
-r"""Collinear anchor chaining (`minimap2`-style concave-gap Rust DP) and `Intervals`-backed ragged SoA containers."""
+r"""Collinear anchor chaining (`minimap2`-style concave-gap Rust DP) and `Intervals`-backed ragged SoA containers.
+
+This module implements parallel collinear anchor chaining ([`Chainer`][baclib.seq.align.chaining.Chainer])
+and its ragged Structure-of-Arrays (SoA) output containers ([`Chain`][baclib.seq.align.chaining.Chain],
+[`Chains`][baclib.seq.align.chaining.Chains]). Chaining groups scattered seed hits from
+[`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder] (in `mode="all"`) or exact matches from
+[`Anchors.from_matches`][baclib.seq.align.anchors.Anchors.from_matches] into globally ordered
+syntenic backbones before base-level alignment in
+[`PairwiseAligner.align_chains`][baclib.seq.align.pairwise.PairwiseAligner.align_chains].
+
+In microbial genomics, concave logarithmic gap penalties allow a single collinear chain to bridge
+point substitutions, small indels, and large structural disruptions, such as IS-element insertions,
+prophage integrations, or mobile gene cassettes, across bacterial chromosomes and plasmids without
+fragmenting the alignment.
+
+Dynamic programming recurrence:
+    Within each `(query_index, target_index, strand)` group, anchors are sorted by `(t_pos, q_pos)`
+    and scored via the `minimap2` collinear recurrence (Li, 2018):
+
+    $$
+    f(i) = \max\!\left\{ w_i,\; \max_{\substack{j < i \\ 0 < \Delta x \le D_x,\; 0 < \Delta y \le D_y \\ |\Delta y - \Delta x| \le W}} \bigl(f(j) + \alpha(j, i) - \beta(j, i)\bigr) \right\}
+    $$
+
+    where $\Delta x = t_i - t_j$, $\Delta y = q_i - q_j$, $w_i = \text{span}_i$, the overlap-capped
+    match gain is $\alpha(j, i) = \min(\Delta x, \Delta y, w_i)$, the gap length is
+    $\ell = |\Delta y - \Delta x|$, and the concave logarithmic gap penalty with
+    $\gamma = \text{gap\_scale}$ is:
+
+    $$
+    \beta(j, i) = \begin{cases}
+        0 & \text{if } \ell = 0, \\
+        \left\lfloor \gamma \cdot \bigl(0.01\, w_i\, \ell + 0.5\, \log_2 \max(2, \ell)\bigr) \right\rfloor & \text{if } \ell > 0.
+    \end{cases}
+    $$
+
+    Each primary chain receives a heuristic mapping quality (`MAPQ`) derived from its score $f_1$,
+    the best competing secondary chain score $f_2$, its anchor count $n_a$, and the number of
+    competing secondary chains $n_{\mathrm{sub}}$:
+
+    $$
+    \mathrm{MAPQ} = \operatorname{clamp}_{[0, 60]}\!\left(\operatorname{round}\!\left(40 \left(1 - \frac{\max(0, f_2)}{f_1}\right) \operatorname{clamp}_{[0.2, 1]}\!\left(\frac{n_a}{10}\right) \ln \max(2, f_1) - \frac{10}{\ln 10} \ln \max(1, n_{\mathrm{sub}})\right)\right)
+    $$
+
+References:
+    - Li, H. (2018). Minimap2: pairwise alignment for nucleotide sequences. *Bioinformatics*,
+      34(18), 3094-3100.
+
+Examples:
+    Chain seed anchors across two bacterial contigs separated by a 30 bp deletion and inspect
+    primary status, chain coordinates, and `MAPQ`:
+
+    ```python
+    from baclib.seq.align.anchors import AnchorFinder
+    from baclib.seq.align.chaining import Chainer
+    from baclib.seq.align.score import SubstitutionMatrix
+    from baclib.seq.alphabet import Alphabet
+    from baclib.seq.kmers.seeds import MinimizerSeeder
+    from baclib.seq.models import Seqs
+
+    parts = Seqs.random(Alphabet.DNA, n_seqs=2, length=60, rng=31)
+    left, right = parts[0].seq.tobytes(), parts[1].seq.tobytes()
+    gap = b"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+    target = Seqs.from_parts([b"NC_000913_locus"], [left + gap + right])
+    query = Seqs.from_parts([b"del_strain"], [left + right])
+
+    seeder = MinimizerSeeder(k=9, w=2)
+    anchors = AnchorFinder(k=9, mode="all", matrix=SubstitutionMatrix.DNA)(seeder(query), seeder(target))
+    chains = Chainer(min_score=20, min_cnt=2)(anchors, queries=query)
+    assert len(chains) == 1
+    assert bool(chains.is_primary[0])
+    assert int(chains.scores[0]) >= 50
+    assert int(chains.mapq[0]) > 0
+    ```
+"""
 
 from collections.abc import Sequence
 from typing import Any, ClassVar
@@ -7,15 +80,22 @@ import numpy as np
 
 from baclib._native.align import NativeAlign
 from baclib.interval import Interval, Intervals
+from baclib.pipeline import Tool
 from baclib.seq.align.anchors import Anchors
 from baclib.seq.models import Seqs
-from baclib.struct import Column, RaggedBatch, Struct, View
+from baclib.struct import Column, RaggedBatch, View
 from baclib.types import Types
 
 
 # Classes --------------------------------------------------------------------------------------------------------------
 class Chain(View["Chains"]):
-    r"""Immutable scalar cursor of a single collinear anchor chain between a query and target sequence."""
+    r"""Immutable zero-copy cursor over a single collinear anchor chain between a query and target.
+
+    Backed by a parent [`Chains`][baclib.seq.align.chaining.Chains] batch, exposing scalar chain
+    metadata (`query_index`, `target_index`, `score`, `sub_score`, `mapq`, `query_interval`,
+    `target_interval`, `is_primary`) and zero-copy 1D views of its ordered anchor coordinates
+    (`q_pos`, `t_pos`, `spans`).
+    """
 
     __slots__ = ()
     _batch: Chains
@@ -87,9 +167,62 @@ class Chain(View["Chains"]):
 
 
 class Chains(RaggedBatch[Chain]):
-    r"""Ragged Structure-of-Arrays (SoA) batch container for collinear anchor chains."""
+    r"""Ragged Structure-of-Arrays (SoA) batch container for collinear anchor chains.
+
+    Packs variable-length ordered anchor backbones (`anchor_q_pos`, `anchor_t_pos`, `anchor_spans`)
+    into flat contiguous arrays indexed by per-chain `offsets` and `lengths`, paired with
+    [`Intervals`][baclib.interval.Intervals] spans and `minimap2`-style primary/secondary
+    classifications and `MAPQ` estimates.
+
+    Attributes:
+        query_indices: 1D `uint32` query sequence index per chain.
+        target_indices: 1D `uint32` target sequence index per chain.
+        scores: 1D `int32` optimal collinear DP chain score $f(i_{\mathrm{end}})$.
+        sub_scores: 1D `int32` score of the highest-scoring competing secondary chain on the same
+            query (`0` when no competing secondary chain exists).
+        mapq: 1D `uint8` heuristic Phred-scaled mapping quality in `[0, 60]` (`0` for secondary
+            chains).
+        query_intervals: [`Intervals`][baclib.interval.Intervals] span covered on each query
+            (projected back to forward genomic query coordinates when `queries` lengths were passed
+            to [`Chainer.__call__`][baclib.seq.align.chaining.Chainer.__call__]).
+        target_intervals: [`Intervals`][baclib.interval.Intervals] span covered on each target.
+        is_primary: 1D boolean mask distinguishing primary chains (`True`) from overlapping
+            secondary chains (`False`).
+        offsets: 1D `int32` start offset of each chain's anchors in the flat anchor arrays.
+        lengths: 1D `int32` number of anchors forming each chain.
+        anchor_q_pos: Flat 1D `int32` anchor query start coordinates in $5' \to 3'$ oriented query
+            space.
+        anchor_t_pos: Flat 1D `int32` anchor target start coordinates in forward target space.
+        anchor_spans: Flat 1D `uint16` anchor match spans (`k`).
+
+    Examples:
+        Construct a `Chains` batch from a single `Chain` cursor and convert it to pair-level
+        `Anchors`:
+
+        ```python
+        from baclib.interval import Interval, Strand
+        from baclib.seq.align.chaining import Chain, Chains
+
+        ch = Chain(
+            query_index=0,
+            target_index=1,
+            score=48,
+            query_interval=Interval(0, 60, Strand.FORWARD),
+            target_interval=Interval(100, 160, Strand.FORWARD),
+            is_primary=True,
+            q_pos=[0, 25, 45],
+            t_pos=[100, 125, 145],
+            spans=[15, 15, 15],
+        )
+        chains = ch.to_batch()
+        assert len(chains) == 1 and len(chains.primary()) == 1
+        anchors = chains.to_anchors()
+        assert int(anchors.offsets[0]) == -100
+        ```
+    """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("anchor_q_pos", "anchor_t_pos", "anchor_spans")
+    _input_index_fields: ClassVar[tuple[str, ...]] = ("query_indices", "target_indices")
 
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array
@@ -111,17 +244,37 @@ class Chains(RaggedBatch[Chain]):
         return self.query_intervals.strands
 
     def primary(self) -> Chains:
-        r"""Return only primary chains (`self[self.is_primary]`)."""
+        r"""Filter the batch down to primary chains only (`self[self.is_primary]`).
+
+        Returns:
+            [`Chains`][baclib.seq.align.chaining.Chains] slice containing only chains marked
+            `is_primary == True`.
+        """
         return self[self.is_primary]
 
     def top_chains(self) -> Chains:
-        r"""Select the single highest-scoring chain for each unique query sequence."""
+        r"""Select the single highest-scoring chain for each unique query sequence.
+
+        Runs in $O(n \log n)$ via lexicographic sorting on `(query_indices, -scores)`.
+
+        Returns:
+            [`Chains`][baclib.seq.align.chaining.Chains] subset with at most one winning chain per
+            unique `query_index`.
+        """
         if len(self) == 0:
             return self
         return self[Anchors._select_top_per_query(self.query_indices, self.scores)]
 
     def to_anchors(self) -> Anchors:
-        r"""Convert chains into pair-level consensus [`Anchors`][baclib.seq.align.anchors.Anchors]."""
+        r"""Convert chains into pair-level consensus [`Anchors`][baclib.seq.align.anchors.Anchors].
+
+        Emits one anchor per chain anchored at its first oriented anchor coordinate with
+        `offset = q_oriented - t_start`, `score = max(0, score)`, and `span` clamped to `uint16`.
+        Useful for feeding chained hits into anchor-guided aligners.
+
+        Returns:
+            [`Anchors`][baclib.seq.align.anchors.Anchors] batch with one entry per chain in `self`.
+        """
         if len(self) == 0:
             return Anchors.empty()
         has_a = (self.lengths > 0) & (len(self.anchor_q_pos) > 0)
@@ -141,12 +294,72 @@ class Chains(RaggedBatch[Chain]):
         )
 
     def extract_sequences(self, queries: Seqs, targets: Seqs) -> tuple[Seqs, Seqs]:
-        r"""Extract parallel batches of query and target sequences mapped by this `Chains` batch."""
+        r"""Gather parallel `(query, target)` sequence batches aligned with this `Chains` batch.
+
+        Args:
+            queries: Source query [`Seqs`][baclib.seq.models.Seqs] batch indexed by
+                `self.query_indices`.
+            targets: Source target [`Seqs`][baclib.seq.models.Seqs] batch indexed by
+                `self.target_indices`.
+
+        Returns:
+            Two-tuple `(matched_queries, matched_targets)` aligned row-for-row with `self`.
+        """
         return queries[self.query_indices], targets[self.target_indices]
 
 
-class Chainer(Struct):
-    r"""Collinear anchor chaining engine (`minimap2`-style concave-gap Rust DP)."""
+class Chainer(Tool[Anchors, Chains]):
+    r"""Collinear anchor chaining engine backed by `minimap2`-style concave-gap Rust DP.
+
+    Partitions input [`Anchors`][baclib.seq.align.anchors.Anchors] by
+    `(query_index, target_index, strand)`, runs LUT-accelerated $\log_2$ concave-gap dynamic
+    programming across Rayon threads with early-termination skip pruning (`max_skip`), extracts
+    disjoint maximal chains via greedy score-ordered backtracking, and classifies overlapping
+    query chains into primary vs. secondary hits using `mask_level`. Typical time complexity is
+    $O(m \log m + m \cdot \text{max\_skip})$ per `(query, target, strand)` pair of $m$ anchors.
+
+    Attributes:
+        max_dist_x: Maximum target distance $\Delta x = t_i - t_j$ allowed between consecutive
+            chained anchors.
+        max_dist_y: Maximum query distance $\Delta y = q_i - q_j$ allowed between consecutive
+            chained anchors.
+        max_band: Maximum diagonal deviation $|\Delta y - \Delta x|$ (indel band width $W$)
+            between consecutive chained anchors.
+        min_cnt: Minimum number of anchors required to emit a chain.
+        min_score: Minimum DP chain score required to emit a chain.
+        gap_scale: Multiplier $\gamma$ scaling the concave gap penalty
+            $\beta(j, i) = \lfloor \gamma (0.01 w_i \ell + 0.5 \log_2 \max(2, \ell)) \rfloor$.
+        max_skip: Maximum number of consecutive non-improving predecessor anchors evaluated during
+            lookback before terminating the inner DP loop (`minimap2` `-h` heuristic).
+        mask_level: Query-span overlap fraction threshold in `[0.0, 1.0]` above which a lower-scoring
+            chain on the same query is flagged as secondary (`is_primary=False`) and contributes to
+            the primary chain's `sub_score` and `MAPQ`.
+
+    References:
+        - Li, H. (2018). Minimap2: pairwise alignment for nucleotide sequences. *Bioinformatics*,
+          34(18), 3094-3100.
+
+    Examples:
+        Chain unaggregated minimizer anchors across a syntenic DNA segment:
+
+        ```python
+        from baclib.seq.align.anchors import AnchorFinder
+        from baclib.seq.align.chaining import Chainer
+        from baclib.seq.align.score import SubstitutionMatrix
+        from baclib.seq.kmers.seeds import MinimizerSeeder
+        from baclib.seq.models import Seqs
+
+        ref = Seqs.from_parts([b"ref"], [b"ACGTACGTACGTGGGGCCCCAAAATTTTACGTACGTACGTACGT"])
+        qry = Seqs.from_parts([b"qry"], [b"ACGTACGTACGTGGGCCCCAAAATTTTACGTACGTACGTACGT"])
+        seeder = MinimizerSeeder(k=7, w=2)
+        anchors = AnchorFinder(k=7, mode="all", matrix=SubstitutionMatrix.DNA)(seeder(qry), seeder(ref))
+        chains = Chainer(min_cnt=2, min_score=10)(anchors, queries=qry, primary_only=True)
+        assert len(chains) == 1
+        assert len(chains[0]) >= 2
+        ```
+    """
+
+    _preserves_input_indices: ClassVar[bool] = True
 
     max_dist_x: int = 5000
     max_dist_y: int = 5000
@@ -164,7 +377,45 @@ class Chainer(Struct):
         queries: Seqs[Any] | Types.Int32Array | Sequence[int] | None = None,
         primary_only: bool = False,
     ) -> Chains:
-        r"""Chain unaggregated [`Anchors`][baclib.seq.align.anchors.Anchors] into collinear [`Chains`][baclib.seq.align.chaining.Chains]."""
+        r"""Chain unaggregated [`Anchors`][baclib.seq.align.anchors.Anchors] into collinear [`Chains`][baclib.seq.align.chaining.Chains].
+
+        Args:
+            anchors: Input [`Anchors`][baclib.seq.align.anchors.Anchors] batch (typically produced
+                by [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder] with `mode='all'` or
+                [`Anchors.from_matches`][baclib.seq.align.anchors.Anchors.from_matches]).
+            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch or 1D `int32` sequence
+                length array. Supplying `queries` projects reverse-strand chain `query_intervals`
+                back into forward genomic query coordinates (`[L_q - q_end, L_q - q_start)`).
+            primary_only: If `True`, drop secondary overlapping chains and return only chains with
+                `is_primary == True`.
+
+        Returns:
+            [`Chains`][baclib.seq.align.chaining.Chains] batch sorted by `(query_index, -score)`
+            with primary flags, secondary scores, and `MAPQ` populated.
+
+        Examples:
+            Chain forward and reverse-complement anchors while recovering forward genomic query
+            intervals:
+
+            ```python
+            from baclib.interval import Strand
+            from baclib.seq.align.anchors import AnchorFinder
+            from baclib.seq.align.chaining import Chainer
+            from baclib.seq.align.score import SubstitutionMatrix
+            from baclib.seq.kmers.seeds import MinimizerSeeder
+            from baclib.seq.models import Seqs
+
+            t = Seqs.from_parts([b"t"], [b"ATGCTAGCTAGCGATCGATCGTAGCTAGCTAGCGATCGATCG"])
+            q = t.reverse_complement()
+            seeder = MinimizerSeeder(k=9, w=2, canonical=True)
+            anchors = AnchorFinder(k=9, mode="all", matrix=SubstitutionMatrix.DNA, both_strands=True)(
+                seeder(q), seeder(t), queries=q, targets=t
+            )
+            chains = Chainer(min_score=15)(anchors, queries=q, primary_only=True)
+            assert len(chains) == 1
+            assert chains[0].query_interval.strand == Strand.REVERSE
+            ```
+        """
         if len(anchors) == 0:
             return Chains.empty()
 

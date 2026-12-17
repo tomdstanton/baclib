@@ -2,6 +2,7 @@
 trigger: always_on
 description: Strict baclib 100% class-encapsulated SoA, View/Batch, BitPacked, Types, Arrow, and Rust baclib-core FFI architectural invariants.
 ---
+<!-- --8<-- [start:docs] -->
 
 # baclib Architectural Invariants
 
@@ -26,12 +27,12 @@ description: Strict baclib 100% class-encapsulated SoA, View/Batch, BitPacked, T
   - Implement all compute-intensive, parallel, and SIMD kernels in Rust (`rust/src/`) with strictly `cargo-deny`-gated, minimal `default-features = false` numerical/concurrency crates (`rayon`, `faer`, `statrs`; banning `rand`, `nalgebra`, and `serde`), using the `pool::parallel_for` / `pool::install` Rayon work-stealing pool and `BlBuf` zero-copy ownership transfer.
   - Expose every `extern "C" fn bl_*` symbol strictly through a `@final class Native*` static namespace in `src/baclib/_native/` using `Native.bind_lazy`, canonical `#[repr(C)]` borrow views (`BlSeqsView`, `BlRaggedView`, `BlIntervalsView`, `BlCsrView`), and field-aligned `Native.take_struct` ($\to$ `Struct._from_native`) / `Native.take_array`.
   - Domain modules outside `src/baclib/_native/` must never touch `ctypes` or `Native.ptr(...)`. Zero dead `bl_*` exports or `Native*` methods are permitted (`just arch`).
-- **Strict `View` cursor purity & `Embedder` boundaries**:
+- **Strict `View` cursor purity & `Tool[In, Out]` / `Pipeline[In, Out]` engine boundaries**:
   - `View` subclasses expose **only** `__init__`, zero-copy slice properties, and `Column` descriptors — zero compiled kernels, zero multi-record factories, and zero `self.to_batch().<op>()[0]` wrappers.
-  - Subclass `Embedder[I, O]` **only** when `O` is a genuine `Embeddings` / `RaggedEmbeddings` feature representation; keep pairwise/relational/codec operations on `Batch` / `RaggedBatch` or a `Struct` engine.
+  - Subclass `Tool[In, Out]` or `Pipeline[In, Out]` from `baclib.pipeline` (where `In` is a concrete `Batch` or 2-tuple of `Batch`es and `Out: Batch[Any]`) for all configured `Batch`-to-`Batch` algorithm engines and multi-tool workflows (`kw_only=True` by default, auto-bound `input_type`/`output_type`, `.bind_queries()`/`.bind_targets()` $\to$ `BoundTool`, `t1 | t2` $\to$ `ChainPipeline`, out-of-core `.stream()`/`.to_store()`, and `__call__` as the sole canonical primary entrypoint — zero redundant `<verb>()` aliases like `.find`/`.scan`/`.extract`/`.sketch`/`.cluster`/`.infer`). Keep non-`Batch` helpers (`AlphabetSniffer`, static `HasherBase`) directly on `Struct`.
 - **Canonical domain & IO module placement**:
   - Place all file formats, array streamers, compression codecs, and on-disk stores (`BatchStore`, `NpyReader`/`NpyWriter`, `SeekableZstd*`) under `src/baclib/io/` (`rust/src/io/`), and extend canonical domain registries (e.g. `Alphabet` / `GeneticCode` in `seq/alphabet.py`) rather than creating local duplicate singletons.
 - **Module DAG, structural linting, & file budgets**:
   - Keep all `__init__.py` files `0` bytes (zero `__all__`, shims, or re-exports), zero `if TYPE_CHECKING:` blocks, zero function-local imports, and zero `mod.rs` files in `rust/src/` (use Rust 2024 `parent.rs` + `parent/child.rs` layout).
-  - Keep every `rust/src/**/*.rs <= 1,000` LOC (after `cargo fmt`, excluding `rust/vendor/**`), every `src/baclib/**/*.py <= 1,100` LOC, and every `tests/*.py <= 350` LOC (after `ruff format`).
+  - Keep every `rust/src/**/*.rs <= 1,000` non-doc-comment LOC (after `cargo fmt`, excluding `rust/vendor/**`), every `src/baclib/**/*.py <= 1,100` non-docstring LOC, and every `tests/*.py <= 350` total LOC (after `ruff format`), and provide Google-style docstrings on every concrete `Tool`/`Pipeline.__call__`.
   - Enforce all file budgets, FFI liveness, and `sgconfig.yml` AST rules via `just arch` (`scripts/check_architecture.py` + `ast-grep scan`).

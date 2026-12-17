@@ -1,4 +1,63 @@
-"""Biosynthetic and metabolic pathway graphs (`MetaboliteNode`, `ReactionEdge`, `ReactionCatalog`, `Pathway`, `Pathways`)."""
+r"""Biosynthetic and metabolic pathway graphs, DNF enzyme catalogs, and reachability analysis.
+
+This module models microbial metabolic and biosynthetic networks as bit-packed CSR graphs
+extending [`Graphs`][baclib.graph.models.Graphs]:
+
+- **Bit-packed biochemical primitives**: [`MetaboliteNode`][baclib.graph.pathway.MetaboliteNode]
+  (32-bit compound identity, [`MetaboliteKind`][baclib.graph.pathway.MetaboliteKind],
+  [`MetaboliteRole`][baclib.graph.pathway.MetaboliteRole], and branch-point flag) and
+  [`ReactionEdge`][baclib.graph.pathway.ReactionEdge] (64-bit `(source, target)` plus
+  [`TransitionRole`][baclib.graph.pathway.TransitionRole], stoichiometry, catalyst role,
+  spontaneity flag, reaction ID, and weight).
+- **CSR Disjunctive Normal Form (DNF) catalyst logic**:
+  [`ReactionCatalog`][baclib.graph.pathway.ReactionCatalog] compiles KEGG/MetaCyc-style
+  boolean enzyme rules (OR of isoenzymes, AND of multi-subunit complexes, e.g.,
+  `K00161+K00162, K00163`) into compact CSR tables evaluated in parallel in Rust.
+- **Batched pathway graphs & metabolic inference**:
+  [`Pathways`][baclib.graph.pathway.Pathways] (with cursor
+  [`Pathway`][baclib.graph.pathway.Pathway]) computes per-pathway enzymatic
+  [`completeness`][baclib.graph.pathway.Pathways.completeness] and AND-coupled
+  multi-substrate metabolic [`scope`][baclib.graph.pathway.Pathways.scope] expansion
+  (Handorf, Ebenhöh & Heinrich, 2005) across thousands of genomes or pathway modules.
+
+Examples:
+    ```python
+    import numpy as np
+    from baclib.graph.pathway import (
+        MetaboliteNode,
+        MetaboliteRole,
+        Pathway,
+        ReactionCatalog,
+        ReactionEdge,
+    )
+
+    # Two-step linear pathway: C00031 (precursor) --R00200--> C00022 --R00201--> C00024
+    cat = ReactionCatalog.from_dnf(
+        reaction_codes=[b"R00200", b"R00201"],
+        reaction_complexes=[[[b"K00844"]], [[b"K00161", b"K00162"]]],
+    )
+    pw = Pathway(
+        nodes=[
+            MetaboliteNode(mol_id=0, role=MetaboliteRole.PRECURSOR),
+            MetaboliteNode(mol_id=1, role=MetaboliteRole.INTERMEDIATE),
+            MetaboliteNode(mol_id=2, role=MetaboliteRole.PRODUCT),
+        ],
+        edges=[
+            ReactionEdge(0, 1, reaction_id=0),
+            ReactionEdge(1, 2, reaction_id=1),
+        ],
+        code=b"M00001",
+        name=b"Glycolysis core",
+        compound_codes=[b"C00031", b"C00022", b"C00024"],
+        reactions=cat,
+    ).to_batch()
+
+    assert np.isclose(pw.completeness([b"K00844"])[0], 0.5)
+    assert np.isclose(pw.completeness([b"K00844", b"K00161", b"K00162"])[0], 1.0)
+    reach = pw.scope(catalysts=[b"K00844", b"K00161", b"K00162"])
+    assert bool(np.all(reach))
+    ```
+"""
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import field
@@ -17,7 +76,12 @@ from baclib.types import Types
 
 
 class MetaboliteKind(IntEnum):
-    r"""Biochemical entity class of a [`MetaboliteNode`][baclib.graph.pathway.MetaboliteNode]."""
+    r"""Biochemical entity class packed into `MetaboliteNode.KIND` (`0..3`).
+
+    Distinguishes low-molecular-weight compounds (`SMALL_MOLECULE`), oligosaccharides and
+    polysaccharide repeat units (`GLYCAN`), polymers/proteins (`MACROMOLECULE`), and
+    abstract pathway hub nodes (`VIRTUAL`).
+    """
 
     SMALL_MOLECULE = 0
     GLYCAN = 1
@@ -26,7 +90,11 @@ class MetaboliteKind(IntEnum):
 
 
 class MetaboliteRole(IntEnum):
-    r"""Pathway topological role of a [`MetaboliteNode`][baclib.graph.pathway.MetaboliteNode]."""
+    r"""Topological role of a metabolite within a [`Pathway`][baclib.graph.pathway.Pathway] packed into `MetaboliteNode.ROLE` (`0..5`).
+
+    Marks whether a vertex acts as an internal `INTERMEDIATE`, external input `PRECURSOR`,
+    pathway output `PRODUCT`, group `DONOR`, acyl/glycosyl `CARRIER`, or currency `COFACTOR`.
+    """
 
     INTERMEDIATE = 0
     PRECURSOR = 1
@@ -37,7 +105,22 @@ class MetaboliteRole(IntEnum):
 
 
 class MetaboliteNode(Node, total_bits=32):
-    r"""32-bit bit-packed biochemical entity vertex in a [`Pathway`][baclib.graph.pathway.Pathway] graph."""
+    r"""32-bit bit-packed biochemical entity vertex stored in [`Pathways.node_types`][baclib.graph.pathway.Pathways].
+
+    Bit layout: `KIND` (`0..1`, 2 bits), `ROLE` (`2..4`, 3 bits), `IS_BRANCH_POINT`
+    (`5`, 1 bit), and `MOL_ID` (`7..26`, 20 bits indexing `Pathways.compound_codes`,
+    supporting up to $2^{20} - 1 = 1{,}048{,}575$ unique compounds). `SPECIES_MASK` masks
+    `(KIND | MOL_ID)` so quotient graphs and graph matchers identify chemical species
+    independently of local pathway role.
+
+    Attributes:
+        KIND: 2-bit [`MetaboliteKind`][baclib.graph.pathway.MetaboliteKind] bitfield.
+        ROLE: 3-bit [`MetaboliteRole`][baclib.graph.pathway.MetaboliteRole] bitfield.
+        IS_BRANCH_POINT: 1-bit flag marking pathway bifurcation metabolites.
+        MOL_ID: 20-bit compound catalog index into `Pathways.compound_codes`.
+        MAX_MOL_ID: Maximum representable `MOL_ID` (`1_048_575`).
+        SPECIES_MASK: Bitmask combining `KIND` and `MOL_ID` for species-level matching.
+    """
 
     __slots__ = ()
     KIND = BitField(shift=0, width=2)
@@ -57,6 +140,7 @@ class MetaboliteNode(Node, total_bits=32):
         role: MetaboliteRole | int | None = None,
         is_branch_point: bool | None = None,
     ) -> Self:
+        """Construct a 32-bit packed `MetaboliteNode` from a raw word or biochemical attributes."""
         if val is not None and mol_id is None and kind is None and role is None and is_branch_point is None:
             return super().__new__(cls, int(val) & cls._type_mask)
         eff_mol = int(mol_id) if mol_id is not None else (int(val) if val is not None else 0)
@@ -74,7 +158,20 @@ class MetaboliteNode(Node, total_bits=32):
         is_branch_point: bool | int = False,
         **_kwargs: int,
     ) -> int:
-        r"""Pack metabolite node attributes into a 32-bit unsigned integer."""
+        r"""Pack metabolite vertex attributes into a 32-bit unsigned integer word.
+
+        Args:
+            mol_id: Compound catalog index in `[0, MAX_MOL_ID]`.
+            kind: Biochemical entity class (`MetaboliteKind`).
+            role: Pathway topological role (`MetaboliteRole`).
+            is_branch_point: Whether the metabolite is a pathway branch point.
+
+        Returns:
+            Packed 32-bit `int` node word compatible with `Pathways.node_types`.
+
+        Raises:
+            ValueError: If `mol_id` lies outside `[0, MAX_MOL_ID]`.
+        """
         mid = int(mol_id)
         if not (0 <= mid <= cls.MAX_MOL_ID):
             raise ValueError(f"mol_id must be in [0, {cls.MAX_MOL_ID}], got {mol_id}")
@@ -87,7 +184,12 @@ class MetaboliteNode(Node, total_bits=32):
 
 
 class TransitionRole(IntEnum):
-    r"""Reactant-pair transition class of a [`ReactionEdge`][baclib.graph.pathway.ReactionEdge]."""
+    r"""Reactant-pair transition class packed into `ReactionEdge.TRANSITION_ROLE` (`0..3`).
+
+    Distinguishes backbone carbon/polymer transformations (`MAIN`), group-transfer
+    donors (`DONOR`), ubiquitous currency-cofactor side pairs (`COFACTOR`), and auxiliary
+    branch inputs (`BRANCH`).
+    """
 
     MAIN = 0
     DONOR = 1
@@ -96,7 +198,26 @@ class TransitionRole(IntEnum):
 
 
 class ReactionEdge(Edge, total_bits=64):
-    r"""64-bit bit-packed enzymatic transition edge (`(source, target)` + 32-bit reaction payload)."""
+    r"""64-bit bit-packed enzymatic transition edge (`(source, target)` + 32-bit reaction payload).
+
+    Subdivides the low 32-bit `edge_type` payload into `DIRECTED` (bit `0`),
+    `TRANSITION_ROLE` (bits `1..2`), `STOICHIOMETRY` (bits `3..5`, range `0..7`),
+    `CATALYST_ROLE` (bits `6..10`, range `0..31`), `IS_SPONTANEOUS` (bit `11`),
+    `REACTION_ID` (bits `12..27`, indexing `Pathways.reactions` up to `65_535`), and
+    4-bit `WEIGHT` (bits `28..31`).
+
+    Attributes:
+        TRANSITION_ROLE: 2-bit [`TransitionRole`][baclib.graph.pathway.TransitionRole] field.
+        STOICHIOMETRY: 3-bit clamped stoichiometric coefficient (`0..7`).
+        CATALYST_ROLE: 5-bit functional catalyst role token (`0..31`) checked against
+            `active_roles` bitmasks.
+        IS_SPONTANEOUS: 1-bit flag marking non-enzymatic reactions that proceed without
+            catalysts.
+        REACTION_ID: 16-bit index into `Pathways.reactions.reaction_codes`.
+        WEIGHT: 4-bit edge weight (`0..15`).
+        MAX_REACTION_ID: Maximum representable `REACTION_ID` (`65_535`).
+        MAX_WEIGHT: Maximum representable 4-bit edge weight (`15`).
+    """
 
     __slots__ = ()
     TRANSITION_ROLE = BitField(shift=1, width=2)
@@ -124,6 +245,7 @@ class ReactionEdge(Edge, total_bits=64):
         directed: bool = True,
         weight: int = 1,
     ) -> Self:
+        """Construct a 64-bit packed `ReactionEdge` from a raw word or `(source, target)` reaction attributes."""
         if target is None and edge_type is None:
             return super().__new__(cls, int(source))
         src, tgt = int(source), (0 if target is None else int(target))
@@ -154,7 +276,23 @@ class ReactionEdge(Edge, total_bits=64):
         weight: int = 1,
         **_kwargs: int,
     ) -> int:
-        r"""Pack 32-bit reaction edge attribute payload (`edge_type`, excluding `SOURCE`/`TARGET`)."""
+        r"""Pack enzymatic transition attributes into the low 32-bit `edge_type` payload.
+
+        Args:
+            reaction_id: Reaction catalog index in `[0, MAX_REACTION_ID]`.
+            transition_role: Reactant-pair transition class (`TransitionRole`).
+            stoichiometry: Stoichiometric coefficient (clamped to `[0, 7]`).
+            catalyst_role: Optional functional role ID (clamped to `[0, 31]`).
+            is_spontaneous: Whether the transition occurs spontaneously without an enzyme.
+            directed: Whether the reaction edge is directed (`True`) or reversible (`False`).
+            weight: Edge weight (clamped to `[0, MAX_WEIGHT]`).
+
+        Returns:
+            Packed 32-bit unsigned integer payload suitable for `Pathways.edge_types`.
+
+        Raises:
+            ValueError: If `reaction_id` lies outside `[0, MAX_REACTION_ID]`.
+        """
         rid = int(reaction_id)
         if not (0 <= rid <= cls.MAX_REACTION_ID):
             raise ValueError(f"reaction_id must be in [0, {cls.MAX_REACTION_ID}], got {reaction_id}")
@@ -174,7 +312,40 @@ class ReactionEdge(Edge, total_bits=64):
 
 # Disjunctive Normal Form (DNF) Reaction & Catalyst Catalog ------------------------------------------------------------
 class ReactionCatalog(Struct):
-    r"""CSR-packed Disjunctive Normal Form (DNF: OR of AND-subunit complexes) reaction and catalyst table."""
+    r"""CSR-packed Disjunctive Normal Form (DNF) reaction and enzyme-complex catalog.
+
+    Encodes Gene–Protein–Reaction (GPR) / KEGG-module boolean catalyst rules for $R$
+    reactions over $C$ catalyst identifiers (e.g., KEGG `KO` codes such as `K02847` or
+    EC numbers) as a two-level CSR structure: reaction $r$ is active if **at least one**
+    isoenzyme complex $c \in [\text{reaction\_complex\_indptr}[r], \text{reaction\_complex\_indptr}[r+1])$
+    has **all** of its required subunits present in the genome's catalyst repertoire $K$:
+
+    $$\text{active}(r) = \bigvee_{c \in \mathcal{C}_r} \bigwedge_{s \in c} \mathbb{I}[s \in K].$$
+
+    Attributes:
+        reaction_codes: 1D fixed-width ASCII byte array of reaction identifiers (e.g.,
+            `b"R00200"`).
+        catalyst_codes: 1D fixed-width ASCII byte array of catalyst/subunit identifiers
+            (e.g., `b"K00844"`).
+        reaction_complex_indptr: `uint32` CSR pointer array of length `len(reaction_codes) + 1`
+            mapping each reaction to its OR-clauses (isoenzyme complexes).
+        complex_subunit_indptr: `uint32` CSR pointer array mapping each complex to its
+            AND-required subunit indices in `subunit_ids`.
+        subunit_ids: `uint32` flat tape of catalyst indices into `catalyst_codes`.
+
+    Examples:
+        ```python
+        import numpy as np
+        from baclib.graph.pathway import ReactionCatalog
+
+        # Reaction R00200 catalyzed by complex (K00161 AND K00162) OR isoenzyme K00163
+        clauses = ReactionCatalog.parse_dnf_bytes(b"K00161+K00162, K00163")
+        cat = ReactionCatalog.from_dnf([b"R00200"], reaction_complexes=[clauses])
+        assert not bool(cat.evaluate([b"K00161"])[0])
+        assert bool(cat.evaluate([b"K00161", b"K00162"])[0])
+        assert bool(cat.evaluate([b"K00163"])[0])
+        ```
+    """
 
     reaction_codes: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)
     catalyst_codes: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)
@@ -194,6 +365,7 @@ class ReactionCatalog(Struct):
 
     @classmethod
     def empty(cls) -> Self:
+        """Construct an empty `ReactionCatalog` with zero reactions and zero catalysts."""
         return cls()
 
     def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
@@ -231,7 +403,23 @@ class ReactionCatalog(Struct):
         catalyst_codes: Sequence[bytes] | Types.BytesArray = (),
         reaction_complexes: Sequence[Sequence[Sequence[int | bytes]]] | None = None,
     ) -> Self:
-        r"""Compile `reaction_codes` and nested DNF `reaction_complexes[rxn_i] = [[sub1, sub2], [alt_sub3]]` into CSR."""
+        r"""Compile `reaction_codes` and nested DNF complex definitions into a two-level CSR catalog.
+
+        Automatically interns any `bytes` subunit tokens found inside `reaction_complexes`
+        into `catalyst_codes` while also accepting pre-indexed integer catalyst IDs.
+
+        Args:
+            reaction_codes: Sequence or byte array of $R$ reaction identifiers (e.g.,
+                `[b"R00200", b"R00201"]`).
+            catalyst_codes: Optional initial sequence of catalyst identifiers; any new
+                byte tokens encountered in `reaction_complexes` are appended.
+            reaction_complexes: Nested sequence where `reaction_complexes[r]` is a list
+                of OR-alternative complexes and each complex is a list of AND-required
+                subunit tokens (`bytes` or integer indices).
+
+        Returns:
+            Compiled [`ReactionCatalog`][baclib.graph.pathway.ReactionCatalog].
+        """
         rxn_arr = (
             np.array([bytes(r) for r in reaction_codes], dtype="S") if len(reaction_codes) > 0 else Types.EMPTY_BYTES
         )
@@ -285,7 +473,21 @@ class ReactionCatalog(Struct):
 
     @classmethod
     def merge(cls, catalogs: Sequence[ReactionCatalog]) -> tuple[ReactionCatalog, list[Types.UInt32Array]]:
-        r"""Deduplicate `catalyst_codes`, `reaction_codes`, and DNF complexes across `catalogs`, returning `(merged, rxn_remaps)`."""
+        r"""Merge and deduplicate catalyst vocabularies, reaction codes, and DNF rules across `catalogs`.
+
+        Two reactions with the same non-empty `reaction_code` and identical remapped DNF
+        clauses are merged into one canonical entry, returning per-catalog index remapping
+        tables used by [`Pathways.concat`][baclib.graph.pathway.Pathways.concat] to update
+        `ReactionEdge.REACTION_ID`.
+
+        Args:
+            catalogs: Sequence of [`ReactionCatalog`][baclib.graph.pathway.ReactionCatalog]
+                instances to unify.
+
+        Returns:
+            Tuple `(merged, rxn_remaps)` containing the unified catalog and a list of
+            `uint32` arrays mapping each input catalog's local reaction IDs into `merged`.
+        """
         cat_key_to_idx: dict[bytes, int] = {}
         merged_cats: list[bytes] = []
         rxn_key_to_idx: dict[tuple[bytes, tuple[tuple[int, ...], ...]], int] = {}
@@ -346,6 +548,7 @@ class ReactionCatalog(Struct):
         return merged, rxn_remaps
 
     def catalyst_index(self) -> BytesIndex:
+        """Return (and lazily cache) the hash index mapping ASCII `catalyst_codes` to integer IDs."""
         if (cached := self._catalyst_index) is None:
             cached = BytesIndex.build(self.catalyst_codes, strip_whitespace=True, skip_empty=True)
             object.__setattr__(self, "_catalyst_index", cached)
@@ -377,7 +580,20 @@ class ReactionCatalog(Struct):
             mask[idx[(idx >= 0) & (idx < m_len)]] = True
 
     def evaluate(self, catalysts: Iterable[bytes | int] = ()) -> Types.BoolArray:
-        r"""Evaluate the DNF enzyme complex CSR and return a `(len(reaction_codes),)` boolean array of catalyzed reactions."""
+        r"""Evaluate the DNF enzyme-complex rules against a genome's present `catalysts`.
+
+        Marks all present catalysts in a boolean vector and runs a native Rust CSR pass
+        computing $\bigvee_{c \in \mathcal{C}_r} \bigwedge_{s \in c} \mathbb{I}[s \in K]$
+        for every reaction $r$ in $O(R + |\text{subunit\_ids}|)$ time.
+
+        Args:
+            catalysts: Iterable of present catalyst byte codes (e.g., KEGG KO IDs like
+                `b"K02847"`) and/or integer indices into `catalyst_codes`.
+
+        Returns:
+            1D boolean array of length `len(self)` where entry `r` is `True` if at least
+            one complete enzyme complex for reaction `r` is satisfied.
+        """
         if (n_rxns := len(self.reaction_codes)) == 0:
             return Types.EMPTY_BOOL
         cat_mask = np.zeros(n_cats := len(self.catalyst_codes), dtype=np.bool_)
@@ -431,7 +647,20 @@ class ReactionCatalog(Struct):
 
     @classmethod
     def parse_dnf_bytes(cls, expr: bytes) -> list[list[bytes]]:
-        r"""Parse a boolean complex definition (`+` = AND subunits, `,`/space = OR isoenzymes, `-` = optional) into DNF."""
+        r"""Parse a KEGG-style boolean catalyst definition string into Disjunctive Normal Form (DNF).
+
+        Interprets `+` as logical AND (required multi-subunit complex), `,` or whitespace
+        as logical OR (alternative isoenzymes), parentheses `(...)` for grouping, and
+        leading `-` tokens/groups as optional non-essential subunits (which are stripped).
+        Prefixes before `:` (such as `ko:K00844`) are stripped to the bare identifier.
+
+        Args:
+            expr: Raw ASCII boolean complex expression (e.g., `b"(K00161+K00162, K00163) -K00164"`).
+
+        Returns:
+            Deduplicated list of OR-clauses, where each inner list holds the AND-required
+            catalyst byte tokens for one complete enzyme complex.
+        """
         raw = expr.strip()
         if not raw or raw == b"None":
             return []
@@ -458,7 +687,12 @@ class ReactionCatalog(Struct):
 
 # Pathway Graph View & SoA Batch ---------------------------------------------------------------------------------------
 class Pathway(Graph["Pathways"]):
-    r"""Zero-copy scalar cursor view of a synthetic or metabolic pathway in [`Pathways`][baclib.graph.pathway.Pathways]."""
+    r"""Zero-copy scalar cursor view of a single metabolic pathway inside [`Pathways`][baclib.graph.pathway.Pathways].
+
+    Exposes pathway identifiers (`code`, `name`), 2D metabolite layout coordinates
+    (`coords_2d`), and references to the shared `compound_codes` and `reactions` catalog
+    backed by the parent [`Pathways`][baclib.graph.pathway.Pathways] batch.
+    """
 
     __slots__ = ()
     _batch: Pathways
@@ -506,19 +740,68 @@ class Pathway(Graph["Pathways"]):
 
     @property
     def coords_2d(self) -> Types.Float32Array[int, int]:
+        """Zero-copy `(num_nodes, 2)` `float32` array of 2D diagram coordinates for this pathway."""
         return self._node_slice(self._batch.coords_2d)
 
     @property
     def compound_codes(self) -> Types.BytesArray:
+        """Shared ASCII compound identifier table referenced by `MetaboliteNode.MOL_ID`."""
         return self._batch.compound_codes
 
     @property
     def reactions(self) -> ReactionCatalog:
+        """Shared [`ReactionCatalog`][baclib.graph.pathway.ReactionCatalog] referenced by `ReactionEdge.REACTION_ID`."""
         return self._batch.reactions
 
 
 class Pathways(Graphs[Pathway]):
-    r"""CSR-native Structure-of-Arrays (SoA) batch container for [`Pathway`][baclib.graph.pathway.Pathway] graphs."""
+    r"""CSR-native Structure-of-Arrays (SoA) batch container for metabolic and biosynthetic [`Pathway`][baclib.graph.pathway.Pathway] graphs.
+
+    Combines block-diagonal CSR pathway topologies (`MetaboliteNode` vertices and
+    `ReactionEdge` transitions) with per-vertex 2D layout coordinates (`coords_2d`),
+    per-pathway identifiers (`codes`, `names`), and batch-shared compound and DNF reaction
+    vocabularies (`compound_codes`, `reactions`). Enables parallel pathway completeness
+    scoring ([`completeness`][baclib.graph.pathway.Pathways.completeness]) and
+    multi-substrate metabolic scope expansion ([`scope`][baclib.graph.pathway.Pathways.scope])
+    across microbial genomes and biosynthetic modules.
+
+    Attributes:
+        UBIQUITOUS_COFACTORS: Canonical set of 21 KEGG currency metabolite codes
+            (`C00001`–`C00144`, including H2O, ATP/ADP/AMP, NAD(P)+/NAD(P)H, CoA, CO2,
+            Pi, PPi, NH3, and nucleotide diphosphates/triphosphates).
+        coords_2d: `(total_nodes, 2)` `float32` 2D metabolite layout coordinates.
+        codes: Per-pathway ASCII identifier array (e.g., KEGG module codes `b"M00001"`).
+        names: Per-pathway ASCII descriptive names.
+        compound_codes: Shared 1D ASCII array of compound codes (e.g., `b"C00031"`)
+            indexed by `MetaboliteNode.MOL_ID`.
+        reactions: Shared [`ReactionCatalog`][baclib.graph.pathway.ReactionCatalog]
+            indexed by `ReactionEdge.REACTION_ID`.
+
+    Examples:
+        ```python
+        import numpy as np
+        from baclib.graph.pathway import (
+            MetaboliteNode,
+            MetaboliteRole,
+            Pathway,
+            Pathways,
+            ReactionCatalog,
+            ReactionEdge,
+        )
+
+        cat = ReactionCatalog.from_dnf([b"R1"], reaction_complexes=[[[b"K1"]]])
+        p1 = Pathway(
+            [MetaboliteNode(0, role=MetaboliteRole.PRECURSOR), MetaboliteNode(1, role=MetaboliteRole.PRODUCT)],
+            [ReactionEdge(0, 1, reaction_id=0)],
+            code=b"P1",
+            compound_codes=[b"C1", b"C2"],
+            reactions=cat,
+        ).to_batch()
+        batch = Pathways.concat([p1, p1])
+        assert len(batch) == 2
+        assert np.allclose(batch.completeness([b"K1"]), [1.0, 1.0])
+        ```
+    """
 
     UBIQUITOUS_COFACTORS: ClassVar[frozenset[bytes]] = frozenset(
         (
@@ -571,19 +854,40 @@ class Pathways(Graphs[Pathway]):
         super().__post_init__()
 
     def compound_index(self) -> BytesIndex:
+        """Return (and lazily cache) the hash index mapping ASCII `compound_codes` to integer `MOL_ID`s."""
         if (cached := self._compound_index) is None:
             cached = BytesIndex.build(self.compound_codes, strip_whitespace=True, skip_empty=True)
             object.__setattr__(self, "_compound_index", cached)
         return cached
 
     def resolve_compound(self, key: bytes | int | np.integer[Any], default: int = -1) -> int:
+        r"""Resolve an ASCII compound code (e.g., `b"C00022"`) or integer index into a valid `MOL_ID`.
+
+        Args:
+            key: Compound byte identifier or integer index.
+            default: Fallback integer returned when `key` is not found or out of range.
+
+        Returns:
+            Integer index in `[0, len(compound_codes))`, or `default` if absent.
+        """
         if isinstance(key, (int, np.integer)):
             return idx if 0 <= (idx := int(key)) < len(self.compound_codes) else default
         return pos if (pos := self.compound_index().get(bytes(key))) >= 0 else default
 
     @classmethod
     def concat(cls, batches: Iterable[Self], *, _copy_single: bool = False) -> Self:
-        r"""Concatenate `Pathways` batches, deduplicating `compound_codes` and `reactions` and remapping IDs."""
+        r"""Concatenate `Pathways` batches while unifying shared compound and reaction vocabularies.
+
+        Deduplicates `compound_codes` and merges [`ReactionCatalog`][baclib.graph.pathway.ReactionCatalog]
+        entries across heterogeneous batches, then remaps packed `MetaboliteNode.MOL_ID`
+        and `ReactionEdge.REACTION_ID` bitfields in parallel in Rust.
+
+        Args:
+            batches: Iterable of [`Pathways`][baclib.graph.pathway.Pathways] batches.
+
+        Returns:
+            Single unified [`Pathways`][baclib.graph.pathway.Pathways] batch.
+        """
         all_b = list(batches)
         if not (non_empty := [b for b in all_b if len(b) > 0]):
             return all_b[0]._empty_preserving_shared() if all_b else cls.empty()
@@ -642,6 +946,15 @@ class Pathways(Graphs[Pathway]):
         return np.uint32(m)
 
     def evaluate_catalysts(self, catalysts: Iterable[bytes | int] = ()) -> Types.BoolArray:
+        r"""Evaluate `self.reactions` against `catalysts` and return the per-reaction activity mask.
+
+        Args:
+            catalysts: Iterable of present catalyst codes (e.g., KEGG KO IDs) or integer
+                indices into `self.reactions.catalyst_codes`.
+
+        Returns:
+            1D boolean array of length `len(self.reactions)`.
+        """
         return self.reactions.evaluate(catalysts)
 
     def completeness(
@@ -651,6 +964,27 @@ class Pathways(Graphs[Pathway]):
         active_roles: Iterable[int] | None = None,
         main_only: bool = True,
     ) -> Types.Float32Array:
+        r"""Compute per-pathway enzymatic completeness in $[0, 1]$ across all pathways in parallel.
+
+        For each pathway $p$, evaluates the fraction of distinct reaction steps $R(p)$
+        that are satisfied by the genome's `catalysts` (via DNF evaluation of
+        `self.reactions`), marked `IS_SPONTANEOUS`, or matched by `active_roles`:
+
+        $$\text{completeness}(p) = \frac{|\{r \in R(p) : \text{catalyzed}(r)\}|}{|R(p)|} \in [0, 1].$$
+
+        Runs in $O(E)$ time parallelized across pathways via Rayon.
+
+        Args:
+            catalysts: Iterable of present enzyme/KO byte codes or integer catalyst IDs.
+            active_roles: Optional iterable of active functional role IDs (`1..31`)
+                matching `ReactionEdge.CATALYST_ROLE`.
+            main_only: When `True`, exclude edges with `TransitionRole.COFACTOR` from the
+                step denominator.
+
+        Returns:
+            1D `float32` array of length `len(self)` containing completeness scores in
+            `[0.0, 1.0]` (`0.0` for pathways with no qualifying reaction steps).
+        """
         if len(self) == 0:
             return Types.EMPTY_F32
         act, rm = self.evaluate_catalysts(catalysts), self._build_role_bitmask(active_roles)
@@ -666,7 +1000,36 @@ class Pathways(Graphs[Pathway]):
         active_roles: Iterable[int] | None = None,
         ignore_cofactors: bool = True,
     ) -> Types.BoolArray:
-        r"""Run AND-coupled multi-substrate scope expansion and return the `(total_nodes,)` boolean reachability mask."""
+        r"""Run AND-coupled multi-substrate metabolic scope expansion across all pathways in parallel.
+
+        Implements fixed-point network expansion (Handorf, Ebenhöh & Heinrich, 2005): a
+        reaction fires once **every** required incoming substrate vertex is reachable (and
+        the reaction is catalyzed when `catalysts` or `active_roles` are given), marking
+        its product vertices reachable until convergence in $O(V + E)$ queue-driven work
+        per pathway.
+
+        Args:
+            seed_molecules: Optional iterable of initially available compound byte codes
+                or `MOL_ID` integers. When `None`, seeds all `PRECURSOR`, `COFACTOR`, and
+                zero-in-degree source vertices automatically.
+            catalysts: Optional iterable of present enzyme/KO codes or catalyst IDs;
+                when both `catalysts` and `active_roles` are `None`, pure topological
+                reachability is computed without catalyst gating.
+            active_roles: Optional iterable of active functional catalyst role IDs
+                (`1..31`) enabling role-tagged reaction edges.
+            ignore_cofactors: When `True`, treat `MetaboliteRole.COFACTOR` nodes as
+                ubiquitously available and ignore `TransitionRole.COFACTOR` inputs in the
+                AND-gate precondition.
+
+        Returns:
+            1D boolean array of length `self.total_nodes` marking every metabolite vertex
+            reachable from the seed set.
+
+        References:
+            Handorf, T., Ebenhöh, O., & Heinrich, R. (2005). Expanding metabolic networks:
+            scopes of compounds, robustness, and evolution. *Journal of Molecular
+            Evolution*, 61(4), 498–512.
+        """
         n_total = self.total_nodes
         if n_total == 0:
             return Types.EMPTY_BOOL

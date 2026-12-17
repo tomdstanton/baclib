@@ -424,6 +424,7 @@ pub unsafe extern "C" fn bl_chain_anchors(
     for p in unwrapped {
         let t_st: i8 = if p.strand == 0 { 0 } else { 1 };
         let nc = p.scores.len();
+        let mut cur_off = out_aq.len() as i32;
         for c in 0..nc {
             out_q.push(p.q_id);
             out_t.push(p.t_id);
@@ -434,8 +435,10 @@ pub unsafe extern "C" fn bl_chain_anchors(
             out_ts.push(p.t_starts[c]);
             out_te.push(p.t_ends[c]);
             out_tst.push(t_st);
-            out_offs.push(out_aq.len() as i32);
-            out_lens.push(p.lengths[c]);
+            let clen = p.lengths[c];
+            out_offs.push(cur_off);
+            out_lens.push(clen);
+            cur_off += clen;
         }
         out_aq.extend_from_slice(&p.aq);
         out_at.extend_from_slice(&p.at);

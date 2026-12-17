@@ -21,6 +21,7 @@ import numpy as np
 from baclib.graph.clustering import LeidenClusterer, MarkovClusterer
 from baclib.graph.models import Graphs
 from baclib.phylo.inference import UPGMA
+from baclib.phylo.models import DistanceMatrices
 from baclib.seq.align.hmm import HmmAligner, HmmProfiles
 from baclib.seq.align.motif import MotifScanner
 from baclib.seq.align.pairwise import PairwiseAligner
@@ -74,7 +75,7 @@ class BaclibBenchmarks:
             alphabet=Alphabet.DNA,
         )
         scanner = MotifScanner(pvalue=1e-5, both_strands=True)
-        ms_mot = cls._time_best(lambda: scanner.scan(scan_seqs, motifs))
+        ms_mot = cls._time_best(lambda: scanner(scan_seqs, motifs))
         total_mb_mot = 2.0 * 10.0
         results.append(
             BenchmarkResult(
@@ -145,7 +146,7 @@ class BaclibBenchmarks:
         # 5. `GeneFinder` (vendored `Prodigal v2.6.3` SIMD `meta` mode, 4 x 50 kb contigs)
         draft_ctgs = Seqs.random(Alphabet.DNA, n_seqs=4, length=50_000, rng=47)
         gfinder = GeneFinder(meta=True)
-        ms_gene = cls._time_best(lambda: gfinder.find(draft_ctgs), repeats=2)
+        ms_gene = cls._time_best(lambda: gfinder(draft_ctgs), repeats=2)
         results.append(
             BenchmarkResult(
                 "GeneFinder (Prodigal v2.6.3 meta, 200 kb)", ms_gene, f"{0.2 / (ms_gene / 1000.0):.2f} Mb/s"
@@ -156,8 +157,8 @@ class BaclibBenchmarks:
         graph = Graphs.random(n_graphs=1, n_nodes=2000, p=0.005, directed=False, rng=46)
         leiden = LeidenClusterer(resolution=1.0, seed=42)
         mcl = MarkovClusterer(inflation=2.0)
-        ms_leiden = cls._time_best(lambda: leiden.cluster(graph))
-        ms_mcl = cls._time_best(lambda: mcl.cluster(graph), repeats=2)
+        ms_leiden = cls._time_best(lambda: leiden(graph))
+        ms_mcl = cls._time_best(lambda: mcl(graph), repeats=2)
         results.append(
             BenchmarkResult(
                 "LeidenClusterer (native 3-phase, 2k nodes)", ms_leiden, f"{2000.0 / (ms_leiden / 1000.0):,.0f} nodes/s"
@@ -172,8 +173,9 @@ class BaclibBenchmarks:
         # 7. `UPGMA` (`kodama`, 500x500 distance matrix)
         pts = rng.standard_normal((500, 8))
         dmat = np.sqrt(np.sum((pts[:, None, :] - pts[None, :, :]) ** 2, axis=-1))
+        dms = DistanceMatrices.from_dense(dmat)
         upgma = UPGMA()
-        ms_upgma = cls._time_best(lambda: upgma.infer(dmat))
+        ms_upgma = cls._time_best(lambda: upgma(dms))
         results.append(BenchmarkResult("UPGMA (kodama fastcluster, N=500)", ms_upgma, f"{ms_upgma:.2f} ms"))
 
         return results

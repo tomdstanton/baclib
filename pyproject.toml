@@ -122,10 +122,13 @@ select = [
     "B",
     "UP",
 ]
-extend-select = ["ANN", "PYI"]
+extend-select = ["ANN", "PYI", "D"]
 ignore = [
     "ANN401",
     "E501",
+    "D104",
+    "D105",
+    "D107",
 ]
 preview = true
 
@@ -133,7 +136,10 @@ preview = true
 convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
-"scripts/*.py" = ["ANN", "B018"]
+"src/baclib/_native/*.py" = ["D"]
+"tests/*.py" = ["D"]
+"benchmarks/*.py" = ["D"]
+"scripts/*.py" = ["ANN", "B018", "D"]
 
 [tool.ruff.format]
 quote-style = "double"

@@ -1,4 +1,64 @@
-"""Binary-first PRODORIC REST API client, position-weight motif parsers, and CSR regulatory network models."""
+r"""Binary-first PRODORIC REST API client, DNA TFBS motif parsers, and CSR regulon models.
+
+Queries the public PRODORIC REST API (`https://www.prodoric.de/api`) for prokaryotic
+transcription factor binding site (TFBS) position frequency/weight matrices (`/matrix`,
+`/matrix/{MX######}`) and transcriptional regulatory networks (`/prodonet/{id}`).
+
+- Binding matrices normalize into `Alphabet.DNA` [`Motifs`][baclib.seq.motifs.Motifs] batches
+  ordered in `[A, C, G, T]` column order with Laplace pseudocount smoothing $\alpha \ge 0$.
+- Regulatory networks pack into CSR-backed [`Regulons`][baclib.client.prodoric.Regulons]
+  graphs with 32-bit [`RegulonNode`][baclib.client.prodoric.RegulonNode] vertices and 64-bit
+  [`RegulonEdge`][baclib.client.prodoric.RegulonEdge] interaction edges carrying
+  [`RegulationMode`][baclib.client.prodoric.RegulationMode] sign flags.
+
+No API key is required. Default rate pacing uses `polite_delay=0.34` s and `max_concurrency=5`.
+
+Examples:
+    Parse PRODORIC matrix catalogs, DNA motifs, and CSR regulatory networks offline:
+
+    ```python
+    from baclib.client.prodoric import ProdoricCatalog, ProdoricClient, RegulationMode
+
+    catalog = ProdoricCatalog.from_raw_dicts(
+        [{"accession": "MX000001", "name": "Fur", "regulator": "Fur", "taxid": 511145}]
+    )
+    assert len(catalog.filter_regulator(b"fur")) == 1
+
+    motifs = ProdoricClient.parse_motif_dicts(
+        {"accession": "MX000001", "pwm": {"A": [10, 0], "C": [0, 10], "G": [0, 0], "T": [0, 0]}}
+    )
+    assert len(motifs) == 1
+    assert motifs.ids[0] == b"MX000001"
+
+    regulons = ProdoricClient.parse_regulon_dicts(
+        (
+            "MX000001",
+            {
+                "nodes": [
+                    {"id": "b0683", "gene_name": "fur", "role": "tf", "matrix_id": "MX000001"},
+                    {"id": "b2155", "gene_name": "cirA"},
+                ],
+                "edges": [{"from": "b0683", "to": "b2155", "mode": "-"}],
+            },
+        )
+    )
+    assert len(regulons) == 1
+    assert regulons[0].gene_names[0] == b"fur"
+    assert RegulationMode.from_token("-") == RegulationMode.REPRESSION
+    ```
+
+    Fetch live transcription factor binding motifs and regulon graphs from PRODORIC:
+
+    <!-- live-network -->
+    ```python
+    from baclib.client.prodoric import ProdoricClient
+
+    with ProdoricClient() as client:
+        catalog = client.fetch_catalog()
+        fur_motifs = client.fetch_regulator_motifs(b"Fur", catalog=catalog)
+        assert len(fur_motifs) >= 1
+    ```
+"""
 
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
@@ -19,7 +79,11 @@ from baclib.types import Types
 
 
 class RegulationMode(IntEnum):
-    """Transcriptional regulation sign mode on a [`RegulonEdge`][baclib.client.prodoric.RegulonEdge]."""
+    """Transcriptional regulation sign mode encoded in [`RegulonEdge`][baclib.client.prodoric.RegulonEdge].
+
+    2-bit enum distinguishing unknown (`0`), activation (`1`), repression (`2`), and dual (`3`)
+    regulatory interactions.
+    """
 
     UNKNOWN = 0
     ACTIVATION = 1
@@ -28,7 +92,16 @@ class RegulationMode(IntEnum):
 
     @classmethod
     def from_token(cls, raw: bytes | str | int | None) -> RegulationMode:
-        """Normalize a PRODORIC interaction token (`'+'`, `'-'`, `'+-'`, `'activator'`, `'repressor'`, `'dual'`) to `RegulationMode`."""
+        """Normalize a PRODORIC interaction token into a `RegulationMode` member.
+
+        Args:
+            raw: Interaction sign or keyword (`"+"`, `"-"`, `"+-"`, `"activator"`, `"repressor"`,
+                `"dual"`), integer code `0..3`, existing `RegulationMode`, or `None`.
+
+        Returns:
+            Corresponding [`RegulationMode`][baclib.client.prodoric.RegulationMode], defaulting
+            to `RegulationMode.UNKNOWN` for unrecognized values.
+        """
         if isinstance(raw, cls):
             return raw
         if isinstance(raw, int) and not isinstance(raw, bool):
@@ -48,7 +121,15 @@ class RegulationMode(IntEnum):
 
 
 class ProdoricEntry(View["ProdoricCatalog"]):
-    """Zero-copy scalar cursor for a PRODORIC matrix record in a [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog] batch."""
+    """Zero-copy scalar cursor for a matrix record in [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog].
+
+    Attributes:
+        accession: Normalized PRODORIC matrix accession bytes (e.g. `b"MX000001"`).
+        name: Matrix name or title bytes.
+        regulator: Associated transcription factor symbol bytes (e.g. `b"Fur"`).
+        strain_name: Source bacterial strain or organism name bytes.
+        taxid: NCBI Taxonomy numeric identifier (`0` if unannotated).
+    """
 
     __slots__ = ()
     _batch: ProdoricCatalog
@@ -77,7 +158,15 @@ class ProdoricEntry(View["ProdoricCatalog"]):
 
 
 class ProdoricCatalog(Batch[ProdoricEntry]):
-    """Contiguous Structure-of-Arrays (SoA) batch of PRODORIC binding-matrix catalog entries."""
+    """Contiguous Structure-of-Arrays (SoA) batch of PRODORIC binding-matrix catalog entries.
+
+    Attributes:
+        accessions: 1D fixed-width byte array of `MX######` matrix accessions.
+        names: 1D fixed-width byte array of matrix titles.
+        regulators: 1D fixed-width byte array of transcription factor symbols.
+        strain_names: 1D fixed-width byte array of source strain names.
+        taxids: 1D `int32` array of NCBI Taxonomy IDs.
+    """
 
     accessions: Types.BytesArray
     names: Types.BytesArray
@@ -98,7 +187,17 @@ class ProdoricCatalog(Batch[ProdoricEntry]):
 
     @classmethod
     def from_raw_dicts(cls, items: Iterable[Mapping[str, Any]]) -> Self:
-        """Pack an iterable of PRODORIC matrix JSON objects into a `ProdoricCatalog` SoA batch."""
+        """Pack PRODORIC matrix catalog JSON objects into a `ProdoricCatalog` SoA batch.
+
+        Zero-pads purely numeric accession IDs to `MX######` format and skips mappings lacking
+        any matrix accession field.
+
+        Args:
+            items: Iterable of JSON mappings from `/api/matrix` or `/api/matrix/list`.
+
+        Returns:
+            Contiguous [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog] batch.
+        """
         acc_list: list[bytes] = []
         name_list: list[bytes] = []
         reg_list: list[bytes] = []
@@ -165,7 +264,16 @@ class ProdoricCatalog(Batch[ProdoricEntry]):
         )
 
     def filter_regulator(self, regulator: bytes | str) -> Self:
-        """Return a filtered `ProdoricCatalog` matching `regulator` (case-insensitive, e.g. `b"Fur"`, `b"Zur"`)."""
+        """Return a filtered `ProdoricCatalog` whose regulator matches `regulator` case-insensitively.
+
+        Args:
+            regulator: Transcription factor symbol as UTF-8 bytes or string (e.g. `b"Fur"`,
+                `b"Zur"`, `"LexA"`).
+
+        Returns:
+            Zero-copy sliced [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog]
+            containing only matching entries.
+        """
         if len(self) == 0:
             return self
         target = (regulator.encode("utf-8") if isinstance(regulator, str) else bytes(regulator)).strip().lower()
@@ -183,7 +291,13 @@ class ProdoricCatalog(Batch[ProdoricEntry]):
 
 
 class RegulonNode(Node, total_bits=32):
-    """32-bit bit-packed regulatory network vertex (`IS_REGULATOR` + 31-bit `GENE_ID`)."""
+    """32-bit bit-packed regulatory network vertex (`IS_REGULATOR` + 31-bit `GENE_ID`).
+
+    Attributes:
+        IS_REGULATOR: 1-bit flag at bit 0 indicating whether the vertex is a transcriptional
+            regulator (`1`) or target gene (`0`).
+        GENE_ID: 31-bit unsigned integer gene identifier stored in bits `1..31`.
+    """
 
     __slots__ = ()
     IS_REGULATOR = BitField(shift=0, width=1)
@@ -197,6 +311,18 @@ class RegulonNode(Node, total_bits=32):
         is_regulator: bool | None = None,
         raw: bool = False,
     ) -> Self:
+        """Create a 32-bit bit-packed `RegulonNode` from a raw word or explicit fields.
+
+        Args:
+            val: Pre-packed 32-bit unsigned integer word (when `raw=True` or when both
+                `gene_id` and `is_regulator` are omitted), or fallback gene ID integer.
+            gene_id: Explicit 31-bit unsigned gene identifier.
+            is_regulator: Explicit boolean flagging transcription factor / sigma vertices.
+            raw: If `True` and `val` is provided, interpret `val` directly as a packed word.
+
+        Returns:
+            Immutable [`RegulonNode`][baclib.client.prodoric.RegulonNode] scalar integer.
+        """
         if raw and val is not None:
             return super().__new__(cls, int(val) & cls._type_mask)
         if val is not None and gene_id is None and is_regulator is None:
@@ -212,12 +338,30 @@ class RegulonNode(Node, total_bits=32):
         is_regulator: bool | int = False,
         **_kwargs: int,
     ) -> int:
-        """Pack `gene_id` and `is_regulator` into a 32-bit unsigned integer."""
+        """Pack `gene_id` and `is_regulator` into a 32-bit unsigned integer word.
+
+        Args:
+            gene_id: 31-bit unsigned gene identifier.
+            is_regulator: Boolean or integer flag set on bit 0.
+            **_kwargs: Unused keyword arguments accepted for `BitPacked` compatibility.
+
+        Returns:
+            Packed 32-bit unsigned integer encoding the node bitfields.
+        """
         return cls.IS_REGULATOR.pack(int(bool(is_regulator))) | cls.GENE_ID.pack(int(gene_id))
 
 
 class RegulonEdge(Edge, total_bits=64):
-    """64-bit bit-packed regulatory interaction edge (`DIRECTED`, `MODE`, `WEIGHT`, `SOURCE`, `TARGET`)."""
+    """64-bit bit-packed regulatory interaction edge (`DIRECTED`, `MODE`, `WEIGHT`, `SOURCE`, `TARGET`).
+
+    Extends [`Edge`][baclib.graph.models.Edge] with a 2-bit transcriptional
+    [`RegulationMode`][baclib.client.prodoric.RegulationMode] (`MODE`) and a 29-bit
+    interaction weight (`WEIGHT`).
+
+    Attributes:
+        MODE: 2-bit [`RegulationMode`][baclib.client.prodoric.RegulationMode] field at bits `1..2`.
+        WEIGHT: 29-bit clamped interaction weight field at bits `3..31`.
+    """
 
     __slots__ = ()
     MODE = BitField(shift=1, width=2)
@@ -234,6 +378,24 @@ class RegulonEdge(Edge, total_bits=64):
         directed: bool = True,
         weight: int = 1,
     ) -> Self:
+        """Create a 64-bit bit-packed `RegulonEdge` from a raw word or `(source, target)` endpoints.
+
+        Args:
+            source: Pre-packed 64-bit word (when `target` and `edge_type` are `None`), or
+                non-negative local source vertex index.
+            target: Non-negative local target vertex index.
+            edge_type: Optional pre-packed lower 32-bit edge payload overriding `mode`,
+                `directed`, and `weight`.
+            mode: Transcriptional [`RegulationMode`][baclib.client.prodoric.RegulationMode] sign.
+            directed: Whether the regulatory interaction is directed.
+            weight: Non-negative interaction weight (clamped to `[0, WEIGHT.max_val]`).
+
+        Returns:
+            Immutable [`RegulonEdge`][baclib.client.prodoric.RegulonEdge] scalar integer.
+
+        Raises:
+            ValueError: If `source` or `target` is negative.
+        """
         if target is None and edge_type is None:
             return super().__new__(cls, int(source))
         src = int(source)
@@ -261,7 +423,19 @@ class RegulonEdge(Edge, total_bits=64):
         weight: int = 1,
         **_kwargs: int,
     ) -> int:
-        """Pack regulatory edge attributes and `(source, target)` endpoints into a 64-bit unsigned integer."""
+        """Pack regulatory edge attributes and `(source, target)` endpoints into a 64-bit integer.
+
+        Args:
+            source: Local source vertex index.
+            target: Local target vertex index.
+            mode: Transcriptional [`RegulationMode`][baclib.client.prodoric.RegulationMode] code.
+            directed: Boolean or integer directedness flag.
+            weight: Non-negative interaction weight clamped to `WEIGHT.max_val`.
+            **_kwargs: Unused keyword arguments accepted for `BitPacked` compatibility.
+
+        Returns:
+            Packed 64-bit unsigned integer encoding the edge payload and endpoints.
+        """
         w_clamped = min(max(int(weight), 0), cls.WEIGHT.max_val)
         return (
             cls.DIRECTED.pack(int(bool(directed)))
@@ -278,7 +452,11 @@ class RegulonEdge(Edge, total_bits=64):
 
 
 class Regulon(Graph["Regulons"]):
-    """Zero-copy CSR-backed cursor view of a single regulatory network in [`Regulons`][baclib.client.prodoric.Regulons]."""
+    """Zero-copy CSR-backed cursor view of a regulatory network in [`Regulons`][baclib.client.prodoric.Regulons].
+
+    Attributes:
+        network_id: Identifier bytes for this regulatory network (e.g. `b"MX000001"`).
+    """
 
     __slots__ = ()
     _batch: Regulons
@@ -341,7 +519,17 @@ class Regulon(Graph["Regulons"]):
 
 
 class Regulons(Graphs[Regulon]):
-    """CSR-native Structure-of-Arrays (SoA) batch container for [`Regulon`][baclib.client.prodoric.Regulon] regulatory networks."""
+    """CSR-native Structure-of-Arrays (SoA) batch container for [`Regulon`][baclib.client.prodoric.Regulon] networks.
+
+    Extends [`Graphs`][baclib.graph.models.Graphs] with per-network identifiers and
+    node-aligned locus tag, gene symbol, and PRODORIC matrix ID byte arrays.
+
+    Attributes:
+        network_ids: 1D fixed-width byte array of per-network identifiers `(N_graphs,)`.
+        locus_tags: 1D fixed-width byte array of per-node locus tags `(N_nodes,)`.
+        gene_names: 1D fixed-width byte array of per-node gene symbols `(N_nodes,)`.
+        matrix_ids: 1D fixed-width byte array of per-node PRODORIC matrix IDs `(N_nodes,)`.
+    """
 
     _type_mask: ClassVar[int] = int(RegulonNode.GENE_ID.mask)
     _node_fields: ClassVar[tuple[str, ...]] = ("locus_tags", "gene_names", "matrix_ids")
@@ -387,7 +575,23 @@ class Regulons(Graphs[Regulon]):
 
 
 class ProdoricClient(Client):
-    """Binary-first client for the public PRODORIC REST API (`matrix` PWMs and `prodonet` regulatory networks)."""
+    """Binary-first client for the public PRODORIC REST API (`matrix` PWMs and `prodonet` regulons).
+
+    Attributes:
+        DEFAULT_BASE_URL: Default PRODORIC REST API root URL (`https://www.prodoric.de/api`).
+        REGULATOR_ROLES: Lowercase node role tokens recognized as transcriptional regulators
+            when parsing `prodonet` network JSON payloads.
+
+    Examples:
+        <!-- live-network -->
+        ```python
+        from baclib.client.prodoric import ProdoricClient
+
+        with ProdoricClient() as client:
+            motifs = client.fetch_motifs(["MX000001"])
+            assert len(motifs) == 1
+        ```
+    """
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://www.prodoric.de/api"
     REGULATOR_ROLES: ClassVar[frozenset[str]] = frozenset(
@@ -427,7 +631,14 @@ class ProdoricClient(Client):
         raise ValueError(f"Invalid PRODORIC matrix accession: {accession!r}")
 
     def fetch_catalog(self) -> ProdoricCatalog:
-        """Fetch the PRODORIC binding-matrix catalog into a [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog] SoA batch."""
+        """Fetch the full PRODORIC binding-matrix catalog into a `ProdoricCatalog` batch.
+
+        Queries `/api/matrix` with a fallback to `/api/matrix/list` on HTTP 404.
+
+        Returns:
+            Contiguous [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog] batch (empty
+            if the endpoint returns no matrix records).
+        """
         payload = self.get_json("matrix", allow_404=True)
         if payload is None:
             payload = self.get_json("matrix/list", allow_404=True)
@@ -507,7 +718,28 @@ class ProdoricClient(Client):
         pseudocount: float = 0.01,
         background: Types.Float32Array | None = None,
     ) -> Motifs:
-        """Convert one or more PRODORIC matrix JSON payloads into a DNA [`Motifs`][baclib.seq.motifs.Motifs] batch."""
+        r"""Convert one or more PRODORIC matrix JSON payloads into a DNA `Motifs` batch.
+
+        Extracts `(L, 4)` base counts in `[A, C, G, T]` order (accepting `U` as `T`), clamps
+        negative entries to zero, adds pseudocount $\alpha = \max(\text{pseudocount}, 0)$, and
+        row-normalizes to position probabilities:
+
+        $$p_{ib} = \frac{\max(c_{ib}, 0) + \alpha}{\sum_{b' \in \{A, C, G, T\}} (\max(c_{ib'}, 0) + \alpha)}$$
+
+        Args:
+            items: Single PRODORIC matrix JSON mapping or iterable of matrix mappings.
+            pseudocount: Non-negative additive pseudocount $\alpha$ applied before normalization
+                (defaults to `0.01`).
+            background: Optional length-4 `float32` nucleotide background distribution forwarded
+                to [`Motifs.from_probs`][baclib.seq.motifs.Motifs.from_probs].
+
+        Returns:
+            DNA [`Motifs`][baclib.seq.motifs.Motifs] batch ready for log-odds motif scanning.
+
+        Raises:
+            ValueError: If a payload lacks valid 4-base A/C/G/T count columns or has
+                inconsistent column lengths.
+        """
         raw_items: Sequence[Mapping[str, Any]] = (
             (cast(Mapping[str, Any], items),) if isinstance(items, Mapping) else list(items)
         )
@@ -533,7 +765,21 @@ class ProdoricClient(Client):
         pseudocount: float = 0.01,
         background: Types.Float32Array | None = None,
     ) -> Motifs:
-        """Concurrently fetch one or more PRODORIC matrices and pack them into a DNA [`Motifs`][baclib.seq.motifs.Motifs] batch."""
+        """Concurrently fetch PRODORIC TFBS matrices and pack them into a DNA `Motifs` batch.
+
+        Args:
+            accessions: Single PRODORIC accession (`"MX000001"` or numeric `"1"`), sequence of
+                accessions, or 1D `BytesArray`.
+            pseudocount: Non-negative additive pseudocount applied before row normalization.
+            background: Optional length-4 `float32` background frequency vector.
+
+        Returns:
+            DNA [`Motifs`][baclib.seq.motifs.Motifs] batch.
+
+        Raises:
+            ValueError: If any accession fails validation or the server returns a non-mapping
+                JSON payload.
+        """
         raw_seq: Sequence[Any] = (
             (accessions,)
             if isinstance(accessions, (bytes, str, np.bytes_))
@@ -562,7 +808,19 @@ class ProdoricClient(Client):
         pseudocount: float = 0.01,
         background: Types.Float32Array | None = None,
     ) -> Motifs:
-        """Filter the PRODORIC catalog by `regulator` (e.g. `b"Fur"`, `b"IdeR"`) and fetch all matching DNA [`Motifs`][baclib.seq.motifs.Motifs]."""
+        """Filter the PRODORIC catalog by regulator symbol and fetch all matching DNA `Motifs`.
+
+        Args:
+            regulator: Case-insensitive transcription factor symbol (e.g. `b"Fur"`, `b"IdeR"`).
+            catalog: Optional pre-fetched [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog]
+                reused to avoid an extra `/matrix` network call.
+            pseudocount: Non-negative additive pseudocount applied during probability
+                normalization.
+            background: Optional length-4 `float32` nucleotide background distribution.
+
+        Returns:
+            DNA [`Motifs`][baclib.seq.motifs.Motifs] batch (empty if no catalog entry matches).
+        """
         cat = self.fetch_catalog() if catalog is None else catalog
         matched = cat.filter_regulator(regulator)
         if len(matched) == 0:
@@ -574,7 +832,19 @@ class ProdoricClient(Client):
         cls,
         items: tuple[bytes | str, Mapping[str, Any]] | Iterable[tuple[bytes | str, Mapping[str, Any]]],
     ) -> Regulons:
-        """Parse one or more `(network_id, payload)` PRODORIC `prodonet` JSON payloads into a CSR [`Regulons`][baclib.client.prodoric.Regulons] batch."""
+        """Parse one or more `(network_id, payload)` `prodonet` JSON payloads into CSR `Regulons`.
+
+        Maps node IDs and locus tags to local vertex indices, infers regulator flags from node
+        roles and attached matrix IDs, encodes interaction signs via
+        [`RegulationMode.from_token`][baclib.client.prodoric.RegulationMode.from_token], and
+        packs each graph into CSR arrays.
+
+        Args:
+            items: Single `(network_id, json_mapping)` tuple or iterable of such tuples.
+
+        Returns:
+            Concatenated CSR [`Regulons`][baclib.client.prodoric.Regulons] batch.
+        """
         raw_pairs: Sequence[tuple[bytes | str, Mapping[str, Any]]] = (
             (items,)
             if (
@@ -688,7 +958,28 @@ class ProdoricClient(Client):
         self,
         network_ids: bytes | str | Sequence[bytes | str] | Types.BytesArray,
     ) -> Regulons:
-        """Concurrently fetch one or more PRODORIC regulatory networks into a CSR [`Regulons`][baclib.client.prodoric.Regulons] batch."""
+        """Concurrently fetch one or more PRODORIC `prodonet` regulatory networks into `Regulons`.
+
+        Args:
+            network_ids: Single network/matrix identifier (numeric IDs are zero-padded to
+                `MX######`), sequence of identifiers, or 1D `BytesArray`.
+
+        Returns:
+            CSR-backed [`Regulons`][baclib.client.prodoric.Regulons] batch.
+
+        Raises:
+            ValueError: If any `/prodonet/{id}` endpoint returns a non-mapping JSON payload.
+
+        Examples:
+            <!-- live-network -->
+            ```python
+            from baclib.client.prodoric import ProdoricClient
+
+            with ProdoricClient() as client:
+                regs = client.fetch_regulons(["MX000001"])
+                assert len(regs) == 1
+            ```
+        """
         raw_seq: Sequence[Any] = (
             (network_ids,)
             if isinstance(network_ids, (bytes, str, np.bytes_))

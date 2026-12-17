@@ -58,14 +58,17 @@ fn build_dna_tables() -> ([u8; 256], [u8; 256], [u64; 256], [u64; 256]) {
 
 #[test]
 fn kodama_upgma_builds_rooted_csr_tree() {
-    let dist = [
-        0.0f64, 0.2, 1.0, 1.0, //
-        0.2, 0.0, 1.0, 1.0, //
-        1.0, 1.0, 0.0, 0.4, //
-        1.0, 1.0, 0.4, 0.0,
+    let node_offsets = [0u32, 4];
+    let node_types = [
+        1u32 | (127 << 8) | (1 << 15),
+        1u32 | (127 << 8) | (2 << 15),
+        1u32 | (127 << 8) | (3 << 15),
+        1u32 | (127 << 8) | (4 << 15),
     ];
-    let tids = [1u32, 2, 3, 4];
-    let ranks = [0u8; 4];
+    let edge_indptr = [0u32, 3, 5, 6, 6];
+    let edge_targets = [1u32, 2, 3, 2, 3, 3];
+    let distances = [0.2f64, 1.0, 1.0, 1.0, 1.0, 0.4];
+    let mut out_no = BlBuf::empty::<u32>();
     let mut out = BlPhyloTreeResult {
         n_nodes: 0,
         node_types: BlBuf::empty::<u32>(),
@@ -74,15 +77,25 @@ fn kodama_upgma_builds_rooted_csr_tree() {
         edge_types: BlBuf::empty::<u32>(),
     };
     unsafe {
-        bl_phylo_upgma(
-            dist.as_ptr(),
-            4,
-            tids.as_ptr(),
-            ranks.as_ptr(),
+        let status = bl_phylo_upgma(
+            node_offsets.as_ptr(),
+            1,
+            node_types.as_ptr(),
+            node_types.len(),
+            edge_indptr.as_ptr(),
+            edge_indptr.len(),
+            edge_targets.as_ptr(),
+            distances.as_ptr(),
+            distances.len(),
+            f64::NAN,
+            &raw mut out_no,
             &raw mut out,
         );
+        assert_eq!(status, 0);
+        assert_eq!(out_no.len, 2);
         assert_eq!(out.n_nodes, 7);
         assert_eq!(out.edge_targets.len, 6);
+        bl_free_buf(&raw mut out_no);
         bl_free_buf(&raw mut out.node_types);
         bl_free_buf(&raw mut out.edge_indptr);
         bl_free_buf(&raw mut out.edge_targets);

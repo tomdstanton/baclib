@@ -188,7 +188,7 @@ class TestAssembliesAndGenomeProjection:
         s1 = b"ACGTACGTAC" + cds_b + b"TTTT"
         gfa = b"H\tVN:Z:1.0\nS\ts0\t" + s0 + b"\nS\ts1\t" + s1 + b"\nL\ts0\t+\ts1\t+\t10M\n"
         asm = GfaReader.parse_bytes(gfa)
-        orfs = OrfFinder(min_length=90, include_partial=False, both_strands=False).find(asm.contigs)
+        orfs = OrfFinder(min_length=90, include_partial=False, both_strands=False)(asm.contigs)
         genomes = asm.to_genomes(orfs)
         assert genomes.total_nodes == 2
         assert np.any(genomes.is_cross_contig_edges)

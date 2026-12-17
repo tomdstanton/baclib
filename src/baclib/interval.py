@@ -1,8 +1,55 @@
-r"""Genomic interval representation, strand orientations, and vectorized Structure-of-Arrays operations.
+r"""Genomic intervals, strand orientations, and Rust-accelerated Structure-of-Arrays spatial operations.
 
-This module provides discrete coordinate intervals via [`Interval`][baclib.interval.Interval],
-strand representations via [`Strand`][baclib.interval.Strand], and high-performance,
-vectorized interval collections via [`Intervals`][baclib.interval.Intervals].
+Bacterial genome annotations, coding sequences (`dnaA`, `recA`, `cirA`), polycistronic operons,
+insertion sequences, promoter motifs, and alignment hits, are defined as contiguous spans along a
+linearized chromosome or plasmid coordinate axis (e.g. `NC_000913.3`). Every interval in `baclib`
+follows the **0-based, half-open** `[start, end)` convention shared by Python slicing and BED
+files:
+
+- The base-pair length of an interval $[a, b)$ is $b - a$ (empty when $a = b$).
+- Two non-empty intervals $[a_1, b_1)$ and $[a_2, b_2)$ overlap if and only if
+  $$a_1 < b_2 \;\land\; a_2 < b_1.$$
+- Two intervals are book-ended (adjacent) when $b_1 = a_2$ and merge under gap tolerance $g \ge 0$
+  whenever $a_2 \le b_1 + g$.
+
+[`Intervals`][baclib.interval.Intervals] stores `starts`, `ends`, and `strands` as parallel
+C-contiguous 1D NumPy arrays (`Int32Array`, `Int32Array`, `Int8Array`) backed by Rust spatial
+kernels: an implicit max-end augmented interval tree (`overlaps`), an $O(N \log N)$ sort-and-sweep
+merger (`merge`), and exact $O(N \log N)$ weighted interval scheduling dynamic programming
+(`select_non_overlapping`). Single-record access yields lightweight zero-copy
+[`Interval`][baclib.interval.Interval] cursors with [`Strand`][baclib.interval.Strand] orientation.
+
+Examples:
+    Represent operon gene spans on `NC_000913.3`, merge adjacent features, query overlaps against
+    candidate motifs, and select maximum-weight non-overlapping calls:
+
+    ```python
+    import numpy as np
+    from baclib.interval import Intervals, Strand
+
+    # Three CDS intervals (e.g. adjacent operon genes plus a downstream locus)
+    genes = Intervals(
+        starts=np.array([100, 350, 900], dtype=np.int32),
+        ends=np.array([350, 700, 1200], dtype=np.int32),
+        strands=np.array([Strand.FORWARD, Strand.FORWARD, Strand.REVERSE], dtype=np.int8),
+    )
+    assert genes.lengths.tolist() == [250, 350, 300]
+    assert len(genes[0]) == 250 and genes[2].strand is Strand.REVERSE
+
+    # Coalesce book-ended operon genes into a single span
+    merged = genes.merge(max_gap=0)
+    assert merged.starts.tolist() == [100, 900]
+    assert merged.ends.tolist() == [700, 1200]
+
+    # Query overlaps against a promoter/motif batch
+    motifs = Intervals(
+        starts=np.array([200, 750], dtype=np.int32),
+        ends=np.array([220, 950], dtype=np.int32),
+        strands=np.array([Strand.FORWARD, Strand.REVERSE], dtype=np.int8),
+    )
+    g_idx, m_idx = genes.overlaps(motifs, strand_aware=True)
+    assert g_idx.tolist() == [0, 2] and m_idx.tolist() == [0, 1]
+    ```
 """
 
 from collections.abc import Sequence
@@ -18,12 +65,15 @@ from baclib.types import Types
 
 # Enums ----------------------------------------------------------------------------------------------------------------
 class Strand(IntEnum):
-    r"""Integer representation of genomic strand orientation.
+    r"""Signed 8-bit integer enum encoding genomic strand orientation (`+1`, `-1`, or `0`).
+
+    Compatible with NumPy `int8` columns (`Intervals.strands`) and direct sign arithmetic
+    (`-Strand.FORWARD == Strand.REVERSE`).
 
     Attributes:
-        FORWARD (int): Forward strand (`+1`).
-        REVERSE (int): Reverse strand (`-1`).
-        UNSTRANDED (int): Unstranded or unknown orientation (`0`).
+        FORWARD: Forward (sense / Watson) strand (`+1`).
+        REVERSE: Reverse (antisense / Crick) strand (`-1`).
+        UNSTRANDED: Unstranded, bidirectional, or unknown orientation (`0`).
     """
 
     FORWARD = 1
@@ -32,7 +82,20 @@ class Strand(IntEnum):
 
     @classmethod
     def parse_bytes(cls, raw: bytes | np.bytes_, *, strict: bool = False) -> Strand:
-        r"""Parse single-byte ASCII strand notation (`b'+'`, `b'-'`, or `b'.'`) into a `Strand`."""
+        r"""Parse single-byte ASCII strand notation (`b'+'`, `b'-'`, or `b'.'`) into a `Strand`.
+
+        Args:
+            raw: Single-byte ASCII strand token (such as a GFF3 or BED strand column value).
+            strict: If `True`, raise `ValueError` on unrecognized byte tokens; if `False`, map
+                unrecognized tokens to `Strand.UNSTRANDED`.
+
+        Returns:
+            Parsed [`Strand`][baclib.interval.Strand] enum member.
+
+        Raises:
+            ValueError: If `strict=True` and `raw` is not one of `b'+'`, `b'-'`, `b'.'`, `b''`,
+                or `b'?'`.
+        """
         match bytes(raw):
             case b"+":
                 return cls.FORWARD
@@ -46,24 +109,25 @@ class Strand(IntEnum):
                 raise ValueError(f"Invalid strand byte string: {other!r}")
 
     def __bytes__(self) -> bytes:
-        r"""Return the single-byte ASCII representation of the strand (`b'+'`, `b'-'`, or `b'.'`)."""
+        r"""Return the single-byte ASCII strand symbol (`b'+'`, `b'-'`, or `b'.'`)."""
         return (b".", b"+", b"-")[self]
 
     def __str__(self) -> str:
-        r"""Return the string representation of the strand (`'+'`, `'-'`, or `'.'`).
-
-        Returns:
-            str: Single-character string representation.
-        """
+        r"""Return the single-character ASCII strand symbol (`'+'`, `'-'`, or `'.'`)."""
         return (".", "+", "-")[self]
 
 
 # Classes --------------------------------------------------------------------------------------------------------------
 class Interval(View["Intervals"]):
-    r"""A single 0-based, half-open genomic interval cursor with strand orientation.
+    r"""Immutable zero-copy cursor over a single 0-based half-open `[start, end)` span in [`Intervals`][baclib.interval.Intervals].
 
-    Represents a discrete sequence segment defined by `start` (inclusive), `end` (exclusive),
-    and `strand` orientation, backed by an [`Intervals`][baclib.interval.Intervals] batch.
+    Exposes scalar [`Column`][baclib.struct.Column] accessors for `start`, `end`, and `strand`
+    without copying the backing NumPy arrays.
+
+    Attributes:
+        start: 0-based inclusive start coordinate (`Intervals.starts[i]`).
+        end: 0-based exclusive end coordinate (`Intervals.ends[i]`).
+        strand: Genomic strand orientation (`Strand(Intervals.strands[i])`).
     """
 
     __slots__ = ()
@@ -81,20 +145,39 @@ class Interval(View["Intervals"]):
         self._bind_row(start=int(start), end=int(end), strand=int(strand))
 
     def __len__(self) -> int:
-        r"""Calculate the length of the interval in base pairs (`end - start`)."""
+        r"""Return the interval span length in base pairs (`end - start`)."""
         return int(self._batch.ends[self._index] - self._batch.starts[self._index])
 
 
 class Intervals(Batch[Interval]):
-    r"""A high-performance Structure-of-Arrays (SoA) collection of genomic intervals.
+    r"""Structure-of-Arrays (SoA) batch of 0-based half-open `[start, end)` genomic intervals.
 
-    Stores starts, ends, and strands as parallel 1D NumPy arrays
-    for memory-efficient vectorized operations and Rust spatial algorithms.
+    Stores parallel 1D `starts`, `ends`, and `strands` columns so bulk coordinate transforms and
+    Rust spatial algorithms, implicit interval trees (`overlaps`), sweep-line coalescing (`merge`),
+    and exact weighted interval scheduling (`select_non_overlapping`), operate directly on contiguous
+    L1-friendly memory across chromosomes and plasmids.
 
     Attributes:
-        starts (Int32Array): 1D array of 0-based start coordinates.
-        ends (Int32Array): 1D array of 0-based end coordinates.
-        strands (Int8Array): 1D array of strand values (+1, -1, 0).
+        starts: 1D `int32` array of 0-based inclusive start coordinates.
+        ends: 1D `int32` array of 0-based exclusive end coordinates.
+        strands: 1D `int8` array of [`Strand`][baclib.interval.Strand] values (`+1`, `-1`, `0`).
+
+    Examples:
+        Construct a batch of intervals and inspect vectorized lengths and single-record cursors:
+
+        ```python
+        import numpy as np
+        from baclib.interval import Intervals, Strand
+
+        iv = Intervals(
+            starts=np.array([190, 337], dtype=np.int32),
+            ends=np.array([255, 2799], dtype=np.int32),
+            strands=np.array([Strand.FORWARD, Strand.FORWARD], dtype=np.int8),
+        )
+        assert len(iv) == 2
+        assert iv.lengths.tolist() == [65, 2462]
+        assert iv[1].start == 337 and iv[1].end == 2799
+        ```
     """
 
     starts: Types.Int32Array
@@ -103,7 +186,7 @@ class Intervals(Batch[Interval]):
 
     @property
     def lengths(self) -> Types.Int32Array:
-        r"""Compute the lengths of all intervals in base pairs (`ends - starts`)."""
+        r"""Per-interval lengths in base pairs (`ends - starts`)."""
         return self.ends - self.starts
 
     def overlaps(
@@ -114,7 +197,62 @@ class Intervals(Batch[Interval]):
         seq_ids_self: Types.Int32Array | Types.UInt32Array | None = None,
         seq_ids_other: Types.Int32Array | Types.UInt32Array | None = None,
     ) -> tuple[Types.Int32Array, Types.Int32Array]:
-        r"""Find all overlapping `(idx_self, idx_other)` interval pairs via an implicit max-end interval tree in $O((N+M)\log M + K)$."""
+        r"""Find all overlapping `(idx_self, idx_other)` interval pairs using a Rust implicit interval tree.
+
+        Partitions `other` by contig ID (when `seq_ids_*` are supplied), sorts each contig's target
+        intervals by start coordinate, augments them in place into a cache-friendly implicit
+        `max_end` binary tree (IITree), and queries `self` in parallel. Two non-empty intervals
+        $[a_1, b_1)$ and $[a_2, b_2)$ overlap iff $a_1 < b_2 \land a_2 < b_1$. Runs in
+        $O((N + M) \log M + K)$ time for $N = \lvert\text{self}\rvert$,
+        $M = \lvert\text{other}\rvert$, and $K$ reported intersecting pairs.
+
+        Args:
+            other: Target [`Intervals`][baclib.interval.Intervals] batch to index and intersect against.
+            strand_aware: If `True`, require compatible strands (`s_a == s_b`, or either interval is
+                `Strand.UNSTRANDED`). If `False`, ignore strand signs.
+            seq_ids_self: Optional 1D array of length `len(self)` assigning each interval in `self`
+                to a contig/replicon integer ID so overlaps are restricted to matching contigs.
+            seq_ids_other: Optional 1D array of length `len(other)` assigning each interval in
+                `other` to a contig/replicon integer ID.
+
+        Returns:
+            Pair of 1D `int32` arrays `(idx_self, idx_other)` of length $K$ giving 0-based indices
+            into `self` and `other` for every overlapping pair.
+
+        Raises:
+            ValueError: If `seq_ids_self` does not match `len(self)` or `seq_ids_other` does not
+                match `len(other)`.
+
+        References:
+            - Li, H. (2018). cgranges: fast genomic interval overlap queries via implicit augmented
+              interval trees (IITree).
+
+        Examples:
+            Intersect annotated genes on two replicons (`0` = chromosome, `1` = plasmid) with query
+            regions:
+
+            ```python
+            import numpy as np
+            from baclib.interval import Intervals, Strand
+
+            genes = Intervals(
+                starts=np.array([100, 500, 100], dtype=np.int32),
+                ends=np.array([400, 800, 300], dtype=np.int32),
+                strands=np.array([Strand.FORWARD, Strand.REVERSE, Strand.FORWARD], dtype=np.int8),
+            )
+            probes = Intervals(
+                starts=np.array([250, 250], dtype=np.int32),
+                ends=np.array([350, 350], dtype=np.int32),
+                strands=np.array([Strand.FORWARD, Strand.FORWARD], dtype=np.int8),
+            )
+            a, b = genes.overlaps(
+                probes,
+                seq_ids_self=np.array([0, 0, 1], dtype=np.int32),
+                seq_ids_other=np.array([0, 1], dtype=np.int32),
+            )
+            assert a.tolist() == [0, 2] and b.tolist() == [0, 1]
+            ```
+        """
         if len(self) == 0 or len(other) == 0:
             return Types.EMPTY_I32, Types.EMPTY_I32
         ca: Types.Int32Array | None = None
@@ -154,7 +292,52 @@ class Intervals(Batch[Interval]):
         max_gap: int = 0,
         strand_aware: bool = False,
     ) -> Self | tuple[Self, Types.Int32Array]:
-        r"""Coalesce overlapping or book-ended (`<= max_gap`) intervals in $O(N \log N)$ via Rust."""
+        r"""Coalesce overlapping or nearby intervals separated by at most `max_gap` bp in $O(N \log N)$ time.
+
+        Performs an $O(N \log N)$ sort-and-sweep in Rust over `(seq_id, strand?, start, end)`:
+        consecutive sorted intervals within the same partition are merged into
+        $[a_{\text{cur}}, \max(b_{\text{cur}}, b_{\text{next}}))$ whenever
+        $a_{\text{next}} \le b_{\text{cur}} + \text{max\_gap}$. Commonly used to collapse operon
+        blocks, repeat masks, or covered read islands across bacterial replicons.
+
+        Args:
+            seq_ids: Optional 1D array of contig/replicon integer IDs of length `len(self)`. When
+                provided, intervals are merged independently per contig and the merged contig IDs
+                are returned alongside the merged batch.
+            max_gap: Maximum allowed gap in base pairs between adjacent intervals to merge (`0`
+                merges overlapping and book-ended intervals where $a_{\text{next}} \le b_{\text{cur}}$).
+            strand_aware: If `True`, partition the sweep by strand so forward and reverse intervals
+                never merge into one span; if `False`, merged intervals ignore strand boundaries.
+
+        Returns:
+            Merged `Intervals` batch when `seq_ids is None`, or a tuple `(merged, merged_seq_ids)`
+            where `merged_seq_ids` is a 1D `int32` array of contig IDs aligned to `merged`.
+
+        Raises:
+            ValueError: If `seq_ids` is provided and its length does not match `len(self)`.
+
+        Examples:
+            Collapse operon exons/blocks separated by $\le 50$ bp while keeping opposite strands
+            separate:
+
+            ```python
+            import numpy as np
+            from baclib.interval import Intervals, Strand
+
+            iv = Intervals(
+                starts=np.array([100, 320, 340], dtype=np.int32),
+                ends=np.array([300, 500, 600], dtype=np.int32),
+                strands=np.array([Strand.FORWARD, Strand.FORWARD, Strand.REVERSE], dtype=np.int8),
+            )
+            merged, cids = iv.merge(
+                seq_ids=np.array([0, 0, 0], dtype=np.int32),
+                max_gap=50,
+                strand_aware=True,
+            )
+            assert merged.starts.tolist() == [340, 100] or merged.starts.tolist() == [100, 340]
+            assert len(merged) == 2 and len(cids) == 2
+            ```
+        """
         if len(self) == 0:
             empty_iv = self.empty()
             return empty_iv if seq_ids is None else (empty_iv, Types.EMPTY_I32)
@@ -174,7 +357,60 @@ class Intervals(Batch[Interval]):
         seq_ids: Types.Int32Array | Types.UInt32Array | Sequence[int] | None = None,
         strand_aware: bool = False,
     ) -> Types.Int32Array:
-        r"""Select an exact maximum-weight subset of intervals overlapping by at most `max_overlap` bp in $O(N \log N)$."""
+        r"""Select an exact maximum-weight subset of intervals overlapping by at most `max_overlap` bp.
+
+        Solves weighted interval scheduling exactly in $O(N \log N)$ time via Rust dynamic
+        programming over end-sorted intervals within each `(seq_id, strand?)` partition:
+
+        $$
+        \operatorname{DP}[i + 1] = \max\!\bigl(\operatorname{DP}[i],\; \operatorname{DP}[p(i)] + w_i\bigr),
+        $$
+
+        where $p(i) = \lvert\{j < i : b_j \le a_i + \delta\}\rvert$ is located by binary search for
+        allowed overlap $\delta = \max(\text{max\_overlap}, 0)$. Intervals with empty span
+        ($b_i \le a_i$) or non-positive/NaN weight ($w_i \le 0$) are discarded; positive-weight
+        intervals with length $b_i - a_i \le \delta$ cannot violate the overlap constraint and are
+        retained automatically. Useful for resolving overlapping bacterial ORF candidates, domain
+        hits, or plasmid synteny anchors.
+
+        Args:
+            scores: Per-interval scalar weights $w_i$ of length `len(self)` (coerced to `float64`).
+            max_overlap: Maximum permitted base-pair overlap $\delta \ge 0$ between any two kept
+                intervals (e.g. `4` bp to permit bacterial `ATGA` start/stop translational coupling).
+            seq_ids: Optional 1D sequence of contig/replicon IDs of length `len(self)` so scheduling
+                is solved independently per replicon.
+            strand_aware: If `True` (and no positive-weight interval is `UNSTRANDED`), schedule
+                forward and reverse strands independently.
+
+        Returns:
+            1D `int32` array of 0-based indices into `self` forming a maximum-weight compatible
+            subset.
+
+        Raises:
+            ValueError: If `scores` or `seq_ids` does not match `len(self)`.
+
+        References:
+            - Kleinberg, J. & Tardos, E. (2006). *Algorithm Design*, Section 6.1: Weighted Interval
+              Scheduling. Pearson.
+
+        Examples:
+            Resolve competing candidate ORFs on a locus where two non-overlapping genes outscore a
+            single bridging false-positive ORF:
+
+            ```python
+            import numpy as np
+            from baclib.interval import Intervals, Strand
+
+            candidates = Intervals(
+                starts=np.array([0, 200, 450], dtype=np.int32),
+                ends=np.array([400, 600, 850], dtype=np.int32),
+                strands=np.array([Strand.FORWARD, Strand.FORWARD, Strand.FORWARD], dtype=np.int8),
+            )
+            scores = np.array([50.0, 80.0, 50.0], dtype=np.float64)
+            keep = candidates.select_non_overlapping(scores, max_overlap=0)
+            assert sorted(keep.tolist()) == [0, 2]
+            ```
+        """
         if len(self) == 0:
             return Types.EMPTY_I32
         sc_arr = np.ascontiguousarray(scores, dtype=np.float64).ravel()

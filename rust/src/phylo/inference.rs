@@ -1,21 +1,133 @@
-//! Distance-based phylogenetic inference (`UPGMA` via `kodama`, `NeighborJoining`) and 128-bit Zobrist `RobinsonFouldsKernel`.
+//! Distance-based phylogenetic inference (`UPGMA` via `kodama`, `NeighborJoining`) and 128-bit Zobrist `RobinsonFoulds`.
 
 use crate::math::prng::splitmix64;
 use crate::phylo::ops::{
     BlPhyloTreeResult, EulerTourRmq, UNANNOTATED_SUPPORT, build_csr_from_parents, f64_to_f16_bits,
+    unpack_phylo_node,
 };
 use crate::phylo::topology::reroot_midpoint_core;
-use crate::soa::buf::{slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlBuf, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map};
+
+type TreeVecs = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
+
+// CSR DistanceMatrix Unpacking & Batched Tree Stitching ---------------------------------------------------------------
+
+#[inline(always)]
+fn condensed_idx(n: usize, i: usize, j: usize) -> usize {
+    i * (2 * n - i - 1) / 2 + (j - i - 1)
+}
+
+fn extract_condensed_from_csr(
+    n_s: usize,
+    n_e: usize,
+    node_types: &[u32],
+    edge_indptr: &[u32],
+    edge_targets: &[u32],
+    distances: &[f64],
+    missing_dist: f64,
+) -> Result<(Vec<f64>, Vec<u32>, Vec<u8>), ()> {
+    let n = n_e.saturating_sub(n_s);
+    let mut leaf_tids = Vec::with_capacity(n);
+    let mut leaf_ranks = Vec::with_capacity(n);
+    for &w in &node_types[n_s..n_e] {
+        let (rk, _, tid) = unpack_phylo_node(w);
+        leaf_tids.push(tid);
+        leaf_ranks.push(rk);
+    }
+    if n <= 1 {
+        return Ok((Vec::new(), leaf_tids, leaf_ranks));
+    }
+
+    let n_pairs = n * (n - 1) / 2;
+    let mut sums = vec![0.0f64; n_pairs];
+    let mut counts = vec![0u32; n_pairs];
+    for u in 0..n {
+        let e_s = edge_indptr[n_s + u] as usize;
+        let e_e = edge_indptr[n_s + u + 1] as usize;
+        for idx in e_s..e_e {
+            let tg = edge_targets[idx] as usize;
+            if tg < n_s || tg >= n_e {
+                continue;
+            }
+            let v = tg - n_s;
+            if u == v {
+                continue;
+            }
+            let (a, b) = if u < v { (u, v) } else { (v, u) };
+            let p = condensed_idx(n, a, b);
+            let d = distances[idx];
+            let clean = if d.is_finite() && d > 0.0 { d } else { 0.0 };
+            sums[p] += clean;
+            counts[p] += 1;
+        }
+    }
+
+    let allow_missing = !missing_dist.is_nan();
+    let fill = if allow_missing && missing_dist.is_finite() && missing_dist > 0.0 {
+        missing_dist
+    } else {
+        0.0
+    };
+    let mut condensed = Vec::with_capacity(n_pairs);
+    for p in 0..n_pairs {
+        let c = counts[p];
+        if c > 0 {
+            condensed.push(sums[p] / f64::from(c));
+        } else if allow_missing {
+            condensed.push(fill);
+        } else {
+            return Err(());
+        }
+    }
+    Ok((condensed, leaf_tids, leaf_ranks))
+}
+
+fn stitch_phylo_batch(trees: Vec<TreeVecs>) -> (BlBuf, BlPhyloTreeResult) {
+    let total_nodes: usize = trees.iter().map(|t| t.0.len()).sum();
+    let total_edges: usize = trees.iter().map(|t| t.2.len()).sum();
+    let mut out_no = Vec::with_capacity(trees.len() + 1);
+    let mut out_nt = Vec::with_capacity(total_nodes);
+    let mut out_ip = Vec::with_capacity(total_nodes + 1);
+    let mut out_tg = Vec::with_capacity(total_edges);
+    let mut out_et = Vec::with_capacity(total_edges);
+    out_no.push(0u32);
+    out_ip.push(0u32);
+
+    let mut node_off = 0u32;
+    let mut edge_off = 0u32;
+    for (nt, ip, tg, et) in trees {
+        let nv = nt.len() as u32;
+        let ne = tg.len() as u32;
+        out_nt.extend_from_slice(&nt);
+        if ip.len() > 1 {
+            for &p in &ip[1..] {
+                out_ip.push(edge_off + p);
+            }
+        }
+        for &v in &tg {
+            out_tg.push(node_off + v);
+        }
+        out_et.extend_from_slice(&et);
+        node_off += nv;
+        edge_off += ne;
+        out_no.push(node_off);
+    }
+
+    (
+        BlBuf::from_vec(out_no),
+        BlPhyloTreeResult::from_vecs(out_nt, out_ip, out_tg, out_et),
+    )
+}
 
 // UPGMA (`kodama` O(N^2) Nearest-Neighbor Chain) & Neighbor-Joining Inference -----------------------------------------
 
 fn upgma_core(
-    dist_matrix: &[f64],
+    condensed: &mut [f64],
     n_leaves: usize,
     leaf_tids: &[u32],
     leaf_ranks: &[u8],
-) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
+) -> TreeVecs {
     if n_leaves == 0 {
         return (Vec::new(), vec![0u32], Vec::new(), Vec::new());
     }
@@ -33,16 +145,7 @@ fn upgma_core(
     taxon_ids[..n_leaves].copy_from_slice(&leaf_tids[..n_leaves]);
     ranks[..n_leaves].copy_from_slice(&leaf_ranks[..n_leaves]);
 
-    let mut condensed = Vec::with_capacity(n_leaves * (n_leaves - 1) / 2);
-    for i in 0..n_leaves {
-        let row = &dist_matrix[i * n_leaves..];
-        for j in (i + 1)..n_leaves {
-            let d = 0.5 * (row[j] + dist_matrix[j * n_leaves + i]);
-            condensed.push(if d.is_finite() && d > 0.0 { d } else { 0.0 });
-        }
-    }
-
-    let dend = kodama::linkage(&mut condensed, n_leaves, kodama::Method::Average);
+    let dend = kodama::linkage(condensed, n_leaves, kodama::Method::Average);
     for (step_idx, step) in dend.steps().iter().enumerate() {
         let new_u = n_leaves + step_idx;
         let c1 = step.cluster1;
@@ -64,15 +167,15 @@ fn upgma_core(
 }
 
 fn neighbor_joining_core(
-    dist_matrix: &[f64],
+    condensed: &[f64],
     n_leaves: usize,
     leaf_tids: &[u32],
     leaf_ranks: &[u8],
     root_midpoint: bool,
-) -> BlPhyloTreeResult {
+) -> TreeVecs {
     if n_leaves <= 2 {
-        let (nt, ip, tg, et) = upgma_core(dist_matrix, n_leaves, leaf_tids, leaf_ranks);
-        return BlPhyloTreeResult::from_vecs(nt, ip, tg, et);
+        let mut c = condensed.to_vec();
+        return upgma_core(&mut c, n_leaves, leaf_tids, leaf_ranks);
     }
 
     let total_v = 2 * n_leaves - 1;
@@ -86,9 +189,14 @@ fn neighbor_joining_core(
 
     let mut active: Vec<usize> = (0..n_leaves).collect();
     let mut d_work = vec![0.0f64; total_v * total_v];
+    let mut p = 0usize;
     for i in 0..n_leaves {
-        d_work[i * total_v..i * total_v + n_leaves]
-            .copy_from_slice(&dist_matrix[i * n_leaves..(i + 1) * n_leaves]);
+        for j in (i + 1)..n_leaves {
+            let d = condensed[p];
+            d_work[i * total_v + j] = d;
+            d_work[j * total_v + i] = d;
+            p += 1;
+        }
     }
     let mut r_sum = vec![0.0f64; total_v];
     for i in 0..n_leaves {
@@ -163,9 +271,9 @@ fn neighbor_joining_core(
 
     let (nt, ip, tg, et) = build_csr_from_parents(&parents, &taxon_ids, &ranks, &supports, &bl_f16);
     if root_midpoint && nt.len() > 2 {
-        reroot_midpoint_core(0, nt.len(), &nt, &ip, &tg, &et)
+        reroot_midpoint_core(0, nt.len(), &nt, &ip, &tg, &et).into_vecs()
     } else {
-        BlPhyloTreeResult::from_vecs(nt, ip, tg, et)
+        (nt, ip, tg, et)
     }
 }
 
@@ -393,44 +501,139 @@ fn intersect_sorted_u32(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
 
 // C-ABI Exports -------------------------------------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_upgma(
+    no_ptr: *const u32,
+    n_mats: usize,
+    nt_ptr: *const u32,
+    nt_len: usize,
+    ip_ptr: *const u32,
+    ip_len: usize,
+    tg_ptr: *const u32,
     dist_ptr: *const f64,
-    n_leaves: usize,
-    tids_ptr: *const u32,
-    ranks_ptr: *const u8,
+    edges_len: usize,
+    missing_dist: f64,
+    out_no: *mut BlBuf,
     out: *mut BlPhyloTreeResult,
-) {
-    if out.is_null() {
-        return;
+) -> i32 {
+    if out_no.is_null() || out.is_null() {
+        return -1;
     }
-    let dist = unsafe { slice_or_empty(dist_ptr, n_leaves * n_leaves) };
-    let tids = unsafe { slice_or_empty(tids_ptr, n_leaves) };
-    let ranks = unsafe { slice_or_empty(ranks_ptr, n_leaves) };
-    let (nt, ip, tg, et) = upgma_core(dist, n_leaves, tids, ranks);
+    if n_mats == 0 {
+        unsafe {
+            *out_no = BlBuf::from_vec(vec![0u32]);
+            *out = BlPhyloTreeResult::empty();
+        }
+        return 0;
+    }
+    let no = unsafe { slice_or_empty(no_ptr, n_mats + 1) };
+    let nt = unsafe { slice_or_empty(nt_ptr, nt_len) };
+    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
+    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
+    let dist = unsafe { slice_or_empty(dist_ptr, edges_len) };
+
+    let results: Vec<Result<TreeVecs, ()>> = parallel_map(n_mats, |b| {
+        let n_s = no[b] as usize;
+        let n_e = no[b + 1] as usize;
+        let (mut condensed, tids, ranks) =
+            extract_condensed_from_csr(n_s, n_e, nt, ip, tg, dist, missing_dist)?;
+        Ok(upgma_core(
+            &mut condensed,
+            n_e.saturating_sub(n_s),
+            &tids,
+            &ranks,
+        ))
+    });
+
+    let mut trees = Vec::with_capacity(n_mats);
+    for res in results {
+        match res {
+            Ok(t) => trees.push(t),
+            Err(()) => {
+                unsafe {
+                    *out_no = BlBuf::from_vec(vec![0u32]);
+                    *out = BlPhyloTreeResult::empty();
+                }
+                return -1;
+            }
+        }
+    }
+    let (buf_no, tree_res) = stitch_phylo_batch(trees);
     unsafe {
-        *out = BlPhyloTreeResult::from_vecs(nt, ip, tg, et);
+        *out_no = buf_no;
+        *out = tree_res;
     }
+    0
 }
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_neighbor_joining(
+    no_ptr: *const u32,
+    n_mats: usize,
+    nt_ptr: *const u32,
+    nt_len: usize,
+    ip_ptr: *const u32,
+    ip_len: usize,
+    tg_ptr: *const u32,
     dist_ptr: *const f64,
-    n_leaves: usize,
-    tids_ptr: *const u32,
-    ranks_ptr: *const u8,
+    edges_len: usize,
+    missing_dist: f64,
     root_midpoint: u8,
+    out_no: *mut BlBuf,
     out: *mut BlPhyloTreeResult,
-) {
-    if out.is_null() {
-        return;
+) -> i32 {
+    if out_no.is_null() || out.is_null() {
+        return -1;
     }
-    let dist = unsafe { slice_or_empty(dist_ptr, n_leaves * n_leaves) };
-    let tids = unsafe { slice_or_empty(tids_ptr, n_leaves) };
-    let ranks = unsafe { slice_or_empty(ranks_ptr, n_leaves) };
+    if n_mats == 0 {
+        unsafe {
+            *out_no = BlBuf::from_vec(vec![0u32]);
+            *out = BlPhyloTreeResult::empty();
+        }
+        return 0;
+    }
+    let no = unsafe { slice_or_empty(no_ptr, n_mats + 1) };
+    let nt = unsafe { slice_or_empty(nt_ptr, nt_len) };
+    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
+    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
+    let dist = unsafe { slice_or_empty(dist_ptr, edges_len) };
+    let mid = root_midpoint != 0;
+
+    let results: Vec<Result<TreeVecs, ()>> = parallel_map(n_mats, |b| {
+        let n_s = no[b] as usize;
+        let n_e = no[b + 1] as usize;
+        let (condensed, tids, ranks) =
+            extract_condensed_from_csr(n_s, n_e, nt, ip, tg, dist, missing_dist)?;
+        Ok(neighbor_joining_core(
+            &condensed,
+            n_e.saturating_sub(n_s),
+            &tids,
+            &ranks,
+            mid,
+        ))
+    });
+
+    let mut trees = Vec::with_capacity(n_mats);
+    for res in results {
+        match res {
+            Ok(t) => trees.push(t),
+            Err(()) => {
+                unsafe {
+                    *out_no = BlBuf::from_vec(vec![0u32]);
+                    *out = BlPhyloTreeResult::empty();
+                }
+                return -1;
+            }
+        }
+    }
+    let (buf_no, tree_res) = stitch_phylo_batch(trees);
     unsafe {
-        *out = neighbor_joining_core(dist, n_leaves, tids, ranks, root_midpoint != 0);
+        *out_no = buf_no;
+        *out = tree_res;
     }
+    0
 }
 
 #[allow(clippy::too_many_arguments)]

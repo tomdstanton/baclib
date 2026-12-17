@@ -106,6 +106,23 @@ impl BlPhyloTreeResult {
             edge_types: BlBuf::from_vec(et),
         }
     }
+
+    pub(crate) fn into_vecs(self) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
+        fn take_u32(b: BlBuf) -> Vec<u32> {
+            if b.ptr.is_null() || b.cap == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: `b` was created by `BlBuf::from_vec::<u32>` and ownership is consumed here.
+                unsafe { Vec::from_raw_parts(b.ptr as *mut u32, b.len, b.cap) }
+            }
+        }
+        (
+            take_u32(self.node_types),
+            take_u32(self.edge_indptr),
+            take_u32(self.edge_targets),
+            take_u32(self.edge_types),
+        )
+    }
 }
 
 pub(crate) fn build_csr_from_parents(

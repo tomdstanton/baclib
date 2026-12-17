@@ -38,7 +38,7 @@ class TestGraphsAndCommunityDetection:
 
         g = Graphs.from_coo(12, u_list, v_list, directed=False, expand_undirected=True)
         leiden = LeidenClusterer(resolution=1.0, objective=PottsObjective.MODULARITY, seed=42)
-        cl = leiden.cluster(g)
+        cl = leiden(g)
         assert len(cl) == 2
         cids = cl.cluster_ids
         assert len(set(cids[:6].tolist())) == 1
@@ -64,13 +64,13 @@ class TestGraphsAndCommunityDetection:
         np.testing.assert_allclose(q_ext, q_vals)
 
         # Determinism under identical seed + CPM mode
-        cl2 = leiden.cluster(g)
+        cl2 = leiden(g)
         np.testing.assert_array_equal(cl.cluster_ids, cl2.cluster_ids)
 
-        cpm_cl = LeidenClusterer(resolution=0.5, objective=PottsObjective.CPM, seed=42).cluster(g)
+        cpm_cl = LeidenClusterer(resolution=0.5, objective=PottsObjective.CPM, seed=42)(g)
         assert len(cpm_cl) == 2
 
-        greedy_cl = GreedyCoverClusterer().cluster(g, priorities=np.arange(12, dtype=np.int64))
+        greedy_cl = GreedyCoverClusterer()(g, priorities=np.arange(12, dtype=np.int64))
         assert len(greedy_cl) == 2
 
     def test_mcl_and_leiden_bridge_severing_scale_invariance_and_batches(self) -> None:
@@ -96,8 +96,8 @@ class TestGraphsAndCommunityDetection:
         g_lo = Graphs.from_coo(12, u_list, v_list, edge_types=w_lo, directed=False, expand_undirected=True)
 
         mcl = MarkovClusterer(inflation=2.0, loop_weight=1.0, max_neighbors=8, prune_threshold=1e-4)
-        cl_hi = mcl.cluster(g_hi)
-        cl_lo = mcl.cluster(g_lo)
+        cl_hi = mcl(g_hi)
+        cl_lo = mcl(g_lo)
 
         for cl in (cl_hi, cl_lo):
             cids = cl.cluster_ids
@@ -109,13 +109,13 @@ class TestGraphsAndCommunityDetection:
 
         # Multi-graph batching parity for both LeidenClusterer (`theta`, `n_iterations`) and MarkovClusterer
         batch_g = Graphs.concat([g_hi, g_lo])
-        batch_mcl = mcl.cluster(batch_g)
+        batch_mcl = mcl(batch_g)
         assert len(batch_mcl) == len(cl_hi) + len(cl_lo)
 
         leiden_custom = LeidenClusterer(
             resolution=200.0, objective=PottsObjective.CPM, theta=0.005, n_iterations=3, seed=7
         )
-        cl_cpm = leiden_custom.cluster(g_hi)
+        cl_cpm = leiden_custom(g_hi)
         cids_cpm = cl_cpm.cluster_ids
         assert len(set(cids_cpm[:5].tolist())) == 1
         assert len(set(cids_cpm[6:11].tolist())) == 1

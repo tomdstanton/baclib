@@ -38,7 +38,7 @@ class TestMotifsAndScanner:
         seqs = Seqs.from_parts([b"contig_1"], [seq])
 
         scanner = MotifScanner(pvalue=1e-4, both_strands=True)
-        hits = scanner.scan(seqs, motifs)
+        hits = scanner(seqs, motifs)
         assert len(hits) >= 2
 
         non_ov = hits.select_non_overlapping()

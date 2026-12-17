@@ -1,4 +1,70 @@
-r"""Pickle-free `.bacz` wire serializer/deserializer (`BaczCodec`) for `Struct` snapshots and Parquet-style Row-Group `Batch`es."""
+r"""Pickle-free `.bacz` binary container wire format and columnar Row-Group codec (`BaczCodec`).
+
+Standard Python serialization (`pickle`) executes arbitrary code on load and cannot slice
+individual columns or records out of multi-gigabyte bacterial genome tables without
+deserializing the entire object graph. The `.bacz` format is a self-describing, pickle-free,
+single-file binary container designed for both immutable [`Struct`][baclib.struct.Struct]
+snapshots and Parquet-style columnar [`Batch`][baclib.struct.Batch] archives backing
+[`BatchStore`][baclib.io.store.BatchStore] and [`BatchWriter`][baclib.io.store.BatchWriter].
+
+### Logical Wire Layout
+
+An uncompressed `.bacz` byte stream has four contiguous regions (optionally wrapped as a
+whole in RFC-8878 multi-frame Seekable Zstandard with `0x8F92EAB1` seek table when compressed):
+
+```text
++-----------------------+-----------------------------------+----------------------+-------------------+
+| Header (8 B)          | 8-Byte Aligned Payload Blocks     | Binary Footer        | Trailer (16 B)    |
+| b"BACZ\x01\x00\x00\x00"| (Row-Group column buffers or      | [mode: u8]           | <Q footer_off     |
+|                       |  ndarray blobs padded via         | MODE_STRUCT (0) or   | <I footer_len     |
+|                       |  (-off) & 7 to 64-bit boundaries) | MODE_BATCH (1)       | <4s b"BACZ"       |
++-----------------------+-----------------------------------+----------------------+-------------------+
+```
+
+- **Zero-copy 8-byte alignment**: Every array and column payload block is padded to an 8-byte
+  (64-bit) boundary in the logical stream and normalized to little-endian byte order so
+  uncompressed `.bacz` files can be `mmap`-ed directly into read-only NumPy views without
+  copying or alignment faults.
+- **Compressed random access vs. `mmap`**: When `compress=False`, readers map the file via OS
+  `mmap` and read column slices at memory bandwidth; when `compress=True`, the logical stream
+  is wrapped in independent Seekable Zstandard frames so
+  [`BatchStore`][baclib.io.store.BatchStore] reads only the 8-byte header, 16-byte trailer,
+  footer frame, and touched column frames in $O(\log F)$ seek-table lookups.
+- **Variable-width byte-string packing**: NumPy fixed-width `|S` columns (such as contig IDs)
+  are decomposed into `.__bytes__`, `.__offsets__`, and `.__lengths__` streams per Row Group
+  so an unusually long sequence identifier in one Row Group never inflates fixed-width padding
+  across the rest of the cohort.
+- **Two archive modes**:
+  - `MODE_STRUCT (0)`: Recursive tagged value graph (tags `0`–`12`) encoding Python scalars,
+    `IntEnum`s, classes, NumPy scalars/arrays, tuples, and nested `Struct` instances.
+  - `MODE_BATCH (1)`: Row-Group columnar layout supporting dense `Batch`, `RaggedBatch`, and
+    CSR `GraphBatch` hierarchies via a compact `uint64[n_rg, n_streams, 2]` `(offset, count)`
+    stream table.
+
+Examples:
+    Round-trip a `Seqs` batch through both uncompressed (inspecting the `BACZ\x01` header and
+    16-byte trailer) and Seekable-Zstandard compressed `.bacz` wire payloads:
+
+    ```python
+    from baclib.io.bacz import BaczCodec
+    from baclib.seq.models import Seqs
+
+    seqs = Seqs.from_parts(
+        [b"NC_000913.3_dnaA", b"NC_000913.3_recA"],
+        [b"ATGTCACTTTCG", b"ATGGCTATCGAC"],
+    )
+
+    raw = BaczCodec.encode_bytes(seqs, compress=False)
+    assert raw[:8] == BaczCodec.BACZ_MAGIC
+    footer_off, footer_len = BaczCodec.parse_trailer(len(raw), raw[-16:])
+    assert footer_off + footer_len + 16 == len(raw)
+    assert BaczCodec.decode_bytes(raw, Seqs).ids.tolist() == seqs.ids.tolist()
+
+    zst = BaczCodec.encode_bytes(seqs, compress=True)
+    assert zst[:4] == BaczCodec.ZSTD_MAGIC
+    assert BaczCodec.decode_bytes(zst, Seqs).lengths.tolist() == [12, 12]
+    ```
+"""
 
 import importlib
 import struct as binstruct
@@ -16,7 +82,23 @@ from baclib.types import Types
 
 @final
 class BaczCodec:
-    r"""Pickle-free `.bacz` wire serializer/deserializer for `Struct` snapshots and Parquet-style Row-Group `Batch`es."""
+    r"""Static namespace implementing the pickle-free `.bacz` binary wire protocol.
+
+    Provides low-level schema flattening, Row-Group column emission, binary footer packing and
+    unpacking, recursive tagged `Struct` value encoding, and one-shot `bytes` round-tripping
+    used by [`Struct.to_bytes`][baclib.struct.Struct.to_bytes],
+    [`BatchWriter`][baclib.io.store.BatchWriter], and
+    [`BatchStore`][baclib.io.store.BatchStore].
+
+    Attributes:
+        ZSTD_MAGIC: 4-byte RFC-8878 Zstandard frame magic (`b"\x28\xb5\x2f\xfd"`).
+        BACZ_MAGIC: 8-byte uncompressed `.bacz` v1 file header (`b"BACZ\x01\x00\x00\x00"`).
+        TRAILER_MAGIC: 4-byte ASCII magic (`b"BACZ"`) terminating the 16-byte `<QI4s` trailer.
+        MODE_STRUCT: Footer mode byte (`0`) for scalar or composite `Struct` snapshots.
+        MODE_BATCH: Footer mode byte (`1`) for Parquet-style Row-Group columnar `Batch` files.
+        MAX_CHUNK_U32: Maximum single range-gather span (`1 << 30` = 1 GiB) keeping `uint32`
+            byte lengths safe from overflow when reading slices larger than 4 GiB.
+    """
 
     ZSTD_MAGIC: ClassVar[bytes] = b"\x28\xb5\x2f\xfd"
     BACZ_MAGIC: ClassVar[bytes] = b"BACZ\x01\x00\x00\x00"
@@ -26,10 +108,23 @@ class BaczCodec:
     MAX_CHUNK_U32: ClassVar[int] = 1 << 30
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Never:
+        """Forbid instantiation of the static `BaczCodec` namespace."""
         raise TypeError("BaczCodec is a static namespace class and cannot be instantiated.")
 
     @staticmethod
     def resolve_qualname(spec: str) -> type[Any]:
+        """Import and resolve a `'module:QualName'` class specification stored in a `.bacz` footer.
+
+        Args:
+            spec: Module and qualified class name separated by `":"` (for example
+                `"baclib.seq.models:Seqs"`).
+
+        Returns:
+            Resolved Python `type` object.
+
+        Raises:
+            TypeError: If the resolved attribute is not a class.
+        """
         mod_name, qualname = spec.split(":", 1)
         obj: Any = importlib.import_module(mod_name)
         for part in qualname.split("."):
@@ -40,12 +135,32 @@ class BaczCodec:
 
     @staticmethod
     def le_dtype(dt: np.dtype[Any]) -> np.dtype[Any]:
+        """Validate a NumPy dtype and normalize multi-byte big-endian dtypes to little-endian.
+
+        Args:
+            dt: Candidate NumPy `dtype`.
+
+        Returns:
+            Little-endian (or byte-order-neutral) NumPy `dtype` safe for `.bacz` wire storage.
+
+        Raises:
+            TypeError: If `dt` is a Python `object` dtype or contains embedded object references.
+        """
         if dt.kind == "O" or dt.hasobject:
             raise TypeError(f"BACZ serialization does not support Python object dtype {dt}.")
         return dt.newbyteorder("<") if (dt.byteorder == ">" and dt.itemsize > 1) else dt
 
     @staticmethod
     def row_stride(dt: np.dtype[Any], inner_shape: tuple[int, ...]) -> int:
+        """Compute the contiguous byte stride of a single row along axis 0.
+
+        Args:
+            dt: Element NumPy `dtype`.
+            inner_shape: Trailing dimension tuple `(d1, d2, ...)` after axis 0.
+
+        Returns:
+            Exact byte size of one row (`dt.itemsize * prod(inner_shape)`).
+        """
         stride = int(dt.itemsize)
         for d in inner_shape:
             stride *= int(d)
@@ -53,7 +168,19 @@ class BaczCodec:
 
     @classmethod
     def first_count_stream(cls, batch_cls: type[Any], prefix: str = "") -> str | None:
-        r"""Return the Row-Group stream name whose item count equals `len(batch)` for `batch_cls`."""
+        r"""Return the Row-Group physical stream name whose item count equals `len(batch)`.
+
+        Used when decoding nested batches to test whether a child batch contains zero rows in a
+        given Row Group without reading its payload buffers.
+
+        Args:
+            batch_cls: Concrete `Batch`, `RaggedBatch`, or `GraphBatch` subclass.
+            prefix: Dotted column prefix for nested child batches (empty for root batch).
+
+        Returns:
+            Physical stream name whose `stream_table[g, sid, 1]` entry equals the record count,
+            or `None` if `batch_cls` has no non-shared column streams.
+        """
         if getattr(batch_cls, "_IS_RAGGED", False):
             return f"{prefix}lengths"
         if getattr(batch_cls, "_IS_GRAPH_BATCH", False):
@@ -69,6 +196,19 @@ class BaczCodec:
 
     @classmethod
     def parse_trailer(cls, total_size: int, tail_16: Buffer) -> tuple[int, int]:
+        r"""Validate the 16-byte `<QI4s` `.bacz` trailer and extract `(footer_offset, footer_len)`.
+
+        Args:
+            total_size: Total uncompressed byte length of the logical `.bacz` stream.
+            tail_16: Final 16 bytes of the uncompressed `.bacz` stream.
+
+        Returns:
+            Tuple `(footer_offset, footer_len)` pointing to the binary footer slice.
+
+        Raises:
+            ValueError: If the archive is truncated, the trailing magic is not `b"BACZ"`, or
+                the footer bounds are inconsistent with `total_size`.
+        """
         t_mv = memoryview(tail_16).cast("B")
         if len(t_mv) != 16 or total_size < 24:
             raise ValueError("Invalid or truncated BACZ archive.")
@@ -79,6 +219,22 @@ class BaczCodec:
 
     @classmethod
     def pack_value(cls, val: Any, fbuf: bytearray, emit_block: Callable[[Buffer], int]) -> None:
+        r"""Encode a supported Python, NumPy, or `Struct` value into `fbuf` using tagged wire codes.
+
+        Supports 13 pickle-free tags (`0`: `None`, `1`: `bool`, `2`: signed `int64`, `3`:
+        arbitrary-precision ASCII decimal `int`, `4`: `float64`, `5`: `bytes`, `6`: UTF-8 `str`,
+        `7`: `IntEnum`, `8`: class `type`, `9`: NumPy scalar, `10`: `tuple`, `11`: little-endian
+        `ndarray` spilled via `emit_block`, `12`: nested `Struct` with optional `_genetic_code`).
+
+        Args:
+            val: Value to serialize.
+            fbuf: Mutable footer `bytearray` appended in-place.
+            emit_block: Callback accepting a contiguous byte `Buffer` and returning its 8-byte
+                aligned logical byte offset in the `.bacz` payload region.
+
+        Raises:
+            TypeError: If `val` (or any nested member) is not a supported `.bacz` value type.
+        """
         match val:
             case None:
                 fbuf.append(0)
@@ -158,6 +314,27 @@ class BaczCodec:
         pos: int,
         read_block: Callable[[int, int], Buffer],
     ) -> tuple[Any, int]:
+        """Decode one tagged value starting at `f_mv[pos]` and return `(value, next_pos)`.
+
+        Reconstructs read-only NumPy arrays by slicing payload blocks via `read_block`, restores
+        optional `_genetic_code` attachments, and interns singleton `Struct` constants (such as
+        `Alphabet.DNA`) by structural equality.
+
+        Args:
+            f_mv: Read-only `memoryview` over the binary footer buffer.
+            pos: Starting byte offset within `f_mv`.
+            read_block: Callback `(offset, nbytes) -> Buffer` fetching raw array payload bytes
+                from the `.bacz` payload region.
+
+        Returns:
+            Tuple `(decoded_value, next_pos)` with the reconstructed Python/NumPy/`Struct`
+            object and updated byte cursor in `f_mv`.
+
+        Raises:
+            ValueError: If an unknown wire tag is encountered.
+            TypeError: If a class tag (`12`) does not resolve to a `Struct` subclass.
+            KeyError: If a required `Struct` field is absent from the stored payload.
+        """
         tag = int(f_mv[pos])
         pos += 1
         match tag:
@@ -279,6 +456,22 @@ class BaczCodec:
         proto: Any,
         prefix: str = "",
     ) -> list[tuple[str, np.dtype[Any], tuple[int, ...]]]:
+        """Flatten a `Batch`, `RaggedBatch`, or `GraphBatch` hierarchy into physical column streams.
+
+        Decomposes fixed-width `|S` byte-string fields into three variable-width streams
+        (`.__bytes__`, `.__offsets__`, `.__lengths__`), emits explicit `offsets`/`lengths` or
+        CSR graph topology streams, and skips shared singleton fields stored once in footer
+        metadata.
+
+        Args:
+            batch_cls: Concrete columnar `Batch` subclass to describe.
+            proto: Sample (or empty) instance of `batch_cls` providing trailing `inner_shape`
+                metadata for multi-dimensional array fields.
+            prefix: Dotted column name prefix used during recursive traversal of nested batches.
+
+        Returns:
+            Ordered list of `(stream_name, little_endian_dtype, inner_shape)` schema entries.
+        """
         out: list[tuple[str, np.dtype[Any], tuple[int, ...]]] = []
 
         def reg_col(col_name: str, dt: np.dtype[Any], p_arr: np.ndarray[Any, Any]) -> None:
@@ -344,6 +537,16 @@ class BaczCodec:
 
     @classmethod
     def capture_batch_meta(cls, batch: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Collect shared batch-level fields and extra metadata (such as `_genetic_code`).
+
+        Args:
+            batch: Concrete `Batch` instance whose shared fields (for example `alphabet` or
+                shared reference tables) should be written once into the `.bacz` footer.
+
+        Returns:
+            Tuple `(shared_meta, extra_meta)` mapping dotted field paths and auxiliary keys to
+            their metadata values.
+        """
         shared_meta: dict[str, Any] = {}
         extra_meta: dict[str, Any] = {}
 
@@ -366,6 +569,26 @@ class BaczCodec:
         schema: list[tuple[str, np.dtype[Any], tuple[int, ...]]],
         emit_block: Callable[[Buffer], int],
     ) -> list[tuple[int, int]]:
+        """Serialize one Row Group's physical column streams via `emit_block`.
+
+        Rebases ragged `offsets` and CSR `node_offsets`/`edge_targets` to be Row-Group-local
+        starting at `0`, unpacks `|S` fixed-width strings via Rust `arrow_unpack_fixed_bytes`,
+        and updates any zero-sized placeholder dimensions in `schema` upon seeing the first
+        non-empty chunk.
+
+        Args:
+            batch: Row-Group `Batch` slice to emit.
+            schema: Mutable schema list produced by `build_batch_schema()` (refined in place if
+                trailing dimensions were initially `0`).
+            emit_block: Callback writing a contiguous byte `Buffer` and returning its aligned
+                logical start offset.
+
+        Returns:
+            List of `(byte_offset, n_items)` tuples aligned 1:1 with `schema`.
+
+        Raises:
+            ValueError: If a column's trailing shape mismatches the established schema.
+        """
         entries: list[tuple[int, int]] = []
         cursor = 0
 
@@ -508,6 +731,25 @@ class BaczCodec:
         extra_meta: dict[str, Any],
         emit_block: Callable[[Buffer], int],
     ) -> bytearray:
+        """Encode the `MODE_BATCH` binary footer describing schema, Row Groups, and shared metadata.
+
+        Args:
+            batch_cls: Root `Batch` subclass stored in the archive.
+            n_rows: Total number of logical records across all Row Groups.
+            rg_row_starts: Monotonic `int64` array of length `n_row_groups + 1` mapping each
+                Row Group to its cumulative start/end record index.
+            schema: Physical column stream schema from `build_batch_schema()`.
+            stream_table: `uint64` array of shape `(n_row_groups, n_streams, 2)` holding
+                `(byte_offset, n_items)` for each column chunk.
+            shared_meta: Shared batch-level fields captured by `capture_batch_meta()`.
+            extra_meta: Auxiliary metadata (such as `_genetic_code`) captured alongside the
+                batch.
+            emit_block: Callback spilling any large NumPy arrays referenced inside `shared_meta`
+                or `extra_meta` into the aligned payload region.
+
+        Returns:
+            Serialized footer `bytearray` beginning with `MODE_BATCH` (`1`).
+        """
         fbuf = bytearray((cls.MODE_BATCH,))
         spec = f"{batch_cls.__module__}:{batch_cls.__qualname__}".encode()
         n_rg = len(rg_row_starts) - 1
@@ -550,6 +792,16 @@ class BaczCodec:
         dict[str, Any],
         dict[str, Any],
     ]:
+        """Parse a `MODE_BATCH` binary footer into class, row counts, schema, stream table, and metadata.
+
+        Args:
+            f_mv: Read-only `memoryview` spanning the binary footer bytes (`f_mv[0] == MODE_BATCH`).
+            read_block: Callback `(offset, nbytes) -> Buffer` used to resolve any array payloads
+                referenced inside `shared_meta` or `extra_meta`.
+
+        Returns:
+            7-tuple `(batch_cls, n_rows, rg_row_starts, schema, stream_table, shared_meta, extra_meta)`.
+        """
         slen, n_rows, n_rg, n_streams = binstruct.unpack_from("<HQII", f_mv, 1)
         pos = 19
         batch_cls = cls.resolve_qualname(bytes(f_mv[pos : pos + slen]).decode())
@@ -611,6 +863,26 @@ class BaczCodec:
         shared_vals: dict[str, Any],
         mv: memoryview,
     ) -> Any:
+        """Reconstruct one complete Row Group from an uncompressed `.bacz` memory view.
+
+        Creates zero-copy read-only NumPy views directly over `mv` for dense numeric streams,
+        repacks `|S` byte strings via Rust `arrow_pack_fixed_bytes`, and rebuilds cumulative
+        CSR `node_offsets`/`edge_indptr` arrays for `GraphBatch` nodes.
+
+        Args:
+            node_cls: Concrete `Batch`, `RaggedBatch`, or `GraphBatch` subclass to construct.
+            prefix: Dotted stream prefix for nested child batches (empty at root).
+            stream_idx: Mapping from physical stream name to integer column index in `schema`.
+            schema: Physical stream schema unpacked from the `.bacz` footer.
+            rg_s2: `uint64` array of shape `(n_streams, 2)` giving `(offset, n_items)` for this
+                Row Group, or `None` to construct an empty batch.
+            shared_vals: Shared batch-level field dictionary unpacked from the footer.
+            mv: Read-only `memoryview` over the complete uncompressed `.bacz` payload.
+
+        Returns:
+            Materialized instance of `node_cls` for the requested Row Group.
+        """
+
         def read_stream_all(s_name: str) -> np.ndarray[Any, Any]:
             sid = stream_idx[s_name]
             _, dt, inner = schema[sid]
@@ -723,6 +995,33 @@ class BaczCodec:
     # One-Shot Struct / Batch Bytes & File Serialization --------------------------------------------------------------
     @classmethod
     def encode_bytes(cls, obj: Any, *, compress: bool = True, level: int = 3, frame_size: int = 65_536) -> bytes:
+        r"""Serialize a `Struct` or columnar `Batch` to a single `.bacz` byte payload.
+
+        Emits `MODE_BATCH` with one Row Group for columnar `Batch` subclasses (allowing direct
+        re-opening via [`BatchStore.from_bytes`][baclib.io.store.BatchStore.from_bytes]) and
+        `MODE_STRUCT` for scalar or non-columnar `Struct` instances.
+
+        Args:
+            obj: `Struct` or `Batch` instance to serialize.
+            compress: If `True` (default), wrap the `.bacz` stream in RFC-8878 multi-frame
+                Seekable Zstandard (`0x8F92EAB1`).
+            level: Zstandard compression level when `compress=True` (default `3`).
+            frame_size: Uncompressed bytes per independent Zstandard frame when `compress=True`
+                (default `65_536`).
+
+        Returns:
+            Complete `.bacz` binary archive as `bytes`.
+
+        Examples:
+            ```python
+            from baclib.io.bacz import BaczCodec
+            from baclib.seq.models import Seqs
+
+            seqs = Seqs.from_parts([b"cirA"], [b"ATGTCACTTTCG"])
+            blob = BaczCodec.encode_bytes(seqs, compress=True)
+            assert BaczCodec.decode_bytes(blob, Seqs).ids.tolist() == [b"cirA"]
+            ```
+        """
         parts: list[Buffer] = [cls.BACZ_MAGIC]
         cur_off = 8
 
@@ -765,6 +1064,27 @@ class BaczCodec:
 
     @classmethod
     def decode_bytes(cls, data: Buffer, target_cls: type[Any], *, compressed: bool | None = None) -> Any:
+        r"""Deserialize a `.bacz` byte buffer into an instance of `target_cls`.
+
+        Auto-detects Zstandard compression from the leading 4-byte magic (`\x28\xb5\x2f\xfd`)
+        when `compressed` is `None`, decompresses in parallel across Rayon threads when
+        compressed, validates the `BACZ\x01` header and 16-byte trailer, and verifies that the
+        reconstructed object is an instance of `target_cls`.
+
+        Args:
+            data: PEP 688 byte buffer containing a plain or Zstandard-compressed `.bacz`
+                archive.
+            target_cls: Expected Python class (or base class) of the decoded object.
+            compressed: Optional override forcing Zstandard decompression (`True`) or raw
+                uncompressed parsing (`False`). Auto-detected from magic bytes when `None`.
+
+        Returns:
+            Reconstructed `Struct` or `Batch` instance validated against `target_cls`.
+
+        Raises:
+            ValueError: If header magic, trailer bounds, or archive mode are invalid.
+            TypeError: If the decoded object is not an instance of `target_cls`.
+        """
         in_mv = memoryview(data).cast("B")
         is_zst = bytes(in_mv[:4]) == cls.ZSTD_MAGIC if compressed is None else bool(compressed)
         raw_buf: Buffer = NativeZstd.decompress_buffer(in_mv) if is_zst else in_mv

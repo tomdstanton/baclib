@@ -1,4 +1,44 @@
-"""High-performance parallel Rust SIMD FASTQ stream/batch readers, writers, and paired-end helpers."""
+r"""FASTQ (`.fq`, `.fastq`, `.gz`, `.zst`) streaming readers, writers, and Bloom-filtered read sieves.
+
+FASTQ is the standard sequencing read format for short-read (Illumina) and long-read
+(ONT, PacBio) microbial genomics, pairing each nucleotide sequence with per-base Phred
+quality scores in a 4-line record layout (`@header`, sequence, `+`, ASCII quality).
+
+Encoding & format notes:
+    - **Phred quality encoding**: ASCII quality characters $c$ are decoded as
+      $Q = \operatorname{ord}(c) - \text{offset}$ into `uint8` Phred scores ($Q \in [0, 93]$)
+      stored in [`Reads`][baclib.seq.models.Reads] (default `phred_offset=33` for
+      Sanger / Illumina 1.8+, ASCII 33–126; `phred_offset=64` for legacy Illumina 1.3–1.7).
+      On write, scores are re-encoded as $\min(Q + \text{offset}, 126)$.
+    - **Fast path & wrapped fallback**: [`FastqReader`][baclib.io.fastq.FastqReader] uses a
+      parallel Rust SIMD parser for standard 4-line FASTQ records and automatically falls back
+      to a line-buffered parser for legacy multi-line wrapped records.
+    - **Compression & streaming**: Plain, `.gz`, `.bz2`, `.xz`, and `.zst` inputs are handled
+      transparently through [`BaseReader`][baclib.io.base.BaseReader] and
+      [`BaseWriter`][baclib.io.base.BaseWriter].
+
+Examples:
+    Round-trip sequencing reads through `FastqWriter` and `FastqReader` and verify Phred-33
+    decoding (`I` = ASCII 73 $\to Q = 40$, `#` = ASCII 35 $\to Q = 2$):
+
+    ```python
+    from baclib.io.fastq import FastqReader, FastqWriter
+    from baclib.seq.models import Reads
+
+    reads = Reads.from_parts(
+        [b"NC_000913_r1", b"NC_000913_r2"],
+        [b"ATGCGTACGTAGCTAGCTAG", b"GCTAGCTAGCTA"],
+        [b"IIIIIIIIIIIIIIIIIIII", b"############"],
+        phred_offset=33,
+    )
+    payload = FastqWriter.to_bytes(reads)
+    parsed = FastqReader.parse_bytes(payload)
+    assert len(parsed) == 2
+    assert parsed[0].id == b"NC_000913_r1"
+    assert int(parsed[0].qual[0]) == 40
+    assert int(parsed[1].qual[0]) == 2
+    ```
+"""
 
 from collections.abc import Buffer, Iterator
 from io import BufferedIOBase, BytesIO, RawIOBase
@@ -16,12 +56,43 @@ from baclib.types import Types
 
 
 class _BaseFastqIO:
+    """Shared `BioFormat.FASTQ` format binding for FASTQ readers and writers."""
+
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.FASTQ
     __slots__ = ()
 
 
 class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
-    r"""High-performance stateful FASTQ stream iterator and parallel SIMD batch loader."""
+    r"""Streaming FASTQ reader, parallel Rust SIMD batch loader, and $k$-mer Bloom read sieve.
+
+    Parses standard 4-line FASTQ records into contiguous Structure-of-Arrays
+    [`Reads`][baclib.seq.models.Reads] batches (or scalar [`Read`][baclib.seq.models.Read]
+    views) via Rust SIMD kernels, automatically falling back to a general line-buffered parser
+    when records span multiple wrapped sequence or quality lines.
+
+    Use [`from_file`][baclib.io.base.BaseReader.from_file] or
+    [`from_bytes`][baclib.io.base.BaseReader.from_bytes] for streaming iteration and
+    [`parse_bytes`][baclib.io.fastq.FastqReader.parse_bytes] for one-shot buffer parsing.
+    For targeted read recruitment directly from compressed FASTQ streams, use
+    [`iter_filtered`][baclib.io.fastq.FastqReader.iter_filtered].
+
+    Examples:
+        Stream fixed-size batches from an in-memory FASTQ payload:
+
+        ```python
+        from baclib.io.fastq import FastqReader
+
+        raw = (
+            b"@read_1 lane=1\nACGTACGT\n+\nIIIIIIII\n"
+            b"@read_2 lane=1\nTTTTCCCC\n+\n########\n"
+        )
+        with FastqReader.from_bytes(raw) as reader:
+            batches = list(reader.iter_batches(batch_size=1))
+        assert len(batches) == 2
+        assert batches[0][0].id == b"read_1"
+        assert batches[1][0].seq.tobytes() == b"TTTTCCCC"
+        ```
+    """
 
     __slots__ = ("_truncate_id", "_uppercase", "_phred_offset", "_buf", "_eof", "_rem")
 
@@ -34,6 +105,21 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         phred_offset: int = 33,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
+        r"""Initialize the stateful FASTQ stream reader.
+
+        Args:
+            handle: Open binary stream yielding uncompressed FASTQ bytes.
+            truncate_id: When `True`, keep only the first whitespace-delimited token after `@`
+                as the read identifier; when `False`, preserve the full header line.
+            uppercase: When `True`, normalize lowercase ASCII bases (`a`/`c`/`g`/`t`/`n`) to
+                uppercase during parsing.
+            phred_offset: ASCII offset subtracted from quality characters (`33` for Sanger /
+                Illumina 1.8+, or `64` for legacy Illumina 1.3–1.7).
+            chunk_size: Read buffer size in bytes for incremental streaming chunks.
+
+        Raises:
+            ValueError: If `phred_offset` is not `33` or `64`.
+        """
         if phred_offset not in (33, 64):
             raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
         self._truncate_id = bool(truncate_id)
@@ -46,6 +132,15 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
+        r"""Check whether leading uncompressed bytes match FASTQ record structure.
+
+        Args:
+            peek: Leading uncompressed byte slice sampled from the input stream.
+
+        Returns:
+            `True` when the trimmed buffer begins with `@` and contains a `+` separator
+            line within the first few lines.
+        """
         s = peek.lstrip(b" \t\r\n")
         if not s.startswith(b"@"):
             return False
@@ -182,7 +277,39 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         phred_offset: int = 33,
         limit: int | None = None,
     ) -> Reads:
-        r"""Parse an in-memory FASTQ byte buffer into a contiguous [`Reads`][baclib.seq.models.Reads] batch."""
+        r"""Parse an in-memory FASTQ byte buffer into a contiguous `Reads` batch.
+
+        Attempts the parallel Rust SIMD 4-line parser first and transparently falls back to
+        multi-line wrapped FASTQ parsing if non-4-line records are encountered.
+
+        Args:
+            raw: Uncompressed FASTQ byte buffer (`bytes`, `bytearray`, `memoryview`, or `Buffer`).
+            truncate_id: When `True`, truncate each `@` header at the first whitespace byte.
+            uppercase: When `True`, convert lowercase sequence letters to uppercase.
+            phred_offset: ASCII Phred quality encoding offset (`33` or `64`).
+            limit: Maximum number of read records to parse, or `None` to parse the full buffer.
+
+        Returns:
+            Contiguous [`Reads`][baclib.seq.models.Reads] Structure-of-Arrays batch with decoded
+            `uint8` Phred quality scores in `Reads.quals`.
+
+        Raises:
+            ValueError: If `phred_offset` is not `33` or `64`, or if a fallback wrapped FASTQ
+                record is truncated or has mismatched sequence and quality lengths.
+
+        Examples:
+            Parse raw FASTQ bytes with Phred-64 encoding and a record limit:
+
+            ```python
+            from baclib.io.fastq import FastqReader
+
+            fq = b"@r1\nacgt\n+\nhhhh\n@r2\ntttt\n+\nBBBB\n"
+            batch = FastqReader.parse_bytes(fq, phred_offset=64, limit=1)
+            assert len(batch) == 1
+            assert batch[0].seq.tobytes() == b"ACGT"
+            assert int(batch[0].qual[0]) == 40
+            ```
+        """
         if phred_offset not in (33, 64):
             raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
         if limit is not None and limit <= 0:
@@ -269,7 +396,30 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                     buf.extend(chunk)
 
     def iter_batches(self, batch_size: int = 4096) -> Iterator[Reads]:
-        r"""Stream vectorized Rust SIMD [`Reads`][baclib.seq.models.Reads] batches of up to `batch_size` records."""
+        r"""Stream contiguous `Reads` batches of up to `batch_size` records.
+
+        Args:
+            batch_size: Maximum number of reads emitted per yielded batch (must be `>= 1`).
+
+        Yields:
+            Contiguous [`Reads`][baclib.seq.models.Reads] batches containing up to `batch_size`
+            records each (the final batch may be smaller).
+
+        Raises:
+            ValueError: If `batch_size < 1`.
+
+        Examples:
+            Iterate over reads in fixed-size batches:
+
+            ```python
+            from baclib.io.fastq import FastqReader
+
+            fq = b"@r1\nACGT\n+\nIIII\n@r2\nTGCA\n+\nHHHH\n@r3\nGGCC\n+\nGGGG\n"
+            with FastqReader.from_bytes(fq) as reader:
+                sizes = [len(b) for b in reader.iter_batches(batch_size=2)]
+            assert sizes == [2, 1]
+            ```
+        """
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
         target = int(batch_size)
@@ -316,6 +466,34 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                 yield batch[i]
 
     def load(self, limit: int | None = None, *, max_bases: int | None = None) -> Reads:
+        r"""Load reads from the stream into a contiguous `Reads` batch.
+
+        Supports capping memory usage either by record count (`limit`) or cumulative base count
+        (`max_bases`). Any unconsumed reads remain buffered on the reader for subsequent calls.
+
+        Args:
+            limit: Maximum number of read records to load, or `None` for no record-count cap.
+            max_bases: Soft upper bound on cumulative nucleotide bases to load (capped internally
+                at 2 billion bases per batch), or `None` for no explicit base cap.
+
+        Returns:
+            Contiguous [`Reads`][baclib.seq.models.Reads] batch (empty if EOF or non-positive
+            limits are supplied).
+
+        Examples:
+            Load a bounded prefix of reads capped by total bases:
+
+            ```python
+            from baclib.io.fastq import FastqReader
+
+            fq = b"@r1\nACGTACGT\n+\nIIIIIIII\n@r2\nGGGGCCCC\n+\nIIIIIIII\n"
+            with FastqReader.from_bytes(fq) as reader:
+                first = reader.load(max_bases=10)
+                rest = reader.load()
+            assert len(first) == 1 and first[0].id == b"r1"
+            assert len(rest) == 1 and rest[0].id == b"r2"
+            ```
+        """
         if (limit is not None and limit <= 0) or (max_bases is not None and max_bases <= 0):
             return Reads.empty()
         is_fresh = not self._eof and not self._buf and self._rem is None and not self._stream_started
@@ -533,7 +711,58 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         chunk_size: int = 8 * 1024 * 1024,
         limit: int | None = None,
     ) -> Iterator[Reads]:
-        r"""Stream chunks from `source` and yield `Reads` batches passing `bloom` (`>= min_hits` rolling $k$-mer hits)."""
+        r"""Stream FASTQ reads matching a rolling $k$-mer `BloomFilter` sieve.
+
+        Evaluates rolling $k$-mer hashes against `bloom` directly inside the Rust FASTQ parser
+        so non-matching reads are discarded before allocating Python or NumPy buffers. Native
+        plain, `.gz`, and `.zst` file paths take a zero-copy file-backed fast path when
+        `limit=None`.
+
+        Args:
+            source: File path (`str` or `Path`), raw FASTQ `Buffer`, or readable binary stream.
+            bloom: Pre-populated [`BloomFilter`][baclib.hashing.BloomFilter] containing target
+                $k$-mer hashes built with matching `hasher`, `k`, and `canonical` settings.
+            hasher: Sequence $k$-mer hasher (defaults to [`NtHash2.DNA`][baclib.seq.hashing.NtHash2]).
+            k: $k$-mer length used for rolling hash queries.
+            canonical: When `True`, hash canonical $k$-mers ($\min(\text{fwd}, \text{rc})$).
+            min_hits: Minimum number of $k$-mer hits required for a read to pass the filter.
+            truncate_id: When `True`, truncate each `@` header at the first whitespace byte.
+            uppercase: When `True`, normalize bases to uppercase in retained reads.
+            phred_offset: ASCII Phred quality encoding offset (`33` or `64`).
+            chunk_size: Chunk size in bytes when streaming from handles or buffers.
+            limit: Maximum number of input records to inspect, or `None` to scan the full stream.
+
+        Yields:
+            Non-empty [`Reads`][baclib.seq.models.Reads] batches containing only reads with at
+            least `min_hits` matching $k$-mers in `bloom`.
+
+        Raises:
+            ValueError: If `phred_offset` is not `33` or `64`, or if `k` / `canonical` are
+                invalid for `hasher`.
+
+        Examples:
+            Recruit reads sharing at least one canonical 7-mer with a target replicon:
+
+            ```python
+            from baclib.hashing import BloomFilter
+            from baclib.io.fastq import FastqReader
+            from baclib.seq.alphabet import Alphabet
+            from baclib.seq.hashing import NtHash2
+            from baclib.seq.kmers.seeds import MinimizerSeeder
+            from baclib.seq.models import Reads, Seqs
+
+            target = Seqs.from_parts([b"NC_000913"], [b"ATGCGTACGTAGCTAGCTAG"])
+            seeds = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=7, w=1, canonical=True)(target)
+            bloom = BloomFilter.from_hashes(seeds.hashes, fpr=0.001)
+
+            fq = (
+                b"@hit\nATGCGTACGTAGCTAGCTAG\n+\nIIIIIIIIIIIIIIIIIIII\n"
+                b"@miss\nCCCCCCCCCCCCCCCCCCCC\n+\nIIIIIIIIIIIIIIIIIIII\n"
+            )
+            kept = Reads.concat(FastqReader.iter_filtered(fq, bloom, hasher=NtHash2.DNA, k=7, min_hits=1))
+            assert len(kept) == 1 and kept[0].id == b"hit"
+            ```
+        """
         if phred_offset not in (33, 64):
             raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
         if limit is not None and limit <= 0:
@@ -640,7 +869,31 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
 
 
 class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
-    r"""High-performance parallel SIMD FASTQ stream writer and batch serializer."""
+    r"""Parallel Rust SIMD FASTQ 4-line stream writer and batch serializer.
+
+    Serializes both [`Reads`][baclib.seq.models.Reads] (encoding per-base `uint8` Phred scores
+    as ASCII $\min(Q + \text{offset}, 126)$) and plain [`Seqs`][baclib.seq.models.Seqs]
+    (synthesizing uniform quality lines using `default_qual`).
+
+    Use [`to_bytes`][baclib.io.base.BaseWriter.to_bytes] or
+    [`to_file`][baclib.io.base.BaseWriter.to_file] for one-shot serialization, or
+    [`from_file`][baclib.io.base.BaseWriter.from_file] as a context manager for streaming
+    output (including `.fastq.gz` and `.fastq.zst`).
+
+    Examples:
+        Write plain `Seqs` as synthetic Q40 FASTQ records:
+
+        ```python
+        from baclib.io.fastq import FastqReader, FastqWriter
+        from baclib.seq.models import Seqs
+
+        seqs = Seqs.from_parts([b"dnaA_frag"], [b"ATGAAACGC"])
+        raw = FastqWriter.to_bytes(seqs, phred_offset=33, default_qual=40)
+        assert raw == b"@dnaA_frag\nATGAAACGC\n+\nIIIIIIIII\n"
+        parsed = FastqReader.parse_bytes(raw)
+        assert int(parsed[0].qual[0]) == 40
+        ```
+    """
 
     __slots__ = ("_phred_offset", "_default_qual", "_use_indices", "_record_index")
 
@@ -652,6 +905,21 @@ class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
         default_qual: int = 40,
         use_indices: bool = False,
     ) -> None:
+        r"""Initialize the stateful FASTQ stream writer.
+
+        Args:
+            handle: Open writable binary stream for formatted FASTQ output.
+            phred_offset: ASCII Phred quality offset (`33` for Sanger / Illumina 1.8+, or `64`
+                for legacy Illumina 1.3–1.7).
+            default_qual: Uniform Phred quality score (clamped to `0..93`) synthesized when
+                writing plain [`Seq`][baclib.seq.models.Seq] / [`Seqs`][baclib.seq.models.Seqs]
+                records without quality arrays.
+            use_indices: When `True`, replace sequence identifiers with monotonically increasing
+                0-based integer record indices (`@0`, `@1`, ...).
+
+        Raises:
+            ValueError: If `phred_offset` is not `33` or `64`.
+        """
         if phred_offset not in (33, 64):
             raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
         super().__init__(handle)

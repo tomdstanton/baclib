@@ -70,7 +70,7 @@ def _synthetic_plasmid(n_operons: int = 5, *, extra_bp: int = 0, seed: int = 7) 
 def test_circular_gene_finder_origin_spanning_fwd_and_rev() -> None:
     base = _synthetic_plasmid(n_operons=5, extra_bp=1)  # L % 3 != 0
     gf_meta = GeneFinder(meta=True)
-    ref = gf_meta.find(Seqs.from_parts([b"ref"], [base]))
+    ref = gf_meta(Seqs.from_parts([b"ref"], [base]))
     fwd_genes = [ref[i] for i in range(len(ref)) if ref[i].interval.strand == Strand.FORWARD]
     rev_genes = [ref[i] for i in range(len(ref)) if ref[i].interval.strand == Strand.REVERSE]
     assert len(fwd_genes) >= 3 and len(rev_genes) >= 3
@@ -106,11 +106,11 @@ def test_circular_gene_finder_origin_spanning_fwd_and_rev() -> None:
     # Single-genome train + find with circular=True
     big = _synthetic_plasmid(n_operons=12, extra_bp=2, seed=11)
     gf_single = GeneFinder()
-    ref_s = gf_single.find(Seqs.from_parts([b"big"], [big]))
+    ref_s = gf_single(Seqs.from_parts([b"big"], [big]))
     mid = (ref_s[2].interval.start + ref_s[2].interval.end) // 2
     rot_big = Seqs.from_parts([b"big_rot"], [big[mid:] + big[:mid]])
     tinfo = gf_single.train(rot_big, circular=True)
-    called_s = gf_single.find(rot_big, circular=True, training_info=tinfo)
+    called_s = gf_single(rot_big, circular=True, training_info=tinfo)
     wrap_s = [called_s[i] for i in range(len(called_s)) if called_s[i].interval.end > len(big)]
     assert len(wrap_s) == 1 and wrap_s[0].seq.seq.tobytes() == ref_s[2].seq.seq.tobytes()
     assert not wrap_s[0].is_partial
@@ -119,11 +119,11 @@ def test_circular_gene_finder_origin_spanning_fwd_and_rev() -> None:
 def test_circular_gene_finder_mixed_and_validation() -> None:
     base = _synthetic_plasmid(n_operons=4, seed=19)
     gf = GeneFinder(meta=True)
-    ref = gf.find(Seqs.from_parts([b"r"], [base]))
+    ref = gf(Seqs.from_parts([b"r"], [base]))
     cut = (ref[1].interval.start + ref[1].interval.end) // 2
     rot = base[cut:] + base[:cut]
     batch = Seqs.from_parts([b"circ", b"lin"], [rot, rot])
-    called = gf.find(batch, circular=[True, False])
+    called = gf(batch, circular=[True, False])
     c0 = [called[i] for i in range(len(called)) if called[i].contig_index == 0]
     c1 = [called[i] for i in range(len(called)) if called[i].contig_index == 1]
     assert any(g.interval.end > len(rot) and not g.is_partial for g in c0)
@@ -131,7 +131,7 @@ def test_circular_gene_finder_mixed_and_validation() -> None:
     assert any(g.is_partial for g in c1)
 
     with pytest.raises(ValueError, match="circular length"):
-        gf.find(batch, circular=[True])
+        gf(batch, circular=[True])
 
 
 def test_circular_orf_finder_fwd_rev_and_non_mult3() -> None:
@@ -170,7 +170,7 @@ def test_circular_orf_finder_fwd_rev_and_non_mult3() -> None:
     with_int = b"TAA" + b"CCC" * 5 + (b"ATG" + b"GCT" * 15 + b"ATG" + b"GCT" * 35 + b"TAA") + b"TAG" + b"AAA" * 10
     cut_m = 18 + 30  # cuts between first ATG and internal ATG
     rot_m = with_int[cut_m:] + with_int[:cut_m]
-    orfs_m = of.find(Seqs.from_parts([b"m"], [rot_m]), circular=True)
+    orfs_m = of(Seqs.from_parts([b"m"], [rot_m]), circular=True)
     fwd_m = [orfs_m[i] for i in range(len(orfs_m)) if orfs_m[i].interval.strand == Strand.FORWARD]
     assert len([o for o in fwd_m if o.seq.seq.tobytes().endswith(b"GCT" * 35 + b"TAA")]) == 1
     assert any(o.interval.end > len(rot_m) and len(o) == 159 for o in fwd_m)
@@ -184,7 +184,7 @@ def test_orfs_to_genomes_schema_zero_orf_translate_and_roundtrips(tmp_path: Path
     circ = [True, True, False]
 
     gf = GeneFinder(meta=True)
-    genes = gf.find(contigs, circular=circ)
+    genes = gf(contigs, circular=circ)
     g = genes.to_genomes(contigs, circular=circ, per_contig=True)
 
     assert len(g) == 3
@@ -286,7 +286,7 @@ def test_annotated_seqs_and_assemblies_to_genomes_unification() -> None:
     assert len(ga.seqs) == 1 and len(ga.intervals) == 1 and len(ga[0].seqs[0]) == 180
 
     # Assemblies.to_genomes(Orfs) skips Features fabrication and preserves Orfs.seqs + assembly metadata
-    orfs = OrfFinder(min_length=90).find(Seqs.from_parts([b"c0"], [dna]))
+    orfs = OrfFinder(min_length=90)(Seqs.from_parts([b"c0"], [dna]))
     asm = Assemblies.from_coo(
         1,
         np.empty(0, dtype=np.uint32),

@@ -1,4 +1,59 @@
-r"""Single-file Parquet-style Seekable-Zstandard SoA writer (`BatchWriter`) and random-access store (`BatchStore`)."""
+r"""Single-file Parquet-style out-of-core columnar `.bacz` writer (`BatchWriter`) and store (`BatchStore`).
+
+Analyzing cohorts of hundreds of thousands of bacterial chromosomes, plasmids, or predicted
+genes routinely exceeds available RAM if loaded monolithically, yet re-parsing flat FASTA or
+GenBank files for every subset query wastes minutes of CPU time. This module pairs
+[`BatchWriter`][baclib.io.store.BatchWriter] and [`BatchStore`][baclib.io.store.BatchStore]
+to store any columnar Structure-of-Arrays [`Batch`][baclib.struct.Batch],
+[`RaggedBatch`][baclib.struct.RaggedBatch], or `GraphBatch` in a single `.bacz` file
+supporting out-of-core streaming, column projection, and fast random access:
+
+- **Single-pass $O(\text{row\_group\_size})$-RAM writes** ([`BatchWriter`][baclib.io.store.BatchWriter]):
+  buffers incoming `Batch` chunks up to `row_group_size` records (default `65_536`), flushes
+  each physical column stream on its own Seekable Zstandard frame boundary (`flush_frame()`),
+  and appends the binary schema footer, 16-byte `<QI4s` trailer, and `0x8F92EAB1` seek table
+  on `close()` with zero backward seeks.
+- **$O(1)$-RAM opening & $O(\log R + \log F)$ random access** ([`BatchStore`][baclib.io.store.BatchStore]):
+  opening reads only the seek table and trailing footer metadata without decompressing any
+  data columns. Indexing (`store[i]`, `store[a:b]`, `store[indices]`, `store[b"NC_000913.3"]`)
+  locates touched Row Groups via binary search over `rg_row_starts` ($R$ Row Groups) and
+  fetches only the required column frames across Rayon threads ($F$ Zstandard frames).
+- **Column projection & lazy key indexing**: `store.read_column("lengths")` reads only the
+  requested column frames across Row Groups without inflating sequence bytes; `store.key_index()`
+  projects only the primary identifier column (`ids`, `names`, or `seqs.ids`) to build an
+  $O(1)$ [`BytesIndex`][baclib.hashing.BytesIndex].
+- **Compressed vs. `mmap` backing**: `compress=True` (default) minimizes disk footprint with
+  multi-threaded seekable frame decompression; `compress=False` maps uncompressed 8-byte
+  aligned columns via OS `mmap` for zero-copy page-cached reads.
+
+Examples:
+    Stream bacterial contigs into a multi-Row-Group `.bacz` store, project a single column,
+    query by byte identifier and fancy indices, and stream back in bounded chunks:
+
+    ```python
+    from pathlib import Path
+    from baclib.io.store import BatchStore, BatchWriter
+    from baclib.seq.models import Seqs
+
+    path = Path("cohort.bacz")
+    batch = Seqs.from_parts(
+        [b"NC_000913.3_dnaA", b"NC_000913.3_recA", b"NC_000913.3_cirA", b"NC_000913.3_gyrB"],
+        [b"ATGTCACTTTCG", b"ATGGCTATCGAC", b"ATGAACAAACCA", b"ATGTCGAATTCT"],
+    )
+
+    with BatchWriter(path, Seqs, row_group_size=2) as w:
+        w.write(batch)
+        assert w.n_rows == 4 and w.n_row_groups == 2
+
+    with BatchStore.open(path, Seqs) as store:
+        assert len(store) == 4
+        assert store.read_column("lengths").tolist() == [12, 12, 12, 12]
+        assert b"NC_000913.3_cirA" in store
+        assert store[b"NC_000913.3_cirA"].seq.tobytes() == b"ATGAACAAACCA"
+        assert store[[3, 0]].ids.tolist() == [b"NC_000913.3_gyrB", b"NC_000913.3_dnaA"]
+        assert [len(rg) for rg in store.iter_batches()] == [2, 2]
+    ```
+"""
 
 import mmap
 import struct as binstruct
@@ -24,9 +79,24 @@ from baclib.types import Types
 class BatchWriter[B: Batch[Any]]:
     r"""Single-pass Parquet-style Row-Group streaming writer producing a single seekable `.bacz` file.
 
-    Buffers incoming `Batch` chunks up to `row_group_size` records and writes each Row Group's physical column
-    streams on independent Zstandard frame boundaries, appending a compact schema + Row-Group offset footer and
-    official RFC-8878 `0x8F92EAB1` seek table on [`close`][baclib.io.store.BatchWriter.close] with zero backward seeks.
+    Buffers incoming `Batch` chunks up to `row_group_size` records and emits each Row Group's
+    physical column streams on independent Seekable Zstandard frame boundaries (via
+    `flush_frame()`), guaranteeing that downstream column projections (`store.read_column()`)
+    and point lookups (`store[i]`) decompress only the exact frames touched. Appends the
+    binary schema footer, 16-byte `<QI4s` trailer, and RFC-8878 `0x8F92EAB1` seek table on
+    [`close`][baclib.io.store.BatchWriter.close] with zero backward seeks, so non-seekable
+    output streams are supported as well as regular files.
+
+    Attributes:
+        path: Output filesystem path, or `None` when writing to an arbitrary binary stream.
+        batch_type: Concrete columnar `Batch` subclass enforced on every `write()` call.
+        row_group_size: Target number of records emitted per Row Group.
+        compress: Whether payload blocks and footer are wrapped in Seekable Zstandard frames.
+        level: Zstandard compression level used when `compress=True`.
+        frame_size: Uncompressed byte budget per independent Zstandard frame.
+        n_rows: Cumulative number of records accepted by `write()` so far.
+        n_row_groups: Number of Row Groups flushed to the output stream so far.
+        closed: Whether this writer has been finalized or aborted and closed.
     """
 
     path: Path | None
@@ -62,6 +132,30 @@ class BatchWriter[B: Batch[Any]]:
         frame_size: int = 65_536,
         overwrite: bool = True,
     ) -> None:
+        """Open a single-pass `.bacz` writer targeting a file path or writable binary stream.
+
+        Args:
+            dest: Destination filesystem path or open writable binary stream (`IO[bytes]`).
+            batch_cls: Concrete columnar `Batch` subclass (for example `Seqs`, `AnnotatedSeqs`,
+                `Features`, or `Assemblies`).
+            row_group_size: Number of logical records buffered per Row Group (default `65_536`;
+                must be `>= 1`). Smaller values tighten single-record random-access latency;
+                larger values improve compression ratio and bulk scan throughput.
+            compress: If `True` (default), write RFC-8878 multi-frame Seekable Zstandard; if
+                `False`, write uncompressed 8-byte aligned `.bacz` suitable for zero-copy
+                `mmap`.
+            level: Zstandard compression level when `compress=True` (default `3`).
+            frame_size: Target uncompressed byte budget per independent Zstandard frame
+                (default `65_536`, minimum `1024`).
+            overwrite: When `dest` is an existing file path, overwrite it if `True` (default)
+                or raise `FileExistsError` if `False`.
+
+        Raises:
+            TypeError: If `batch_cls` is not a columnar `Batch` subclass or `dest` is invalid.
+            ValueError: If `row_group_size < 1` or `frame_size < 1024`.
+            FileExistsError: If `dest` exists and `overwrite=False`.
+            IsADirectoryError: If `dest` points to an existing directory.
+        """
         if not isinstance(batch_cls, type) or not issubclass(batch_cls, Batch):
             raise TypeError(f"batch_cls must be a Batch subclass, got {batch_cls!r}.")
         if not batch_cls._IS_COLUMNAR_BATCH:
@@ -156,7 +250,22 @@ class BatchWriter[B: Batch[Any]]:
         self.n_row_groups += 1
 
     def write(self, batch: B) -> int:
-        r"""Buffer `batch` and emit exact `row_group_size`-record Row Groups as rows accumulate."""
+        r"""Buffer `batch` and emit complete `row_group_size`-record Row Groups as rows accumulate.
+
+        Captures shared batch metadata (such as `Alphabet` or `_genetic_code`) from the first
+        batch written, and automatically splits oversized batches or merges small chunks so
+        emitted Row Groups stay uniform in size.
+
+        Args:
+            batch: Concrete `Batch` instance whose exact runtime class matches `batch_type`.
+
+        Returns:
+            Number of logical records accepted from `batch`.
+
+        Raises:
+            ValueError: If this writer has already been closed.
+            TypeError: If `type(batch)` does not match `self.batch_type`.
+        """
         if self.closed:
             raise ValueError("Cannot write to a closed BatchWriter.")
         if type(batch) is not self.batch_type:
@@ -188,7 +297,14 @@ class BatchWriter[B: Batch[Any]]:
         return n
 
     def flush_row_group(self) -> None:
-        r"""Flush any remaining buffered records (`< row_group_size`) into a Row Group."""
+        r"""Emit any remaining buffered records (`< row_group_size`) immediately as a Row Group.
+
+        Useful when callers want an explicit Row-Group boundary aligned with biological units
+        (for example, one Row Group per isolate or project cohort) before continuing to write.
+
+        Raises:
+            ValueError: If this writer has already been closed.
+        """
         if self.closed:
             raise ValueError("Cannot flush a closed BatchWriter.")
         if not self._pending:
@@ -199,7 +315,12 @@ class BatchWriter[B: Batch[Any]]:
         self._emit_one_rg(rg_batch)
 
     def close(self) -> None:
-        r"""Flush any remaining buffered rows, emit the `.bacz` footer + `16B` trailer, and finalize the seek table."""
+        r"""Flush buffered rows, emit the `.bacz` footer and 16-byte trailer, and finalize the seek table.
+
+        Idempotent on repeated calls. Writes the schema/stream-table footer on its own
+        Zstandard frame boundary (when compressed) so `BatchStore.open()` reads only the
+        trailing footer frame in $O(1)$ disk I/O.
+        """
         if self.closed:
             return
         try:
@@ -238,9 +359,11 @@ class BatchWriter[B: Batch[Any]]:
             self.closed = True
 
     def __enter__(self) -> Self:
+        """Enter the context manager and return this writer."""
         return self
 
     def __exit__(self, exc_type: object, _exc: object, _tb: object) -> None:
+        """Finalize on normal exit, or abort cleanly without emitting a footer if an exception occurred."""
         if exc_type is not None:
             self._pending.clear()
             self._pending_rows = 0
@@ -261,11 +384,28 @@ class BatchWriter[B: Batch[Any]]:
 class BatchStore[B: Batch[Any]](Struct):
     r"""Immutable single-file Parquet-style random-access [`Struct`][baclib.struct.Struct] over a `.bacz` archive.
 
-    Opens any `.bacz` file written by [`BatchWriter`][baclib.io.store.BatchWriter], `BatchStore.from_batch`, or
-    `batch.save(...)` in $O(1)$ RAM (reading only the trailing `0x8F92EAB1` seek table + footer frame) and supports
-    scalar view cursor reads (`store[i]`), contiguous/strided slices (`store[a:b]`), Rayon-parallel multi-frame
-    fancy/boolean gathering (`store[indices]`), column projection (`store.read_column("lengths")`), and lazy
-    [`BytesIndex`][baclib.hashing.BytesIndex] keyed lookup (`store[b"id"]`, `b"id" in store`).
+    Opens any `.bacz` archive written by [`BatchWriter`][baclib.io.store.BatchWriter],
+    [`BatchStore.from_batch`][baclib.io.store.BatchStore.from_batch], or `batch.save(...)` in
+    $O(1)$ RAM by reading only the trailing `0x8F92EAB1` seek table and binary footer frame
+    (or mapping uncompressed archives via OS `mmap`). Designed for cohort-scale bacterial
+    sequence, annotation, and assembly graph stores exceeding RAM, `BatchStore` supports:
+
+    - Scalar record cursor access (`store[i]`, `store[-1]`, `store[b"NC_000913.3"]`).
+    - Contiguous and strided slices (`store[a:b]`, `store[a:b:s]`) across Row-Group boundaries.
+    - Rayon-parallel multi-frame fancy integer, boolean mask, and byte-key gathering
+      (`store[indices]`, `store[mask]`, `store[[b"dnaA", b"recA"]]`).
+    - Column projection (`store.read_column("lengths")`) reading only target column frames.
+    - Lazy $O(1)$ byte-key indexing (`store.key_index()`, `b"id" in store`) without
+      decompressing sequence or feature payload streams.
+    - Out-of-core Row-Group or fixed-window streaming (`store.iter_batches()`).
+
+    Attributes:
+        path: Backing filesystem path on disk, or `None` when opened from an in-memory buffer.
+        batch_type: Concrete `Batch` subclass stored in this archive.
+        n_rows: Total number of logical records across all Row Groups.
+        n_row_groups: Number of Row Groups recorded in the archive footer.
+        is_compressed: Whether the backing `.bacz` stream uses Seekable Zstandard compression
+            (`False` when backed by uncompressed `mmap` or an uncompressed memory buffer).
     """
 
     path: Path | None
@@ -317,7 +457,32 @@ class BatchStore[B: Batch[Any]](Struct):
         frame_size: int = 65_536,
         overwrite: bool = True,
     ) -> BatchStore[B]:
-        r"""Write `batch` to a single-file `.bacz` archive at `path` and immediately open it as a `BatchStore`."""
+        r"""Write `batch` to a single-file `.bacz` archive at `path` and open it as a `BatchStore`.
+
+        Args:
+            path: Destination `.bacz` file path on disk.
+            batch: Concrete columnar `Batch` instance to persist.
+            row_group_size: Number of logical records per Row Group (default `65_536`).
+            compress: Whether to wrap the archive in Seekable Zstandard frames (default `True`).
+            level: Zstandard compression level when `compress=True` (default `3`).
+            frame_size: Target uncompressed byte budget per Zstandard frame (default `65_536`).
+            overwrite: Whether to overwrite an existing file at `path` (default `True`).
+
+        Returns:
+            Open [`BatchStore`][baclib.io.store.BatchStore] handle bound to `path`.
+
+        Examples:
+            ```python
+            from pathlib import Path
+            from baclib.io.store import BatchStore
+            from baclib.seq.models import Seqs
+
+            seqs = Seqs.from_parts([b"dnaA", b"recA"], [b"ATGTCACTTTCG", b"ATGGCTATCGAC"])
+            with BatchStore.from_batch(Path("genes.bacz"), seqs, compress=False) as store:
+                assert not store.is_compressed
+                assert store[0].id == b"dnaA"
+            ```
+        """
         with BatchWriter(
             path,
             type(batch),
@@ -405,7 +570,25 @@ class BatchStore[B: Batch[Any]](Struct):
 
     @classmethod
     def open(cls, path: str | Path, batch_cls: type[B] | None = None) -> BatchStore[B]:
-        r"""Open a single-file `.bacz` archive on disk in $O(1)$ RAM."""
+        r"""Open a single-file `.bacz` archive on disk in $O(1)$ RAM.
+
+        Detects Seekable Zstandard compression automatically from the leading 4-byte magic
+        (`\x28\xb5\x2f\xfd`); uncompressed archives are mapped read-only via OS `mmap`.
+
+        Args:
+            path: Path to an existing `.bacz` archive written in `MODE_BATCH`.
+            batch_cls: Optional expected `Batch` class (or base class) checked against the
+                stored schema on open.
+
+        Returns:
+            Open [`BatchStore`][baclib.io.store.BatchStore] handle.
+
+        Raises:
+            FileNotFoundError: If `path` does not exist or is not a regular file.
+            ValueError: If the archive header, trailer, or seek table is missing or corrupt.
+            TypeError: If the archive stores a scalar `Struct` snapshot or a `Batch` class
+                incompatible with `batch_cls`.
+        """
         in_path = Path(path)
         if not in_path.is_file():
             raise FileNotFoundError(in_path)
@@ -427,7 +610,22 @@ class BatchStore[B: Batch[Any]](Struct):
         *,
         compressed: bool | None = None,
     ) -> BatchStore[B]:  # type: ignore[override]
-        r"""Open an in-memory `.bacz` buffer as a seekable `BatchStore` without full payload decompression."""
+        r"""Open an in-memory `.bacz` buffer as a seekable `BatchStore` without full decompression.
+
+        Args:
+            data: PEP 688 byte buffer holding a compressed (seekable `.zst`) or uncompressed
+                `.bacz` archive.
+            batch_cls: Optional expected `Batch` subclass verified against the stored type.
+            compressed: Optional explicit flag overriding leading magic-byte auto-detection.
+
+        Returns:
+            Open [`BatchStore`][baclib.io.store.BatchStore] backed by `data`.
+
+        Raises:
+            ValueError: If `data` is missing a `0x8F92EAB1` seek table or carries invalid
+                `.bacz` framing.
+            TypeError: If the stored type is incompatible with `batch_cls`.
+        """
         mv = memoryview(data).cast("B")
         is_zst = bytes(mv[:4]) == BaczCodec.ZSTD_MAGIC if compressed is None else bool(compressed)
         if is_zst:
@@ -438,9 +636,25 @@ class BatchStore[B: Batch[Any]](Struct):
         return cls._build_from_sources(None, batch_cls, None, data, None)
 
     def to_bytes(self, *, compress: bool = True, level: int = 3, frame_size: int = 65_536) -> bytes:
+        """Materialize and re-encode this store as a single `.bacz` byte buffer.
+
+        Args:
+            compress: Whether to apply Seekable Zstandard compression (default `True`).
+            level: Zstandard compression level when `compress=True`.
+            frame_size: Uncompressed bytes per independent Zstandard frame.
+
+        Returns:
+            Serialized `.bacz` archive as `bytes`.
+        """
         return self.to_batch().to_bytes(compress=compress, level=level, frame_size=frame_size)
 
     def save(self, path: str | Path, *, compress: bool = True) -> None:
+        """Materialize and write this store's batch to a `.bacz` file at `path`.
+
+        Args:
+            path: Destination file path on disk.
+            compress: Whether to compress the output archive with Seekable Zstandard.
+        """
         self.to_batch().save(path, compress=compress)
 
     def _check_open(self) -> None:
@@ -449,14 +663,16 @@ class BatchStore[B: Batch[Any]](Struct):
 
     @property
     def closed(self) -> bool:
+        """Whether this store has been closed and its native reader / `mmap` handles released."""
         return self._is_closed
 
     @property
     def streams(self) -> tuple[str, ...]:
-        r"""Tuple of physical column stream names stored in each Row Group."""
+        r"""Tuple of physical column stream names stored inside each Row Group."""
         return tuple(name for name, _, _ in self._schema)
 
     def __len__(self) -> int:
+        """Return total number of logical records across all Row Groups."""
         return self.n_rows
 
     def _gather_raw_bytes(self, offs_u64: Types.UInt64Array, lens_u32: Types.UInt32Array) -> Buffer:
@@ -473,7 +689,38 @@ class BatchStore[B: Batch[Any]](Struct):
         )
 
     def read_column(self, name: str) -> np.ndarray[Any, Any]:
-        r"""Project a single physical or `|S` byte-string column across all Row Groups without reading other columns."""
+        r"""Project a single physical or `|S` byte-string column across all Row Groups.
+
+        Reads only the column's frames without decompressing unrelated streams (for example,
+        computing genome length histograms or filtering by `ids` without touching sequence
+        bytes). Automatically reconstructs global cumulative offsets (`offsets`,
+        `node_offsets`, `edge_offsets`, auxiliary `indptr`) and globally rebased
+        `edge_targets` across Row-Group boundaries, and repacks split `|S` columns
+        (`.__bytes__` / `.__lengths__`) via Rust `arrow_pack_fixed_bytes`.
+
+        Args:
+            name: Physical stream name in `self.streams`, dotted nested column name (such as
+                `"seqs.ids"`), or logical `|S` byte-string column name (such as `"ids"`).
+
+        Returns:
+            Contiguous read-only NumPy array containing all values of column `name` across the
+            entire store.
+
+        Raises:
+            ValueError: If the store is closed.
+            KeyError: If `name` does not match any physical or `|S` column in the schema.
+
+        Examples:
+            ```python
+            from baclib.io.store import BatchStore
+            from baclib.seq.models import Seqs
+
+            seqs = Seqs.from_parts([b"c1", b"c2"], [b"ATGC", b"ATGCATGC"])
+            with BatchStore.from_bytes(seqs.to_bytes(), Seqs) as store:
+                assert store.read_column("ids").tolist() == [b"c1", b"c2"]
+                assert store.read_column("lengths").tolist() == [4, 8]
+            ```
+        """
         self._check_open()
         if name in self._stream_idx:
             if (name == "node_offsets" or name.endswith(".node_offsets")) and f"{name[:-7]}lengths" in self._stream_idx:
@@ -903,7 +1150,24 @@ class BatchStore[B: Batch[Any]](Struct):
         return cast(B, self._materialize_rg_node(self.batch_type, "", rg_s2, sel))
 
     def read_range(self, start: int, count: int) -> B:
-        r"""Materialize `count` contiguous records starting at 0-based `start` across touched Row Groups."""
+        r"""Materialize `count` contiguous records starting at 0-based `start` across touched Row Groups.
+
+        Locates the first and last intersecting Row Groups via $O(\log R)$ binary search over
+        `rg_row_starts` and reads only the overlapping sub-ranges from those Row Groups.
+
+        Args:
+            start: 0-based inclusive start record index (`0 <= start <= n_rows`).
+            count: Number of contiguous records to materialize (`count >= 0`,
+                `start + count <= n_rows`).
+
+        Returns:
+            Concrete `Batch` `B` containing `count` records (with any stored `_genetic_code`
+            metadata attached).
+
+        Raises:
+            ValueError: If the store is closed.
+            IndexError: If `[start : start + count]` falls outside `[0, n_rows]`.
+        """
         self._check_open()
         if start < 0 or count < 0 or start + count > self.n_rows:
             raise IndexError(f"Range [{start}:{start + count}] out of bounds for BatchStore of length {self.n_rows}.")
@@ -947,7 +1211,21 @@ class BatchStore[B: Batch[Any]](Struct):
         return self._attach_extras(merged[inv_perm])
 
     def key_index(self) -> BytesIndex:
-        r"""Lazily project only the primary ID/name column and build an $O(1)$ [`BytesIndex`][baclib.hashing.BytesIndex]."""
+        r"""Lazily project the primary identifier column and build an $O(1)$ `BytesIndex`.
+
+        Projects only the detected primary key column (`ids`, `names`, `seqs.ids`, or graph
+        record ID column) on first invocation and caches the resulting
+        [`BytesIndex`][baclib.hashing.BytesIndex] on the store instance without inflating
+        sequence, coordinate, or graph payload columns.
+
+        Returns:
+            Cached [`BytesIndex`][baclib.hashing.BytesIndex] mapping byte identifiers to
+            0-based record positions.
+
+        Raises:
+            ValueError: If the store is closed.
+            TypeError: If `batch_type` does not declare a byte-key identifier column.
+        """
         self._check_open()
         if self._key_col is None:
             raise TypeError(f"{self.batch_type.__name__} does not declare an 'ids' or 'names' byte-key column.")
@@ -965,13 +1243,27 @@ class BatchStore[B: Batch[Any]](Struct):
     def index(self, key_or_keys: Types.BytesArray | Iterable[bytes]) -> Types.Int32Array: ...
 
     def index(self, key_or_keys: bytes | np.bytes_ | Types.BytesArray | Iterable[bytes]) -> int | Types.Int32Array:
-        r"""Resolve byte identifier(s) to 0-based integer index or `Int32Array` of indices via [`key_index`][baclib.io.store.BatchStore.key_index]."""
+        r"""Resolve one or many byte identifiers to 0-based integer record indices via `key_index()`.
+
+        Args:
+            key_or_keys: Single `bytes`/`np.bytes_` identifier or an iterable / `|S` array of
+                byte identifiers.
+
+        Returns:
+            0-based Python `int` for a scalar key, or contiguous `int32` NumPy array of indices
+            for a batch of keys.
+
+        Raises:
+            KeyError: If any requested identifier is not present in the store.
+            TypeError: If `batch_type` does not declare a byte-key column.
+        """
         resolved = self.key_index().resolve_batch(key_or_keys, label=f"{self.batch_type.__name__} key")
         if isinstance(key_or_keys, (bytes, np.bytes_)):
             return int(resolved[0])
         return resolved
 
     def __contains__(self, key: object) -> bool:
+        """Return `True` if a byte key exists in `key_index()` or a typed `RecordIndex` is in bounds."""
         self._check_open()
         if isinstance(key, (bytes, np.bytes_)):
             return False if self._key_col is None else (key in self.key_index())
@@ -981,11 +1273,30 @@ class BatchStore[B: Batch[Any]](Struct):
         return False
 
     def to_batch(self) -> B:
-        r"""Materialize the entire `.bacz` archive into an in-memory `Batch` `B`."""
+        r"""Materialize the entire `.bacz` archive into a single in-memory `Batch` `B`.
+
+        Returns:
+            Full in-memory `Batch` containing all `n_rows` records.
+        """
         return self.read_range(0, self.n_rows)
 
     def iter_batches(self, batch_size: int | None = None) -> Iterator[B]:
-        r"""Stream `Batch` chunks (one Row Group per iteration by default, or `batch_size` windows)."""
+        r"""Stream `Batch` chunks out-of-core in $O(\text{row\_group\_size})$ or $O(\text{batch\_size})$ RAM.
+
+        When `batch_size` is `None` (default), yields one complete Row Group per iteration so
+        every Zstandard frame is decoded exactly once with zero cross-Row-Group concatenation.
+        When `batch_size` is set, yields contiguous windows of at most `batch_size` records.
+
+        Args:
+            batch_size: Optional fixed number of records per yielded `Batch` (`>= 1`), or
+                `None` to align yields with on-disk Row Groups.
+
+        Yields:
+            Concrete `Batch` `B` chunks covering all records in order.
+
+        Raises:
+            ValueError: If the store is closed or `batch_size < 1`.
+        """
         self._check_open()
         if batch_size is None:
             rs = self._rg_row_starts
@@ -1001,6 +1312,7 @@ class BatchStore[B: Batch[Any]](Struct):
             yield self.read_range(start, min(step, self.n_rows - start))
 
     def __iter__(self) -> Iterator[Any]:
+        """Iterate over scalar `View` cursors across all records in Row-Group streaming order."""
         for chunk in self.iter_batches():
             yield from chunk
 
@@ -1008,6 +1320,55 @@ class BatchStore[B: Batch[Any]](Struct):
         self,
         item: int | np.integer[Any] | bytes | np.bytes_ | slice | np.ndarray[Any, Any] | Sequence[Any],
     ) -> Any:
+        r"""Fetch a single `View` cursor or gathered `Batch` slice directly from disk without full load.
+
+        Dispatches across six indexing forms while reading only touched Row Groups and frames:
+
+        - `int` / `np.integer`: returns a single scalar `View` cursor (supports negative indices).
+        - `bytes` / `np.bytes_`: resolves the identifier via lazy [`key_index`][baclib.io.store.BatchStore.key_index]
+          and returns the matching scalar `View`.
+        - `slice`: returns a `Batch` via contiguous `read_range()` (`step == 1`) or multi-frame
+          gather (`step != 1`).
+        - 1D integer `ndarray` or `Sequence[int]`: gathers arbitrary (possibly negative,
+          unsorted, or duplicate) positions across Row Groups in Rayon-parallel range reads,
+          preserving the exact requested order.
+        - 1D boolean `ndarray` or `Sequence[bool]`: selects matching records into a `Batch`.
+        - `|S` `ndarray` or `Sequence[bytes]`: resolves all byte keys via `key_index()` and
+          gathers the corresponding records into a `Batch`.
+
+        Args:
+            item: Scalar integer, byte key, slice, 1D integer/boolean array, or sequence of
+                indices or byte keys.
+
+        Returns:
+            Scalar `View` cursor for `int` or `bytes` keys, or a concrete `Batch` `B` for slice,
+            array, mask, and sequence selections.
+
+        Raises:
+            ValueError: If the store is closed.
+            IndexError: If any integer index is out of bounds, a boolean mask shape mismatches
+                `n_rows`, or an index array is not 1D.
+            KeyError: If any requested byte identifier is absent.
+            TypeError: If `item` has an unsupported index type.
+
+        Examples:
+            ```python
+            import numpy as np
+            from baclib.io.store import BatchStore
+            from baclib.seq.models import Seqs
+
+            seqs = Seqs.from_parts(
+                [b"dnaA", b"recA", b"cirA"],
+                [b"ATGTCACTTTCG", b"ATGGCTATCGAC", b"ATGAACAAACCA"],
+            )
+            with BatchStore.from_bytes(seqs.to_bytes(), Seqs) as store:
+                assert store[-1].id == b"cirA"
+                assert store[b"recA"].seq.tobytes() == b"ATGGCTATCGAC"
+                assert store[0:2].ids.tolist() == [b"dnaA", b"recA"]
+                assert store[[b"cirA", b"dnaA"]].ids.tolist() == [b"cirA", b"dnaA"]
+                assert store[np.array([True, False, True])].ids.tolist() == [b"dnaA", b"cirA"]
+            ```
+        """
         self._check_open()
         n = self.n_rows
 
@@ -1065,6 +1426,7 @@ class BatchStore[B: Batch[Any]](Struct):
         return idx
 
     def close(self) -> None:
+        """Release the underlying Seekable Zstandard reader, OS `mmap`, and cached key index."""
         if not self._is_closed:
             if self._zstd_rdr is not None:
                 self._zstd_rdr.close_raw()
@@ -1078,7 +1440,9 @@ class BatchStore[B: Batch[Any]](Struct):
             object.__setattr__(self, "_is_closed", True)
 
     def __enter__(self) -> Self:
+        """Enter the context manager and return this store."""
         return self
 
     def __exit__(self, *_: object) -> None:
+        """Exit the context manager and close this store."""
         self.close()

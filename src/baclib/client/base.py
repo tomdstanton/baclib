@@ -1,4 +1,62 @@
-"""Unified binary-first HTTP/1.1 keep-alive client powered by standard library `http.client`, `urllib`, and `asyncio`."""
+r"""Unified binary-first HTTP/1.1 keep-alive client built on standard-library transport primitives.
+
+Provides [`Client`][baclib.client.base.Client], [`AsyncClientProxy`][baclib.client.base.AsyncClientProxy],
+and [`HttpStreamReader`][baclib.client.base.HttpStreamReader] as the shared transport layer
+for every microbial genomics repository client in `baclib.client`. Built strictly on Python's
+standard library (`http.client`, `urllib`, `ssl`, `compression.zlib`, and `asyncio`), it adds
+zero third-party HTTP runtime dependencies.
+
+Key transport mechanisms:
+
+- **Per-host keep-alive pooling**: Reuses open HTTP/HTTPS sockets via thread-safe `LifoQueue`
+  pools keyed by `(scheme, host, port)` and transparently replaces stale server-closed sockets.
+- **Global rate pacing & exponential retry backoff**: Coordinates request spacing across
+  concurrent threads and `asyncio` tasks via a shared monotonic dispatch horizon spaced by
+  `polite_delay`. Transient transport errors and retryable HTTP status codes (default
+  `429, 502, 503, 504`) advance the global cooldown horizon exponentially on attempt
+  $k \in \{0, \dots, R - 1\}$:
+
+  $$\Delta t_k = t_0 \cdot 2^k, \qquad t_{\text{next}} \leftarrow \max(t_{\text{next}},\; t_{\text{now}} + \Delta t_k)$$
+
+  where $t_0 = \text{retry\_backoff}$ and $R = \text{max\_retries}$.
+- **Streaming binary I/O**: [`Client.stream_reader`][baclib.client.base.Client.stream_reader]
+  exposes a [`RawIOBase`][io.RawIOBase] stream with lazy gzip magic-byte (`0x1f 0x8b`) detection
+  and [`ProgressReporter`][baclib.client.progress.ProgressReporter] integration that feeds
+  directly into `FastaReader` or `BaseReader`.
+- **Bounded concurrency**: [`Client.map_batches`][baclib.client.base.Client.map_batches],
+  [`Client.map_concurrent`][baclib.client.base.Client.map_concurrent], and
+  [`Client.amap_concurrent`][baclib.client.base.Client.amap_concurrent] execute sync or async
+  chunk fetchers under an `asyncio.Semaphore(max_concurrency)`.
+
+Examples:
+    Configure a client offline, inspect credential redaction, and run local bounded batching:
+
+    ```python
+    from baclib.client.base import Client
+
+    with Client(
+        "https://api.example.org/v1/",
+        api_key_header="X-API-Key",
+        api_key="secret-token",
+        max_concurrency=2,
+    ) as client:
+        assert client.base_url == "https://api.example.org/v1"
+        assert "secret-token" not in repr(client)
+        batches = client.map_batches(["GCF_000005845.2", "NZ_CP009273.1", "NC_000913.3"], 2, list)
+        assert batches == [["GCF_000005845.2", "NZ_CP009273.1"], ["NC_000913.3"]]
+    ```
+
+    Perform live synchronous or asynchronous HTTP requests against a REST endpoint:
+
+    <!-- live-network -->
+    ```python
+    from baclib.client.base import Client
+
+    with Client("https://rest.uniprot.org", polite_delay=0.05) as client:
+        entry = client.get_json("uniprotkb/P0A7V0.json")
+        assert entry["primaryAccession"] == "P0A7V0"
+    ```
+"""
 
 import asyncio
 import functools
@@ -34,7 +92,17 @@ from baclib.io.base import _BaseIO
 
 
 class HttpStreamReader(RawIOBase):
-    """Readable binary `RawIOBase` stream wrapping a pooled `http.client.HTTPResponse` with optional on-the-fly gzip decompression."""
+    """Readable binary `RawIOBase` stream wrapping a pooled `http.client.HTTPResponse`.
+
+    Inspects the first received chunk for the gzip magic header (`0x1f 0x8b`) and transparently
+    decompresses on the fly when `decompress=True`. Reports byte-level progress to the active
+    [`ProgressReporter`][baclib.client.progress.ProgressReporter] when the server provides a
+    positive `Content-Length` header, and returns the underlying keep-alive socket to the
+    [`Client`][baclib.client.base.Client] connection pool once EOF is reached cleanly.
+
+    Construct via [`Client.stream_reader`][baclib.client.base.Client.stream_reader] and manage
+    with a `with` statement to ensure sockets are always released or closed.
+    """
 
     __slots__ = (
         "_client",
@@ -120,6 +188,11 @@ class HttpStreamReader(RawIOBase):
                 self._client.polite_sleep(self._t_req)
 
     def readable(self) -> bool:
+        """Return `True`, indicating that this stream supports binary reads.
+
+        Returns:
+            Always `True`.
+        """
         return True
 
     def _report_stream_progress(self, prog: Any | None = None) -> None:
@@ -160,6 +233,20 @@ class HttpStreamReader(RawIOBase):
         return b""
 
     def readinto(self, b: Buffer) -> int:
+        """Read up to `len(b)` decoded bytes directly into writable buffer `b`.
+
+        Uses a zero-copy `HTTPResponse.readinto` fast path when the response is known to be
+        uncompressed and no buffered bytes remain.
+
+        Args:
+            b: Writable buffer implementing the Python buffer protocol.
+
+        Returns:
+            Number of bytes written into `b`, or `0` at end-of-stream.
+
+        Raises:
+            ValueError: If the stream has already been closed.
+        """
         if self._closed_flag:
             raise ValueError("I/O operation on closed HttpStreamReader.")
         mv = memoryview(b).cast("B")
@@ -186,6 +273,18 @@ class HttpStreamReader(RawIOBase):
         return n
 
     def read(self, size: int | None = -1) -> bytes:
+        """Read and return up to `size` decoded bytes from the HTTP response stream.
+
+        Args:
+            size: Maximum number of bytes to return. Passing `None` or a negative integer
+                reads until EOF via [`readall`][baclib.client.base.HttpStreamReader.readall].
+
+        Returns:
+            Decoded bytes read from the stream (`b""` at EOF or when `size == 0`).
+
+        Raises:
+            ValueError: If the stream has already been closed.
+        """
         if self._closed_flag:
             raise ValueError("I/O operation on closed HttpStreamReader.")
         if size is None or size < 0:
@@ -209,6 +308,14 @@ class HttpStreamReader(RawIOBase):
         return chunk[:size]
 
     def readall(self) -> bytes:
+        """Drain and return all remaining decoded bytes until EOF.
+
+        Returns:
+            Concatenated remaining bytes from the HTTP response stream.
+
+        Raises:
+            ValueError: If the stream has already been closed.
+        """
         if self._closed_flag:
             raise ValueError("I/O operation on closed HttpStreamReader.")
         parts: list[bytes] = []
@@ -220,6 +327,12 @@ class HttpStreamReader(RawIOBase):
         return b"".join(parts)
 
     def close(self) -> None:
+        """Close the stream and release or close the underlying HTTP connection.
+
+        If EOF was reached cleanly and the server permits keep-alive, the connection is
+        returned to the parent [`Client`][baclib.client.base.Client] pool; otherwise the
+        socket is closed immediately.
+        """
         if not self._closed_flag:
             self._closed_flag = True
             self._pending = b""
@@ -228,7 +341,16 @@ class HttpStreamReader(RawIOBase):
 
 
 class AsyncClientProxy[C: Client]:
-    """Lightweight asynchronous proxy that dispatches [`Client`][baclib.client.base.Client] methods via native `asyncio` coroutines or `asyncio.to_thread`."""
+    """Asynchronous proxy dispatching [`Client`][baclib.client.base.Client] methods over `asyncio`.
+
+    Attribute lookups first check for a native coroutine method named `a<method>` (such as
+    `aget_bytes` or `aget_json`) on the wrapped client so rate pacing and retries remain
+    non-blocking; other synchronous callables are transparently offloaded via
+    [`asyncio.to_thread`][asyncio.to_thread].
+
+    Obtain an instance via [`Client.as_async`][baclib.client.base.Client.as_async] or by
+    entering `async with client:`.
+    """
 
     __slots__ = ("_client",)
 
@@ -237,7 +359,7 @@ class AsyncClientProxy[C: Client]:
 
     @property
     def sync_client(self) -> C:
-        """Return the underlying synchronous [`Client`][baclib.client.base.Client] instance."""
+        """Underlying synchronous [`Client`][baclib.client.base.Client] instance."""
         return self._client
 
     def __repr__(self) -> str:
@@ -247,7 +369,7 @@ class AsyncClientProxy[C: Client]:
         return self._client.__cache_fingerprint__()
 
     async def aclose(self) -> None:
-        """Close the underlying client connection pool."""
+        """Close all pooled connections held by the wrapped synchronous client."""
         self._client.close()
 
     async def __aenter__(self) -> Self:
@@ -280,16 +402,67 @@ class AsyncClientProxy[C: Client]:
 
 
 class Client:
-    """Binary-first HTTP/1.1 keep-alive client powered by standard library `http.client`, `urllib`, and `asyncio`.
+    r"""Binary-first HTTP/1.1 keep-alive client powered by standard-library `http.client`, `urllib`, and `asyncio`.
 
-    Exposes explicit raw-byte transport methods ([`request_bytes`][baclib.client.base.Client.request_bytes],
+    Provides raw-byte transport methods ([`request_bytes`][baclib.client.base.Client.request_bytes],
     [`get_bytes`][baclib.client.base.Client.get_bytes], [`post_bytes`][baclib.client.base.Client.post_bytes]),
-    JSON methods ([`request_json`][baclib.client.base.Client.request_json],
+    JSON helpers ([`request_json`][baclib.client.base.Client.request_json],
     [`get_json`][baclib.client.base.Client.get_json], [`post_json`][baclib.client.base.Client.post_json]),
-    their native `asyncio` counterparts (`arequest_bytes`, `aget_bytes`, `amap_concurrent`, etc.),
-    and a context-managed streaming binary [`HttpStreamReader`][baclib.client.base.HttpStreamReader]
+    their native `asyncio` counterparts (`arequest_bytes`, `aget_bytes`, `amap_concurrent`),
+    and a context-managed binary [`HttpStreamReader`][baclib.client.base.HttpStreamReader]
     ([`stream_reader`][baclib.client.base.Client.stream_reader]) that feeds directly into
     [`BaseReader`][baclib.io.base.BaseReader] / [`FastaReader`][baclib.io.fasta.FastaReader].
+
+    Retryable HTTP status codes (`retry_statuses`) and transient socket disconnects trigger
+    exponential cooldown backoff across all concurrent workers:
+
+    $$\Delta t_k = \text{retry\_backoff} \cdot 2^k, \qquad k \in \{0, 1, \dots, \text{max\_retries} - 1\}$$
+
+    Cross-host HTTP redirects automatically strip `api_key_header` to prevent credential leakage.
+
+    Attributes:
+        REDIRECT_STATUSES: HTTP status codes followed automatically when `follow_redirects=True`
+            (`301`, `302`, `303`, `307`, `308`).
+        MAX_REDIRECTS: Maximum redirect hops allowed per request before raising `HTTPError` (310).
+        TRANSIENT_CONN_ERRORS: Socket and HTTP protocol exception types retried automatically.
+        GZIP_WBITS: `zlib` window-bits flag (`16 + MAX_WBITS`) enabling gzip stream decoding.
+        base_url (str): Normalized base URL with trailing slashes stripped.
+        api_key_header (str | None): HTTP header name carrying `api_key`, or `None`.
+        user_agent (str): Default `User-Agent` header sent on every request.
+        timeout (float): Per-socket connect and read timeout in seconds.
+        follow_redirects (bool): Whether HTTP 3xx redirects are followed automatically.
+        max_concurrency (int): Maximum concurrent requests permitted by `map_concurrent` and
+            `amap_concurrent`.
+        polite_delay (float): Minimum global inter-request spacing in seconds across workers.
+        max_retries (int): Maximum retry attempts after an initial retryable failure.
+        retry_backoff (float): Base cooldown duration $t_0$ in seconds for exponential backoff.
+        retry_statuses (frozenset[int]): HTTP status codes that trigger exponential retry backoff.
+        recorder (Any | None): Optional HTTP cassette recorder hook used in replay tests.
+        headers (dict[str, str]): Default HTTP headers merged into every outbound request.
+
+    Examples:
+        Construct a client and inspect its async proxy and deterministic cache fingerprint offline:
+
+        ```python
+        from baclib.client.base import Client
+
+        client = Client("https://rest.kegg.jp", polite_delay=0.35, max_concurrency=3)
+        proxy = client.as_async()
+        assert proxy.sync_client is client
+        assert client.__cache_fingerprint__()[1] == "https://rest.kegg.jp"
+        client.close()
+        ```
+
+        Stream a remote text payload with automatic gzip handling:
+
+        <!-- live-network -->
+        ```python
+        from baclib.client.base import Client
+
+        with Client("https://rest.kegg.jp", polite_delay=0.35) as client:
+            raw = client.get_bytes("info/kegg")
+            assert b"kegg" in raw.lower()
+        ```
     """
 
     type PoolKey = tuple[str, str, int]
@@ -384,7 +557,7 @@ class Client:
 
     @property
     def api_key(self) -> str | None:
-        """Return the configured API key string, or `None`."""
+        """Configured API key string, or `None` if unauthenticated."""
         return self._api_key
 
     def __repr__(self) -> str:
@@ -506,7 +679,16 @@ class Client:
             self._next_request_ts = max(self._next_request_ts, now + delay)
 
     def polite_sleep(self, t_req: float, delay: float | None = None) -> None:
-        """Sleep politely after a live network request when an explicit `delay` or `recorder` is active."""
+        """Sleep politely after a live network request when an explicit delay or recorder is active.
+
+        Skips sleeping for fast local cassette replays (`elapsed < 0.25` s when `recorder` is
+        attached) and for near-instant calls (`elapsed <= 0.02` s).
+
+        Args:
+            t_req: `time.perf_counter()` timestamp recorded immediately before dispatching the
+                HTTP request.
+            delay: Explicit cooldown duration in seconds. Defaults to `self.polite_delay`.
+        """
         if delay is None and self.recorder is None:
             return
         wait_s = self.polite_delay if delay is None else delay
@@ -715,7 +897,42 @@ class Client:
         include_default_headers: bool = True,
         **kwargs: Any,
     ) -> bytes:
-        """Send an HTTP request and return raw response `bytes` (`b""` on 404 when `allow_404=True`)."""
+        r"""Send an HTTP request synchronously and return the raw response body bytes.
+
+        Applies thread-safe rate pacing (`polite_delay`) and exponential retry backoff
+        ($\Delta t_k = \text{retry\_backoff} \cdot 2^k$) on `retry_statuses` and transient
+        connection errors.
+
+        Args:
+            method: HTTP verb such as `"GET"` or `"POST"`.
+            endpoint: Relative path joined against `base_url`, or an absolute `http(s)://` URL.
+            allow_404: If `True`, return `b""` instead of raising `HTTPError` on HTTP 404.
+            decompress: If `True`, transparently gunzip responses starting with the gzip magic
+                header (`0x1f 0x8b`).
+            include_default_headers: If `True`, merge `self.headers` (including any configured
+                API key header) into the request; otherwise include only base headers.
+            **kwargs: Extra request parameters forwarded to request assembly (`params`, `headers`,
+                `json`, `data`, `content`).
+
+        Returns:
+            Raw (or gzip-decompressed) response payload bytes, or `b""` on HTTP 404 when
+            `allow_404=True`.
+
+        Raises:
+            urllib.error.HTTPError: If the server returns an HTTP status `>= 400` (other than
+                404 with `allow_404=True`) after exhausting retries.
+            OSError: If a network or socket failure persists after `max_retries`.
+
+        Examples:
+            <!-- live-network -->
+            ```python
+            from baclib.client.base import Client
+
+            with Client("https://rest.kegg.jp", polite_delay=0.35) as client:
+                body = client.request_bytes("GET", "list/pathway", allow_404=True)
+                assert len(body) > 0
+            ```
+        """
         try:
             key, conn, resp, t_req = self._open_with_retry(
                 method,
@@ -739,7 +956,30 @@ class Client:
         include_default_headers: bool = True,
         **kwargs: Any,
     ) -> bytes:
-        """Asynchronously send an HTTP request with non-blocking `asyncio.sleep` rate pacing and backoff."""
+        r"""Asynchronously send an HTTP request with non-blocking `asyncio.sleep` rate pacing and backoff.
+
+        Reserves global dispatch slots with `asyncio.sleep`, executes the blocking socket read
+        in `asyncio.to_thread`, and retries transient failures with exponential cooldown
+        $\Delta t_k = \text{retry\_backoff} \cdot 2^k$.
+
+        Args:
+            method: HTTP verb such as `"GET"` or `"POST"`.
+            endpoint: Relative path joined against `base_url`, or an absolute `http(s)://` URL.
+            allow_404: If `True`, return `b""` instead of raising `HTTPError` on HTTP 404.
+            decompress: If `True`, transparently gunzip responses starting with the gzip magic
+                header.
+            include_default_headers: If `True`, include `self.headers` on the outbound request.
+            **kwargs: Extra request parameters (`params`, `headers`, `json`, `data`, `content`).
+
+        Returns:
+            Raw (or gzip-decompressed) response payload bytes, or `b""` on HTTP 404 when
+            `allow_404=True`.
+
+        Raises:
+            urllib.error.HTTPError: If a non-404 (or non-allowed 404) HTTP error persists after
+                retries.
+            OSError: If a network or socket failure persists after `max_retries`.
+        """
         method_str, full_url, req_headers, body = self._prepare_request_args(
             method,
             endpoint,
@@ -773,7 +1013,18 @@ class Client:
         decompress: bool = False,
         **kwargs: Any,
     ) -> bytes:
-        """Perform an HTTP GET request and return raw response `bytes`."""
+        """Perform a synchronous HTTP `GET` request and return raw response bytes.
+
+        Args:
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            allow_404: If `True`, return `b""` on HTTP 404 instead of raising.
+            decompress: If `True`, transparently gunzip gzip-encoded response payloads.
+            **kwargs: Additional arguments forwarded to
+                [`request_bytes`][baclib.client.base.Client.request_bytes].
+
+        Returns:
+            Response payload bytes, or `b""` on HTTP 404 when `allow_404=True`.
+        """
         return self.request_bytes("GET", endpoint, allow_404=allow_404, decompress=decompress, **kwargs)
 
     async def aget_bytes(
@@ -784,7 +1035,18 @@ class Client:
         decompress: bool = False,
         **kwargs: Any,
     ) -> bytes:
-        """Asynchronously perform an HTTP GET request and return raw response `bytes`."""
+        """Perform an asynchronous HTTP `GET` request and return raw response bytes.
+
+        Args:
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            allow_404: If `True`, return `b""` on HTTP 404 instead of raising.
+            decompress: If `True`, transparently gunzip gzip-encoded response payloads.
+            **kwargs: Additional arguments forwarded to
+                [`arequest_bytes`][baclib.client.base.Client.arequest_bytes].
+
+        Returns:
+            Response payload bytes, or `b""` on HTTP 404 when `allow_404=True`.
+        """
         return await self.arequest_bytes("GET", endpoint, allow_404=allow_404, decompress=decompress, **kwargs)
 
     def post_bytes(
@@ -795,7 +1057,19 @@ class Client:
         decompress: bool = False,
         **kwargs: Any,
     ) -> bytes:
-        """Perform an HTTP POST request and return raw response `bytes`."""
+        """Perform a synchronous HTTP `POST` request and return raw response bytes.
+
+        Args:
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            allow_404: If `True`, return `b""` on HTTP 404 instead of raising.
+            decompress: If `True`, transparently gunzip gzip-encoded response payloads.
+            **kwargs: Additional arguments forwarded to
+                [`request_bytes`][baclib.client.base.Client.request_bytes] (such as `json`,
+                `data`, or `content`).
+
+        Returns:
+            Response payload bytes, or `b""` on HTTP 404 when `allow_404=True`.
+        """
         return self.request_bytes("POST", endpoint, allow_404=allow_404, decompress=decompress, **kwargs)
 
     async def apost_bytes(
@@ -806,7 +1080,18 @@ class Client:
         decompress: bool = False,
         **kwargs: Any,
     ) -> bytes:
-        """Asynchronously perform an HTTP POST request and return raw response `bytes`."""
+        """Perform an asynchronous HTTP `POST` request and return raw response bytes.
+
+        Args:
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            allow_404: If `True`, return `b""` on HTTP 404 instead of raising.
+            decompress: If `True`, transparently gunzip gzip-encoded response payloads.
+            **kwargs: Additional arguments forwarded to
+                [`arequest_bytes`][baclib.client.base.Client.arequest_bytes].
+
+        Returns:
+            Response payload bytes, or `b""` on HTTP 404 when `allow_404=True`.
+        """
         return await self.arequest_bytes("POST", endpoint, allow_404=allow_404, decompress=decompress, **kwargs)
 
     # 2. JSON Transport Methods (Synchronous & Asyncio) ----------------------------------------------------------------
@@ -818,7 +1103,25 @@ class Client:
         allow_404: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Send an HTTP request and deserialize the response body as JSON (`None` on 404 when `allow_404=True`)."""
+        """Send an HTTP request synchronously and deserialize the JSON response body.
+
+        Automatically enables gzip decompression on the underlying response bytes.
+
+        Args:
+            method: HTTP verb such as `"GET"` or `"POST"`.
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            allow_404: If `True`, return `None` instead of raising on HTTP 404.
+            **kwargs: Additional arguments forwarded to
+                [`request_bytes`][baclib.client.base.Client.request_bytes].
+
+        Returns:
+            Parsed Python object produced by `json.loads`, or `None` on HTTP 404 when
+            `allow_404=True`.
+
+        Raises:
+            urllib.error.HTTPError: On HTTP error status codes after exhausting retries.
+            json.JSONDecodeError: If the response body is not valid JSON.
+        """
         raw = self.request_bytes(method, endpoint, allow_404=allow_404, decompress=True, **kwargs)
         if not raw and allow_404:
             return None
@@ -832,26 +1135,78 @@ class Client:
         allow_404: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Asynchronously send an HTTP request and deserialize the response body as JSON."""
+        """Asynchronously send an HTTP request and deserialize the JSON response body.
+
+        Args:
+            method: HTTP verb such as `"GET"` or `"POST"`.
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            allow_404: If `True`, return `None` instead of raising on HTTP 404.
+            **kwargs: Additional arguments forwarded to
+                [`arequest_bytes`][baclib.client.base.Client.arequest_bytes].
+
+        Returns:
+            Parsed Python object produced by `json.loads`, or `None` on HTTP 404 when
+            `allow_404=True`.
+        """
         raw = await self.arequest_bytes(method, endpoint, allow_404=allow_404, decompress=True, **kwargs)
         if not raw and allow_404:
             return None
         return json_loads(raw)
 
     def get_json(self, endpoint: str | bytes, *, allow_404: bool = False, **kwargs: Any) -> Any:
-        """Perform an HTTP GET request and return parsed JSON."""
+        """Perform a synchronous HTTP `GET` request and return parsed JSON.
+
+        Args:
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            allow_404: If `True`, return `None` on HTTP 404 instead of raising.
+            **kwargs: Additional arguments forwarded to
+                [`request_json`][baclib.client.base.Client.request_json].
+
+        Returns:
+            Deserialized JSON payload, or `None` on HTTP 404 when `allow_404=True`.
+        """
         return self.request_json("GET", endpoint, allow_404=allow_404, **kwargs)
 
     async def aget_json(self, endpoint: str | bytes, *, allow_404: bool = False, **kwargs: Any) -> Any:
-        """Asynchronously perform an HTTP GET request and return parsed JSON."""
+        """Perform an asynchronous HTTP `GET` request and return parsed JSON.
+
+        Args:
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            allow_404: If `True`, return `None` on HTTP 404 instead of raising.
+            **kwargs: Additional arguments forwarded to
+                [`arequest_json`][baclib.client.base.Client.arequest_json].
+
+        Returns:
+            Deserialized JSON payload, or `None` on HTTP 404 when `allow_404=True`.
+        """
         return await self.arequest_json("GET", endpoint, allow_404=allow_404, **kwargs)
 
     def post_json(self, endpoint: str | bytes, *, allow_404: bool = False, **kwargs: Any) -> Any:
-        """Perform an HTTP POST request and return parsed JSON."""
+        """Perform a synchronous HTTP `POST` request and return parsed JSON.
+
+        Args:
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            allow_404: If `True`, return `None` on HTTP 404 instead of raising.
+            **kwargs: Additional arguments forwarded to
+                [`request_json`][baclib.client.base.Client.request_json].
+
+        Returns:
+            Deserialized JSON payload, or `None` on HTTP 404 when `allow_404=True`.
+        """
         return self.request_json("POST", endpoint, allow_404=allow_404, **kwargs)
 
     async def apost_json(self, endpoint: str | bytes, *, allow_404: bool = False, **kwargs: Any) -> Any:
-        """Asynchronously perform an HTTP POST request and return parsed JSON."""
+        """Perform an asynchronous HTTP `POST` request and return parsed JSON.
+
+        Args:
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            allow_404: If `True`, return `None` on HTTP 404 instead of raising.
+            **kwargs: Additional arguments forwarded to
+                [`arequest_json`][baclib.client.base.Client.arequest_json].
+
+        Returns:
+            Deserialized JSON payload, or `None` on HTTP 404 when `allow_404=True`.
+        """
         return await self.arequest_json("POST", endpoint, allow_404=allow_404, **kwargs)
 
     # 3. Streaming Binary I/O ------------------------------------------------------------------------------------------
@@ -865,7 +1220,39 @@ class Client:
         decompress: bool = True,
         **kwargs: Any,
     ) -> HttpStreamReader:
-        """Open a context-managed binary [`HttpStreamReader`][baclib.client.base.HttpStreamReader] (`RawIOBase`) for direct consumption by [`BaseReader`][baclib.io.base.BaseReader]."""
+        """Open a context-managed binary stream for direct consumption by `BaseReader`.
+
+        Streams response chunks without buffering the entire HTTP body in memory, supporting
+        lazy gzip decompression and byte-level progress reporting.
+
+        Args:
+            method: HTTP verb such as `"GET"` or `"POST"`.
+            endpoint: Relative path joined against `base_url`, or an absolute URL.
+            chunk_size: Minimum socket read size in bytes (clamped to at least 4096).
+            allow_404: If `True`, return an immediately exhausted stream on HTTP 404 instead
+                of raising `HTTPError`.
+            decompress: If `True`, automatically gunzip streams starting with gzip magic bytes.
+            **kwargs: Additional request options (`params`, `headers`, `json`, `data`, `content`).
+
+        Returns:
+            An open [`HttpStreamReader`][baclib.client.base.HttpStreamReader] implementing
+            `io.RawIOBase`.
+
+        Examples:
+            <!-- live-network -->
+            ```python
+            from baclib.client.base import Client
+            from baclib.io.fasta import FastaReader
+
+            with (
+                Client("https://rest.uniprot.org") as client,
+                client.stream_reader("GET", "uniprotkb/P0A7V0.fasta") as stream,
+                FastaReader(stream) as reader,
+            ):
+                seqs = reader.load()
+                assert len(seqs) == 1
+            ```
+        """
         ep_str = self._to_str(endpoint)
         return HttpStreamReader(
             self,
@@ -886,7 +1273,32 @@ class Client:
         label: str = "",
         report_single: bool = False,
     ) -> list[R]:
-        """Split `items` into chunks of `batch_size`, dispatch `fetch_chunk` concurrently, and report progress."""
+        """Split `items` into fixed-size chunks, dispatch `fetch_chunk` concurrently, and report progress.
+
+        Executes up to `max_concurrency` chunk invocations simultaneously while preserving
+        chunk order in the returned list. Emits batch-level updates to the active
+        [`ProgressReporter`][baclib.client.progress.ProgressReporter] when `label` is non-empty.
+
+        Args:
+            items: Ordered sequence of identifiers or payloads to partition into batches.
+            batch_size: Maximum number of elements per chunk (clamped to at least 1).
+            fetch_chunk: Synchronous callable or `async def` coroutine accepting a chunk
+                sequence and returning the chunk result.
+            label: Optional prefix shown in progress detail messages.
+            report_single: If `True`, emit progress even when `items` fits into a single batch.
+
+        Returns:
+            List of per-chunk results in input batch order (empty list when `items` is empty).
+
+        Examples:
+            ```python
+            from baclib.client.base import Client
+
+            with Client("https://example.org", max_concurrency=2) as client:
+                chunks = client.map_batches(["K02847", "K00844", "K01810"], 2, lambda c: len(c))
+            assert chunks == [2, 1]
+            ```
+        """
         if not items:
             return []
         chunks = list(batched(items, max(1, int(batch_size)), strict=False))
@@ -912,7 +1324,19 @@ class Client:
         return self.map_concurrent(_run_chunk, chunks)
 
     async def amap_concurrent[T, R](self, fn: Callable[[T], Any], items: Iterable[T]) -> list[R]:
-        """Execute `fn` (sync or async) concurrently across `items` bounded by an `asyncio.Semaphore(max_concurrency)`."""
+        """Execute `fn` concurrently across `items` inside an `asyncio` event loop.
+
+        Bounds active tasks with `asyncio.Semaphore(self.max_concurrency)` and preserves the
+        input ordering of `items`. Synchronous callables are offloaded to worker threads via
+        `asyncio.to_thread`.
+
+        Args:
+            fn: Synchronous callable or `async def` coroutine applied to each element.
+            items: Iterable of inputs to process concurrently.
+
+        Returns:
+            List of results corresponding positionally to `items`.
+        """
         item_list = list(items)
         if not item_list:
             return []
@@ -928,7 +1352,28 @@ class Client:
         return list(await asyncio.gather(*(_run_one(x) for x in item_list)))
 
     def map_concurrent[T, R](self, fn: Callable[[T], Any], items: Iterable[T]) -> list[R]:
-        """Execute `fn` (sync or async) concurrently across `items` using `asyncio` bounded by `max_concurrency`."""
+        """Execute `fn` concurrently across `items`, safely bridging sync and running-loop callers.
+
+        Runs [`amap_concurrent`][baclib.client.base.Client.amap_concurrent] directly via
+        `asyncio.run` when no event loop is running on the current thread, or isolates execution
+        on a helper thread when invoked from inside an active event loop.
+
+        Args:
+            fn: Synchronous callable or `async def` coroutine applied to each element.
+            items: Iterable of inputs to process concurrently.
+
+        Returns:
+            List of results corresponding positionally to `items`.
+
+        Examples:
+            ```python
+            from baclib.client.base import Client
+
+            with Client("https://example.org", max_concurrency=2) as client:
+                out = client.map_concurrent(lambda acc: acc.upper(), ["pf00005", "ipr003439"])
+            assert out == ["PF00005", "IPR003439"]
+            ```
+        """
         item_list = list(items)
         if not item_list:
             return []

@@ -166,7 +166,7 @@ def test_single_genome_train_persistence_and_find_equivalence(tmp_path: Path) ->
     assert ti_generic == ti
 
     genes_auto = gf(seqs)
-    genes_pre = gf.find(seqs, training_info=ti_loaded)
+    genes_pre = gf(seqs, training_info=ti_loaded)
     assert len(genes_auto) >= 24
     assert genes_auto == genes_pre
     assert bool(np.any(genes_auto.intervals.strands == 1))
@@ -182,7 +182,7 @@ def test_single_genome_train_persistence_and_find_equivalence(tmp_path: Path) ->
     # Non-SD forced training mode also converges without stack overflow
     ti_nonsd = GeneFinder(force_nonsd=True).train(seqs)
     assert not ti_nonsd.uses_sd
-    genes_nonsd = GeneFinder(force_nonsd=True).find(seqs, training_info=ti_nonsd)
+    genes_nonsd = GeneFinder(force_nonsd=True)(seqs, training_info=ti_nonsd)
     assert len(genes_nonsd) >= 20
 
 
@@ -199,7 +199,7 @@ def test_meta_mode_auto_fallback_closed_mask_and_table1() -> None:
 
     ti_full = GeneFinder().train(_seqs([_synthetic_bacterial_contig(12)]))
     with pytest.raises(ValueError, match="training_info"):
-        GeneFinder(meta=True).find(seqs, training_info=ti_full)
+        GeneFinder(meta=True)(seqs, training_info=ti_full)
 
     # Edge partiality: closed=False predicts edge-truncated CDSs; closed=True forbids them
     body = b"GCTGAAGCCCTGGTTAAAGACCTGATCGAAGCC" * 12

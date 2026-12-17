@@ -1,4 +1,53 @@
-"""Binary-first KEGG REST API client, SoA flatfile/TSV models, and zero-copy batch retrieval (`https://rest.kegg.jp`)."""
+r"""Binary-first KEGG REST API client, SoA flatfile/TSV models, and pathway graph hydration.
+
+Queries the public KEGG REST API (`https://rest.kegg.jp`) for KEGG Orthology (`KO`, e.g.
+`K02847`), metabolic reactions (`R00200`), compounds (`C00031`), pathways (`map00010`),
+modules (`M00001`), organism lists (`/list/genome` enriched with BRITE `br:br08601`), gene
+sequences (`aaseq`/`ntseq`), cross-database ID conversions (`conv`), links (`link`), and
+KGML/Module metabolic graph construction into CSR [`Pathways`][baclib.graph.pathway.Pathways].
+
+No API key is required for academic REST access. [`KeggClient`][baclib.client.kegg.KeggClient]
+enforces KEGG's documented batch limits (at most 10 entries per `/get` call and 100 per
+`/list`, `/conv`, or `/link` call) with conservative default pacing (`polite_delay=0.35` s,
+`max_concurrency=3`) and automatic exponential retries on HTTP `403`, `429`, and `5xx`.
+
+Examples:
+    Parse KEGG 2-column TSV and flatfile payloads offline into SoA batches:
+
+    ```python
+    from baclib.client.kegg import KeggEntries, KeggPairs
+
+    pairs = KeggPairs.from_tsv_bytes(b"ko:K02847\tpath:map00540\nko:K00844\tpath:map00010\n")
+    assert len(pairs) == 2
+    assert pairs[0].source == b"ko:K02847"
+    assert pairs[0].target == b"path:map00540"
+
+    flat = (
+        b"ENTRY       K02847                      KO\n"
+        b"NAME        waaL, rfaL\n"
+        b"DEFINITION  O-antigen ligase\n"
+        b"///\n"
+    )
+    entries = KeggEntries.from_flatfile_bytes(flat)
+    assert entries[0].entry_id == b"K02847"
+    assert entries[0].names == b"waaL;rfaL"
+    ```
+
+    Query KEGG orthology definitions, sequences, and metabolic pathway graphs over the network:
+
+    <!-- live-network -->
+    ```python
+    from baclib.client.kegg import KeggClient
+
+    with KeggClient() as client:
+        entries = client.fetch_entries(["K02847"])
+        links = client.link("pathway", ["ko:K02847"])
+        pathways = client.fetch_pathways(["M00001"], include_cofactors=False)
+        assert len(entries) == 1
+        assert len(links) >= 0
+        assert len(pathways) == 1
+    ```
+"""
 
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -26,7 +75,12 @@ from baclib.types import Types
 
 # 1. Two-Column TSV Records (list / find / conv / link) ----------------------------------------------------------------
 class KeggPair(View["KeggPairs"]):
-    """Zero-copy scalar cursor for a 2-column KEGG TSV row (`source \\t target`)."""
+    r"""Zero-copy scalar cursor for a 2-column KEGG TSV row (`source \t target`).
+
+    Attributes:
+        source: First tab-delimited column bytes (identifier or source key).
+        target: Second tab-delimited column bytes (description, target ID, or `b""`).
+    """
 
     __slots__ = ()
     _batch: KeggPairs
@@ -39,14 +93,33 @@ class KeggPair(View["KeggPairs"]):
 
 
 class KeggPairs(Batch[KeggPair]):
-    """Contiguous Structure-of-Arrays batch of 2-column KEGG TSV pairs (`sources`, `targets`)."""
+    """Contiguous Structure-of-Arrays (SoA) batch of 2-column KEGG TSV pairs.
+
+    Returned by [`KeggClient.list_entries`][baclib.client.kegg.KeggClient.list_entries],
+    [`KeggClient.find`][baclib.client.kegg.KeggClient.find],
+    [`KeggClient.conv`][baclib.client.kegg.KeggClient.conv], and
+    [`KeggClient.link`][baclib.client.kegg.KeggClient.link].
+
+    Attributes:
+        sources: 1D fixed-width byte array of left-column tokens.
+        targets: 1D fixed-width byte array of right-column tokens or descriptions.
+    """
 
     sources: Types.BytesArray
     targets: Types.BytesArray
 
     @classmethod
     def from_tsv_bytes(cls, payloads: bytes | Iterable[bytes]) -> Self:
-        """Parse one or more raw 2-column tab-delimited byte buffers into a `KeggPairs` SoA batch."""
+        r"""Parse one or more raw 2-column tab-delimited KEGG buffers into `KeggPairs`.
+
+        Args:
+            payloads: Single TSV byte buffer or iterable of TSV byte chunks separated by
+                `\t` and newlines.
+
+        Returns:
+            Contiguous [`KeggPairs`][baclib.client.kegg.KeggPairs] SoA batch (empty when no
+            non-blank rows are present).
+        """
         chunks = (payloads,) if isinstance(payloads, bytes) else payloads
         src_list: list[bytes] = []
         dst_list: list[bytes] = []
@@ -67,7 +140,14 @@ class KeggPairs(Batch[KeggPair]):
 
 # 2. Organism Records (/list/genome + /get/br:br08601) -----------------------------------------------------------------
 class KeggOrganism(View["KeggOrganisms"]):
-    """Zero-copy scalar cursor for a KEGG genome/organism entry from `/list/genome`."""
+    """Zero-copy scalar cursor for a KEGG organism entry in [`KeggOrganisms`][baclib.client.kegg.KeggOrganisms].
+
+    Attributes:
+        t_number: KEGG genome T-number identifier bytes (e.g. `b"T00007"`).
+        org_code: 3- or 4-letter KEGG organism code bytes (e.g. `b"eco"`).
+        species_name: Organism/strain display name bytes.
+        phylogeny: Semicolon-delimited taxonomic lineage from BRITE `br:br08601`, or `b""`.
+    """
 
     __slots__ = ()
     _batch: KeggOrganisms
@@ -88,7 +168,14 @@ class KeggOrganism(View["KeggOrganisms"]):
 
 
 class KeggOrganisms(Batch[KeggOrganism]):
-    """Contiguous Structure-of-Arrays batch of KEGG organisms from `/list/genome` and `/get/br:br08601`."""
+    """Contiguous Structure-of-Arrays (SoA) batch of KEGG organisms from `/list/genome`.
+
+    Attributes:
+        t_numbers: 1D fixed-width byte array of KEGG T-numbers (`T#####`).
+        org_codes: 1D fixed-width byte array of KEGG organism codes (`eco`, `bsu`, etc.).
+        species_names: 1D fixed-width byte array of organism names.
+        phylogenies: 1D fixed-width byte array of `;`-delimited taxonomic hierarchies.
+    """
 
     t_numbers: Types.BytesArray
     org_codes: Types.BytesArray
@@ -121,7 +208,27 @@ class KeggOrganisms(Batch[KeggOrganism]):
 
     @classmethod
     def from_tsv_bytes(cls, raw: bytes, *, brite_raw: bytes = b"") -> Self:
-        """Parse `/list/genome` (2-column) or legacy `/list/organism` (4-column) TSV bytes into a `KeggOrganisms` batch."""
+        r"""Parse `/list/genome` or legacy `/list/organism` TSV bytes into `KeggOrganisms`.
+
+        Args:
+            raw: Raw TSV bytes returned by `/list/genome` (2-column) or `/list/organism`
+                (4-column).
+            brite_raw: Optional raw bytes from `/get/br:br08601` used to populate `phylogenies`
+                when the primary table omits taxonomic lineage columns.
+
+        Returns:
+            Contiguous [`KeggOrganisms`][baclib.client.kegg.KeggOrganisms] batch.
+
+        Examples:
+            ```python
+            from baclib.client.kegg import KeggOrganisms
+
+            raw = b"gn:T00007\teco, K-12 MG1655; Escherichia coli K-12 MG1655\n"
+            orgs = KeggOrganisms.from_tsv_bytes(raw)
+            assert orgs[0].t_number == b"T00007"
+            assert orgs[0].org_code == b"eco"
+            ```
+        """
         if not raw:
             return cls.empty()
         brite_map = cls._parse_brite_phylogenies(brite_raw) if brite_raw else {}
@@ -163,7 +270,19 @@ class KeggOrganisms(Batch[KeggOrganism]):
 
 # 3. Flatfile Entry Records (/get/<dbentries>) -------------------------------------------------------------------------
 class KeggEntry(View["KeggEntries"]):
-    """Zero-copy scalar cursor for a parsed KEGG flatfile record."""
+    """Zero-copy scalar cursor for a parsed KEGG flatfile record in [`KeggEntries`][baclib.client.kegg.KeggEntries].
+
+    Attributes:
+        entry_id: Primary KEGG entry identifier (e.g. `b"K02847"`, `b"R00200"`, `b"map00010"`).
+        division: Trailing tokens from the `ENTRY` line (e.g. `b"KO"`, `b"Reaction"`).
+        names: Semicolon-delimited deduplicated tokens parsed from the `NAME` section.
+        definition: Space-joined text from the `DEFINITION` section.
+        organism: First line of the `ORGANISM` section, if present.
+        orthology: Newline-joined lines from the `ORTHOLOGY` section.
+        pathways: Newline-joined lines from the `PATHWAY` section.
+        dblinks: Newline-joined lines from the `DBLINKS` section.
+        raw: Complete unparsed flatfile block bytes preceding the `///` delimiter.
+    """
 
     __slots__ = ()
     _batch: KeggEntries
@@ -204,7 +323,19 @@ class KeggEntry(View["KeggEntries"]):
 
 
 class KeggEntries(Batch[KeggEntry]):
-    """Contiguous Structure-of-Arrays batch of parsed KEGG flatfile records."""
+    """Contiguous Structure-of-Arrays (SoA) batch of parsed KEGG flatfile records.
+
+    Attributes:
+        entry_ids: 1D fixed-width byte array of primary entry identifiers.
+        divisions: 1D fixed-width byte array of KEGG entry division labels.
+        names: 1D fixed-width byte array of `;`-delimited entry names/symbols.
+        definitions: 1D fixed-width byte array of functional definitions.
+        organisms: 1D fixed-width byte array of organism lines.
+        orthologies: 1D fixed-width byte array of `ORTHOLOGY` section blocks.
+        pathways: 1D fixed-width byte array of `PATHWAY` section blocks.
+        dblinks: 1D fixed-width byte array of `DBLINKS` cross-reference blocks.
+        raws: 1D fixed-width byte array of full raw flatfile blocks.
+    """
 
     entry_ids: Types.BytesArray
     divisions: Types.BytesArray
@@ -236,7 +367,16 @@ class KeggEntries(Batch[KeggEntry]):
 
     @classmethod
     def from_flatfile_bytes(cls, payloads: bytes | Iterable[bytes]) -> Self:
-        """Parse one or more `///`-delimited KEGG flatfile byte buffers into a `KeggEntries` SoA batch."""
+        """Parse one or more `///`-delimited KEGG flatfile buffers into `KeggEntries`.
+
+        Args:
+            payloads: Single flatfile byte buffer or iterable of flatfile byte chunks returned
+                by `/get/<dbentries>`.
+
+        Returns:
+            Contiguous [`KeggEntries`][baclib.client.kegg.KeggEntries] batch skipping blocks
+            without an `ENTRY` header.
+        """
         chunks = (payloads,) if isinstance(payloads, bytes) else payloads
         id_l, div_l, name_l, def_l, org_l, orth_l, path_l, dbl_l, raw_l = [], [], [], [], [], [], [], [], []
         for chunk in chunks:
@@ -287,7 +427,28 @@ class KeggEntries(Batch[KeggEntry]):
 
 # 4. KEGG REST Client --------------------------------------------------------------------------------------------------
 class KeggClient(Client):
-    """Binary-first HTTP client for the KEGG REST API (`info`, `list`, `find`, `get`, `conv`, `link`)."""
+    """Binary-first HTTP client for the KEGG REST API (`info`, `list`, `find`, `get`, `conv`, `link`).
+
+    Supports raw REST primitives as well as higher-level SoA loaders for flatfile records
+    ([`fetch_entries`][baclib.client.kegg.KeggClient.fetch_entries]), nucleotide/protein
+    sequences ([`fetch_sequences`][baclib.client.kegg.KeggClient.fetch_sequences]), and
+    reconstructed metabolic graphs ([`fetch_pathways`][baclib.client.kegg.KeggClient.fetch_pathways]).
+
+    Attributes:
+        DEFAULT_BASE_URL: Default KEGG REST API root URL (`https://rest.kegg.jp`).
+
+    Examples:
+        <!-- live-network -->
+        ```python
+        from baclib.client.kegg import KeggClient
+
+        with KeggClient() as client:
+            ko_entries = client.fetch_entries(["K02847", "K00844"])
+            seqs = client.fetch_sequences(["eco:b0002"], seq_type="aaseq")
+            assert len(ko_entries) == 2
+            assert len(seqs) == 1
+        ```
+    """
 
     type GetOption = Literal["aaseq", "ntseq", "image", "image2x", "conf", "kgml", "json"]
     type FindOption = Literal["formula", "exact_mass", "mol_weight", "nop"]
@@ -383,6 +544,19 @@ class KeggClient(Client):
 
     # Core REST Operations (`info`, `list`, `find`, `get`, `conv`, `link`) ---------------------------------------------
     def info(self, database: IdLike = b"kegg") -> bytes:
+        """Fetch release version and entry statistics via `/info/{database}`.
+
+        Translates legacy `b"organism"` requests to `b"genome"` automatically.
+
+        Args:
+            database: KEGG database slug (e.g. `b"kegg"`, `b"ko"`, `b"pathway"`, `b"eco"`).
+
+        Returns:
+            Raw plain-text statistics bytes, or `b""` on HTTP 404.
+
+        Raises:
+            ValueError: If `database` is empty or whitespace-only.
+        """
         if not (db := self._clean_token(database)):
             raise ValueError("KEGG database name must not be empty.")
         return self.get_bytes(f"info/{self._quote_token(b'genome' if db == b'organism' else db)}", allow_404=True)
@@ -390,6 +564,21 @@ class KeggClient(Client):
     def list_entries(
         self, target: IdInput | Types.BytesArray, *, org: IdLike | None = None, batch_size: int = 100
     ) -> KeggPairs:
+        """List entries in a KEGG database or resolve metadata for explicit entry IDs via `/list`.
+
+        Args:
+            target: Single KEGG database name (e.g. `"pathway"`, `"ko"`, `"eco"`), `+`-joined
+                entry list, sequence of entry IDs, or 1D `BytesArray`.
+            org: Optional KEGG organism code scoping `/list/{target}/{org}` (e.g.
+                `target="pathway", org="eco"`).
+            batch_size: Maximum entry IDs batched per `/list` request (capped at 100).
+
+        Returns:
+            Contiguous [`KeggPairs`][baclib.client.kegg.KeggPairs] batch of `(entry_id, label)`.
+
+        Raises:
+            ValueError: If a single `target` token is empty.
+        """
         if isinstance(target, (bytes, str, np.bytes_)):
             clean_t = self._clean_token(target)
             if b"+" not in clean_t:
@@ -411,6 +600,15 @@ class KeggClient(Client):
         return KeggPairs.from_tsv_bytes(chunks)
 
     def list_organisms(self, *, include_phylogeny: bool = True) -> KeggOrganisms:
+        """Fetch all KEGG genomes/organisms via `/list/genome`, optionally enriched with phylogeny.
+
+        Args:
+            include_phylogeny: If `True`, concurrently fetch `/get/br:br08601` to populate
+                semicolon-delimited taxonomic lineages in `phylogenies`.
+
+        Returns:
+            Contiguous [`KeggOrganisms`][baclib.client.kegg.KeggOrganisms] SoA batch.
+        """
         if include_phylogeny:
             genome_raw, brite_raw = self.map_concurrent(
                 lambda ep: self.get_bytes(ep, allow_404=True), ("list/genome", "get/br:br08601")
@@ -419,6 +617,20 @@ class KeggClient(Client):
         return KeggOrganisms.from_tsv_bytes(self.get_bytes("list/genome", allow_404=True))
 
     def find(self, database: IdLike, query: IdLike, *, option: FindOption | None = None) -> KeggPairs:
+        """Search a KEGG database by keyword, formula, or molecular mass via `/find`.
+
+        Args:
+            database: Target KEGG database (e.g. `"ko"`, `"compound"`, `"reaction"`, `"genes"`).
+            query: Search string, chemical formula, or numeric range.
+            option: Optional KEGG `/find` qualifier (`"formula"`, `"exact_mass"`,
+                `"mol_weight"`, or `"nop"`).
+
+        Returns:
+            Contiguous [`KeggPairs`][baclib.client.kegg.KeggPairs] batch of matching entries.
+
+        Raises:
+            ValueError: If `database` or `query` is empty.
+        """
         db, q = self._clean_token(database), self._clean_token(query)
         if not db or not q:
             raise ValueError("KEGG database and query must not be empty.")
@@ -430,6 +642,17 @@ class KeggClient(Client):
     def get(
         self, dbentries: IdInput | Types.BytesArray, *, option: GetOption | None = None, batch_size: int = 10
     ) -> bytes:
+        """Fetch raw `/get/<dbentries>[/<option>]` payload bytes in KEGG-compliant batches.
+
+        Args:
+            dbentries: Single entry ID, `+`-delimited string, sequence of IDs, or 1D `BytesArray`.
+            option: Optional output format suffix (`"aaseq"`, `"ntseq"`, `"image"`, `"image2x"`,
+                `"conf"`, `"kgml"`, or `"json"`).
+            batch_size: Maximum entry IDs per `/get` request (clamped to `[1, 10]`).
+
+        Returns:
+            Newline-concatenated raw bytes across all batches, or `b""` when `dbentries` is empty.
+        """
         ids = self._normalize_entries(dbentries)
         if not ids:
             return b""
@@ -460,13 +683,50 @@ class KeggClient(Client):
         return KeggPairs.from_tsv_bytes(chunks)
 
     def conv(self, target_db: IdLike, source: IdInput | Types.BytesArray, *, batch_size: int = 100) -> KeggPairs:
+        """Convert identifiers between KEGG and external databases via `/conv/{target_db}/{source}`.
+
+        Args:
+            target_db: Target database namespace (e.g. `"uniprot"`, `"ncbi-proteinid"`, `"eco"`).
+            source: Source database namespace or one or more prefixed entry IDs.
+            batch_size: Maximum entry IDs per request (capped at 100).
+
+        Returns:
+            Contiguous [`KeggPairs`][baclib.client.kegg.KeggPairs] mapping source to target IDs.
+
+        Raises:
+            ValueError: If `target_db` is empty.
+        """
         return self._pair_operation("conv", target_db, source, batch_size=batch_size)
 
     def link(self, target_db: IdLike, source: IdInput | Types.BytesArray, *, batch_size: int = 100) -> KeggPairs:
+        """Retrieve cross-database relationships via `/link/{target_db}/{source}`.
+
+        Args:
+            target_db: Target KEGG database (e.g. `"pathway"`, `"ko"`, `"reaction"`, `"enzyme"`).
+            source: Source KEGG database name or one or more entry IDs.
+            batch_size: Maximum entry IDs per request (capped at 100).
+
+        Returns:
+            Contiguous [`KeggPairs`][baclib.client.kegg.KeggPairs] of linked `(source, target)`
+            identifiers.
+
+        Raises:
+            ValueError: If `target_db` is empty.
+        """
         return self._pair_operation("link", target_db, source, batch_size=batch_size)
 
     # High-Level Domain Helpers ----------------------------------------------------------------------------------------
     def fetch_entries(self, dbentries: IdInput | Types.BytesArray, *, batch_size: int = 10) -> KeggEntries:
+        """Fetch and parse one or more KEGG flatfile records into a `KeggEntries` batch.
+
+        Args:
+            dbentries: Single KEGG entry ID, sequence of IDs, or 1D `BytesArray` (e.g.
+                `["K02847", "R00200"]`).
+            batch_size: Maximum entries requested per `/get` call (clamped to `[1, 10]`).
+
+        Returns:
+            Contiguous [`KeggEntries`][baclib.client.kegg.KeggEntries] SoA batch.
+        """
         ids = self._normalize_entries(dbentries)
         if not ids:
             return KeggEntries.empty()
@@ -482,6 +742,18 @@ class KeggClient(Client):
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Seqs:
+        """Fetch amino-acid (`aaseq`) or nucleotide (`ntseq`) FASTA sequences into `Seqs`.
+
+        Args:
+            dbentries: One or more KEGG gene identifiers (e.g. `["eco:b0002", "eco:b0003"]`).
+            seq_type: Sequence alphabet suffix (`"aaseq"` for protein, `"ntseq"` for DNA).
+            batch_size: Maximum entries requested per `/get` call (clamped to `[1, 10]`).
+            truncate_id: If `True`, keep only the first whitespace-delimited FASTA header token.
+            uppercase: If `True`, normalize sequence bytes to ASCII uppercase.
+
+        Returns:
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch (empty if no sequences returned).
+        """
         raw_fasta = self.get(dbentries, option=seq_type, batch_size=batch_size)
         return (
             Seqs.empty()
@@ -667,7 +939,35 @@ class KeggClient(Client):
         include_cofactors: bool = True,
         batch_size: int = 10,
     ) -> Pathways:
-        """Fetch and construct [`Pathways`][baclib.graph.pathway.Pathways] from KEGG Pathway or Module IDs."""
+        """Fetch and synthesize CSR metabolic `Pathways` graphs from KEGG Pathway or Module IDs.
+
+        Combines KEGG flatfile entries, KGML reaction/layout XML (preferring `rn#####` then
+        `ko#####` for `map#####` reference maps), `REACTION` equations, `RCLASS` main reactant
+        pairs, and KO DNF catalyst complexes into [`Pathways`][baclib.graph.pathway.Pathways].
+
+        Args:
+            pathway_ids: One or more KEGG pathway (`"map00010"`, `"eco00010"`) or module
+                (`"M00001"`) identifiers.
+            include_cofactors: If `True`, retain ubiquitous cofactors (ATP, NAD, H2O, etc.)
+                tagged as `TransitionRole.COFACTOR` and expand reactions using full `EQUATION`
+                stoichiometry; if `False`, filter out ubiquitous cofactors.
+            batch_size: Maximum entry IDs requested per `/get` call (clamped to `[1, 10]`).
+
+        Returns:
+            CSR-backed [`Pathways`][baclib.graph.pathway.Pathways] batch with 2D coordinates,
+            metabolite roles, and DNF reaction-catalyst catalogs.
+
+        Examples:
+            <!-- live-network -->
+            ```python
+            from baclib.client.kegg import KeggClient
+
+            with KeggClient() as client:
+                pathways = client.fetch_pathways(["map00010"], include_cofactors=False)
+                assert len(pathways) == 1
+                assert pathways[0].code == b"map00010"
+            ```
+        """
         if not (raw_ids := self._normalize_entries(pathway_ids)) or not (
             clean_pw_ids := [p for pid in raw_ids if (p := self._strip_kegg_prefix(pid))]
         ):

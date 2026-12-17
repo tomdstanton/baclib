@@ -1,4 +1,49 @@
-"""Abstract base classes for streaming, magic-byte decompression, `mmap`, and Structure-of-Arrays batch I/O."""
+r"""Abstract streaming I/O base classes, format registry, and transparent magic-byte decompression.
+
+This module defines the shared I/O substrate underneath every biological file parser and
+serializer in `baclib`. Microbial genomics repositories routinely mix uncompressed assemblies,
+gzipped GenBank records, and seekable Zstandard sequence archives across local disks, object
+stores, and Unix pipes (`stdin`/`stdout`). Rather than forcing callers to detect compression
+codecs manually or inflate multi-gigabyte files onto scratch disk, `_BaseIO`, `BaseReader`, and
+`BaseWriter` unify four capabilities:
+
+- **Format registry & extension mapping** ([`BioFormat`][baclib.io.base.BioFormat]): maps
+  twelve standard bioinformatics formats (`FASTA`, `FASTQ`, `GENBANK`, `GFF`, `GFA`, `MEME`,
+  `TRANSFAC`, `PAF`, `BED`, `VCF`, `HMM`, `NEWICK`) to their canonical file extensions and
+  auto-registers concrete `BaseReader` / `BaseWriter` subclasses via `__init_subclass__`.
+- **Magic-byte compression dispatch**: identifies `.gz` (`\x1f\x8b`), `.bz2` (`BZh`), `.xz`
+  (`\xfd7zXZ\x00`), and `.zst` (`\x28\xb5\x2f\xfd`) purely from leading stream bytes, even when
+  reading from non-seekable pipes or extensionless paths, using
+  [`PeekableReader`][baclib.io.base.PeekableReader] to preserve lookahead bytes without loss.
+- **Bounded-memory streaming**: reads arbitrarily large cohort files in fixed chunks
+  ($O(\text{chunk\_size} + \text{batch\_size})$ RAM) via `iter_batches()` and scalar iteration.
+- **Zero-copy bulk loading**: when loading an unread regular file via `BaseReader.load()`,
+  `BaseReader` maps plain files via OS `mmap`, parallel-decompresses seekable `.zst` files via
+  [`SeekableZstd.decompress_file`][baclib.io.zstd.SeekableZstd.decompress_file], or borrows
+  in-memory `Buffer` objects directly without copying into intermediate Python `bytes`.
+
+Examples:
+    Resolve format enums, strip compression suffixes, and inspect compressed streams without
+    consuming payload bytes:
+
+    ```python
+    import gzip
+    from io import BytesIO
+    from baclib.io.base import BioFormat, PeekableReader, _BaseIO
+
+    assert BioFormat.from_path("GCF_000005845.2_genomic.fna.gz") is BioFormat.FASTA
+    assert BioFormat.resolve("gff3") is BioFormat.GFF
+    assert _BaseIO.strip_compression("NC_000913.3.gbff.zst") == ("NC_000913.3.gbff", "zst")
+
+    gz_payload = gzip.compress(b">NC_000913.3 dnaA\nATGTCACTTTCG\n")
+    assert _BaseIO.detect_compression(gz_payload[:6]) == "gz"
+
+    with _BaseIO.wrap_decompressor(BytesIO(gz_payload)) as stream:
+        assert isinstance(stream, PeekableReader)
+        assert stream.peek(12) == b">NC_000913.3"
+        assert stream.read() == b">NC_000913.3 dnaA\nATGTCACTTTCG\n"
+    ```
+"""
 
 import mmap
 import sys
@@ -21,7 +66,32 @@ from baclib.struct import Batch, View
 
 
 class BioFormat(StrEnum):
-    r"""Genomic, alignment, motif, and phylogenetic file formats managed by [`BioIO`][baclib.io.auto.BioIO]."""
+    r"""Enumeration of biological file formats managed by [`BioIO`][baclib.io.auto.BioIO].
+
+    Each member identifies a canonical bioinformatics text or binary format and exposes its
+    registered file extensions, [`BaseReader`][baclib.io.base.BaseReader] subclass, and
+    optional [`BaseWriter`][baclib.io.base.BaseWriter] subclass. String values are lowercase
+    format names (for example `"fasta"` or `"genbank"`), making `BioFormat` directly usable in
+    CLI options and configuration files.
+
+    Attributes:
+        FASTA: Unaligned nucleotide or protein sequences (`.fasta`, `.fa`, `.fna`, `.ffn`,
+            `.fas`, `.faa`).
+        FASTQ: Sequencing reads with per-base Phred quality scores (`.fastq`, `.fq`).
+        GENBANK: Annotated bacterial chromosomes and plasmids in INSDC flatfile format
+            (`.gb`, `.gbk`, `.gbff`, `.genbank`). Read-only; serialize via `GFF`.
+        GFF: General Feature Format v3 / GTF genomic annotations with optional embedded
+            `##FASTA` sequences (`.gff`, `.gff3`, `.gtf`).
+        GFA: Graphical Fragment Assembly sequence and link graphs (`.gfa`).
+        MEME: Multiple EM for Motif Elicitation position probability matrices (`.meme`).
+        TRANSFAC: TRANSFAC position frequency / count matrices (`.transfac`, `.tf`, `.pfm`).
+        PAF: Pairwise mApping Format tab-delimited sequence alignments (`.paf`).
+        BED: Browser Extensible Data 0-based half-open genomic intervals (`.bed`).
+        VCF: Variant Call Format single-nucleotide and indel records (`.vcf`).
+        HMM: HMMER3 profile hidden Markov models (`.hmm`).
+        NEWICK: Parenthetic phylogenetic tree strings (`.nwk`, `.newick`, `.nhx`, `.tree`,
+            `.tre`).
+    """
 
     FASTA = "fasta"
     FASTQ = "fastq"
@@ -43,19 +113,46 @@ class BioFormat(StrEnum):
 
     @property
     def reader_cls(self) -> type[BaseReader[Any, Any]]:
-        r"""Registered [`BaseReader`][baclib.io.base.BaseReader] subclass for this format."""
+        r"""Registered [`BaseReader`][baclib.io.base.BaseReader] subclass for this format.
+
+        Raises:
+            LookupError: If the reader module for this format has not been imported and
+                registered.
+        """
         if (cls_r := _BaseIO._READER_REGISTRY.get(self)) is None:
             raise LookupError(f"No BaseReader registered for BioFormat.{self.name}.")
         return cls_r
 
     @property
     def writer_cls(self) -> type[BaseWriter[Any, Any]] | None:
-        r"""Registered [`BaseWriter`][baclib.io.base.BaseWriter] subclass for this format (or `None` if read-only)."""
+        r"""Registered [`BaseWriter`][baclib.io.base.BaseWriter] subclass, or `None` if read-only."""
         return _BaseIO._WRITER_REGISTRY.get(self)
 
     @classmethod
     def resolve(cls, fmt: BioFormat | str) -> BioFormat:
-        r"""Resolve a `BioFormat`, format name (`'fasta'`), or file extension (`'.fna.gz'`, `'gff3'`) to `BioFormat`."""
+        r"""Resolve a format enum, name, or filename extension to a `BioFormat` member.
+
+        Accepts case-insensitive format names (`"fasta"`, `"GENBANK"`), bare or dotted file
+        extensions (`"fna"`, `".gff3"`), and compressed suffixes (`"contigs.fna.gz"`).
+
+        Args:
+            fmt: Existing `BioFormat` member, format name, or filename/extension string.
+
+        Returns:
+            Matching canonical `BioFormat` enum member.
+
+        Raises:
+            ValueError: If `fmt` is empty or does not match any supported format or extension.
+
+        Examples:
+            ```python
+            from baclib.io.base import BioFormat
+
+            assert BioFormat.resolve("FASTA") is BioFormat.FASTA
+            assert BioFormat.resolve(".fna.zst") is BioFormat.FASTA
+            assert BioFormat.resolve("gbff") is BioFormat.GENBANK
+            ```
+        """
         if isinstance(fmt, cls):
             return fmt
         token = str(fmt).strip().lower()
@@ -74,7 +171,28 @@ class BioFormat(StrEnum):
 
     @classmethod
     def from_path(cls, filepath: str | Path) -> BioFormat | None:
-        r"""Infer `BioFormat` from a file path's extension (ignoring `.gz`/`.bz2`/`.xz`/`.zst`/`.zstd`), or `None`."""
+        r"""Infer `BioFormat` from a file path's extension, ignoring trailing compression suffixes.
+
+        Strips any recognized trailing compression suffix (`.gz`, `.gzip`, `.bz2`, `.bzip2`,
+        `.xz`, `.lzma`, `.zst`, `.zstd`) before matching the remaining extension against
+        `_BaseIO.EXT_TO_FORMAT`. Returns `None` for `"-"` (`stdin`/`stdout`), extensionless
+        paths, or unrecognized extensions.
+
+        Args:
+            filepath: Filesystem path or filename string to inspect.
+
+        Returns:
+            Inferred `BioFormat` member, or `None` when the extension is absent or unknown.
+
+        Examples:
+            ```python
+            from baclib.io.base import BioFormat
+
+            assert BioFormat.from_path("NC_000913.3.gbk.gz") is BioFormat.GENBANK
+            assert BioFormat.from_path("assembly.gfa.zst") is BioFormat.GFA
+            assert BioFormat.from_path("-") is None
+            ```
+        """
         name = Path(filepath).name
         if not name or name == "-":
             return None
@@ -86,7 +204,28 @@ class BioFormat(StrEnum):
 
 
 class PeekableReader(BufferedIOBase):
-    r"""Non-consuming lookahead binary stream wrapper supporting format & magic-byte header sniffing."""
+    r"""Non-consuming lookahead binary stream wrapper for magic-byte and format sniffing.
+
+    Standard Python pipes (`sys.stdin.buffer`), sockets, and streaming decompressors do not
+    support arbitrary `seek()` rewind after reading a header block. `PeekableReader` buffers
+    peeked bytes in an internal `bytearray` and replays them transparently on subsequent
+    `read()`, `read1()`, or `readinto()` calls, enabling multi-layer compression detection and
+    8 KiB format grammar sniffing in a single forward pass.
+
+    Examples:
+        Peek at leading bytes of an in-memory FASTA stream without advancing the read cursor:
+
+        ```python
+        from io import BytesIO
+        from baclib.io.base import PeekableReader
+
+        with PeekableReader(BytesIO(b">dnaA\nATGGCG\n")) as reader:
+            assert reader.peek(5) == b">dnaA"
+            assert reader.tell() == 0
+            assert reader.read(5) == b">dnaA"
+            assert reader.read() == b"\nATGGCG\n"
+        ```
+    """
 
     __slots__ = ("_raw", "_buf", "_owned", "_close_raw")
 
@@ -97,6 +236,15 @@ class PeekableReader(BufferedIOBase):
         owned: tuple[Any, ...] = (),
         close_raw: bool = True,
     ) -> None:
+        """Initialize the peekable stream wrapper around a binary handle.
+
+        Args:
+            raw: Underlying readable binary stream.
+            owned: Additional outer streams or handles to close in reverse order when this
+                reader closes (used when layering nested decompressors).
+            close_raw: Whether closing this wrapper also closes `raw`. Set `False` when
+                wrapping shared process streams such as `sys.stdin.buffer`.
+        """
         super().__init__()
         self._raw = raw
         self._buf = bytearray()
@@ -104,20 +252,34 @@ class PeekableReader(BufferedIOBase):
         self._close_raw = bool(close_raw)
 
     def readable(self) -> bool:
+        """Return `True`, indicating this stream supports binary reads."""
         return True
 
     @property
     def name(self) -> Any:
+        """Underlying stream name or path, or an empty string if unnamed."""
         return getattr(self._raw, "name", "")
 
     def fileno(self) -> int:
+        """Return the underlying operating-system file descriptor."""
         return int(self._raw.fileno())
 
     def tell(self) -> int:
+        """Return the logical byte position adjusted for unread lookahead buffer bytes."""
         return int(self._raw.tell()) - len(self._buf)
 
     def peek(self, size: int = 8192) -> bytes:
-        r"""Return up to `size` upcoming bytes without advancing the stream position."""
+        r"""Return up to `size` upcoming bytes without advancing the logical stream position.
+
+        Reads from the underlying stream only until at least `max(size, 1)` bytes are buffered
+        or EOF is reached.
+
+        Args:
+            size: Minimum number of lookahead bytes requested (default `8192`).
+
+        Returns:
+            Byte slice of length `<= max(size, 1)` (shorter only at EOF).
+        """
         target = max(int(size), 1)
         while len(self._buf) < target:
             chunk = self._raw.read(max(target - len(self._buf), 8192))
@@ -127,6 +289,14 @@ class PeekableReader(BufferedIOBase):
         return bytes(self._buf[:target])
 
     def read(self, size: int | None = -1) -> bytes:
+        """Read and return up to `size` bytes, draining any buffered lookahead bytes first.
+
+        Args:
+            size: Maximum number of bytes to read. When `None` or negative, reads until EOF.
+
+        Returns:
+            Byte payload drained from the lookahead buffer and underlying stream.
+        """
         if size is None or size < 0:
             rest = self._raw.read()
             if not self._buf:
@@ -156,6 +326,15 @@ class PeekableReader(BufferedIOBase):
         return b"".join(parts) if len(parts) != 1 else parts[0]
 
     def read1(self, size: int = -1) -> bytes:
+        """Read up to `size` bytes using at most one underlying stream read call.
+
+        Args:
+            size: Maximum byte count to return; when negative, returns all currently buffered
+                lookahead bytes or performs a single 64 KiB read from the underlying stream.
+
+        Returns:
+            Chunk of bytes read from the lookahead buffer or a single underlying `read()`.
+        """
         if self._buf:
             if size < 0 or size >= len(self._buf):
                 out = bytes(self._buf)
@@ -169,6 +348,14 @@ class PeekableReader(BufferedIOBase):
         return chunk if isinstance(chunk, bytes) else bytes(chunk)
 
     def readinto(self, b: Buffer) -> int:
+        """Read bytes into a pre-allocated writable buffer `b`.
+
+        Args:
+            b: Writable PEP 688 byte buffer (such as `bytearray` or writable `memoryview`).
+
+        Returns:
+            Number of bytes copied into `b` (`0` at EOF).
+        """
         mv = memoryview(b).cast("B")
         data = self.read(len(mv))
         n = len(data)
@@ -176,6 +363,7 @@ class PeekableReader(BufferedIOBase):
         return n
 
     def close(self) -> None:
+        """Clear buffered lookahead bytes and close owned handles and (if enabled) `raw`."""
         if not self.closed:
             self._buf.clear()
             try:
@@ -188,7 +376,24 @@ class PeekableReader(BufferedIOBase):
 
 
 class _BaseIO:
-    r"""Shared file-extension validation, magic-byte compression detection, and generic type introspection."""
+    r"""Shared format registry, compression codec dispatcher, and generic type mixin.
+
+    Subclasses inherit automatic filename-regex compilation, generic `[T, B]` scalar/batch type
+    extraction, and registration into the central `_READER_REGISTRY` / `_WRITER_REGISTRY`
+    tables via `__init_subclass__`. Compression codecs are normalized to four canonical keys
+    (`"gz"`, `"bz2"`, `"xz"`, `"zst"`), with `.zst` routed through
+    [`SeekableZstd`][baclib.io.zstd.SeekableZstd] so multi-frame Zstandard files support
+    parallel decompression and $O(\log F)$ random access.
+
+    Attributes:
+        FORMAT_EXTENSIONS: Mapping from each [`BioFormat`][baclib.io.base.BioFormat] to its
+            canonical lowercase filename extensions (without leading dots).
+        EXT_TO_FORMAT: Reverse lookup table mapping lowercase extensions to `BioFormat`.
+        MAGIC_GZIP: Leading 2-byte gzip magic header (`b"\x1f\x8b"`).
+        MAGIC_BZIP2: Leading 3-byte bzip2 magic header (`b"BZh"`).
+        MAGIC_XZ: Leading 6-byte XZ magic header (`b"\xfd7zXZ\x00"`).
+        MAGIC_ZSTD: Leading 4-byte Zstandard frame magic (`b"\x28\xb5\x2f\xfd"`).
+    """
 
     _FORMAT: ClassVar[BioFormat | None] = None
     _EXTENSIONS: ClassVar[tuple[str, ...]] = ()
@@ -246,12 +451,17 @@ class _BaseIO:
 
     @property
     def format(self) -> BioFormat:
-        r"""Canonical [`BioFormat`][baclib.io.base.BioFormat] handled by this reader or writer."""
+        r"""Canonical [`BioFormat`][baclib.io.base.BioFormat] handled by this reader or writer.
+
+        Raises:
+            AttributeError: If the concrete subclass does not declare `_FORMAT`.
+        """
         if (fmt := type(self)._FORMAT) is None:
             raise AttributeError(f"{type(self).__name__} does not declare a BioFormat.")
         return fmt
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Compile format filename regexes, bind generic `[T, B]` types, and register concrete subclasses."""
         super().__init_subclass__(**kwargs)
         if cls._FORMAT is not None and not cls._EXTENSIONS:
             cls._EXTENSIONS = cls.FORMAT_EXTENSIONS[cls._FORMAT]
@@ -289,7 +499,19 @@ class _BaseIO:
 
     @classmethod
     def normalize_compression(cls, compression: str | None) -> str | None:
-        r"""Normalize a compression specifier (`'gz'`, `'zst'`, `'xz'`, `'bz2'`, or `None`) to canonical form."""
+        r"""Normalize a compression specifier to canonical short form (`'gz'`, `'bz2'`, `'xz'`, `'zst'`, or `None`).
+
+        Args:
+            compression: Compression codec name or suffix (for example `".gzip"`, `"zstd"`,
+                `"none"`, `"plain"`, or `None`).
+
+        Returns:
+            Canonical codec key (`"gz"`, `"bz2"`, `"xz"`, `"zst"`), or `None` for uncompressed
+            I/O.
+
+        Raises:
+            ValueError: If `compression` is not a recognized codec name.
+        """
         if compression is None:
             return None
         key = compression.strip().lstrip(".").lower()
@@ -301,7 +523,15 @@ class _BaseIO:
 
     @classmethod
     def strip_compression(cls, name: str | Path) -> tuple[str, str | None]:
-        r"""Split an optional trailing compression suffix (`.gz`, `.bz2`, `.xz`, `.zst`) from `name`."""
+        r"""Split an optional trailing compression suffix from a path or filename string.
+
+        Args:
+            name: File path or filename to inspect (for example `"NC_000913.3.fna.zst"`).
+
+        Returns:
+            Tuple `(stem, codec)` where `stem` has the recognized compression extension removed
+            and `codec` is the canonical key (`"gz"`, `"bz2"`, `"xz"`, `"zst"`) or `None`.
+        """
         s = str(name)
         if "." not in s:
             return s, None
@@ -312,7 +542,22 @@ class _BaseIO:
 
     @classmethod
     def wrap_compressor(cls, handle: IO[bytes] | BufferedIOBase | RawIOBase, compression: str) -> IO[bytes]:
-        r"""Wrap writable `handle` in a streaming `.gz`, `.bz2`, `.xz`, or `.zst` compressor."""
+        r"""Wrap a writable binary handle in a streaming compressor for the requested codec.
+
+        Routes `"zst"` through [`SeekableZstdFile`][baclib.io.zstd.SeekableZstdFile] so
+        compressed outputs automatically include independent frames and a `0x8F92EAB1` seek
+        table.
+
+        Args:
+            handle: Writable binary output stream.
+            compression: Compression specifier (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or aliases).
+
+        Returns:
+            Writable compressed binary stream wrapping `handle`.
+
+        Raises:
+            ValueError: If `compression` is unsupported or resolves to `None`.
+        """
         canon = cls.normalize_compression(compression)
         match canon:
             case "gz":
@@ -333,7 +578,23 @@ class _BaseIO:
         *,
         compression: str | None = None,
     ) -> tuple[IO[bytes], bool]:
-        r"""Open `dest` (`Path`, `'-'` for `stdout`, or writable `IO[bytes]`) and return `(handle, close_on_exit)`."""
+        r"""Open a writable binary stream for a path, `stdout` (`'-'`), or existing handle.
+
+        When `dest` is a filesystem path and `compression` is `None`, compression is inferred
+        from any trailing `.gz`, `.bz2`, `.xz`, or `.zst` suffix. Explicit `compression` always
+        takes precedence.
+
+        Args:
+            dest: Destination filesystem path, `"-"` for `sys.stdout.buffer`, or an open
+                writable binary handle.
+            compression: Optional explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`,
+                or `None`).
+
+        Returns:
+            Tuple `(handle, close_on_exit)` indicating the opened writable binary stream and
+            whether the caller owns closing it (set `False` for raw `stdout` or caller-owned
+            handles without a newly added compressor wrapper).
+        """
         explicit_comp = cls.normalize_compression(compression)
         if isinstance(dest, (str, Path)):
             if str(dest) == "-":
@@ -351,7 +612,17 @@ class _BaseIO:
 
     @classmethod
     def detect_compression(cls, header: bytes) -> str | None:
-        r"""Identify `.gz`, `.bz2`, `.xz`, or `.zst` compression strictly from leading magic bytes."""
+        r"""Identify compression codec strictly from leading magic bytes.
+
+        Checks gzip (`\x1f\x8b`), Zstandard (`\x28\xb5\x2f\xfd`), bzip2 (`BZh`), and XZ
+        (`\xfd7zXZ\x00`) signatures in at most 6 leading bytes.
+
+        Args:
+            header: Leading byte slice (up to 6 bytes) peeked from a stream or buffer.
+
+        Returns:
+            Canonical codec key (`"gz"`, `"zst"`, `"bz2"`, `"xz"`), or `None` if uncompressed.
+        """
         if header.startswith(cls.MAGIC_GZIP):
             return "gz"
         if header.startswith(cls.MAGIC_ZSTD):
@@ -364,7 +635,17 @@ class _BaseIO:
 
     @classmethod
     def wrap_decompressor(cls, handle: IO[bytes] | BufferedIOBase | RawIOBase) -> PeekableReader:
-        r"""Wrap `handle` in a `PeekableReader`, transparently layering decompressors when magic bytes match."""
+        r"""Wrap `handle` in a `PeekableReader`, layering decompressors whenever magic bytes match.
+
+        Peeks up to 6 bytes per layer and recursively wraps matching gzip, bzip2, XZ, or
+        Seekable Zstandard decompressors (up to 4 nested layers) without losing lookahead bytes.
+
+        Args:
+            handle: Readable binary stream (compressed or plain, seekable or non-seekable).
+
+        Returns:
+            `PeekableReader` positioned at byte 0 of the decompressed payload.
+        """
         owned: list[Any] = []
         cur: PeekableReader = handle if isinstance(handle, PeekableReader) else PeekableReader(handle)
         for _ in range(4):
@@ -425,14 +706,26 @@ class _BaseIO:
 
 
 class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
-    r"""Abstract base class for chunked binary stream readers and SoA batch loaders.
+    r"""Abstract base class for chunked binary stream readers and Structure-of-Arrays batch loaders.
 
-    Subclasses declare `_EXTENSIONS` and implement `_iter_records`
-    (and optionally override [`load`][baclib.io.base.BaseReader.load] for vectorized batch loading).
+    Concrete subclasses (such as [`FastaReader`][baclib.io.fasta.FastaReader]) declare `_FORMAT`
+    and implement `_iter_records()`, and may override `sniff()`, `iter_batches()`, and `load()`
+    to dispatch directly to Rust SIMD batch parsers. Unread regular files opened with
+    [`from_file`][baclib.io.base.BaseReader.from_file] automatically take a zero-copy `mmap`
+    path (or Rayon-parallel decompression for seekable `.zst` files) during bulk `load()`.
 
-    Args:
-        handle: Open binary stream (`IO[bytes]`).
-        chunk_size: Read buffer size in bytes for streaming iteration (default 4 MiB).
+    Examples:
+        Read records either as a single contiguous `Batch` or in bounded streaming chunks:
+
+        ```python
+        from baclib.io.fasta import FastaReader
+
+        raw = b">NC_000913.3_dnaA\nATGTCACTTTCG\n>NC_000913.3_recA\nATGGCTATCGAC\n"
+        with FastaReader.from_bytes(raw) as reader:
+            batch = reader.load()
+        assert len(batch) == 2
+        assert batch.ids.tolist() == [b"NC_000913.3_dnaA", b"NC_000913.3_recA"]
+        ```
     """
 
     __slots__ = (
@@ -449,7 +742,13 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         handle: IO[bytes] | BufferedIOBase | RawIOBase,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        """Initialize the stateful stream reader."""
+        """Initialize the stateful binary stream reader.
+
+        Args:
+            handle: Open readable binary stream positioned at the start of the payload.
+            chunk_size: Read buffer size in bytes for chunked streaming iteration (default
+                4 MiB).
+        """
         self._handle = handle
         self._chunk_size = chunk_size
         self._raw_bytes: Buffer | None = None
@@ -459,7 +758,15 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Return `True` when `peek` matches this reader's uncompressed leading byte grammar."""
+        r"""Return `True` when `peek` matches this reader's uncompressed leading byte grammar.
+
+        Args:
+            peek: Leading uncompressed byte slice (typically up to 8 KiB) from a candidate
+                stream.
+
+        Returns:
+            `True` if `peek` conforms to this format's header signature, else `False`.
+        """
         del peek
         return False
 
@@ -469,7 +776,19 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         data: Buffer,
         **kwargs: Any,
     ) -> Self:
-        """Construct a reader from an in-memory binary buffer (`bytes`, `bytearray`, `memoryview`, or `Buffer`)."""
+        """Construct a reader from an in-memory binary buffer with automatic decompression.
+
+        Inspects leading magic bytes of `data`; if compressed, wraps a `BytesIO` stream in
+        `wrap_decompressor()`. For uncompressed buffers, retains a direct zero-copy reference
+        to `data` so bulk `load()` avoids copying bytes.
+
+        Args:
+            data: In-memory PEP 688 byte buffer (`bytes`, `bytearray`, `memoryview`, etc.).
+            **kwargs: Format-specific keyword arguments forwarded to `__init__`.
+
+        Returns:
+            Initialized reader positioned at byte 0 of `data`.
+        """
         hdr = bytes(memoryview(data)[:6])
         if cls.detect_compression(hdr) is not None:
             return cls(cls.wrap_decompressor(BytesIO(data)), **kwargs)
@@ -516,7 +835,23 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         filepath: str | Path,
         **kwargs: Any,
     ) -> Self:
-        """Open a plain or compressed (`.gz`, `.bz2`, `.xz`, `.zst`, `.zstd`) file for reading."""
+        """Open a plain or compressed file for streaming or batch reading.
+
+        Detects `.gz`, `.bz2`, `.xz`, and `.zst` compression from magic bytes first (falling
+        back to filename suffix) and accepts extensionless paths when `cls.sniff()` matches.
+
+        Args:
+            filepath: Path to the input file on disk.
+            **kwargs: Format-specific keyword arguments forwarded to `__init__`.
+
+        Returns:
+            Open reader ready for iteration, `iter_batches()`, or `load()`.
+
+        Raises:
+            FileNotFoundError: If `filepath` does not exist.
+            NotImplementedError: If neither the filename extension nor sniffed header matches
+                this reader's format.
+        """
         return cls(cls._open_path(filepath, mode="rb"), **kwargs)
 
     def __iter__(self) -> Self:
@@ -524,16 +859,16 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         return self
 
     def __next__(self) -> T:
-        """Fetch the next scalar record from the stream."""
+        """Fetch the next scalar `View` record from the stream."""
         self._stream_started = True
         return next(self._stream)
 
     def __enter__(self) -> Self:
-        """Enter the runtime context for the reader."""
+        """Enter the context manager and return this reader."""
         return self
 
     def __exit__(self, *_: object) -> None:
-        """Exit the runtime context and close the underlying binary stream."""
+        """Exit the context manager and close any `mmap` view and underlying stream."""
         self.close()
 
     @property
@@ -542,7 +877,7 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         return bool(getattr(self._handle, "closed", False))
 
     def close(self) -> None:
-        """Close any memory-mapped view and the underlying binary stream."""
+        """Release any memory-mapped view and close the underlying binary stream."""
         if self._mmap is not None:
             mm = self._mmap
             self._mmap = None
@@ -569,7 +904,24 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         """Stateful generator yielding scalar view records across chunk boundaries."""
 
     def iter_batches(self, batch_size: int = 4096) -> Iterator[B]:
-        r"""Stream contiguous Structure-of-Arrays `Batch` chunks of up to `batch_size` records."""
+        r"""Stream contiguous Structure-of-Arrays `Batch` chunks of up to `batch_size` records.
+
+        Keeps peak memory proportional to `batch_size` ($O(\text{batch\_size})$ RAM) rather than
+        total file size, allowing cohort-scale streaming into downstream
+        [`Tool`][baclib.pipeline.Tool] pipelines or [`BatchWriter`][baclib.io.store.BatchWriter]
+        stores.
+
+        Args:
+            batch_size: Maximum number of records per yielded `Batch` (must be `>= 1`).
+
+        Yields:
+            Contiguous Structure-of-Arrays `Batch` instances of length `<= batch_size`.
+
+        Raises:
+            ValueError: If `batch_size < 1`.
+            TypeError: If the subclass neither parameterizes `BaseReader[T, B]` nor overrides
+                `iter_batches()`.
+        """
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
         if (batch_cls := type(self)._batch_cls) is None:
@@ -579,7 +931,19 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
             yield batch_cls.from_list(chunk)
 
     def load(self, limit: int | None = None) -> B:
-        """Load the stream into memory as a contiguous Structure-of-Arrays `Batch` (up to `limit` records)."""
+        """Load remaining records from the stream into a single contiguous `Batch`.
+
+        Args:
+            limit: Optional maximum number of records to read. When `None`, reads until EOF;
+                when `<= 0`, returns an empty `Batch`.
+
+        Returns:
+            Contiguous Structure-of-Arrays `Batch` containing the loaded records.
+
+        Raises:
+            TypeError: If the subclass neither parameterizes `BaseReader[T, B]` nor overrides
+                `load()`.
+        """
         if (batch_cls := type(self)._batch_cls) is None:
             raise TypeError(f"{type(self).__name__} must parameterize BaseReader[T, B] or override load().")
         if limit is not None:
@@ -590,11 +954,24 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
 class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
     r"""Abstract base class for binary stream writers and one-shot byte/file serializers.
 
-    Subclasses declare `_EXTENSIONS` and implement `_format_scalar`
-    (plus optional `_header` and vectorized `_format_batch`).
+    Concrete subclasses declare `_FORMAT` and implement `_format_scalar()`, and may also
+    implement `_header()` for one-time header emission and `_format_batch_buffer()` for
+    zero-copy Rust SIMD batch serialization. File outputs opened through
+    [`from_file`][baclib.io.base.BaseWriter.from_file] or
+    [`to_file`][baclib.io.base.BaseWriter.to_file] automatically apply `.gz`, `.bz2`, `.xz`, or
+    seekable `.zst` compression based on the destination suffix.
 
-    Args:
-        handle: Open writable binary stream (`IO[bytes]`).
+    Examples:
+        Serialize a `Seqs` batch to FASTA bytes via `FastaWriter`:
+
+        ```python
+        from baclib.io.fasta import FastaWriter
+        from baclib.seq.models import Seqs
+
+        seqs = Seqs.from_parts([b"NC_000913.3"], [b"ATGTCACTTTCG"])
+        payload = FastaWriter.to_bytes(seqs)
+        assert payload == b">NC_000913.3\nATGTCACTTTCG\n"
+        ```
     """
 
     __slots__ = (
@@ -607,7 +984,11 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         self,
         handle: IO[bytes] | BufferedIOBase | RawIOBase,
     ) -> None:
-        """Initialize the stateful stream writer."""
+        """Initialize the stateful binary stream writer.
+
+        Args:
+            handle: Open writable binary stream receiving serialized bytes.
+        """
         self._handle = handle
         self._wrote_header = False
         self._close_handle = True
@@ -618,7 +999,16 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         buf: BytesIO | None = None,
         **kwargs: Any,
     ) -> Self:
-        """Construct a writer backed by an in-memory `BytesIO` buffer."""
+        """Construct a writer backed by an in-memory `BytesIO` buffer.
+
+        Args:
+            buf: Optional existing `BytesIO` buffer to append into. Allocates a fresh buffer
+                when `None`.
+            **kwargs: Format-specific keyword arguments forwarded to `__init__`.
+
+        Returns:
+            Initialized writer targeting the in-memory `BytesIO` buffer.
+        """
         return cls(buf if buf is not None else BytesIO(), **kwargs)
 
     @classmethod
@@ -627,19 +1017,34 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         filepath: str | Path,
         **kwargs: Any,
     ) -> Self:
-        """Open a plain or compressed (`.gz`, `.bz2`, `.xz`, `.zst`, `.zstd`) file for writing."""
+        """Open a plain or compressed file for streaming serialization.
+
+        Automatically wraps the output file in a gzip, bzip2, XZ, or Seekable Zstandard
+        compressor when `filepath` ends in `.gz`, `.bz2`, `.xz`, or `.zst`/`.zstd`.
+
+        Args:
+            filepath: Destination file path whose stem matches this writer's format extension.
+            **kwargs: Format-specific keyword arguments forwarded to `__init__`.
+
+        Returns:
+            Open writer ready for `write()` calls.
+
+        Raises:
+            NotImplementedError: If `filepath` does not carry a supported extension for this
+                format.
+        """
         return cls(cls._open_path(filepath, mode="wb"), **kwargs)
 
     def __enter__(self) -> Self:
-        """Enter the runtime context for the writer."""
+        """Enter the context manager and return this writer."""
         return self
 
     def __exit__(self, *_: object) -> None:
-        """Exit the runtime context and close the underlying binary stream."""
+        """Exit the context manager and flush or close the underlying stream."""
         self.close()
 
     def flush(self) -> None:
-        """Flush buffered bytes to the underlying stream."""
+        """Flush buffered bytes to the underlying output stream."""
         self._handle.flush()
 
     @property
@@ -648,14 +1053,21 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         return bool(getattr(self._handle, "closed", False))
 
     def close(self) -> None:
-        """Flush or close the underlying binary stream."""
+        """Close owned output streams or flush borrowed streams such as `stdout`."""
         if self._close_handle:
             self._handle.close()
         else:
             self._handle.flush()
 
     def getvalue(self) -> bytes:
-        """Return the written bytes when backed by an in-memory `BytesIO` buffer."""
+        """Return all serialized bytes when backed by an in-memory `BytesIO` buffer.
+
+        Returns:
+            Concatenated `bytes` written to the in-memory buffer so far.
+
+        Raises:
+            TypeError: If this writer is backed by a file or non-`BytesIO` stream.
+        """
         if isinstance(self._handle, BytesIO):
             return self._handle.getvalue()
         raise TypeError(f"{type(self).__name__} is not backed by an in-memory BytesIO buffer.")
@@ -689,8 +1101,14 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
     def write(self, data: T | B | Iterable[T]) -> int:
         """Write a scalar record, a `Batch`, or an iterable of records to the stream.
 
+        Emits the format header once on the first call if `_header()` is non-empty, then
+        dispatches `Batch` inputs to the vectorized zero-copy `_format_batch_buffer()` path.
+
+        Args:
+            data: Single scalar `View` record, full `Batch`, or iterable of scalar records.
+
         Returns:
-            int: Total number of bytes written in this call.
+            Total number of bytes written to the underlying stream in this call.
         """
         written = 0
         if not self._wrote_header:
@@ -715,7 +1133,15 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         data: T | B | Iterable[T],
         **kwargs: Any,
     ) -> bytes:
-        """Serialize a scalar record, `Batch`, or iterable of records directly to `bytes`."""
+        """Serialize a scalar record, `Batch`, or iterable of records directly to `bytes`.
+
+        Args:
+            data: Record, `Batch`, or iterable of records to serialize.
+            **kwargs: Format-specific keyword arguments forwarded to `__init__`.
+
+        Returns:
+            Serialized payload as a `bytes` object.
+        """
         buf = BytesIO()
         writer = cls(buf, **kwargs)
         writer.write(data)
@@ -728,7 +1154,17 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         data: T | B | Iterable[T],
         **kwargs: Any,
     ) -> Path:
-        """Serialize a scalar record, `Batch`, or iterable of records to a plain or compressed file."""
+        """Serialize a scalar record, `Batch`, or iterable of records to a plain or compressed file.
+
+        Args:
+            filepath: Output file path (compression inferred automatically from `.gz`, `.bz2`,
+                `.xz`, or `.zst` suffix).
+            data: Record, `Batch`, or iterable of records to serialize.
+            **kwargs: Format-specific keyword arguments forwarded to `__init__`.
+
+        Returns:
+            Resolved `Path` pointing to the written file.
+        """
         path = Path(filepath)
         with cls.from_file(path, **kwargs) as writer:
             writer.write(data)

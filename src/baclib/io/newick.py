@@ -1,4 +1,52 @@
-r"""Newick phylogenetic tree (`.nwk` / `.newick`) streaming and CSR-native `PhyloTrees` I/O."""
+r"""Newick phylogenetic tree (`.nwk`, `.newick`) streaming readers and writers for `PhyloTrees`.
+
+Newick is the standard parenthetical grammar `(A:0.1,B:0.2)95:0.05;` for representing
+bacterial core-genome phylogenies, cgMLST dendrograms, and bootstrap replicate forests.
+Both [`NewickReader`][baclib.io.newick.NewickReader] and
+[`NewickWriter`][baclib.io.newick.NewickWriter] use strictly iterative traversals (avoiding
+Python recursion limits on deep thousand-tip microbial trees) backed by CSR-native
+[`PhyloTrees`][baclib.phylo.models.PhyloTrees].
+
+Encoding & round-trip conventions:
+    - **1-based taxon identifiers**: Leaf (and named internal) labels map to 1-based
+      `taxon_id = index + 1` into the `taxa` byte array returned by
+      [`NewickReader.parse_with_taxa`][baclib.io.newick.NewickReader.parse_with_taxa];
+      `taxon_id == 0` denotes an unlabeled internal node.
+    - **Branch lengths**: Colon-delimited edge lengths (`:0.05`) are stored on
+      [`PhyloEdge`][baclib.phylo.models.PhyloEdge] in IEEE-754 float16 (preserving ~3–4
+      significant digits across round-trips), and the root incoming branch length is
+      normalized to `0.0`.
+    - **Bootstrap support**: Numeric labels on internal nodes not matching an explicit taxon
+      name are parsed as support values stored in `PhyloNode.SUPPORT` (`0..100`); fractional
+      values containing a decimal point in `[0.0, 1.0]` (e.g., `0.88`) are rescaled by
+      $\times 100$ (`88`). Unannotated nodes carry `PhyloNode.UNANNOTATED_SUPPORT`.
+    - **Quoting & comments**: Single-quoted labels (`'AB307-0294'` with `''` escaping)
+      preserve spaces and Newick punctuation, and nested `[...]` / `[&&NHX:...]` comments
+      outside quotes are stripped cleanly before parsing.
+
+Examples:
+    Parse a tree with quoted labels, an NHX comment, and mixed integer/fractional bootstrap
+    supports, then verify patristic-distance round-trip fidelity:
+
+    ```python
+    import numpy as np
+    from baclib.io.newick import NewickReader, NewickWriter
+
+    nwk = b"((Z2491:0.12,'AB307-0294':0.18)[&&NHX:S=cladeA]95:0.25,(B5055:0.05,K12:0.07)0.88:0.15);\n"
+    trees, taxa = NewickReader.parse_with_taxa(nwk)
+    assert len(trees) == 1
+    assert taxa.tolist() == [b"Z2491", b"AB307-0294", b"B5055", b"K12"]
+    assert {95, 88}.issubset(set(trees.supports.tolist()))
+
+    out = NewickWriter.to_bytes(trees, taxa=taxa)
+    rt_trees, _ = NewickReader.parse_with_taxa(out, taxa=taxa)
+    np.testing.assert_allclose(
+        rt_trees.patristic_distances(tips_only=True),
+        trees.patristic_distances(tips_only=True),
+        atol=1e-2,
+    )
+    ```
+"""
 
 from collections.abc import Buffer, Iterator, Sequence
 from io import BufferedIOBase, RawIOBase
@@ -12,7 +60,12 @@ from baclib.types import Types
 
 
 class _BaseNewick:
-    r"""Shared Newick lexical constants, comment stripper, and quote escaping utilities."""
+    r"""Shared Newick lexical constants, comment stripper, and quote escaping utilities.
+
+    Attributes:
+        DELIMS: Byte values acting as unquoted Newick token delimiters.
+        NEEDS_QUOTE: Byte values requiring single-quote wrapping on serialization.
+    """
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.NEWICK
     DELIMS: ClassVar[frozenset[int]] = frozenset(b"(),:;[] \t\r\n")
@@ -81,7 +134,30 @@ class _BaseNewick:
 
 
 class NewickReader(_BaseNewick, BaseReader[PhyloTree, PhyloTrees]):
-    r"""Iterative Newick parser producing CSR-native [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batches."""
+    r"""Iterative Newick parser producing CSR-native `PhyloTrees` batches.
+
+    Parses one or more `;`-delimited Newick trees without recursion, stripping `[...]` and
+    `[&&NHX:...]` comments outside single-quoted labels, decoding branch lengths into
+    [`PhyloEdge`][baclib.phylo.models.PhyloEdge], and extracting integer (`0..100`) or
+    fractional (`0.0..1.0`) internal-node bootstrap supports into
+    [`PhyloNode`][baclib.phylo.models.PhyloNode].
+
+    Pass a fixed `taxa` sequence to enforce a shared 1-based taxon table across trees, or
+    omit `taxa` and call [`parse_with_taxa`][baclib.io.newick.NewickReader.parse_with_taxa] to
+    auto-discover labels in first-seen order.
+
+    Examples:
+        Parse multiple `;`-delimited trees sharing a common discovered taxon vocabulary:
+
+        ```python
+        from baclib.io.newick import NewickReader
+
+        forest = b"(Z2491:0.1,B5055:0.2);\n(B5055:0.15,Z2491:0.25);\n"
+        trees, taxa = NewickReader.parse_with_taxa(forest)
+        assert len(trees) == 2
+        assert taxa.tolist() == [b"Z2491", b"B5055"]
+        ```
+    """
 
     __slots__ = ("_taxa",)
 
@@ -92,12 +168,30 @@ class NewickReader(_BaseNewick, BaseReader[PhyloTree, PhyloTrees]):
         taxa: Sequence[bytes | str] | Types.BytesArray | None = None,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
+        r"""Initialize the stateful Newick stream reader.
+
+        Args:
+            handle: Open binary stream yielding uncompressed Newick bytes.
+            taxa: Optional fixed taxon label table (`taxon_id = index + 1`). When provided,
+                any unrecognized leaf/internal taxon label raises `KeyError`; when `None`,
+                labels are registered dynamically in first-seen order.
+            chunk_size: Read buffer size in bytes for streaming chunk reads.
+        """
         self._taxa = taxa
         super().__init__(handle, chunk_size=chunk_size)
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Return `True` when `peek` matches a Newick parenthetical tree grammar `( ... );`."""
+        r"""Check whether leading uncompressed bytes match Newick parenthetical syntax.
+
+        Args:
+            peek: Leading uncompressed byte slice sampled from the input stream.
+
+        Returns:
+            `True` when `peek` (after optional whitespace and leading `[...]` comments) starts
+            with `(` and maintains balanced parentheses up to a terminating `;` (or stays
+            balanced across an 8 KiB prefix for very large trees).
+        """
         s = peek.lstrip(b" \t\r\n")
         while s.startswith(b"["):
             end_c = s.find(b"]")
@@ -304,7 +398,40 @@ class NewickReader(_BaseNewick, BaseReader[PhyloTree, PhyloTrees]):
         taxa: Sequence[bytes | str] | Types.BytesArray | None = None,
         limit: int | None = None,
     ) -> tuple[PhyloTrees, Types.BytesArray]:
-        r"""Parse Newick bytes into `(PhyloTrees, taxa_labels)` (`taxon_id = index + 1`)."""
+        r"""Parse Newick bytes into a `(PhyloTrees, taxa_labels)` pair.
+
+        Strips `[...]` comments, splits `;`-terminated tree statements, and encodes each tree
+        iteratively into [`PhyloTrees`][baclib.phylo.models.PhyloTrees] with 1-based taxon IDs
+        (`taxon_id = index + 1` into `taxa_labels`).
+
+        Args:
+            raw: Uncompressed Newick byte buffer containing one or more `;`-terminated trees.
+            taxa: Optional fixed sequence of taxon labels (`bytes` or UTF-8 `str`). When
+                `None`, taxon labels are discovered dynamically across all parsed trees.
+            limit: Maximum number of trees to parse, or `None` to parse all trees.
+
+        Returns:
+            Tuple of the parsed [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batch and the
+            1D byte array of taxon labels indexed by `taxon_id - 1`.
+
+        Raises:
+            ValueError: If a tree statement is missing its trailing `;` or has unbalanced
+                parentheses or unexpected tokens.
+            KeyError: If `taxa` is explicitly supplied and a tree contains an unlisted taxon
+                label.
+
+        Examples:
+            Parse a single tree with bootstrap support and retrieve its taxon table:
+
+            ```python
+            from baclib.io.newick import NewickReader
+
+            trees, taxa = NewickReader.parse_with_taxa(b"(dnaA:0.05,recA:0.12)98;\n")
+            assert len(trees) == 1
+            assert taxa.tolist() == [b"dnaA", b"recA"]
+            assert 98 in trees.supports.tolist()
+            ```
+        """
         empty_t = np.empty(0, dtype="|S1")
         if limit is not None and limit <= 0:
             return PhyloTrees.empty(), empty_t
@@ -343,14 +470,45 @@ class NewickReader(_BaseNewick, BaseReader[PhyloTree, PhyloTrees]):
         taxa: Sequence[bytes | str] | Types.BytesArray | None = None,
         limit: int | None = None,
     ) -> PhyloTrees:
-        r"""Parse an in-memory Newick buffer directly into [`PhyloTrees`][baclib.phylo.models.PhyloTrees]."""
+        r"""Parse an in-memory Newick byte buffer into a `PhyloTrees` batch.
+
+        Args:
+            raw: Uncompressed Newick byte buffer.
+            taxa: Optional fixed taxon label table (`taxon_id = index + 1`).
+            limit: Maximum number of trees to parse, or `None` to parse all trees.
+
+        Returns:
+            Contiguous CSR-native [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batch.
+
+        Raises:
+            ValueError: If the Newick syntax is malformed or missing a trailing `;`.
+            KeyError: If `taxa` is supplied and an unknown taxon label is encountered.
+
+        Examples:
+            Parse the first tree from a two-tree Newick buffer with a fixed taxon list:
+
+            ```python
+            from baclib.io.newick import NewickReader
+
+            buf = b"(A:0.1,B:0.2);\n(B:0.3,A:0.4);\n"
+            batch = NewickReader.parse_bytes(buf, taxa=[b"A", b"B"], limit=1)
+            assert len(batch) == 1
+            ```
+        """
         return cls.parse_with_taxa(raw, taxa=taxa, limit=limit)[0]
 
     def _iter_records(self) -> Iterator[PhyloTree]:
         yield from self.parse_bytes(self._read_all_bytes(), taxa=self._taxa)
 
     def load(self, limit: int | None = None) -> PhyloTrees:
-        r"""Load the Newick stream into a CSR-native `PhyloTrees` batch."""
+        r"""Load the Newick stream into a CSR-native `PhyloTrees` batch.
+
+        Args:
+            limit: Maximum number of trees to load, or `None` to load all trees.
+
+        Returns:
+            Contiguous [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batch.
+        """
         if limit is not None and limit <= 0:
             return PhyloTrees.empty()
         if limit is None and not self._stream_started:
@@ -359,7 +517,25 @@ class NewickReader(_BaseNewick, BaseReader[PhyloTree, PhyloTrees]):
 
 
 class NewickWriter(_BaseNewick, BaseWriter[PhyloTree, PhyloTrees]):
-    r"""Iterative post-order serializer for [`PhyloTrees`][baclib.phylo.models.PhyloTrees] into Newick format."""
+    r"""Iterative post-order serializer for `PhyloTrees` into Newick format.
+
+    Traverses each rooted tree in [`PhyloTrees`][baclib.phylo.models.PhyloTrees] iteratively
+    (safe for arbitrarily deep phylogenies), maps 1-based `taxon_id` values via `taxa`
+    (falling back to `t{taxon_id}` when `taxa` is omitted), automatically wraps labels
+    containing whitespace or Newick punctuation in single quotes (doubling internal `'`), and
+    optionally emits internal bootstrap supports and colon-prefixed branch lengths.
+
+    Examples:
+        Serialize a parsed `PhyloTrees` batch without branch lengths and with quoted labels:
+
+        ```python
+        from baclib.io.newick import NewickReader, NewickWriter
+
+        trees, taxa = NewickReader.parse_with_taxa(b"('strain 1':0.1,strain_2:0.2)90;\n")
+        topology = NewickWriter.to_bytes(trees, taxa=taxa, include_branch_lengths=False)
+        assert topology == b"('strain 1',strain_2)90;\n"
+        ```
+    """
 
     __slots__ = ("_taxa", "_include_branch_lengths", "_include_support", "_precision")
 
@@ -372,6 +548,17 @@ class NewickWriter(_BaseNewick, BaseWriter[PhyloTree, PhyloTrees]):
         include_support: bool = True,
         precision: int = 5,
     ) -> None:
+        r"""Initialize the stateful Newick stream writer.
+
+        Args:
+            handle: Open writable binary stream for formatted Newick output.
+            taxa: Optional sequence of taxon labels indexed by `taxon_id - 1` (falls back to
+                `t{taxon_id}` when omitted or out of range).
+            include_branch_lengths: When `True`, emit `:length` suffixes on non-root edges.
+            include_support: When `True`, emit integer bootstrap support labels (`0..100`) on
+                unnamed internal nodes whose support is annotated.
+            precision: Number of significant digits used to format branch lengths (`>= 1`).
+        """
         super().__init__(handle)
         self._taxa: list[bytes] | None = (
             [self._norm_bytes(t) for t in (taxa.ravel().tolist() if isinstance(taxa, np.ndarray) else taxa)]

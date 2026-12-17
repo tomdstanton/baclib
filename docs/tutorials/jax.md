@@ -150,7 +150,7 @@ def synteny_gnn_step(
 
 
 # End-to-end from raw plasmid FASTA sequences -> circular Prodigal -> Genomes CSR -> JAX GNN:
-# genes = GeneFinder(meta=True).find(plasmid_seqs, circular=True)
+# genes = GeneFinder(meta=True)(plasmid_seqs, circular=True)
 # genomes = genes.to_genomes(plasmid_seqs, circular=True, per_contig=True).with_ids(orthogroups)
 ```
 

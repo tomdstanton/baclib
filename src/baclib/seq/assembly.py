@@ -1,4 +1,73 @@
-r"""CSR-native bidirected compacted contig assembly graphs (`ContigNode`, `ContigEdge`, `ContigPaths`, `Assembly`, `Assemblies`)."""
+r"""CSR-native bidirected compacted assembly graphs, scaffold paths, and contig-to-genome projection.
+
+Compacted de Bruijn and string graphs represent assembled microbial chromosomes and plasmids as
+oriented contig (or unitig) sequences linked by exact or gapped terminal overlaps, the native
+topology of GFA v1/v2 assembly outputs. In `baclib`, [`Assemblies`][baclib.seq.assembly.Assemblies]
+stores one or more assembly graphs in a single zero-copy Compressed Sparse Row (CSR)
+Structure-of-Arrays (SoA) batch: 32-bit bit-packed [`ContigNode`][baclib.seq.assembly.ContigNode]
+vertices, 64-bit bit-packed [`ContigEdge`][baclib.seq.assembly.ContigEdge] bidirected links,
+aligned [`Cigars`][baclib.seq.align.cigar.Cigars] overlap operations, oriented
+[`ContigPaths`][baclib.seq.assembly.ContigPaths] scaffold walks, and an optional sparse binary
+color-set [`CSRMatrix`][baclib.math.sparse.CSRMatrix] for colored pangenome assembly graphs.
+
+Mathematical Model:
+    An assembly graph $G = (V, E)$ associates each contig vertex $v \in V$ of length $\ell_v$
+    with two oriented poles $(v, +)$ and $(v, -)$. A bidirected overlap link
+    $(u, s_u) \xrightarrow{c} (v, s_v)$ with orientation flags $s_u, s_v \in \{0, 1\}$ and CIGAR
+    string $c$ induces a canonical reverse-complement twin $(v, 1 - s_v) \xrightarrow{\bar{c}}
+    (u, 1 - s_u)$ (expanded automatically when `expand_twins=True`). Self-loops with matching
+    pole orientation ($u = v$ and $s_u = s_v$) encode closed circular replicons (`IS_CYCLE = 1`).
+
+    Over sorted contig lengths $\ell_{(1)} \ge \dots \ge \ell_{(n)}$ with total span
+    $L = \sum_{i=1}^n \ell_i$, standard assembly contiguity metrics computed directly from
+    `contig_lengths` include $N_{50} = \ell_{(m)}$ and $L_{50} = m$ at the smallest prefix with
+    $\sum_{i=1}^m \ell_{(i)} \ge L / 2$, as well as the continuous area-under-the-Nx curve:
+
+    $$\text{auN} = \frac{\sum_{i=1}^n \ell_i^2}{\sum_{i=1}^n \ell_i}$$
+
+    Per-contig nucleotide composition (`gc_contents`) and replication-associated GC skew
+    $(G - C) / (G + C)$ across chromosomes assist replicon QC and `ori`/`ter` architecture
+    analysis.
+
+References:
+    - Li, H. (2016). Minimap and miniasm: fast mapping and de novo assembly for noisy long
+      sequences. *Bioinformatics*, 32(14), 2103–2110.
+    - Li, H. (2020). auN: a new metric to measure assembly contiguity. *lh3's blog*.
+    - Holley, G., & Melsted, P. (2020). Bifrost: highly parallel construction and indexing of
+      colored and compacted de Bruijn graphs. *Genome Biology*, 21, 249.
+    - Lobry, J. R. (1996). Asymmetric substitution patterns in the two DNA strands of bacteria.
+      *Molecular Biology and Evolution*, 13(5), 660–665.
+
+Examples:
+    Build a two-contig assembly graph with an overlap link, compute `auN`, and check GC content:
+
+    ```python
+    import numpy as np
+
+    from baclib.seq.align.cigar import Cigars
+    from baclib.seq.assembly import Assemblies
+    from baclib.seq.models import Seqs
+
+    contigs = Seqs.from_parts(
+        [b"ctg_chr1", b"ctg_chr2"],
+        [b"ATGGCTAGC" * 30, b"CCGGTTAAG" * 10],
+    )
+    asm = Assemblies.from_parts(
+        contigs,
+        depths=np.array([42.0, 40.0], dtype=np.float32),
+        sources=np.array([0], dtype=np.int32),
+        targets=np.array([1], dtype=np.int32),
+        cigars=Cigars.from_exact_matches(np.array([25], dtype=np.int32)),
+    )
+    lens = asm.contig_lengths.astype(np.float64)
+    aun = float(np.sum(lens**2) / np.sum(lens))
+    assert len(asm) == 1
+    assert asm[0].num_nodes == 2
+    assert asm[0].nnz == 2
+    assert aun > 200.0
+    assert np.all((asm.gc_contents > 0.4) & (asm.gc_contents < 0.7))
+    ```
+"""
 
 from collections.abc import Iterable, Sequence
 from dataclasses import field
@@ -19,7 +88,22 @@ from baclib.types import Types
 
 
 class ContigNode(Node, total_bits=32):
-    r"""32-bit bit-packed contig vertex (`COVERAGE`, `IS_TIP`, `IS_BRANCH`, `IS_CYCLE`, `IS_PLACEHOLDER`)."""
+    r"""32-bit bit-packed contig vertex word stored in [`Assemblies.node_types`][baclib.seq.assembly.Assemblies].
+
+    Packs rounded integer read coverage together with single-bit assembly topology flags
+    computed from bidirected pole in/out degrees.
+
+    Attributes:
+        COVERAGE: 20-bit unsigned integer read depth (bits `0..19`, clamped to `[0, 1_048_575]`).
+        IS_TIP: 1-bit dead-end tip flag (bit `20`), set when exactly one pole has zero degree
+            on a non-circular contig.
+        IS_BRANCH: 1-bit repeat/branch flag (bit `21`), set when any oriented pole has in- or
+            out-degree strictly greater than 1.
+        IS_CYCLE: 1-bit circular replicon flag (bit `22`), set when the contig carries a
+            same-orientation self-loop.
+        IS_PLACEHOLDER: 1-bit unsequenced gap/placeholder flag (bit `23`), set when a contig
+            has declared length $> 0$ but zero stored sequence bytes.
+    """
 
     __slots__ = ()
     COVERAGE = BitField(shift=0, width=20)
@@ -37,6 +121,20 @@ class ContigNode(Node, total_bits=32):
         is_cycle: bool = False,
         is_placeholder: bool = False,
     ) -> Self:
+        r"""Pack contig coverage and topology flags (or wrap a raw 32-bit word) into a `ContigNode`.
+
+        Args:
+            coverage: Rounded integer coverage depth (clamped to `COVERAGE.max_val`), or a
+                raw packed 32-bit word when greater than `COVERAGE.max_val` and all flags are
+                `False` (`None` defaults to `1`).
+            is_tip: Mark contig as a dead-end tip.
+            is_branch: Mark contig as a branching repeat vertex.
+            is_cycle: Mark contig as a circular replicon.
+            is_placeholder: Mark contig as an unsequenced placeholder.
+
+        Returns:
+            A 32-bit bit-packed [`ContigNode`][baclib.seq.assembly.ContigNode] integer.
+        """
         if (
             coverage is not None
             and not (is_tip or is_branch or is_cycle or is_placeholder)
@@ -55,11 +153,24 @@ class ContigNode(Node, total_bits=32):
 
     @property
     def is_branch(self) -> bool:
+        r"""Whether any oriented pole of this contig has in- or out-degree greater than 1."""
         return bool(ContigNode.IS_BRANCH.extract(self))
 
 
 class ContigEdge(Edge, total_bits=64):
-    r"""64-bit bit-packed bidirected contig link (`DIRECTED`, `SRC_REV`, `TGT_REV`, `WEIGHT`, `SOURCE`, `TARGET`)."""
+    r"""64-bit bit-packed bidirected contig link stored in [`Assemblies`][baclib.seq.assembly.Assemblies].
+
+    Encodes source and target strand orientations (`+`/`-` in GFA `L` records) alongside
+    a 29-bit edge weight in the lower 32-bit payload, with endpoint indices in the upper bits
+    inherited from [`Edge`][baclib.graph.models.Edge].
+
+    Attributes:
+        SRC_REV: 1-bit source orientation flag (bit `1`); `0` for forward (`+`), `1` for
+            reverse complement (`-`).
+        TGT_REV: 1-bit target orientation flag (bit `2`); `0` for forward (`+`), `1` for
+            reverse complement (`-`).
+        WEIGHT: 29-bit positive integer link weight or read-pair support (bits `3..31`).
+    """
 
     __slots__ = ()
     SRC_REV = BitField(shift=1, width=1)
@@ -78,6 +189,25 @@ class ContigEdge(Edge, total_bits=64):
         tgt_rev: bool = False,
         weight: int = 1,
     ) -> Self:
+        r"""Pack bidirected contig endpoints, orientations, and weight (or wrap a raw 64-bit word).
+
+        Args:
+            source: 0-based source contig index, or a raw packed 64-bit edge word when
+                `target` and `edge_type` are both `None`.
+            target: Optional 0-based target contig index.
+            edge_type: Optional pre-packed 32-bit lower edge payload overriding orientation
+                and weight flags.
+            directed: Whether the link is marked directed.
+            src_rev: Whether the source contig is traversed in reverse-complement orientation.
+            tgt_rev: Whether the target contig is traversed in reverse-complement orientation.
+            weight: Positive integer link weight clamped to `[1, WEIGHT.max_val]`.
+
+        Returns:
+            A 64-bit bit-packed [`ContigEdge`][baclib.seq.assembly.ContigEdge] integer.
+
+        Raises:
+            ValueError: If `source` or `target` is negative.
+        """
         if target is None and edge_type is None:
             return super().__new__(cls, int(source))
         src, tgt = int(source), (0 if target is None else int(target))
@@ -97,15 +227,21 @@ class ContigEdge(Edge, total_bits=64):
 
     @property
     def src_rev(self) -> bool:
+        r"""Whether the source contig is traversed in reverse-complement (`-`) orientation."""
         return bool(ContigEdge.SRC_REV.extract(self))
 
     @property
     def tgt_rev(self) -> bool:
+        r"""Whether the target contig is traversed in reverse-complement (`-`) orientation."""
         return bool(ContigEdge.TGT_REV.extract(self))
 
 
 class ContigPath(View["ContigPaths"]):
-    r"""Lean zero-copy cursor over a single oriented GFA `P` scaffold path or `W` haplotype walk."""
+    r"""Zero-copy scalar cursor over one oriented GFA `P` scaffold path or `W` haplotype walk in [`ContigPaths`][baclib.seq.assembly.ContigPaths].
+
+    Attributes:
+        id: ASCII path or walk identifier bytes.
+    """
 
     __slots__ = ()
     _batch: ContigPaths
@@ -128,20 +264,49 @@ class ContigPath(View["ContigPaths"]):
 
     @property
     def nodes(self) -> Types.Int32Array:
+        r"""Zero-copy 1D `int32` view of contig vertex indices visited along this path."""
         off = int(self._batch.offsets[self._index])
         return self._batch.nodes[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def strands(self) -> Types.Int8Array:
+        r"""Zero-copy 1D `int8` view of traversal orientations (`+1` forward, `-1` reverse) per step."""
         off = int(self._batch.offsets[self._index])
         return self._batch.strands[off : off + int(self._batch.lengths[self._index])]
 
     def __len__(self) -> int:
+        r"""Return the number of oriented contig steps in this path."""
         return int(self._batch.lengths[self._index])
 
 
 class ContigPaths(RaggedBatch[ContigPath]):
-    r"""Ragged Structure-of-Arrays (SoA) batch of oriented GFA `P` paths and `W` walks over contigs."""
+    r"""Ragged Structure-of-Arrays (SoA) batch of oriented GFA `P` scaffold paths and `W` haplotype walks.
+
+    Stores variable-length walks over contig vertex indices in flat contiguous arrays so
+    multi-contig bacterial chromosomes, plasmids, or pangenome haplotypes can be sliced and
+    serialized without per-path Python object overhead.
+
+    Attributes:
+        ids: Fixed-width byte string array of path or walk identifiers.
+        nodes: Flat 1D `int32` array of 0-based contig indices concatenated across all paths.
+        strands: Flat 1D `int8` array of step orientations (`+1` forward, `-1` reverse).
+        offsets: 1D `int32` start offsets per path into `nodes` and `strands`.
+        lengths: 1D `int32` step counts per path.
+
+    Examples:
+        Construct a single-path batch spanning two oriented contigs:
+
+        ```python
+        from baclib.seq.assembly import ContigPath, ContigPaths
+
+        path = ContigPath(b"chr_walk_1", [0, 1], [1, -1])
+        batch = path.to_batch()
+        assert isinstance(batch, ContigPaths)
+        assert len(batch) == 1
+        assert batch[0].nodes.tolist() == [0, 1]
+        assert batch[0].strands.tolist() == [1, -1]
+        ```
+    """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("nodes", "strands")
     ids: Types.BytesArray
@@ -152,7 +317,12 @@ class ContigPaths(RaggedBatch[ContigPath]):
 
 
 class Assembly(Graph["Assemblies"]):
-    r"""Lean zero-copy CSR cursor view of a single compacted contig assembly graph."""
+    r"""Zero-copy CSR cursor view of one compacted contig assembly graph in [`Assemblies`][baclib.seq.assembly.Assemblies].
+
+    Exposes per-contig sequences, lengths, k-mer counts, read depths, color IDs, overlap
+    [`Cigars`][baclib.seq.align.cigar.Cigars], and scaffold [`ContigPaths`][baclib.seq.assembly.ContigPaths]
+    for a single graph record alongside inherited [`Graph`][baclib.graph.models.Graph] CSR accessors.
+    """
 
     __slots__ = ()
     _batch: Assemblies
@@ -165,38 +335,94 @@ class Assembly(Graph["Assemblies"]):
 
     @property
     def contigs(self) -> Seqs[Any]:
+        r"""Zero-copy [`Seqs`][baclib.seq.models.Seqs] slice of contig sequences belonging to this assembly."""
         return self._node_slice(self._batch.contigs)
 
     @property
     def contig_lengths(self) -> Types.Int32Array:
+        r"""Zero-copy 1D `int32` view of contig lengths in base pairs (including placeholders)."""
         return self._node_slice(self._batch.contig_lengths)
 
     @property
     def kmer_counts(self) -> Types.UInt32Array:
+        r"""Zero-copy 1D `uint32` view of per-contig total k-mer observation counts (`KC:i` in GFA)."""
         return self._node_slice(self._batch.kmer_counts)
 
     @property
     def depths(self) -> Types.Float32Array:
+        r"""Zero-copy 1D `float32` view of per-contig mean read coverage depths (`dp:f` in GFA)."""
         return self._node_slice(self._batch.depths)
 
     @property
     def color_ids(self) -> Types.UInt32Array:
+        r"""Zero-copy 1D `uint32` view of row indices into [`Assemblies.color_sets`][baclib.seq.assembly.Assemblies.color_sets]."""
         return self._node_slice(self._batch.color_ids)
 
     @property
     def edge_cigars(self) -> Cigars:
+        r"""Zero-copy [`Cigars`][baclib.seq.align.cigar.Cigars] slice of overlap CIGAR operations for this assembly's edges."""
         n_s, n_e = self._node_span()
         b = self._batch
         return b.edge_cigars[int(b.edge_indptr[n_s]) : int(b.edge_indptr[n_e])]
 
     @property
     def paths(self) -> ContigPaths:
+        r"""Zero-copy [`ContigPaths`][baclib.seq.assembly.ContigPaths] slice of scaffold paths and walks for this assembly."""
         b = self._batch
         return b.paths[int(b.path_offsets[self._index]) : int(b.path_offsets[self._index + 1])]
 
 
 class Assemblies(Graphs[Assembly]):
-    r"""CSR-native Structure-of-Arrays (SoA) batch of compacted contig assembly graphs."""
+    r"""CSR-native Structure-of-Arrays (SoA) batch of compacted bidirected contig assembly graphs.
+
+    Stores one or more microbial assembly graphs (or colored compacted de Bruijn pangenome
+    graphs) in flat contiguous NumPy buffers inherited from [`Graphs`][baclib.graph.models.Graphs],
+    aligned with contig nucleotide sequences, coverage depths, GFA overlap CIGARs, scaffold
+    paths, and optional deduplicated color sets.
+
+    Contig topology flags (`COVERAGE`, `IS_TIP`, `IS_BRANCH`, `IS_CYCLE`, `IS_PLACEHOLDER`)
+    are bit-packed into `node_types` via [`ContigNode`][baclib.seq.assembly.ContigNode], while
+    oriented overlap links (`SRC_REV`, `TGT_REV`, `WEIGHT`) are packed into `edge_types` via
+    [`ContigEdge`][baclib.seq.assembly.ContigEdge]. Calling [`to_genomes`][baclib.seq.assembly.Assemblies.to_genomes]
+    projects annotated features or ORFs across contig overlap links into a single positional
+    [`Genomes`][baclib.seq.genome.Genomes] synteny graph.
+
+    Attributes:
+        EMPTY_COLOR_CSR: Shared empty $(0, 0)$ [`CSRMatrix`][baclib.math.sparse.CSRMatrix] used
+            for uncolored assemblies.
+        contigs: Flat [`Seqs`][baclib.seq.models.Seqs] batch of contig/unitig nucleotide
+            sequences aligned 1-to-1 with `node_types`.
+        contig_lengths: 1D `int32` array of contig lengths in base pairs (may exceed
+            `contigs.lengths` for unsequenced GFA `*` placeholders).
+        kmer_counts: 1D `uint32` array of per-contig k-mer counts (`KC:i`).
+        depths: 1D `float32` array of per-contig mean sequencing depths (`dp:f`).
+        color_ids: 1D `uint32` array mapping each contig to a row of `color_sets`.
+        edge_cigars: Flat [`Cigars`][baclib.seq.align.cigar.Cigars] batch aligned 1-to-1 with
+            `edge_targets` storing per-link overlap CIGAR strings.
+        paths: Flat [`ContigPaths`][baclib.seq.assembly.ContigPaths] batch of oriented GFA `P`
+            paths and `W` haplotype walks across all assemblies.
+        path_offsets: 1D `uint32` CSR pointer array of length `len(self) + 1` partitioning
+            `paths` across individual assemblies.
+        color_meta: 2-element `int32` array `(n_color_sets, n_colors)` describing the shape of
+            the shared color-set matrix.
+        cs_indptr: 1D `int32` CSR row pointers for the shared binary color-set matrix.
+        cs_indices: 1D `int32` CSR column indices (sample/genome color IDs) for `color_sets`.
+
+    Examples:
+        Wrap a circular plasmid sequence and inspect its topology and GC fraction:
+
+        ```python
+        from baclib.seq.assembly import Assemblies
+        from baclib.seq.models import Seqs
+
+        plasmid = Seqs.from_parts([b"pK12_1"], [b"ATG" + b"GCTAGC" * 20 + b"TAA"])
+        asm = Assemblies.from_seqs(plasmid, circular=True)
+        assert len(asm) == 1
+        assert asm.is_circular_nodes.tolist() == [True]
+        assert asm.contig_lengths.tolist() == [126]
+        assert 0.60 < float(asm.gc_contents[0]) < 0.70
+        ```
+    """
 
     EMPTY_COLOR_CSR: ClassVar[CSRMatrix] = CSRMatrix.empty(0, 0)
 
@@ -247,6 +473,7 @@ class Assemblies(Graphs[Assembly]):
 
     @property
     def active_contigs(self) -> Seqs[Any]:
+        r"""Active [`Seqs`][baclib.seq.models.Seqs] slice restricted to nodes spanned by `node_offsets`."""
         if len(self.node_offsets) <= 1:
             return Seqs.empty()
         n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
@@ -259,10 +486,12 @@ class Assemblies(Graphs[Assembly]):
 
     @property
     def is_circular_nodes(self) -> Types.BoolArray:
+        r"""Boolean mask indicating which contig vertices carry a circular self-loop (`ContigNode.IS_CYCLE`)."""
         return ContigNode.IS_CYCLE.extract_array(self.node_types) != np.uint32(0)
 
     @property
     def color_sets(self) -> CSRMatrix:
+        r"""Lazily materialized binary [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of `(n_color_sets, n_colors)` unitig colors."""
         if (cached := self._color_sets_cache) is not None:
             return cached
         nr, nc = int(self.color_meta[0]), int(self.color_meta[1])
@@ -273,10 +502,12 @@ class Assemblies(Graphs[Assembly]):
 
     @property
     def is_colored(self) -> bool:
+        r"""Whether this assembly batch carries a non-empty colored de Bruijn graph color-set matrix."""
         return int(self.color_meta[0]) > 0 and int(self.color_meta[1]) > 0
 
     @property
     def num_colors(self) -> int:
+        r"""Number of distinct sample or genome colors indexed by `color_sets`."""
         return int(self.color_meta[1])
 
     @classmethod
@@ -344,6 +575,64 @@ class Assemblies(Graphs[Assembly]):
         node_offsets: Types.UInt32Array | Sequence[int] | None = None,
         expand_twins: bool = True,
     ) -> Self:
+        r"""Assemble a CSR [`Assemblies`][baclib.seq.assembly.Assemblies] batch from contigs and bidirected COO overlap links.
+
+        Automatically expands reverse-complement twin edges $(v, 1 - s_v) \to (u, 1 - s_u)$
+        (with reversed indel-swapped CIGARs) when `expand_twins=True`, stably sorts and
+        deduplicates `(source, target, src_rev, tgt_rev)` tuples in $O(|V| + |E| \log |E|)$
+        time, and derives [`ContigNode`][baclib.seq.assembly.ContigNode] tip, branch, cycle,
+        and placeholder bitflags from the resulting pole degrees.
+
+        Args:
+            contigs: Contig or unitig nucleotide [`Seqs`][baclib.seq.models.Seqs] batch.
+            contig_lengths: Optional declared contig lengths in base pairs; defaults to
+                `contigs.lengths`. Values larger than zero-length sequences mark placeholder
+                nodes (`ContigNode.IS_PLACEHOLDER`).
+            kmer_counts: Optional per-contig k-mer observation counts (`uint32`); defaults to
+                zeros.
+            depths: Optional per-contig mean read coverage depths (`float32`); defaults to `1.0`.
+            sources: Optional 0-based source contig indices for COO links.
+            targets: Optional 0-based target contig indices for COO links.
+            src_revs: Optional source orientation bits (`0` forward `+`, `1` reverse `-`);
+                defaults to all forward.
+            tgt_revs: Optional target orientation bits (`0` forward `+`, `1` reverse `-`);
+                defaults to all forward.
+            weights: Optional positive integer link weights clamped to
+                `[1, ContigEdge.WEIGHT.max_val]`; defaults to `1`.
+            cigars: Optional [`Cigars`][baclib.seq.align.cigar.Cigars] overlap batch aligned
+                with `sources`/`targets`; defaults to unknown-overlap sentinel `-1`.
+            paths: Optional [`ContigPaths`][baclib.seq.assembly.ContigPaths] scaffold paths
+                attached to the last assembly record in `node_offsets`.
+            color_ids: Optional per-contig color-set row indices (`uint32`); defaults to zeros.
+            color_sets: Optional shared binary [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of
+                shape `(n_color_sets, n_colors)`.
+            node_offsets: Optional monotonic `uint32` offsets partitioning `contigs` across
+                multiple assemblies; defaults to `[0, len(contigs)]` (one assembly).
+            expand_twins: If `True`, synthesize reverse-complement twin arcs for every
+                non-self-inverting link so bidirected traversal works in both directions.
+
+        Returns:
+            A compacted, deduplicated [`Assemblies`][baclib.seq.assembly.Assemblies] batch.
+
+        Examples:
+            Build a 3-contig branching assembly graph and verify the branch vertex flag:
+
+            ```python
+            import numpy as np
+
+            from baclib.seq.assembly import Assemblies, ContigNode
+            from baclib.seq.models import Seqs
+
+            ctgs = Seqs.from_parts([b"u0", b"u1", b"u2"], [b"A" * 100, b"C" * 100, b"G" * 100])
+            asm = Assemblies.from_parts(
+                ctgs,
+                sources=np.array([0, 0], dtype=np.int32),
+                targets=np.array([1, 2], dtype=np.int32),
+            )
+            assert ContigNode(int(asm.node_types[0])).is_branch is True
+            assert asm[0].nnz == 4
+            ```
+        """
         n_v = len(contigs)
         eff_paths = ContigPaths.empty() if paths is None else paths
         cs = cls.EMPTY_COLOR_CSR if color_sets is None else color_sets
@@ -445,7 +734,42 @@ class Assemblies(Graphs[Assembly]):
         per_record: bool = False,
         expand_twins: bool = True,
     ) -> Self:
-        r"""Wrap unlinked (or circular) [`Seqs`][baclib.seq.models.Seqs] into an [`Assemblies`][baclib.seq.assembly.Assemblies] batch."""
+        r"""Wrap unlinked linear or circular [`Seqs`][baclib.seq.models.Seqs] into an [`Assemblies`][baclib.seq.assembly.Assemblies] batch.
+
+        Circular contigs receive a zero-overlap (`0M`) same-orientation self-loop so both
+        `is_circular_nodes` and downstream [`to_genomes`][baclib.seq.assembly.Assemblies.to_genomes]
+        origin-wrap projection recognize closed replicons (chromosomes or plasmids).
+
+        Args:
+            contigs: Input contig nucleotide sequences.
+            circular: Scalar boolean or per-contig boolean sequence flagging closed circular
+                replicons.
+            depths: Optional per-contig sequencing coverage depths (`float32`).
+            per_record: If `True`, place each sequence in its own single-contig
+                [`Assembly`][baclib.seq.assembly.Assembly] record; if `False`, group all
+                sequences into a single multi-contig assembly.
+            expand_twins: If `True`, include both forward (`+ -> +`) and reverse (`- -> -`)
+                self-loop arcs for circular contigs.
+
+        Returns:
+            An [`Assemblies`][baclib.seq.assembly.Assemblies] batch wrapping `contigs`.
+
+        Raises:
+            ValueError: If `circular` is a sequence whose length does not match `len(contigs)`.
+
+        Examples:
+            Wrap a circular chromosome and a linear contig into one assembly:
+
+            ```python
+            from baclib.seq.assembly import Assemblies
+            from baclib.seq.models import Seqs
+
+            seqs = Seqs.from_parts([b"chr", b"ctg1"], [b"ACGT" * 50, b"TGCA" * 20])
+            asm = Assemblies.from_seqs(seqs, circular=[True, False])
+            assert len(asm) == 1
+            assert asm.is_circular_nodes.tolist() == [True, False]
+            ```
+        """
         n = len(contigs)
         if n == 0:
             return cls.empty()
@@ -479,7 +803,21 @@ class Assemblies(Graphs[Assembly]):
         per_record: bool = False,
         expand_twins: bool = True,
     ) -> Self:
-        r"""Construct an [`Assemblies`][baclib.seq.assembly.Assemblies] batch from [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] (preserving `circular` topology)."""
+        r"""Construct an [`Assemblies`][baclib.seq.assembly.Assemblies] batch from [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs].
+
+        Preserves each record's `circular` replicon topology by forwarding `annotated.seqs`
+        and `annotated.circular` to [`from_seqs`][baclib.seq.assembly.Assemblies.from_seqs].
+
+        Args:
+            annotated: Annotated sequence batch (e.g., parsed from GenBank or GFF3).
+            per_record: If `True`, create one assembly graph per record; otherwise combine all
+                records as contigs of a single assembly.
+            expand_twins: If `True`, emit both forward and reverse circular self-loop twins.
+
+        Returns:
+            An [`Assemblies`][baclib.seq.assembly.Assemblies] batch mirroring the replicon
+            sequences and circularity flags of `annotated`.
+        """
         if len(annotated) == 0:
             return cls.empty()
         return cls.from_seqs(
@@ -490,7 +828,37 @@ class Assemblies(Graphs[Assembly]):
         )
 
     def filter_edges(self, keep_mask: Types.BoolArray | Sequence[bool]) -> Self:
-        r"""Filter stored CSR contig links, slicing `edge_cigars` and refreshing `ContigNode` degree/tip/branch bits."""
+        r"""Filter stored CSR contig links while synchronizing `edge_cigars` and [`ContigNode`][baclib.seq.assembly.ContigNode] flags.
+
+        Compacts the CSR adjacency arrays and aligned overlap CIGARs in $O(|V| + |E|)$ time,
+        then recomputes every vertex's `IS_TIP`, `IS_BRANCH`, and `IS_CYCLE` bits from the
+        retained edges so downstream traversals observe consistent topology.
+
+        Args:
+            keep_mask: 1D boolean mask of length `self.total_nnz` selecting CSR edges to keep.
+
+        Returns:
+            A new [`Assemblies`][baclib.seq.assembly.Assemblies] batch containing only the
+            selected links and refreshed vertex topology flags.
+
+        Raises:
+            ValueError: If `keep_mask` is not 1D or its length differs from `self.total_nnz`.
+
+        Examples:
+            Prune all links from a circular contig and observe `IS_CYCLE` clear:
+
+            ```python
+            import numpy as np
+
+            from baclib.seq.assembly import Assemblies
+            from baclib.seq.models import Seqs
+
+            asm = Assemblies.from_seqs(Seqs.from_parts([b"p1"], [b"ACGT" * 20]), circular=True)
+            linear = asm.filter_edges(np.zeros(asm.total_nnz, dtype=np.bool_))
+            assert linear.total_nnz == 0
+            assert linear.is_circular_nodes.tolist() == [False]
+            ```
+        """
         if len(self) == 0:
             return self.empty()
         mask = np.ascontiguousarray(keep_mask, dtype=np.bool_)
@@ -538,7 +906,86 @@ class Assemblies(Graphs[Assembly]):
         max_cross_gap: int | None = None,
         expand_twins: bool = True,
     ) -> Genomes:
-        r"""Project this compacted contig assembly graph onto a positional [`Genomes`][baclib.seq.genome.Genomes] feature graph."""
+        r"""Project this compacted assembly graph onto a positional [`Genomes`][baclib.seq.genome.Genomes] synteny graph.
+
+        Maps annotated features, predicted [`Orfs`][baclib.seq.orf.Orfs], or
+        [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] onto contig coordinates and bridges
+        contig boundaries along bidirected overlap links using bounded shortest-path search
+        (`max_bridge_bp`, `max_bridge_hops`) in Rust. For a direct link between contig $A$
+        (trailing margin $m_A$ after its terminal feature) and contig $B$ (leading margin $m_B$
+        before its initial feature) with CIGAR overlap length $\text{ov}$, the synthesized
+        cross-contig [`GeneEdge`][baclib.seq.genome.GeneEdge] records the exact physical gap:
+
+        $$g = m_A + m_B - \text{ov}$$
+
+        This recovers bacterial operons and overlapping CDS pairs split across draft assembly
+        breakpoints (including reverse-complemented contigs) without discarding assembly graph
+        ambiguity.
+
+        Args:
+            features: Feature annotations ([`Features`][baclib.seq.models.Features]), predicted
+                ORFs ([`Orfs`][baclib.seq.orf.Orfs]), or [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs]
+                to project onto this assembly's contigs.
+            contig_indices: Optional 0-based contig index per feature (required when projecting
+                raw `Features` onto a multi-contig batch; inferred automatically from `Orfs`,
+                `AnnotatedSeqs`, or single-contig batches).
+            key: Optional [`FeatureKey`][baclib.seq.models.FeatureKey] filter (e.g.,
+                `FeatureKey.CDS`) applied before projection.
+            include_pseudo: Whether to retain features flagged as pseudogenes.
+            ids: Optional integer array or [`Clusters`][baclib.math.clustering.Clusters]
+                assigning [`GeneNode.ID`][baclib.seq.genome.GeneNode] cluster labels.
+            is_partial: Optional per-feature boolean partial-gene flags; inferred from
+                `Orfs` or qualifiers when `None`.
+            is_frameshifted: Optional per-feature frameshift flags; inferred from qualifiers
+                when `None`.
+            is_split: Optional per-feature split-gene flags; inferred from qualifiers when `None`.
+            is_pseudo: Optional per-feature pseudogene flags; inferred from qualifiers when `None`.
+            max_bridge_bp: Maximum cumulative sequence length in base pairs traversed across
+                unannotated intermediate bridging contigs during cross-contig Dijkstra search.
+            max_bridge_hops: Maximum number of contig-link hops explored when bridging across
+                unannotated contigs.
+            max_cross_gap: Optional upper bound in base pairs on synthesized cross-contig
+                intergenic gaps (`None` permits any bridged gap within `max_bridge_bp`).
+            expand_twins: If `True`, store symmetric reverse-complement twin synteny arcs.
+
+        Returns:
+            A CSR [`Genomes`][baclib.seq.genome.Genomes] batch containing intra-contig and
+            assembly-bridged cross-contig feature synteny graphs.
+
+        Raises:
+            ValueError: If `contig_indices` is omitted for multi-contig raw `Features` or its
+                length mismatches `len(features)`.
+            IndexError: If any contig index falls outside `[0, total_nodes)`.
+
+        Examples:
+            Project a two-gene operon split across a `25M` contig overlap into `Genomes`:
+
+            ```python
+            import numpy as np
+
+            from baclib.interval import Interval, Strand
+            from baclib.seq.align.cigar import Cigars
+            from baclib.seq.assembly import Assemblies
+            from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
+
+            ctgs = Seqs.from_parts([b"c0", b"c1"], [b"A" * 200, b"G" * 200])
+            asm = Assemblies.from_parts(
+                ctgs,
+                sources=np.array([0], dtype=np.int32),
+                targets=np.array([1], dtype=np.int32),
+                cigars=Cigars.from_exact_matches(np.array([25], dtype=np.int32)),
+            )
+            feats = Features.from_list(
+                [
+                    Feature(FeatureKey.CDS, Interval(20, 180, Strand.FORWARD), Qualifiers.from_mapping({b"gene": b"dnaA"})),
+                    Feature(FeatureKey.CDS, Interval(15, 175, Strand.FORWARD), Qualifiers.from_mapping({b"gene": b"dnaN"})),
+                ]
+            )
+            sense = asm.to_genomes(feats, [0, 1]).sense_edges()
+            assert sense.edge_gaps.tolist() == [10]
+            assert sense.is_cross_contig_edges.tolist() == [True]
+            ```
+        """
         if len(self) == 0:
             return Genomes.empty()
         s0, s1 = int(self.node_offsets[0]), int(self.node_offsets[-1])
@@ -732,6 +1179,21 @@ class Assemblies(Graphs[Assembly]):
 
     @classmethod
     def concat(cls, batches: Iterable[Self], *, _copy_single: bool = False) -> Self:
+        r"""Concatenate multiple [`Assemblies`][baclib.seq.assembly.Assemblies] batches into a single contiguous batch.
+
+        Re-indexes CSR `node_offsets`, `edge_indptr`, `edge_targets`, and `path_offsets`
+        across all non-empty input batches, preserving the shared `color_sets` metadata from
+        the first non-empty batch.
+
+        Args:
+            batches: Iterable of [`Assemblies`][baclib.seq.assembly.Assemblies] batches to join.
+            _copy_single: Internal flag; if `True`, force copying even when only one non-empty
+                batch is provided.
+
+        Returns:
+            A combined [`Assemblies`][baclib.seq.assembly.Assemblies] batch (or an empty batch
+            if all inputs are empty).
+        """
         bs = [b for b in batches if len(b) > 0]
         if not bs:
             return cls.empty()

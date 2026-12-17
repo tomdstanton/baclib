@@ -1,4 +1,63 @@
-"""Binary-first NCBI Datasets v2 (`datasets/v2`) and Entrez Nucleotide (`nuccore`) REST clients and SoA models."""
+"""Binary-first NCBI Datasets v2 and Entrez Nucleotide (`nuccore`) REST clients and SoA models.
+
+Provides two complementary NCBI clients:
+
+- [`NcbiDatasetsClient`][baclib.client.ncbi.NcbiDatasetsClient] queries NCBI Datasets v2
+  (`https://api.ncbi.nlm.nih.gov/datasets/v2`) for RefSeq/GenBank prokaryotic assembly
+  metadata ([`AssemblyReports`][baclib.client.ncbi.AssemblyReports]) and streams ZIP archives
+  directly in memory into [`Seqs`][baclib.seq.models.Seqs],
+  [`Features`][baclib.seq.models.Features], and
+  [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batches.
+- [`NcbiNuccoreClient`][baclib.client.ncbi.NcbiNuccoreClient] queries NCBI Entrez E-utilities
+  (`https://eutils.ncbi.nlm.nih.gov/entrez/eutils`) for INSDC nucleotide accessions with
+  optional server-side 1-based coordinate slicing and strand selection parsed by
+  [`NuccoreQuery`][baclib.client.ncbi.NuccoreQuery].
+
+Both clients automatically read the optional `NCBI_API_KEY` environment variable (or an
+explicit `api_key` argument) and adjust default `polite_delay` spacing accordingly: `0.11` s
+with a key (`0.22` s anonymous) on Datasets v2, and `0.12` s with a key (`0.35` s anonymous)
+on E-utilities.
+
+Examples:
+    Parse coordinate-sliced `nuccore` queries and pack assembly reports offline:
+
+    ```python
+    from baclib.client.ncbi import AssemblyLevel, AssemblyReports, NuccoreQuery
+    from baclib.interval import Strand
+
+    q = NuccoreQuery.parse("NC_000913.3:2098447-2115600(-)")
+    assert q.accession == "NC_000913.3"
+    assert (q.seq_start, q.seq_stop, q.strand) == (2098447, 2115600, Strand.REVERSE)
+
+    reports = AssemblyReports.from_raw_dicts(
+        [
+            {
+                "accession": "GCF_000005845.2",
+                "organism": {"organism_name": "Escherichia coli str. K-12 substr. MG1655", "tax_id": 511145},
+                "assembly_info": {"assembly_level": "Complete Genome"},
+                "assembly_stats": {"number_of_contigs": 1, "total_sequence_length": 4641652},
+            }
+        ]
+    )
+    assert reports[0].assembly_level == AssemblyLevel.COMPLETE_GENOME
+    assert reports[0].total_length == 4641652
+    ```
+
+    Fetch RefSeq assembly metadata and annotated GenBank records over the network:
+
+    <!-- live-network -->
+    ```python
+    from baclib.client.ncbi import NcbiDatasetsClient, NcbiNuccoreClient
+
+    with NcbiDatasetsClient() as datasets:
+        reports = datasets.fetch_reports(["GCF_000005845.2"])
+        assert len(reports) == 1
+
+    with NcbiNuccoreClient() as nuccore:
+        region = nuccore.fetch_annotated_seqs("NC_000913.3:1-5000")
+        assert len(region) == 1
+    ```
+"""
 
 import io
 import os
@@ -24,7 +83,10 @@ from baclib.types import Types
 
 
 class AssemblyLevel(IntEnum):
-    """Standardized NCBI Datasets v2 genome assembly completeness level."""
+    """Standardized NCBI Datasets v2 genome assembly completeness level.
+
+    Stored compactly as `uint8` codes in [`AssemblyReports.assembly_levels`][baclib.client.ncbi.AssemblyReports].
+    """
 
     UNKNOWN = 0
     CONTIG = 1
@@ -34,7 +96,16 @@ class AssemblyLevel(IntEnum):
 
     @classmethod
     def from_str(cls, raw: str | bytes | None) -> AssemblyLevel:
-        """Parse an NCBI Datasets `assembly_level` string into an `AssemblyLevel` token."""
+        """Parse an NCBI Datasets `assembly_level` string into an `AssemblyLevel` token.
+
+        Args:
+            raw: Raw string or UTF-8 bytes such as `"Complete Genome"`, `"chromosome"`,
+                `"scaffold"`, or `"contig"`, or `None`.
+
+        Returns:
+            Matching [`AssemblyLevel`][baclib.client.ncbi.AssemblyLevel] member, or
+            `AssemblyLevel.UNKNOWN` when unrecognized.
+        """
         if not raw:
             return AssemblyLevel.UNKNOWN
         norm = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)).strip().lower()
@@ -51,7 +122,12 @@ class AssemblyLevel(IntEnum):
                 return AssemblyLevel.UNKNOWN
 
     def to_api_str(self) -> str:
-        """Return the NCBI Datasets v2 filter string for this assembly level."""
+        """Return the NCBI Datasets v2 query filter slug for this assembly level.
+
+        Returns:
+            Lowercase API filter token (for example `"complete_genome"`), or `""` for
+            `AssemblyLevel.UNKNOWN`.
+        """
         match self:
             case AssemblyLevel.COMPLETE_GENOME:
                 return "complete_genome"
@@ -66,7 +142,21 @@ class AssemblyLevel(IntEnum):
 
 
 class AssemblyReport(View["AssemblyReports"]):
-    """Zero-copy scalar cursor for an NCBI Datasets v2 genome assembly report in [`AssemblyReports`][baclib.client.ncbi.AssemblyReports]."""
+    """Zero-copy scalar cursor for an NCBI Datasets v2 assembly report in [`AssemblyReports`][baclib.client.ncbi.AssemblyReports].
+
+    Attributes:
+        accession: Primary assembly accession (e.g. `b"GCF_000005845.2"`).
+        paired_accession: Paired GenBank/RefSeq assembly accession, or `b""`.
+        taxon_name: Organism name reported in the assembly report.
+        ncbi_taxid: NCBI Taxonomy numeric identifier (`0` if absent).
+        strain: Cleaned strain or culture-collection identifier.
+        serovar: Cleaned serovar or serotype token, if annotated.
+        isolate: Cleaned isolate label from organism or BioSample attributes.
+        biosample: Linked BioSample accession (`SAMN*`/`SAMEA*`/`SAMD*`), or `b""`.
+        assembly_level: Completeness level as [`AssemblyLevel`][baclib.client.ncbi.AssemblyLevel].
+        contig_count: Total contig (or scaffold fallback) count.
+        total_length: Total assembly sequence length in base pairs.
+    """
 
     __slots__ = ()
     _batch: AssemblyReports
@@ -113,7 +203,24 @@ class AssemblyReport(View["AssemblyReports"]):
 
 
 class AssemblyReports(Batch[AssemblyReport]):
-    """Contiguous Structure-of-Arrays (SoA) batch of NCBI Datasets v2 genome assembly reports."""
+    """Contiguous Structure-of-Arrays (SoA) batch of NCBI Datasets v2 genome assembly reports.
+
+    Attributes:
+        BAD_META_VALUES: Lowercase placeholder tokens (`"na"`, `"missing"`, `"not collected"`,
+            etc.) normalized to `b""` during JSON ingestion.
+        accessions: 1D fixed-width byte array of primary assembly accessions.
+        paired_accessions: 1D fixed-width byte array of paired GenBank/RefSeq accessions.
+        taxon_names: 1D fixed-width byte array of organism names.
+        ncbi_taxids: 1D `int32` array of NCBI Taxonomy IDs.
+        strains: 1D fixed-width byte array of strain designations.
+        serovars: 1D fixed-width byte array of serovar labels.
+        isolates: 1D fixed-width byte array of isolate identifiers.
+        biosamples: 1D fixed-width byte array of BioSample accessions.
+        assembly_levels: 1D `uint8` array of [`AssemblyLevel`][baclib.client.ncbi.AssemblyLevel]
+            codes.
+        contig_counts: 1D `int32` array of contig counts.
+        total_lengths: 1D `int64` array of total sequence lengths in base pairs.
+    """
 
     BAD_META_VALUES: ClassVar[frozenset[str]] = frozenset(
         {
@@ -160,7 +267,37 @@ class AssemblyReports(Batch[AssemblyReport]):
 
     @classmethod
     def from_raw_dicts(cls, items: Iterable[Mapping[str, Any]]) -> Self:
-        """Pack an iterable of NCBI Datasets v2 `reports` objects into an `AssemblyReports` SoA batch."""
+        """Pack NCBI Datasets v2 `reports` JSON dictionaries into an `AssemblyReports` batch.
+
+        Extracts infraspecific metadata from `organism.infraspecific_names`,
+        `assembly_info.biosample`, and BioSample `attributes`, replacing placeholder tokens in
+        `BAD_META_VALUES` with `b""`.
+
+        Args:
+            items: Iterable of JSON report mappings from `/genome/.../dataset_report`.
+
+        Returns:
+            Contiguous [`AssemblyReports`][baclib.client.ncbi.AssemblyReports] SoA batch.
+
+        Examples:
+            ```python
+            from baclib.client.ncbi import AssemblyReports
+
+            batch = AssemblyReports.from_raw_dicts(
+                [
+                    {
+                        "accession": "GCF_000005845.2",
+                        "paired_accession": "GCA_000005845.2",
+                        "organism": {"tax_id": 511145, "infraspecific_names": {"strain": "K-12"}},
+                        "assembly_info": {"assembly_level": "Complete Genome"},
+                        "assembly_stats": {"number_of_contigs": 1, "total_sequence_length": 4641652},
+                    }
+                ]
+            )
+            assert batch[0].accession == b"GCF_000005845.2"
+            assert batch[0].strain == b"K-12"
+            ```
+        """
         acc_list: list[bytes] = []
         paired_list: list[bytes] = []
         tax_name_list: list[bytes] = []
@@ -267,7 +404,35 @@ class AssemblyReports(Batch[AssemblyReport]):
 
 
 class NcbiDatasetsClient(Client):
-    """Binary-first client for the NCBI Datasets v2 REST API (`https://api.ncbi.nlm.nih.gov/datasets/v2`)."""
+    """Binary-first client for the NCBI Datasets v2 REST API.
+
+    Supports batched accession report retrieval, cursor-paginated taxon queries with assembly
+    level filters, and in-memory ZIP extraction of genomic FASTA, protein FASTA, GFF3
+    annotations, and GenBank flatfiles.
+
+    Authentication is optional: pass `api_key` or set the `NCBI_API_KEY` environment variable
+    to attach the `api-key` header and raise the default request rate (`polite_delay=0.11` s
+    versus `0.22` s unauthenticated).
+
+    Attributes:
+        DEFAULT_BASE_URL: Default NCBI Datasets v2 base URL
+            (`https://api.ncbi.nlm.nih.gov/datasets/v2`).
+
+    Examples:
+        <!-- live-network -->
+        ```python
+        from baclib.client.ncbi import AssemblyLevel, NcbiDatasetsClient
+
+        with NcbiDatasetsClient() as client:
+            reports = client.search_by_taxon(
+                511145,
+                reference_only=True,
+                assembly_level=AssemblyLevel.COMPLETE_GENOME,
+                max_results=5,
+            )
+            assert len(reports) >= 1
+        ```
+    """
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.ncbi.nlm.nih.gov/datasets/v2"
 
@@ -311,7 +476,29 @@ class NcbiDatasetsClient(Client):
         *,
         batch_size: int = 100,
     ) -> AssemblyReports:
-        """Batch-fetch [`AssemblyReports`][baclib.client.ncbi.AssemblyReports] for one or more `GCF_`/`GCA_` accessions."""
+        """Batch-fetch assembly reports for one or more `GCF_`/`GCA_` accessions.
+
+        Deduplicates accessions, partitions them into chunks of `batch_size`, and dispatches
+        `/genome/accession/{ids}/dataset_report` requests concurrently.
+
+        Args:
+            accessions: Single assembly accession, sequence of accessions, or 1D `BytesArray`.
+            batch_size: Maximum number of accessions combined into each HTTP request.
+
+        Returns:
+            Contiguous [`AssemblyReports`][baclib.client.ncbi.AssemblyReports] batch (empty if
+            no accessions match).
+
+        Examples:
+            <!-- live-network -->
+            ```python
+            from baclib.client.ncbi import NcbiDatasetsClient
+
+            with NcbiDatasetsClient() as client:
+                reports = client.fetch_reports(["GCF_000005845.2"])
+                assert reports[0].accession == b"GCF_000005845.2"
+            ```
+        """
         if not (unique_accs := self._normalize_accessions(accessions)):
             return AssemblyReports.empty()
 
@@ -340,7 +527,25 @@ class NcbiDatasetsClient(Client):
         page_size: int = 1000,
         max_results: int | None = None,
     ) -> AssemblyReports:
-        """Query genome assembly reports for a taxonomic name or NCBI TaxID across paginated results."""
+        """Query genome assembly reports for a taxon name or NCBI TaxID across paginated pages.
+
+        Follows `next_page_token` cursors until exhaustion or `max_results` is reached,
+        emitting progress updates to the active
+        [`ProgressReporter`][baclib.client.progress.ProgressReporter].
+
+        Args:
+            taxon: Scientific taxon name (string or UTF-8 bytes) or integer NCBI TaxID
+                (for example `511145` or `"562"`).
+            reference_only: If `True`, pass `filters.reference_only=true` to return only NCBI
+                reference/representative assemblies.
+            assembly_level: Single [`AssemblyLevel`][baclib.client.ncbi.AssemblyLevel] or
+                sequence of levels restricting assembly completeness.
+            page_size: Number of reports requested per page (clamped to `[1, 1000]`).
+            max_results: Optional hard cap on total assembly reports returned.
+
+        Returns:
+            Contiguous [`AssemblyReports`][baclib.client.ncbi.AssemblyReports] batch.
+        """
         if not (taxon_str := str(taxon) if isinstance(taxon, int) else self._to_str(taxon).strip()):
             return AssemblyReports.empty()
 
@@ -411,32 +616,92 @@ class NcbiDatasetsClient(Client):
         return b"\n".join(chunks)
 
     def fetch_genome_seqs(self, accession: str | bytes) -> Seqs:
-        """Download and parse genomic contig sequences (`GENOME_FASTA`) in memory into a [`Seqs`][baclib.seq.models.Seqs] batch."""
+        """Download and parse genomic contig sequences (`GENOME_FASTA`) directly in memory.
+
+        Args:
+            accession: RefSeq (`GCF_*`) or GenBank (`GCA_*`) assembly accession.
+
+        Returns:
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of nucleotide contigs (empty on
+            HTTP 404 or missing FASTA member).
+        """
         if not (raw_fna := self._download_archive_payload(accession, "GENOME_FASTA", (".fna", ".fa", ".fasta"))):
             return Seqs.empty()
         return FastaReader.parse_bytes(raw_fna)
 
     def fetch_protein_seqs(self, accession: str | bytes) -> Seqs:
-        """Download and parse annotated protein sequences (`PROT_FASTA`) in memory into a [`Seqs`][baclib.seq.models.Seqs] batch."""
+        """Download and parse annotated protein sequences (`PROT_FASTA`) directly in memory.
+
+        Args:
+            accession: RefSeq (`GCF_*`) or GenBank (`GCA_*`) assembly accession.
+
+        Returns:
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of amino-acid sequences (empty on
+            HTTP 404 or missing protein FASTA).
+        """
         if not (raw_faa := self._download_archive_payload(accession, "PROT_FASTA", (".faa", ".fa", ".fasta"))):
             return Seqs.empty()
         return FastaReader.parse_bytes(raw_faa)
 
     def fetch_features(self, accession: str | bytes) -> Features:
-        """Download and parse GFF3 genomic annotations (`GENOME_GFF`) in memory into a [`Features`][baclib.seq.models.Features] batch."""
+        """Download and parse GFF3 genomic annotations (`GENOME_GFF`) directly in memory.
+
+        Args:
+            accession: RefSeq (`GCF_*`) or GenBank (`GCA_*`) assembly accession.
+
+        Returns:
+            Contiguous [`Features`][baclib.seq.models.Features] batch parsed from GFF3 archive
+            entries (empty on HTTP 404 or missing GFF3 file).
+        """
         if not (raw_gff := self._download_archive_payload(accession, "GENOME_GFF", (".gff", ".gff3"))):
             return Features.empty()
         return GffReader.parse_features(raw_gff)
 
     def fetch_annotated_seqs(self, accession: str | bytes) -> AnnotatedSeqs:
-        """Download and parse GenBank genomic records (`GENOME_GBFF`) in memory into an [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch."""
+        """Download and parse GenBank genomic records (`GENOME_GBFF`) directly in memory.
+
+        Args:
+            accession: RefSeq (`GCF_*`) or GenBank (`GCA_*`) assembly accession.
+
+        Returns:
+            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch pairing contig
+            sequences, circularity flags, and GenBank features.
+        """
         if not (raw_gbff := self._download_archive_payload(accession, "GENOME_GBFF", (".gbff", ".gbk", ".gb"))):
             return AnnotatedSeqs.empty()
         return GenBankReader.parse_bytes(raw_gbff)
 
 
 class NuccoreQuery(Struct):
-    """Parsed NCBI Nucleotide (`nuccore`) accession with optional 1-based coordinate slice and strand."""
+    r"""Parsed NCBI Nucleotide (`nuccore`) accession with optional 1-based coordinate slice and strand.
+
+    Supports plain accessions (`"AB811596.1"`, `"NZ_CP009273.1"`), inclusive 1-based ranges
+    separated by `"-"` or `".."` (`"NC_000913.3:2098447-2115600"`), reverse-complement flags
+    (`"c"`, `"(-)"`, or descending coordinates `start > stop`), and comma-grouped thousands.
+
+    Attributes:
+        RE_ASSEMBLY: Compiled regex matching `GCF_`/`GCA_` assembly accessions.
+        RE_ACCESSION: Compiled regex validating INSDC `nuccore` accession syntax.
+        RE_RANGE: Compiled regex parsing 1-based slice bounds and strand indicators.
+        RE_SPLIT_SPECS: Compiled regex splitting comma/semicolon-separated multi-query specs.
+        accession: Normalized INSDC nucleotide accession string.
+        seq_start: Optional 1-based inclusive start coordinate (`None` for full record).
+        seq_stop: Optional 1-based inclusive end coordinate (`None` for full record).
+        strand: Target orientation as [`Strand`][baclib.interval.Strand]
+            (`Strand.FORWARD` or `Strand.REVERSE`).
+
+    Examples:
+        ```python
+        from baclib.client.ncbi import NuccoreQuery
+        from baclib.interval import Strand
+
+        queries = NuccoreQuery.parse_many("AB811596.1; NC_000913.3:c1000..2500")
+        assert len(queries) == 2
+        assert queries[0].is_sliced is False
+        assert queries[1].strand == Strand.REVERSE
+        assert queries[1].canonical_spec == "NC_000913.3:1000-2500(-)"
+        ```
+    """
 
     RE_ASSEMBLY: ClassVar[re.Pattern[str]] = re.compile(r"^GC[AF]_\d+(?:\.\d+)?$", re.IGNORECASE)
     RE_ACCESSION: ClassVar[re.Pattern[str]] = re.compile(r"^[A-Za-z]{1,8}_?[A-Za-z0-9]+(?:\.\d+)?$")
@@ -466,13 +731,35 @@ class NuccoreQuery(Struct):
 
     @classmethod
     def is_assembly_accession(cls, raw: str | bytes) -> bool:
-        """Return `True` when `raw` is a single NCBI Datasets `GCF_`/`GCA_` assembly accession."""
+        """Check whether `raw` is a single NCBI Datasets `GCF_`/`GCA_` assembly accession.
+
+        Args:
+            raw: Candidate accession string or UTF-8 bytes.
+
+        Returns:
+            `True` when `raw` matches `GCF_<digits>[.<ver>]` or `GCA_<digits>[.<ver>]`.
+        """
         s = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)).strip()
         return bool(cls.RE_ASSEMBLY.match(s))
 
     @classmethod
     def parse(cls, raw: str | bytes) -> Self:
-        """Parse `'AB811596.1'` or `'NC_000913.3:2098447-2115600'` (`..` or `(-)` supported) into a `NuccoreQuery`."""
+        """Parse a `nuccore` accession specification with optional 1-based slice into `NuccoreQuery`.
+
+        Descending ranges (where `start > stop`) automatically normalize `seq_start <= seq_stop`
+        and toggle the strand orientation.
+
+        Args:
+            raw: Accession string or bytes such as `"AB811596.1"`,
+                `"NC_000913.3:2098447-2115600"`, or `"NC_000913.3:2115600..2098447"`.
+
+        Returns:
+            Validated [`NuccoreQuery`][baclib.client.ncbi.NuccoreQuery] instance.
+
+        Raises:
+            ValueError: If `raw` is empty, is a `GCF_`/`GCA_` assembly accession, contains an
+                invalid accession token, or specifies malformed/non-positive coordinates.
+        """
         s = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)).strip()
         if not s:
             raise ValueError("Nuccore accession spec must not be empty.")
@@ -499,7 +786,17 @@ class NuccoreQuery(Struct):
 
     @classmethod
     def parse_many(cls, raw: str | bytes) -> tuple[Self, ...]:
-        """Parse one or more comma/semicolon-separated `nuccore` accession specs."""
+        """Parse one or more comma- or semicolon-separated `nuccore` accession specifications.
+
+        Args:
+            raw: Delimited string or bytes containing one or more `nuccore` queries.
+
+        Returns:
+            Tuple of parsed [`NuccoreQuery`][baclib.client.ncbi.NuccoreQuery] objects.
+
+        Raises:
+            ValueError: If `raw` is empty or any constituent specification is invalid.
+        """
         s = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)).strip()
         if not s:
             raise ValueError("Accession input must not be empty.")
@@ -510,7 +807,28 @@ class NuccoreQuery(Struct):
 
 
 class NcbiNuccoreClient(Client):
-    """NCBI Entrez E-utilities `nuccore` client supporting server-side coordinate slicing and `AnnotatedSeqs` hydration."""
+    """NCBI Entrez E-utilities `nuccore` client with server-side coordinate slicing.
+
+    Retrieves GenBank (`gbwithparts`) and FASTA records via `efetch.fcgi` and hydrates them
+    into [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batches. Automatically reads
+    `NCBI_API_KEY` from the environment (or `api_key`) and appends it as the `api_key` query
+    parameter, adjusting default `polite_delay` from `0.35` s (anonymous) to `0.12` s
+    (authenticated).
+
+    Attributes:
+        DEFAULT_BASE_URL: Default NCBI Entrez E-utilities base URL
+            (`https://eutils.ncbi.nlm.nih.gov/entrez/eutils`).
+
+    Examples:
+        <!-- live-network -->
+        ```python
+        from baclib.client.ncbi import NcbiNuccoreClient
+
+        with NcbiNuccoreClient() as client:
+            ann = client.fetch_annotated_seqs("NC_000913.3:390-1900")
+            assert len(ann) == 1
+        ```
+    """
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
@@ -582,7 +900,18 @@ class NcbiNuccoreClient(Client):
         seq_stop: int | None = None,
         strand: Strand | int | None = None,
     ) -> bytes:
-        """Fetch INSDC GenBank (`gbwithparts`) flatfile bytes for a `nuccore` accession or `NuccoreQuery`."""
+        """Fetch INSDC GenBank (`gbwithparts`) flatfile bytes for a `nuccore` accession or slice.
+
+        Args:
+            accession: Accession string/bytes (optionally containing `:start-stop`) or a
+                [`NuccoreQuery`][baclib.client.ncbi.NuccoreQuery].
+            seq_start: Optional 1-based inclusive start coordinate overriding `accession`.
+            seq_stop: Optional 1-based inclusive stop coordinate overriding `accession`.
+            strand: Optional strand override (`Strand.FORWARD` / `1` or `Strand.REVERSE` / `-1`).
+
+        Returns:
+            Raw GenBank flatfile bytes beginning with a `LOCUS` header, or `b""` if not found.
+        """
         params = self._efetch_params(accession, "gbwithparts", seq_start=seq_start, seq_stop=seq_stop, strand=strand)
         if not params:
             return b""
@@ -597,7 +926,18 @@ class NcbiNuccoreClient(Client):
         seq_stop: int | None = None,
         strand: Strand | int | None = None,
     ) -> bytes:
-        """Fetch FASTA nucleotide bytes for a `nuccore` accession or `NuccoreQuery`."""
+        """Fetch FASTA nucleotide bytes for a `nuccore` accession or coordinate slice.
+
+        Args:
+            accession: Accession string/bytes (optionally containing `:start-stop`) or a
+                [`NuccoreQuery`][baclib.client.ncbi.NuccoreQuery].
+            seq_start: Optional 1-based inclusive start coordinate overriding `accession`.
+            seq_stop: Optional 1-based inclusive stop coordinate overriding `accession`.
+            strand: Optional strand override (`Strand.FORWARD` / `1` or `Strand.REVERSE` / `-1`).
+
+        Returns:
+            Raw FASTA bytes beginning with `b">"`, or `b""` if unavailable.
+        """
         params = self._efetch_params(accession, "fasta", seq_start=seq_start, seq_stop=seq_stop, strand=strand)
         if not params:
             return b""
@@ -605,7 +945,24 @@ class NcbiNuccoreClient(Client):
         return raw if (raw and raw.lstrip().startswith(b">")) else b""
 
     def fetch_annotated_seqs(self, query: str | bytes | NuccoreQuery) -> AnnotatedSeqs:
-        """Fetch and parse `query` into an [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch (GenBank first, FASTA fallback)."""
+        """Fetch and parse a `nuccore` record or slice into an `AnnotatedSeqs` batch.
+
+        Requests full GenBank (`gbwithparts`) annotations first and falls back to FASTA when
+        a GenBank record omits embedded sequence bases (such as master WGS records). For
+        single-record sliced queries, sets the sequence identifier to `canonical_spec`.
+
+        Args:
+            query: Accession string/bytes (optionally sliced) or a
+                [`NuccoreQuery`][baclib.client.ncbi.NuccoreQuery].
+
+        Returns:
+            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch (empty if
+            neither GenBank nor FASTA retrieval succeeds).
+
+        Raises:
+            ValueError: If `query` is a string/bytes that fails
+                [`NuccoreQuery.parse`][baclib.client.ncbi.NuccoreQuery.parse].
+        """
         q = query if isinstance(query, NuccoreQuery) else NuccoreQuery.parse(query)
         raw_gb = self.fetch_genbank_bytes(q)
         ann = GenBankReader.parse_bytes(raw_gb) if raw_gb else AnnotatedSeqs.empty()
