@@ -10,7 +10,7 @@ L1-tiled multi-motif Rayon parallelism.
 
 In microbial genomics, ungapped PWM scanning identifies cis-regulatory elements across bacterial
 chromosomes and plasmids (such as `NC_000913.3`) on both strands, including $\sigma^{70}$ `-35`/`-10`
-promoters, Fur/LexA/CRP transcription factor binding sites, and riboswitch or terminator motifs, 
+promoters, Fur/LexA/CRP transcription factor binding sites, and riboswitch or terminator motifs,
 converting statistically calibrated hits directly into [`Features`][baclib.seq.models.Features]
 annotations.
 

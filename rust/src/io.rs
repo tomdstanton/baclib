@@ -8,4 +8,5 @@ pub mod gfa;
 pub mod gff;
 pub mod motif;
 pub mod transfac;
+pub mod tsv;
 pub mod zstd;

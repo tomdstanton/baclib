@@ -70,6 +70,7 @@ from baclib.io.hmm import HmmReader
 from baclib.io.motif import MemeReader, TransfacReader
 from baclib.io.newick import NewickReader
 from baclib.io.paf import PafReader
+from baclib.io.tsv import TsvWriter
 from baclib.io.vcf import VcfReader
 from baclib.phylo.models import PhyloTree, PhyloTrees
 from baclib.seq.align.hmm import HmmProfile, HmmProfiles
@@ -79,7 +80,7 @@ from baclib.seq.genome import AnnotatedSeq, AnnotatedSeqs
 from baclib.seq.models import Feature, Features, Read, Reads, Seq, Seqs
 from baclib.seq.motifs import Motif, Motifs
 from baclib.seq.variants import Variant, Variants
-from baclib.struct import Batch
+from baclib.struct import Batch, View
 from baclib.types import Types
 
 
@@ -303,7 +304,8 @@ class BioIO:
             return source
         if isinstance(source, (str, Path)) and str(source) != "-":
             resolved_fmt = BioFormat.resolve(fmt) if fmt is not None else cls.sniff(source)
-            reader_cls = _BaseIO._READER_REGISTRY[resolved_fmt]
+            if (reader_cls := _BaseIO._READER_REGISTRY.get(resolved_fmt)) is None:
+                raise NotImplementedError(f"BioFormat.{resolved_fmt.name} is write-only and has no registered reader.")
             if reader_cls._FILE_REGEX is not None and reader_cls._FILE_REGEX.search(Path(source).name):
                 return reader_cls.from_file(source, **kwargs)
             stream = cls.open_stream(source)
@@ -314,7 +316,8 @@ class BioIO:
                 raise
         if isinstance(source, Buffer):
             resolved_fmt = BioFormat.resolve(fmt) if fmt is not None else cls.sniff_bytes(source)
-            reader_cls = _BaseIO._READER_REGISTRY[resolved_fmt]
+            if (reader_cls := _BaseIO._READER_REGISTRY.get(resolved_fmt)) is None:
+                raise NotImplementedError(f"BioFormat.{resolved_fmt.name} is write-only and has no registered reader.")
             return reader_cls.from_bytes(source, **kwargs)
         stream = cls.open_stream(source)
         try:
@@ -323,7 +326,8 @@ class BioIO:
                 if fmt is not None
                 else cls.sniff_bytes(stream.peek(8192), fallback=cls._fallback_from_handle(source))
             )
-            reader_cls = _BaseIO._READER_REGISTRY[resolved_fmt]
+            if (reader_cls := _BaseIO._READER_REGISTRY.get(resolved_fmt)) is None:
+                raise NotImplementedError(f"BioFormat.{resolved_fmt.name} is write-only and has no registered reader.")
             return reader_cls(stream, **kwargs)
         except Exception:
             stream.close()
@@ -367,7 +371,7 @@ class BioIO:
         )
         if resolved_fmt is None:
             raise ValueError("Unable to infer output BioFormat from dest; pass fmt=... explicitly.")
-        writer_cls = _BaseIO._WRITER_REGISTRY.get(resolved_fmt)
+        writer_cls = TsvWriter if resolved_fmt is BioFormat.TSV else _BaseIO._WRITER_REGISTRY.get(resolved_fmt)
         if writer_cls is None:
             raise NotImplementedError(
                 f"BioFormat.{resolved_fmt.name} is read-only; serialize AnnotatedSeqs via BioFormat.GFF instead."
@@ -1192,6 +1196,8 @@ class BioIO:
             return BioFormat.VCF
         if isinstance(probe, (PhyloTree, PhyloTrees)):
             return BioFormat.NEWICK
+        if isinstance(probe, (Batch, View)):
+            return BioFormat.TSV
         raise ValueError("Unable to infer output BioFormat; pass fmt=... or a destination path with a known extension.")
 
     @classmethod
@@ -1209,7 +1215,8 @@ class BioIO:
         Infers the output format from `fmt`, the destination file extension, or the runtime
         type of `data` (`Reads` -> `FASTQ`, `Seqs` -> `FASTA`, `AnnotatedSeqs`/`Features` ->
         `GFF`, `Assemblies` -> `GFA`, `Motifs` -> `MEME`, `HmmProfiles` -> `HMM`,
-        `PairwiseAlignments` -> `PAF`, `Variants` -> `VCF`, `PhyloTrees` -> `NEWICK`).
+        `PairwiseAlignments` -> `PAF`, `Variants` -> `VCF`, `PhyloTrees` -> `NEWICK`, and any
+        other `Batch`/`View` -> `TSV`).
 
         Args:
             dest: Destination file path, `"-"` (`stdout`), or writable binary handle.

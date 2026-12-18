@@ -59,7 +59,8 @@ from typing import IO, Any, ClassVar
 import numpy as np
 
 from baclib.interval import Intervals, Strand
-from baclib.io.base import BaseReader, BaseWriter, BioFormat
+from baclib.io.base import BaseReader, BioFormat
+from baclib.io.tsv import TsvWriter
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.pairwise import PairwiseAlignment, PairwiseAlignments
 from baclib.seq.models import Seqs
@@ -471,13 +472,19 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         return super().load(limit=limit)
 
 
-class PafWriter(_BasePaf, BaseWriter[PairwiseAlignment, PairwiseAlignments]):
-    r"""Serializer for `PairwiseAlignments` into 12-column `PAF` with `NM`/`AS`/`cg` tags.
+class PafWriter(_BasePaf, TsvWriter[PairwiseAlignment, PairwiseAlignments]):
+    r"""Rust-accelerated `PAF` writer subclassing `TsvWriter` for `PairwiseAlignments`.
 
-    Emits 0-based half-open query and target intervals directly, computes relative strand as
-    `-` when query and target strand signs differ (`+` otherwise), and resolves sequence names
-    and lengths from `queries`/`targets` or explicit `query_ids`/`target_ids` arrays (falling
-    back to `q{i}`/`t{i}` and alignment end coordinates when omitted).
+    Emits 0-based half-open query and target intervals directly through the Rayon-parallel
+    `bl_tsv_format_batch` kernel, computes relative strand as `-` when query and target strand
+    signs differ (`+` otherwise), and resolves sequence names and lengths from
+    `queries`/`targets` or explicit `query_ids`/`target_ids` arrays (falling back to `q{i}`/`t{i}`
+    and alignment end coordinates when omitted). Optional trailing `cg:Z:` tags omit both
+    separator and payload on records without a CIGAR string.
+
+    Attributes:
+        CORE_COLUMNS: Canonical 12-column PAF core schema (`qname` through `mapq`).
+        TAG_COLUMNS: Extended 15-column schema appending `NM`, `AS`, and optional `cg`.
 
     Examples:
         Serialize a pairwise alignment with explicit query/target metadata:
@@ -509,6 +516,22 @@ class PafWriter(_BasePaf, BaseWriter[PairwiseAlignment, PairwiseAlignments]):
         ```
     """
 
+    CORE_COLUMNS: ClassVar[tuple[str, ...]] = (
+        "qname",
+        "qlen",
+        "qstart",
+        "qend",
+        "strand",
+        "tname",
+        "tlen",
+        "tstart",
+        "tend",
+        "nmatch",
+        "alen",
+        "mapq",
+    )
+    TAG_COLUMNS: ClassVar[tuple[str, ...]] = (*CORE_COLUMNS, "NM", "AS", "cg")
+
     __slots__ = ("_q_ids", "_q_lens", "_t_ids", "_t_lens", "_emit_tags")
 
     def __init__(
@@ -522,6 +545,10 @@ class PafWriter(_BasePaf, BaseWriter[PairwiseAlignment, PairwiseAlignments]):
         target_ids: Sequence[bytes | str] | Types.BytesArray | None = None,
         target_lengths: Sequence[int] | Types.Int32Array | None = None,
         emit_tags: bool = True,
+        columns: Sequence[str] | None = None,
+        header: bool = False,
+        sep: bytes | str = b"\t",
+        na_rep: bytes | str = b"*",
     ) -> None:
         r"""Initialize the stateful PAF stream writer.
 
@@ -537,8 +564,12 @@ class PafWriter(_BasePaf, BaseWriter[PairwiseAlignment, PairwiseAlignments]):
             target_lengths: Optional fallback sequence of full target lengths (defaults to `tend`).
             emit_tags: When `True`, append `NM:i:`, `AS:i:`, and (when available) `cg:Z:` tags
                 after column 12; when `False`, emit only the 12 core PAF columns.
+            columns: Optional ordered subset of PAF column names to emit.
+            header: When `True`, emit a delimited header row before PAF records (defaults to
+                `False` per standard PAF specification).
+            sep: Column delimiter bytes or UTF-8 string (defaults to `b"\t"`).
+            na_rep: Missing-value placeholder token (defaults to `b"*"`).
         """
-        super().__init__(handle)
         self._q_ids: Types.BytesArray | None = (
             queries.ids
             if queries is not None
@@ -560,60 +591,84 @@ class PafWriter(_BasePaf, BaseWriter[PairwiseAlignment, PairwiseAlignments]):
             else (np.asarray(target_lengths, dtype=np.int32) if target_lengths is not None else None)
         )
         self._emit_tags = bool(emit_tags)
+        super().__init__(handle, columns=columns, header=header, sep=sep, na_rep=na_rep)
 
-    def _format_batch(self, batch: PairwiseAlignments) -> bytes:
+    def _default_columns(self, batch: Any = None) -> tuple[str, ...]:
+        return self.TAG_COLUMNS if self._emit_tags else self.CORE_COLUMNS
+
+    @staticmethod
+    def _lookup_names(
+        indices: Types.UInt32Array,
+        table: Types.BytesArray | None,
+        prefix: bytes,
+    ) -> Any:
+        if table is not None and len(table) > 0 and int(indices.max()) < len(table):
+            return table[indices]
+        n_tbl = len(table) if table is not None else 0
+        return [
+            bytes(table[i]) if (table is not None and i < n_tbl) else (b"%s%d" % (prefix, i)) for i in indices.tolist()
+        ]
+
+    @staticmethod
+    def _lookup_lengths(
+        indices: Types.UInt32Array,
+        table: Types.Int32Array | None,
+        fallback: Types.Int32Array,
+    ) -> Types.Int32Array:
+        if table is None:
+            return fallback
+        if len(table) > 0 and int(indices.max()) < len(table):
+            return table[indices]
+        n_tbl = len(table)
+        return np.array(
+            [int(table[i]) if i < n_tbl else int(fallback[r]) for r, i in enumerate(indices.tolist())],
+            dtype=np.int32,
+        )
+
+    def _extract_columns(self, batch: PairwiseAlignments, names: tuple[str, ...]) -> dict[str, Any]:
         n = len(batch)
-        if n == 0:
-            return b""
-        cig_strs = batch.cigars.to_bytes_list() if (self._emit_tags and batch.has_cigars) else None
+        needed = set(names)
         q_ivs = batch.query_intervals
         t_ivs = batch.target_intervals
-        lines: list[bytes] = []
+        qi = batch.query_indices
+        ti = batch.target_indices
+        out: dict[str, Any] = {}
 
-        for i in range(n):
-            qi = int(batch.query_indices[i])
-            ti = int(batch.target_indices[i])
-            qs, qe = int(q_ivs.starts[i]), int(q_ivs.ends[i])
-            ts, te = int(t_ivs.starts[i]), int(t_ivs.ends[i])
-            q_st = int(q_ivs.strands[i])
-            t_st = int(t_ivs.strands[i])
-            strand_b = b"-" if (q_st < 0) ^ (t_st < 0) else b"+"
-
-            qname = bytes(self._q_ids[qi]) if (self._q_ids is not None and qi < len(self._q_ids)) else (b"q%d" % qi)
-            qlen = int(self._q_lens[qi]) if (self._q_lens is not None and qi < len(self._q_lens)) else qe
-            tname = bytes(self._t_ids[ti]) if (self._t_ids is not None and ti < len(self._t_ids)) else (b"t%d" % ti)
-            tlen = int(self._t_lens[ti]) if (self._t_lens is not None and ti < len(self._t_lens)) else te
-
-            m = int(batch.matches[i])
-            mm = int(batch.mismatches[i])
-            g = int(batch.gaps[i])
-            alen = max(m + mm + g, qe - qs, te - ts)
-            mq = int(batch.mapq[i])
-            sc = int(batch.scores[i])
-
-            base = b"%s\t%d\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d" % (
-                qname,
-                qlen,
-                qs,
-                qe,
-                strand_b,
-                tname,
-                tlen,
-                ts,
-                te,
-                m,
-                alen,
-                mq,
+        if "qname" in needed:
+            out["qname"] = self._lookup_names(qi, self._q_ids, b"q")
+        if "qlen" in needed:
+            out["qlen"] = self._lookup_lengths(qi, self._q_lens, q_ivs.ends)
+        if "qstart" in needed:
+            out["qstart"] = q_ivs.starts
+        if "qend" in needed:
+            out["qend"] = q_ivs.ends
+        if "strand" in needed:
+            out["strand"] = np.where((q_ivs.strands < 0) ^ (t_ivs.strands < 0), b"-", b"+").astype("|S1", copy=False)
+        if "tname" in needed:
+            out["tname"] = self._lookup_names(ti, self._t_ids, b"t")
+        if "tlen" in needed:
+            out["tlen"] = self._lookup_lengths(ti, self._t_lens, t_ivs.ends)
+        if "tstart" in needed:
+            out["tstart"] = t_ivs.starts
+        if "tend" in needed:
+            out["tend"] = t_ivs.ends
+        if "nmatch" in needed:
+            out["nmatch"] = batch.matches
+        if "alen" in needed:
+            out["alen"] = np.maximum(
+                np.maximum(batch.matches.astype(np.int64) + batch.mismatches + batch.gaps, q_ivs.ends - q_ivs.starts),
+                t_ivs.ends - t_ivs.starts,
             )
-            if self._emit_tags:
-                nm = mm + g
-                if cig_strs is not None and cig_strs[i] and cig_strs[i] != b"*":
-                    lines.append(b"%s\tNM:i:%d\tAS:i:%d\tcg:Z:%s\n" % (base, nm, sc, cig_strs[i]))
-                else:
-                    lines.append(b"%s\tNM:i:%d\tAS:i:%d\n" % (base, nm, sc))
+        if "mapq" in needed:
+            out["mapq"] = batch.mapq
+        if "NM" in needed:
+            out["NM"] = [b"NM:i:%d" % x for x in (batch.mismatches.astype(np.int64) + batch.gaps).tolist()]
+        if "AS" in needed:
+            out["AS"] = [b"AS:i:%d" % x for x in batch.scores.tolist()]
+        if "cg" in needed:
+            if batch.has_cigars:
+                cig_strs = batch.cigars.to_bytes_list()
+                out["cg"] = self.optional_trailing([(b"cg:Z:%s" % c) if (c and c != b"*") else b"" for c in cig_strs])
             else:
-                lines.append(base + b"\n")
-        return b"".join(lines)
-
-    def _format_scalar(self, item: PairwiseAlignment) -> bytes:
-        return self._format_batch(item.to_batch())
+                out["cg"] = self.const_column(b"", n, omit_if_empty=True)
+        return out

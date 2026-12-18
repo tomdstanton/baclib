@@ -1,7 +1,7 @@
 r"""Binary-first BIGSdb REST API client (PubMLST & Institut Pasteur) and SoA typing models.
 
 Queries BIGSdb-powered sequence-definition (`seqdef`) and isolate databases, including
-PubMLST (`https://rest.pubmlst.org`) and Institut Pasteur (`https://bigsdb.pasteur.fr/api`), 
+PubMLST (`https://rest.pubmlst.org`) and Institut Pasteur (`https://bigsdb.pasteur.fr/api`),
 for database catalogs ([`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases]), MLST/cgMLST/rMLST
 typing schemes ([`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes]), locus definitions
 ([`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci]), streaming and batched allele FASTA files

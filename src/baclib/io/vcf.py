@@ -55,7 +55,8 @@ from typing import IO, Any, ClassVar
 
 import numpy as np
 
-from baclib.io.base import BaseReader, BaseWriter, BioFormat
+from baclib.io.base import BaseReader, BioFormat
+from baclib.io.tsv import TsvWriter
 from baclib.seq.models import Seqs
 from baclib.seq.variants import Alleles, Variant, Variants
 from baclib.types import Types
@@ -502,14 +503,18 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
         return super().load(limit=limit)
 
 
-class VcfWriter(_BaseVcf, BaseWriter[Variant, Variants]):
-    r"""Serializer for `Variants` into standard `VCF` v4.3 format.
+class VcfWriter(_BaseVcf, TsvWriter[Variant, Variants]):
+    r"""Rust-accelerated `VCF` v4.3 writer subclassing `TsvWriter` for `Variants`.
 
-    Emits VCF v4.3 meta-information headers (including `##contig=<ID=...,length=...>` when
-    `seqs` is provided), re-anchors anchor-free indels using the reference base preceding
-    `position` (or the base following `position=0`, falling back to `N` when `seqs` is absent),
-    converts 0-based coordinates back to 1-based `POS`, and writes `DP`, `AF`, `AO`, and
-    optional `HP` `INFO` tags.
+    Emits VCF v4.3 meta-information headers via `_preamble()` (including
+    `##contig=<ID=...,length=...>` when `seqs` is provided), re-anchors anchor-free indels using
+    the reference base preceding `position` (or the base following `position=0`, falling back to
+    `N` when `seqs` is absent), converts 0-based coordinates back to 1-based `POS`, and formats
+    all columns through the Rayon-parallel `bl_tsv_format_batch` kernel.
+
+    Attributes:
+        COLUMNS: Canonical 8-column VCF v4.3 table header (`#CHROM`, `POS`, `ID`, `REF`, `ALT`,
+            `QUAL`, `FILTER`, `INFO`).
 
     Examples:
         Serialize a SNP batch with explicit contig names and inspect the 1-based `POS` column:
@@ -525,7 +530,9 @@ class VcfWriter(_BaseVcf, BaseWriter[Variant, Variants]):
         ```
     """
 
-    __slots__ = ("_seqs", "_contig_ids", "_include_header")
+    COLUMNS: ClassVar[tuple[str, ...]] = ("#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO")
+
+    __slots__ = ("_seqs", "_contig_ids")
 
     def __init__(
         self,
@@ -534,6 +541,10 @@ class VcfWriter(_BaseVcf, BaseWriter[Variant, Variants]):
         *,
         contig_ids: Sequence[bytes | str] | Types.BytesArray | None = None,
         include_header: bool = True,
+        columns: Sequence[str] | None = None,
+        sep: bytes | str = b"\t",
+        na_rep: bytes | str = b".",
+        float_precision: int = 2,
     ) -> None:
         r"""Initialize the stateful VCF v4.3 stream writer.
 
@@ -545,28 +556,39 @@ class VcfWriter(_BaseVcf, BaseWriter[Variant, Variants]):
             contig_ids: Optional fallback sequence of contig names used when `seqs` is `None`
                 (defaults to `contig_1`, `contig_2`, ... if neither `seqs` nor `contig_ids` is
                 provided).
-            include_header: When `True`, emit VCF v4.3 header lines once before the first row.
+            include_header: When `True`, emit VCF v4.3 meta-headers and the `#CHROM` header row
+                once before the first record.
+            columns: Optional ordered subset of VCF column names to emit.
+            sep: Column delimiter bytes or UTF-8 string (defaults to `b"\t"`).
+            na_rep: Missing-value placeholder token (defaults to `b"."`).
+            float_precision: Decimal precision for `QUAL` formatting (defaults to `2`).
         """
-        super().__init__(handle)
         self._seqs = seqs
         self._contig_ids: Types.BytesArray | None = (
             seqs.ids
             if seqs is not None
             else (np.array([self._norm_bytes(c) for c in contig_ids], dtype="S") if contig_ids is not None else None)
         )
-        self._include_header = bool(include_header)
+        super().__init__(
+            handle,
+            columns=columns,
+            header=include_header,
+            sep=sep,
+            na_rep=na_rep,
+            float_precision=float_precision,
+        )
 
-    def _header(self) -> bytes:
+    def _preamble(self) -> bytes:
         if not self._include_header:
             return b""
+        meta_lines = self.DEFAULT_HEADER.splitlines(keepends=True)[:-1]
         if self._seqs is None or len(self._seqs) == 0:
-            return self.DEFAULT_HEADER
+            return b"".join(meta_lines)
         contig_lines = b"".join(
             b"##contig=<ID=%s,length=%d>\n" % (bytes(self._seqs.ids[i]), int(self._seqs.lengths[i]))
             for i in range(len(self._seqs))
         )
-        lines = self.DEFAULT_HEADER.splitlines(keepends=True)
-        return lines[0] + contig_lines + b"".join(lines[1:])
+        return meta_lines[0] + contig_lines + b"".join(meta_lines[1:])
 
     def _anchor_alleles(self, si: int, pos0: int, ref_b: bytes, alt_b: bytes) -> tuple[int, bytes, bytes]:
         if len(ref_b) > 0 and len(alt_b) > 0:
@@ -587,43 +609,74 @@ class VcfWriter(_BaseVcf, BaseWriter[Variant, Variants]):
             return pos0, b"N" + ref_b, b"N" + alt_b
         return 1, ref_b + b"N", alt_b + b"N"
 
-    def _format_batch(self, batch: Variants) -> bytes:
+    def _extract_columns(self, batch: Variants, names: tuple[str, ...]) -> dict[str, Any]:
         n = len(batch)
-        if n == 0:
-            return b""
-        r_vals = batch.refs.values
-        r_offs = batch.refs.offsets
-        r_lens = batch.refs.lengths
-        a_vals = batch.alts.values
-        a_offs = batch.alts.offsets
-        a_lens = batch.alts.lengths
-        lines: list[bytes] = []
+        needed = set(names)
+        out: dict[str, Any] = {}
 
-        for i in range(n):
-            si = int(batch.seq_indices[i])
-            pos0 = int(batch.positions[i])
-            ro, rl = int(r_offs[i]), int(r_lens[i])
-            ao, al = int(a_offs[i]), int(a_lens[i])
-            ref_b = bytes(r_vals[ro : ro + rl])
-            alt_b = bytes(a_vals[ao : ao + al])
+        if "#CHROM" in needed:
+            cids = self._contig_ids
+            si_arr = batch.seq_indices
+            if cids is not None and len(cids) > 0 and int(si_arr.min()) >= 0 and int(si_arr.max()) < len(cids):
+                out["#CHROM"] = cids[si_arr]
+            else:
+                n_cids = len(cids) if cids is not None else 0
+                out["#CHROM"] = [
+                    bytes(cids[si]) if (cids is not None and 0 <= si < n_cids) else (b"contig_%d" % (si + 1))
+                    for si in si_arr.tolist()
+                ]
 
-            chrom = (
-                bytes(self._contig_ids[si])
-                if (self._contig_ids is not None and 0 <= si < len(self._contig_ids))
-                else (b"contig_%d" % (si + 1))
-            )
-            vcf_pos, vcf_ref, vcf_alt = self._anchor_alleles(si, pos0, ref_b, alt_b)
-            qual = float(batch.qualities[i])
-            dp = int(batch.depths[i])
-            af = float(batch.frequencies[i])
-            alt_dp = int(batch.alt_depths[i])
-            hp = int(batch.haplotype_ids[i])
+        if needed & {"POS", "REF", "ALT"}:
+            has_indel = bool((batch.refs.lengths == 0).any() or (batch.alts.lengths == 0).any())
+            if not has_indel:
+                if "POS" in needed:
+                    out["POS"] = batch.positions + np.int32(1)
+                if "REF" in needed:
+                    out["REF"] = batch.refs
+                if "ALT" in needed:
+                    out["ALT"] = batch.alts
+            else:
+                r_vals, r_offs, r_lens = batch.refs.values, batch.refs.offsets.tolist(), batch.refs.lengths.tolist()
+                a_vals, a_offs, a_lens = batch.alts.values, batch.alts.offsets.tolist(), batch.alts.lengths.tolist()
+                sis = batch.seq_indices.tolist()
+                pos0s = batch.positions.tolist()
+                vcf_pos = np.empty(n, dtype=np.int32)
+                vcf_refs: list[bytes] = []
+                vcf_alts: list[bytes] = []
+                for i in range(n):
+                    ro, rl = r_offs[i], r_lens[i]
+                    ao, al = a_offs[i], a_lens[i]
+                    vp, vr, va = self._anchor_alleles(
+                        sis[i],
+                        pos0s[i],
+                        bytes(r_vals[ro : ro + rl]),
+                        bytes(a_vals[ao : ao + al]),
+                    )
+                    vcf_pos[i] = vp
+                    vcf_refs.append(vr)
+                    vcf_alts.append(va)
+                if "POS" in needed:
+                    out["POS"] = vcf_pos
+                if "REF" in needed:
+                    out["REF"] = vcf_refs
+                if "ALT" in needed:
+                    out["ALT"] = vcf_alts
 
-            info = b"DP=%d;AF=%.6g;AO=%d" % (dp, af, alt_dp)
-            if hp >= 0:
-                info = b"%s;HP=%d" % (info, hp)
-            lines.append(b"%s\t%d\t.\t%s\t%s\t%.2f\tPASS\t%s\n" % (chrom, vcf_pos, vcf_ref, vcf_alt, qual, info))
-        return b"".join(lines)
-
-    def _format_scalar(self, item: Variant) -> bytes:
-        return self._format_batch(item.to_batch())
+        if "ID" in needed:
+            out["ID"] = self.const_column(b".", n)
+        if "QUAL" in needed:
+            out["QUAL"] = batch.qualities
+        if "FILTER" in needed:
+            out["FILTER"] = self.const_column(b"PASS", n)
+        if "INFO" in needed:
+            dps = batch.depths.tolist()
+            afs = batch.frequencies.tolist()
+            aos = batch.alt_depths.tolist()
+            hps = batch.haplotype_ids.tolist()
+            out["INFO"] = [
+                (b"DP=%d;AF=%.6g;AO=%d;HP=%d" % (dp, af, ao, hp))
+                if hp >= 0
+                else (b"DP=%d;AF=%.6g;AO=%d" % (dp, af, ao))
+                for dp, af, ao, hp in zip(dps, afs, aos, hps, strict=True)
+            ]
+        return out

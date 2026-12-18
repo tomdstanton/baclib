@@ -43,8 +43,13 @@ audit:
 # Build release `cdylib` and install atomically into `src/baclib/_native/`
 build-simd:
     cargo build --release --manifest-path rust/Cargo.toml --quiet --message-format=short
-    cp rust/target/release/libbaclib_core.dylib src/baclib/_native/_baclib_core.dylib.tmp
-    mv -f src/baclib/_native/_baclib_core.dylib.tmp src/baclib/_native/_baclib_core.dylib
+    if [ "$(uname -s)" = "Darwin" ]; then \
+        cp rust/target/release/libbaclib_core.dylib src/baclib/_native/_baclib_core.dylib.tmp && \
+        mv -f src/baclib/_native/_baclib_core.dylib.tmp src/baclib/_native/_baclib_core.dylib; \
+    else \
+        cp rust/target/release/libbaclib_core.so src/baclib/_native/_baclib_core.so.tmp && \
+        mv -f src/baclib/_native/_baclib_core.so.tmp src/baclib/_native/_baclib_core.so; \
+    fi
 
 # Python formatting, lint (`ruff`), and typecheck (`ty`)
 py-lint:
@@ -59,6 +64,51 @@ arch:
 # Python `pytest` suite
 py-test *ARGS:
     .venv/bin/python -m pytest {{ARGS}}
+
+# Build clean wheel + sdist distributions into `dist/`
+dist:
+    rm -rf dist
+    uv build
+
+# Test the packaged wheel (`dist/*.whl`) in an isolated non-editable environment (`3.14` or `3.14t`)
+test-wheel py="3.14" *ARGS:
+    test -n "$(ls dist/*.whl 2>/dev/null)" || just dist
+    BACLIB_REQUIRE_WHEEL=1 uv run --isolated --no-project --python {{py}} \
+        --with dist/*.whl \
+        --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "cassetter>=0.17.0" \
+        pytest {{ARGS}}
+
+# Test the packaged wheel against lowest direct dependency bounds (`numpy==2.4.0`)
+test-lowest *ARGS:
+    test -n "$(ls dist/*.whl 2>/dev/null)" || just dist
+    BACLIB_REQUIRE_WHEEL=1 uv run --isolated --no-project --python 3.14 --resolution lowest-direct \
+        --with dist/*.whl \
+        --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "cassetter>=0.17.0" \
+        pytest {{ARGS}}
+
+# Verify zero-copy `__arrow_c_stream__` against real `pyarrow` and `polars` without adding project deps
+test-interop:
+    test -n "$(ls dist/*.whl 2>/dev/null)" || just dist
+    BACLIB_REQUIRE_WHEEL=1 BACLIB_REQUIRE_INTEROP=1 uv run --isolated --no-project --python 3.14 \
+        --with dist/*.whl \
+        --with "pytest>=8.4.0" --with pyarrow --with polars \
+        pytest -o addopts="-q --tb=short" tests/test_arrow_interop.py
+
+# Verify `sdist` (`dist/*.tar.gz`) compiles from source and passes core FFI tests in isolation
+test-sdist:
+    test -n "$(ls dist/*.tar.gz 2>/dev/null)" || just dist
+    BACLIB_REQUIRE_WHEEL=1 uv run --isolated --no-project --python 3.14 \
+        --with dist/*.tar.gz \
+        --with "pytest>=8.4.0" \
+        pytest -o addopts="-q --tb=short" tests/test_core_and_soa.py
+
+# Full local `uv`-native production matrix (`3.14`, `3.14t`, `lowest-direct`, `pyarrow`/`polars` interop, `sdist`)
+test-matrix: dist
+    just test-wheel 3.14
+    just test-wheel 3.14t
+    just test-lowest
+    just test-interop
+    just test-sdist
 
 # Build strict Zensical Python API site + strict `rustdoc` into `site/rust/`
 docs-check:

@@ -1,7 +1,7 @@
 r"""Typed zero-copy Rust `SIMD` wrappers (`NativeIO`) for `FASTQ`, `FASTA`, `GenBank`, `GFF3`, `GFA`, and motif I/O."""
 
 import ctypes
-from collections.abc import Buffer
+from collections.abc import Buffer, Sequence
 from typing import Any, ClassVar, Never, final
 
 import numpy as np
@@ -125,6 +125,22 @@ class BlMotifsParseResult(ctypes.Structure):
     )
 
 
+class BlTsvCol(ctypes.Structure):
+    r"""C-ABI descriptor for one columnar TSV field passed to `bl_tsv_format_batch`."""
+
+    _fields_ = (
+        ("kind", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+        ("precision", ctypes.c_uint8),
+        ("_pad", ctypes.c_uint8),
+        ("stride", ctypes.c_uint32),
+        ("data_ptr", ctypes.c_void_p),
+        ("data_len", ctypes.c_size_t),
+        ("offs_ptr", ctypes.c_void_p),
+        ("lens_ptr", ctypes.c_void_p),
+    )
+
+
 @final
 class NativeIO:
     r"""Static namespace wrapping `baclib-core` sequence & graph I/O codecs."""
@@ -236,6 +252,7 @@ class NativeIO:
             ("bl_meme_format", [vp, sz, sz, vp, sz, vp, vp, vp, sz, vp, u8], BlBuf),
             ("bl_transfac_parse", [vp, sz, f32, sz, p_mot], None),
             ("bl_transfac_format", [vp, sz, sz, vp, sz, vp, vp, vp, sz, f32], BlBuf),
+            ("bl_tsv_format_batch", [ctypes.POINTER(BlTsvCol), sz, sz, vp, sz, vp, sz], BlBuf),
         )
 
     @classmethod
@@ -938,4 +955,76 @@ class NativeIO:
             len(motifs.symbols),
             float(scale),
         )
+        return Native.take_buffer(buf) if as_buffer else Native.take_bytes(buf)
+
+    # Columnar Delimited Text (`TSV` / `BED` / `VCF` / `PAF`) ----------------------------------------------------------
+    TSV_KIND_BOOL: ClassVar[int] = 0
+    TSV_KIND_I8: ClassVar[int] = 1
+    TSV_KIND_I16: ClassVar[int] = 2
+    TSV_KIND_I32: ClassVar[int] = 3
+    TSV_KIND_I64: ClassVar[int] = 4
+    TSV_KIND_U8: ClassVar[int] = 5
+    TSV_KIND_U16: ClassVar[int] = 6
+    TSV_KIND_U32: ClassVar[int] = 7
+    TSV_KIND_U64: ClassVar[int] = 8
+    TSV_KIND_F32: ClassVar[int] = 9
+    TSV_KIND_F64: ClassVar[int] = 10
+    TSV_KIND_FIXED_BYTES: ClassVar[int] = 11
+    TSV_KIND_RAGGED_BYTES: ClassVar[int] = 12
+    TSV_KIND_CONST_BYTES: ClassVar[int] = 13
+
+    TSV_FLAG_OMIT_IF_EMPTY: ClassVar[int] = 1 << 0
+
+    @classmethod
+    def tsv_format_batch(
+        cls,
+        col_specs: Sequence[tuple[int, int, int, int, Any, Any, Any]],
+        n_rows: int,
+        sep: bytes,
+        na_rep: bytes,
+        *,
+        as_buffer: bool = False,
+    ) -> Buffer | bytes:
+        n_cols = len(col_specs)
+        if n_rows <= 0 or n_cols == 0:
+            return b""
+        sep_arr = np.frombuffer(sep, dtype=np.uint8)
+        na_arr = np.frombuffer(na_rep, dtype=np.uint8)
+        c_cols = (BlTsvCol * n_cols)()
+        keepalive: list[Any] = [sep_arr, na_arr]
+        for idx, (kind, flags, prec, stride, data_arr, offs_arr, lens_arr) in enumerate(col_specs):
+            keepalive.append(data_arr)
+            d_ptr = Native.ptr(data_arr) if data_arr is not None and len(data_arr) > 0 else 0
+            d_len = len(data_arr) if data_arr is not None else 0
+            if offs_arr is not None:
+                keepalive.append(offs_arr)
+                o_ptr = Native.ptr(offs_arr) if len(offs_arr) > 0 else 0
+            else:
+                o_ptr = 0
+            if lens_arr is not None:
+                keepalive.append(lens_arr)
+                l_ptr = Native.ptr(lens_arr) if len(lens_arr) > 0 else 0
+            else:
+                l_ptr = 0
+            c_cols[idx] = BlTsvCol(
+                kind=int(kind),
+                flags=int(flags),
+                precision=int(prec),
+                _pad=0,
+                stride=int(stride),
+                data_ptr=d_ptr,
+                data_len=d_len,
+                offs_ptr=o_ptr,
+                lens_ptr=l_ptr,
+            )
+        buf = cls._lib().bl_tsv_format_batch(
+            c_cols,
+            n_cols,
+            int(n_rows),
+            Native.ptr(sep_arr),
+            len(sep_arr),
+            Native.ptr(na_arr),
+            len(na_arr),
+        )
+        del keepalive
         return Native.take_buffer(buf) if as_buffer else Native.take_bytes(buf)

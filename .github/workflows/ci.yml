@@ -20,12 +20,14 @@ env:
 
 jobs:
   rust:
-    name: Rust SIMD Crate (fmt, clippy, test)
+    name: Rust SIMD Crate (fmt, clippy, audit, test)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -37,22 +39,36 @@ jobs:
         with:
           workspaces: rust
 
+      - name: Install cargo-deny, cargo-shear & cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-shear,nextest
+
       - name: Check Rust formatting
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 
       - name: Run Clippy lints
         run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 
-      - name: Run Rust unit & integration tests
-        run: cargo test --manifest-path rust/Cargo.toml
+      - name: Check unused Rust dependencies (cargo-shear)
+        working-directory: rust
+        run: cargo shear
+
+      - name: Audit Rust licenses, bans & sources (cargo-deny)
+        run: cargo deny --manifest-path rust/Cargo.toml -L error check --hide-inclusion-graph licenses bans sources
+
+      - name: Run Rust unit & integration tests (nextest)
+        run: cargo nextest run --manifest-path rust/Cargo.toml --profile ci
 
   quality:
-    name: Python Lint & Typecheck
+    name: Python Lint, Typecheck & Architecture
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -93,22 +109,21 @@ jobs:
         run: uv run --no-sync python scripts/check_architecture.py
 
   test:
-    name: Test (${{ matrix.os }}, py${{ matrix.python-version }})
+    name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.14"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
@@ -119,21 +134,84 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           version: "latest"
-          python-version: ${{ matrix.python-version }}
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
-      - name: Install Python ${{ matrix.python-version }} & test dependencies
-        run: uv sync --frozen --python ${{ matrix.python-version }} --group test
+      - name: Install Python 3.14 and 3.14t (free-threaded)
+        run: uv python install 3.14 3.14t
 
-      - name: Run pytest suite with coverage
+      - name: Build Linux wheel & sdist
+        if: runner.os == 'Linux'
         run: |
-          uv run --no-sync pytest \
-            -o addopts="-ra --tb=short --cov=src/baclib --cov-report=term-missing --cov-report=xml --junitxml=pytest-report.xml"
+          rm -rf dist
+          uv build
+          ls -lh dist/
+
+      - name: Build macOS wheel
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          rm -rf dist
+          uv build --wheel
+          ls -lh dist/
+
+      - name: Test packaged wheel on Python 3.14 (with coverage)
+        env:
+          BACLIB_REQUIRE_WHEEL: "1"
+        run: |
+          uv run --isolated --no-project --python 3.14 \
+            --with dist/*.whl \
+            --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "pytest-cov>=7.1.0" --with "cassetter>=0.17.0" \
+            pytest -o addopts="-ra --tb=short -n auto --dist loadfile --cov=baclib --cov-report=term-missing --cov-report=xml --junitxml=pytest-report.xml"
+
+      - name: Test packaged wheel on Python 3.14t (free-threaded)
+        env:
+          BACLIB_REQUIRE_WHEEL: "1"
+        run: |
+          uv run --isolated --no-project --python 3.14t \
+            --with dist/*.whl \
+            --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "cassetter>=0.17.0" \
+            pytest
+
+      - name: Test packaged wheel with lowest-direct bounds (numpy==2.4.0)
+        if: runner.os == 'Linux'
+        env:
+          BACLIB_REQUIRE_WHEEL: "1"
+        run: |
+          uv run --isolated --no-project --python 3.14 --resolution lowest-direct \
+            --with dist/*.whl \
+            --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "cassetter>=0.17.0" \
+            pytest
+
+      - name: Verify zero-copy Arrow C Stream interop (pyarrow & polars)
+        if: runner.os == 'Linux'
+        env:
+          BACLIB_REQUIRE_WHEEL: "1"
+          BACLIB_REQUIRE_INTEROP: "1"
+        run: |
+          uv run --isolated --no-project --python 3.14 \
+            --with dist/*.whl \
+            --with "pytest>=8.4.0" --with pyarrow --with polars \
+            pytest -o addopts="-ra --tb=short" tests/test_arrow_interop.py
+
+      - name: Verify isolated sdist source build & native FFI
+        if: runner.os == 'Linux'
+        env:
+          BACLIB_REQUIRE_WHEEL: "1"
+        run: |
+          uv run --isolated --no-project --python 3.14 \
+            --with dist/*.tar.gz \
+            --with "pytest>=8.4.0" \
+            pytest -o addopts="-ra --tb=short" tests/test_core_and_soa.py
 
       - name: Publish test summary
         if: always()
         run: |
-          echo "### Test Suite Results (${{ matrix.os }} / Python ${{ matrix.python-version }})" >> $GITHUB_STEP_SUMMARY
+          echo "### Packaged Wheel Test Matrix (${{ matrix.os }} / Python 3.14 + 3.14t)" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "- **Runner**: \`${{ runner.os }} (${{ runner.arch }})\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Verified**: packaged wheel (\`3.14\`, \`3.14t\`)" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            echo "- **Linux extra gates**: \`lowest-direct\` (\`numpy==2.4.0\`), \`pyarrow\`/\`polars\` Arrow interop, isolated \`sdist\` build" >> $GITHUB_STEP_SUMMARY
+          fi

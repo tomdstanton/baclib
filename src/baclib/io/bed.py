@@ -55,14 +55,15 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer, Iterator
+from collections.abc import Buffer, Iterator, Sequence
 from io import BufferedIOBase, RawIOBase
-from typing import IO, ClassVar
+from typing import IO, Any, ClassVar
 
 import numpy as np
 
 from baclib.interval import Interval, Intervals, Strand
-from baclib.io.base import BaseReader, BaseWriter, BioFormat
+from baclib.io.base import BaseReader, BioFormat
+from baclib.io.tsv import TsvWriter
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers
 from baclib.types import Types
 
@@ -327,14 +328,20 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
         return super().load(limit=limit)
 
 
-class BedWriter(_BaseBed, BaseWriter[Feature, Features]):
-    r"""Serializer for `Features` and `Intervals` into `BED3` or `BED6` format.
+class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
+    r"""Rust-accelerated `BED3`/`BED6` writer subclassing `TsvWriter` for `Features` and `Intervals`.
 
-    Writes native 0-based half-open `[start, end)` intervals directly. In BED6 mode
-    (`bed6=True`, default), column 1 resolves from the feature's `chrom` qualifier (falling
-    back to `seqid`), column 4 resolves from `ID`/`Name`/`locus_tag`/`gene` (falling back to
-    the feature type name), column 5 uses `score` (default `0`), and column 6 encodes the
-    strand as `+`, `-`, or `.`.
+    Writes native 0-based half-open `[start, end)` intervals directly through the Rayon-parallel
+    `bl_tsv_format_batch` formatter. In BED6 mode (`bed6=True`, default), column 1 resolves from
+    a feature's `chrom` qualifier (falling back to `seqid`), column 4 resolves from
+    `ID`/`Name`/`locus_tag`/`gene` (falling back to the feature type name or `.` for raw
+    `Intervals`), column 5 uses `score` (default `0`), and column 6 encodes the strand as `+`,
+    `-`, or `.`.
+
+    Attributes:
+        BED3_COLUMNS: Canonical 3-column BED3 schema (`chrom`, `start`, `end`).
+        BED6_COLUMNS: Canonical 6-column BED6 schema (`chrom`, `start`, `end`, `name`, `score`,
+            `strand`).
 
     Examples:
         Format features as minimal 3-column BED3 records:
@@ -350,6 +357,9 @@ class BedWriter(_BaseBed, BaseWriter[Feature, Features]):
         ```
     """
 
+    BED3_COLUMNS: ClassVar[tuple[str, ...]] = ("chrom", "start", "end")
+    BED6_COLUMNS: ClassVar[tuple[str, ...]] = ("chrom", "start", "end", "name", "score", "strand")
+
     __slots__ = ("_seqid", "_bed6")
 
     def __init__(
@@ -358,57 +368,115 @@ class BedWriter(_BaseBed, BaseWriter[Feature, Features]):
         seqid: bytes | str = b"contig_1",
         *,
         bed6: bool = True,
+        columns: Sequence[str] | None = None,
+        header: bool = False,
+        sep: bytes | str = b"\t",
+        na_rep: bytes | str = b".",
     ) -> None:
         r"""Initialize the stateful BED stream writer.
 
         Args:
             handle: Open writable binary stream for formatted BED output.
             seqid: Default column-1 chromosome/contig identifier used when a feature lacks a
-                `chrom` qualifier.
+                `chrom` qualifier or when serializing `Intervals`.
             bed6: When `True`, emit 6-column BED6 (`chrom`, `start`, `end`, `name`, `score`,
                 `strand`); when `False`, emit 3-column BED3 (`chrom`, `start`, `end`).
+            columns: Optional ordered subset of BED column names to emit.
+            header: When `True`, emit a delimited header line before BED rows (defaults to
+                `False` per standard BED specification).
+            sep: Column delimiter bytes or UTF-8 string (defaults to `b"\t"`).
+            na_rep: Missing-value placeholder token (defaults to `b"."`).
         """
-        super().__init__(handle)
         self._seqid = self._norm_bytes(seqid) or b"contig_1"
         self._bed6 = bool(bed6)
+        super().__init__(handle, columns=columns, header=header, sep=sep, na_rep=na_rep)
 
-    def _format_batch(self, batch: Features) -> bytes:
+    def _default_columns(self, batch: Any = None) -> tuple[str, ...]:
+        return self.BED6_COLUMNS if self._bed6 else self.BED3_COLUMNS
+
+    @staticmethod
+    def _strand_column(strands: Types.Int8Array) -> Types.BytesArray:
+        lut = np.array([b".", b"+", b"-"], dtype="|S1")
+        return lut[np.clip(strands, -1, 1)]
+
+    def _extract_columns(self, batch: Features | Intervals, names: tuple[str, ...]) -> dict[str, Any]:
+        needed = set(names)
+        out: dict[str, Any] = {}
+        if isinstance(batch, Intervals):
+            n = len(batch)
+            if "chrom" in needed:
+                out["chrom"] = self.const_column(self._seqid, n)
+            if "start" in needed:
+                out["start"] = batch.starts
+            if "end" in needed:
+                out["end"] = batch.ends
+            if "name" in needed:
+                out["name"] = self.const_column(b".", n)
+            if "score" in needed:
+                out["score"] = self.const_column(b"0", n)
+            if "strand" in needed:
+                out["strand"] = self._strand_column(batch.strands)
+            return out
+
         n = len(batch)
-        if n == 0:
-            return b""
         ivs = batch.intervals
-        quals = batch.qualifiers
-        lines: list[bytes] = []
+        if "start" in needed:
+            out["start"] = ivs.starts
+        if "end" in needed:
+            out["end"] = ivs.ends
+        if "strand" in needed:
+            out["strand"] = self._strand_column(ivs.strands)
 
+        need_chrom = "chrom" in needed
+        need_name = "name" in needed
+        need_score = "score" in needed
+        if not (need_chrom or need_name or need_score):
+            return out
+
+        quals = batch.qualifiers
+        if len(quals) == 0:
+            if need_chrom:
+                out["chrom"] = self.const_column(self._seqid, n)
+            if need_score:
+                out["score"] = self.const_column(b"0", n)
+            if need_name:
+                out["name"] = [Features.FEATURE_KEY_TYPES.get(FeatureKey(int(k)), b".") for k in batch.keys.tolist()]
+            return out
+
+        chroms: list[bytes] = []
+        names_col: list[bytes] = []
+        scores: list[bytes] = []
+        offs = batch.offsets.tolist()
+        lens = batch.lengths.tolist()
+        fkeys = batch.keys.tolist() if need_name else []
         for i in range(n):
-            qs = int(batch.offsets[i])
-            qe = qs + int(batch.lengths[i])
+            qs = offs[i]
+            qe = qs + lens[i]
             chrom = self._seqid
             name = b""
             score = b"0"
             for q_idx in range(qs, qe):
                 qk = bytes(quals.keys[q_idx])
-                if qk == self.CHROM_KEY:
+                if need_chrom and qk == self.CHROM_KEY:
                     chrom = quals._value_at(q_idx) or self._seqid
-                elif qk in (self.ID_KEY, b"Name", b"locus_tag", b"gene") and not name:
+                elif need_name and not name and qk in (self.ID_KEY, b"Name", b"locus_tag", b"gene"):
                     name = quals._value_at(q_idx)
-                elif qk == self.SCORE_KEY:
+                elif need_score and qk == self.SCORE_KEY:
                     score = quals._value_at(q_idx) or b"0"
+            if need_chrom:
+                chroms.append(chrom)
+            if need_name:
+                names_col.append(name or Features.FEATURE_KEY_TYPES.get(FeatureKey(int(fkeys[i])), b"."))
+            if need_score:
+                scores.append(score)
 
-            st, en = int(ivs.starts[i]), int(ivs.ends[i])
-            if not self._bed6:
-                lines.append(b"%s\t%d\t%d\n" % (chrom, st, en))
-                continue
-
-            if not name:
-                fk = FeatureKey(int(batch.keys[i]))
-                name = Features.FEATURE_KEY_TYPES.get(fk, b".")
-            strand_b = bytes(Strand(int(ivs.strands[i])))
-            lines.append(b"%s\t%d\t%d\t%s\t%s\t%s\n" % (chrom, st, en, name, score, strand_b))
-        return b"".join(lines)
-
-    def _format_scalar(self, item: Feature) -> bytes:
-        return self._format_batch(item.to_batch())
+        if need_chrom:
+            out["chrom"] = chroms
+        if need_name:
+            out["name"] = names_col
+        if need_score:
+            out["score"] = scores
+        return out
 
     @classmethod
     def intervals_to_bytes(
@@ -441,15 +509,4 @@ class BedWriter(_BaseBed, BaseWriter[Feature, Features]):
             assert raw == b"ctg1\t10\t50\t.\t0\t-\n"
             ```
         """
-        ivs = data.to_batch() if isinstance(data, Interval) else data
-        n = len(ivs)
-        if n == 0:
-            return b""
-        chrom = cls._norm_bytes(seqid) or b"contig_1"
-        if not bed6:
-            return b"".join(b"%s\t%d\t%d\n" % (chrom, int(ivs.starts[i]), int(ivs.ends[i])) for i in range(n))
-        return b"".join(
-            b"%s\t%d\t%d\t.\t0\t%s\n"
-            % (chrom, int(ivs.starts[i]), int(ivs.ends[i]), bytes(Strand(int(ivs.strands[i]))))
-            for i in range(n)
-        )
+        return cls.to_bytes(data, seqid=seqid, bed6=bed6)

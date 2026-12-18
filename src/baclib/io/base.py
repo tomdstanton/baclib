@@ -8,9 +8,9 @@ codecs manually or inflate multi-gigabyte files onto scratch disk, `_BaseIO`, `B
 `BaseWriter` unify four capabilities:
 
 - **Format registry & extension mapping** ([`BioFormat`][baclib.io.base.BioFormat]): maps
-  twelve standard bioinformatics formats (`FASTA`, `FASTQ`, `GENBANK`, `GFF`, `GFA`, `MEME`,
-  `TRANSFAC`, `PAF`, `BED`, `VCF`, `HMM`, `NEWICK`) to their canonical file extensions and
-  auto-registers concrete `BaseReader` / `BaseWriter` subclasses via `__init_subclass__`.
+  thirteen standard bioinformatics formats (`FASTA`, `FASTQ`, `GENBANK`, `GFF`, `GFA`, `MEME`,
+  `TRANSFAC`, `PAF`, `BED`, `VCF`, `HMM`, `NEWICK`, `TSV`) to their canonical file extensions
+  and auto-registers concrete `BaseReader` / `BaseWriter` subclasses via `__init_subclass__`.
 - **Magic-byte compression dispatch**: identifies `.gz` (`\x1f\x8b`), `.bz2` (`BZh`), `.xz`
   (`\xfd7zXZ\x00`), and `.zst` (`\x28\xb5\x2f\xfd`) purely from leading stream bytes, even when
   reading from non-seekable pipes or extensionless paths, using
@@ -61,6 +61,7 @@ from re import escape as re_escape
 from stat import S_ISREG
 from typing import IO, Any, ClassVar, Self, TypeIs, cast, get_args, get_origin
 
+from baclib.io.store import BatchStore
 from baclib.io.zstd import SeekableZstd, SeekableZstdFile
 from baclib.struct import Batch, View
 
@@ -91,6 +92,8 @@ class BioFormat(StrEnum):
         HMM: HMMER3 profile hidden Markov models (`.hmm`).
         NEWICK: Parenthetic phylogenetic tree strings (`.nwk`, `.newick`, `.nhx`, `.tree`,
             `.tre`).
+        TSV: Tab-separated or custom-delimited columnar tables (`.tsv`, `.tab`). Write-only
+            via `BioIO`; serialize any `Batch` with [`TsvWriter`][baclib.io.tsv.TsvWriter].
     """
 
     FASTA = "fasta"
@@ -105,6 +108,7 @@ class BioFormat(StrEnum):
     VCF = "vcf"
     HMM = "hmm"
     NEWICK = "newick"
+    TSV = "tsv"
 
     @property
     def extensions(self) -> tuple[str, ...]:
@@ -414,6 +418,7 @@ class _BaseIO:
         BioFormat.VCF: ("vcf",),
         BioFormat.HMM: ("hmm",),
         BioFormat.NEWICK: ("nwk", "newick", "nhx", "tree", "tre"),
+        BioFormat.TSV: ("tsv", "tab"),
     }
     EXT_TO_FORMAT: ClassVar[dict[str, BioFormat]] = {
         ext: fmt for fmt, exts in FORMAT_EXTENSIONS.items() for ext in exts
@@ -463,7 +468,7 @@ class _BaseIO:
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Compile format filename regexes, bind generic `[T, B]` types, and register concrete subclasses."""
         super().__init_subclass__(**kwargs)
-        if cls._FORMAT is not None and not cls._EXTENSIONS:
+        if cls._FORMAT is not None and "_EXTENSIONS" not in cls.__dict__:
             cls._EXTENSIONS = cls.FORMAT_EXTENSIONS[cls._FORMAT]
         if cls._EXTENSIONS and "_FILE_REGEX" not in cls.__dict__:
             ext_pat = "|".join(re_escape(ext.lstrip(".")) for ext in cls._EXTENSIONS)
@@ -487,10 +492,19 @@ class _BaseIO:
                 break
 
         if cls._FORMAT is not None and not getattr(cls, "__abstractmethods__", None):
-            if "BaseReader" in globals() and issubclass(cls, BaseReader):
-                cls._READER_REGISTRY[cls._FORMAT] = cls
-            elif "BaseWriter" in globals() and issubclass(cls, BaseWriter):
-                cls._WRITER_REGISTRY[cls._FORMAT] = cls
+            declares_format = "_FORMAT" in cls.__dict__ or any(
+                "_FORMAT" in b.__dict__
+                and not (
+                    ("BaseReader" in globals() and issubclass(b, BaseReader))
+                    or ("BaseWriter" in globals() and issubclass(b, BaseWriter))
+                )
+                for b in cls.__bases__
+            )
+            if declares_format:
+                if "BaseReader" in globals() and issubclass(cls, BaseReader):
+                    cls._READER_REGISTRY[cls._FORMAT] = cls
+                elif "BaseWriter" in globals() and issubclass(cls, BaseWriter):
+                    cls._WRITER_REGISTRY[cls._FORMAT] = cls
 
     @staticmethod
     def _norm_bytes(val: Buffer | str) -> bytes:
@@ -1014,26 +1028,36 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
     @classmethod
     def from_file(
         cls,
-        filepath: str | Path,
+        filepath: str | Path | IO[bytes] | BufferedIOBase | RawIOBase,
+        *,
+        compression: str | None = None,
         **kwargs: Any,
     ) -> Self:
-        """Open a plain or compressed file for streaming serialization.
+        """Open a plain file, compressed file, `stdout` (`'-'`), or binary stream for writing.
 
-        Automatically wraps the output file in a gzip, bzip2, XZ, or Seekable Zstandard
-        compressor when `filepath` ends in `.gz`, `.bz2`, `.xz`, or `.zst`/`.zstd`.
+        Routes through `open_output_stream`,
+        automatically wrapping `.gz`, `.bz2`, `.xz`, or Seekable Zstandard (`.zst`) compressors
+        from the filename suffix or explicit `compression` override while accepting arbitrary
+        destination paths and `"-"` (`stdout`).
 
         Args:
-            filepath: Destination file path whose stem matches this writer's format extension.
+            filepath: Destination file path, `"-"` for `stdout`, or open writable binary handle.
+            compression: Optional explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`,
+                or `None`). Overrides any extension-derived codec.
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:
             Open writer ready for `write()` calls.
-
-        Raises:
-            NotImplementedError: If `filepath` does not carry a supported extension for this
-                format.
         """
-        return cls(cls._open_path(filepath, mode="wb"), **kwargs)
+        handle, close_on_exit = cls.open_output_stream(filepath, compression=compression)
+        try:
+            writer = cls(handle, **kwargs)
+        except Exception:
+            if close_on_exit:
+                handle.close()
+            raise
+        writer._close_handle = close_on_exit
+        return writer
 
     def __enter__(self) -> Self:
         """Enter the context manager and return this writer."""
@@ -1152,20 +1176,66 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         cls,
         filepath: str | Path,
         data: T | B | Iterable[T],
+        *,
+        compression: str | None = None,
         **kwargs: Any,
     ) -> Path:
         """Serialize a scalar record, `Batch`, or iterable of records to a plain or compressed file.
 
         Args:
-            filepath: Output file path (compression inferred automatically from `.gz`, `.bz2`,
-                `.xz`, or `.zst` suffix).
+            filepath: Output file path or `"-"` (`stdout`). Compression is inferred
+                automatically from `.gz`, `.bz2`, `.xz`, or `.zst` suffix unless overridden.
             data: Record, `Batch`, or iterable of records to serialize.
+            compression: Optional explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`,
+                or `None`).
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:
-            Resolved `Path` pointing to the written file.
+            Resolved `Path` pointing to the written destination.
         """
-        path = Path(filepath)
-        with cls.from_file(path, **kwargs) as writer:
+        with cls.from_file(filepath, compression=compression, **kwargs) as writer:
             writer.write(data)
-        return path
+        return Path(filepath)
+
+    @classmethod
+    def from_store(
+        cls,
+        source: str | Path | BatchStore[Any],
+        dest: str | Path | IO[bytes] | BufferedIOBase | RawIOBase,
+        *,
+        compression: str | None = None,
+        **kwargs: Any,
+    ) -> int:
+        r"""Stream batches from a seekable `.bacz` `BatchStore` directly through this writer.
+
+        Reads Row Groups sequentially in bounded memory via `store.iter_batches()` and writes
+        them to `dest` (supporting filesystem paths, `"-"` for `stdout`, open binary streams,
+        and transparent `.gz`/`.bz2`/`.xz`/`.zst` compression). When the store contains zero
+        rows, invokes `writer.write(store.to_batch())` once so format headers are still emitted.
+
+        Args:
+            source: Path to a `.bacz` archive or an already-open
+                [`BatchStore`][baclib.io.store.BatchStore] (borrowed without closing).
+            dest: Destination file path, `"-"` (`stdout`), or open writable binary stream.
+            compression: Optional explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`,
+                or `None`).
+            **kwargs: Format-specific keyword arguments forwarded to `__init__`.
+
+        Returns:
+            Total number of bytes written to `dest`.
+        """
+        owned = not isinstance(source, BatchStore)
+        store = BatchStore.open(source) if owned else source
+        try:
+            total = 0
+            wrote_any = False
+            with cls.from_file(dest, compression=compression, **kwargs) as writer:
+                for chunk in store.iter_batches():
+                    wrote_any = True
+                    total += writer.write(chunk)
+                if not wrote_any:
+                    total += writer.write(store.to_batch())
+            return total
+        finally:
+            if owned:
+                store.close()
