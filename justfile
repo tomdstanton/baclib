@@ -140,3 +140,5 @@ bootstrap:
     command -v ast-grep >/dev/null || brew install ast-grep
     command -v cargo-nextest >/dev/null || cargo binstall --no-confirm cargo-nextest
     command -v cargo-shear >/dev/null || cargo binstall --no-confirm cargo-shear
+    uv sync
+    .venv/bin/prek install
