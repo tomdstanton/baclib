@@ -1,5 +1,7 @@
 r"""`block-aligner`, `WFA2`, `ProfileAligner`, vendored `HMMER 3.4` `HmmAligner`, and `SeqClusterer` integration tests."""
 
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -9,7 +11,7 @@ from baclib.io.hmm import HmmWriter
 from baclib.seq.align.anchors import AnchorFinder
 from baclib.seq.align.chaining import Chainer
 from baclib.seq.align.cigar import Cigars
-from baclib.seq.align.hmm import HmmAligner, HmmCutoff, HmmHit, HmmHits, HmmProfiles
+from baclib.seq.align.hmm import HmmAligner, HmmHit, HmmHits, HmmProfiles
 from baclib.seq.align.pairwise import PairwiseAligner
 from baclib.seq.align.profile import ProfileAligner
 from baclib.seq.align.score import SubstitutionMatrix
@@ -169,9 +171,16 @@ class TestHmmer34AlignerAndSequenceClustering:
                 dtype=np.float32,
             )
         )
-        assert len(synth.filter_cutoffs(ga_hmm, HmmCutoff.GA)) == 1  # default domain=None enforces seq>=25 & dom>=20
-        assert len(synth.filter_cutoffs(ga_hmm, HmmCutoff.GA, domain=True)) == 2
-        assert len(synth.filter_cutoffs(ga_hmm, HmmCutoff.GA, domain=False)) == 1
+        assert len(synth.filter_cutoffs(ga_hmm, "ga")) == 1  # default domain=None enforces seq>=25 & dom>=20
+        assert len(synth.filter_cutoffs(ga_hmm, "ga", domain=True)) == 2
+        assert len(synth.filter_cutoffs(ga_hmm, "ga", domain=False)) == 1
+        hmm_ga = HmmAligner(cutoff="ga")
+        hmm_rt = HmmAligner.from_bytes(hmm_ga.to_bytes())
+        assert hmm_rt == hmm_ga and type(hmm_rt.cutoff) is str and hmm_rt.cutoff == "ga"
+        for bad in ("GA", "gathering", "", 1):
+            bad_cut: Any = bad
+            with pytest.raises(ValueError):
+                HmmAligner(cutoff=bad_cut)
         assert synth.to_domains(2, use_envelopes=True)[0].t_starts.tolist() == [8]
         assert HmmHits.from_arrow(synth) == synth
 

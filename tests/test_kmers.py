@@ -1,12 +1,15 @@
 r"""SIMD minimizers, syncmers, randstrobes, protein `AAHash` seeds, and MinHash/FracMinHash sketch tests."""
 
+from typing import Any
+
 import numpy as np
+import pytest
 
 from baclib.hashing import SplitMix64
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import AAHash, NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder, RandstrobeSeeder, SyncmerSeeder
-from baclib.seq.kmers.sketches import FracMinHashSketcher, MinHashSketcher, SketchMetric
+from baclib.seq.kmers.sketches import FracMinHashSketcher, MinHashSketcher
 from baclib.seq.models import Seqs
 
 
@@ -67,8 +70,16 @@ class TestSketchers:
         assert ani[0, 1] > 0.96
         assert fmh.mash_distance(k=15)[0, 1] < 0.04
 
-        u, v, sims = fmh.filter_pairs(
-            min_shared=5, metric=SketchMetric.JACCARD, min_containment=0.2, upper_triangle=True
-        )
+        u, v, sims = fmh.filter_pairs(min_shared=5, metric="jaccard", min_containment=0.2, upper_triangle=True)
         assert list(zip(u.tolist(), v.tolist(), strict=True)) == [(0, 1)]
         assert float(sims[0]) > 0.2
+
+        # Directional-value containment ordering: min_containment <= max_containment on unequal-length sketches
+        sub = FracMinHashSketcher(k=15, scaled=5)(Seqs.from_parts([b"full", b"half"], [base, base[:2000]]))
+        _, _, c_min = sub.filter_pairs(min_shared=1, metric="min_containment", min_containment=0.0, upper_triangle=True)
+        _, _, c_max = sub.filter_pairs(min_shared=1, metric="max_containment", min_containment=0.0, upper_triangle=True)
+        assert float(c_min[0]) < 0.7 and float(c_max[0]) > 0.95
+        for bad in ("JACCARD", "containment", 1):
+            bad_metric: Any = bad
+            with pytest.raises(ValueError):
+                sub.filter_pairs(metric=bad_metric)

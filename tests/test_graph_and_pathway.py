@@ -1,6 +1,9 @@
 r"""CSR `Graphs`, native 3-phase `LeidenClusterer`, sparse `MarkovClusterer` (`MCL`), `GreedyCoverClusterer`, `ReactionCatalog`, and `Pathways` tests."""
 
+from typing import Any
+
 import numpy as np
+import pytest
 
 from baclib._native.graph import NativeGraph
 from baclib.graph.clustering import (
@@ -8,7 +11,6 @@ from baclib.graph.clustering import (
     GreedyCoverClusterer,
     LeidenClusterer,
     MarkovClusterer,
-    PottsObjective,
 )
 from baclib.graph.models import Edge, Graphs
 from baclib.graph.pathway import (
@@ -37,7 +39,7 @@ class TestGraphsAndCommunityDetection:
         v_list.append(6)
 
         g = Graphs.from_coo(12, u_list, v_list, directed=False, expand_undirected=True)
-        leiden = LeidenClusterer(resolution=1.0, objective=PottsObjective.MODULARITY, seed=42)
+        leiden = LeidenClusterer(resolution=1.0, objective="modularity", seed=42)
         cl = leiden(g)
         assert len(cl) == 2
         cids = cl.cluster_ids
@@ -57,7 +59,7 @@ class TestGraphsAndCommunityDetection:
             g.edge_types,
             extreme_labels,
             1.0,
-            int(PottsObjective.MODULARITY),
+            0,
             Edge.WEIGHT.shift,
             Edge.WEIGHT.max_val,
         )
@@ -67,8 +69,16 @@ class TestGraphsAndCommunityDetection:
         cl2 = leiden(g)
         np.testing.assert_array_equal(cl.cluster_ids, cl2.cluster_ids)
 
-        cpm_cl = LeidenClusterer(resolution=0.5, objective=PottsObjective.CPM, seed=42)(g)
+        cpm_engine = LeidenClusterer(resolution=0.5, objective="cpm", seed=42)
+        cpm_rt = LeidenClusterer.from_bytes(cpm_engine.to_bytes())
+        assert cpm_rt == cpm_engine and type(cpm_rt.objective) is str and cpm_rt.objective == "cpm"
+        cpm_cl = cpm_engine(g)
         assert len(cpm_cl) == 2
+
+        for bad in ("CPM", "invalid", 0):
+            bad_obj: Any = bad
+            with pytest.raises(ValueError):
+                LeidenClusterer(objective=bad_obj)
 
         greedy_cl = GreedyCoverClusterer()(g, priorities=np.arange(12, dtype=np.int64))
         assert len(greedy_cl) == 2
@@ -112,9 +122,7 @@ class TestGraphsAndCommunityDetection:
         batch_mcl = mcl(batch_g)
         assert len(batch_mcl) == len(cl_hi) + len(cl_lo)
 
-        leiden_custom = LeidenClusterer(
-            resolution=200.0, objective=PottsObjective.CPM, theta=0.005, n_iterations=3, seed=7
-        )
+        leiden_custom = LeidenClusterer(resolution=200.0, objective="cpm", theta=0.005, n_iterations=3, seed=7)
         cl_cpm = leiden_custom(g_hi)
         cids_cpm = cl_cpm.cluster_ids
         assert len(set(cids_cpm[:5].tolist())) == 1

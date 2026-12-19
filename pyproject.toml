@@ -34,10 +34,13 @@ docs = [
     "baclib",
     "zensical>=0.0.46",
     "mkdocstrings[python]",
+    "markdown-exec>=1.14.0",
+    "xy>=0.0.11",
 ]
 test = [
     "baclib",
     "pytest>=8.0.0",
+    "pytest-benchmark>=5.1.0",
     "pytest-testmon>=2.1.0",
     "pytest-xdist",
     "pytest-cov>=7.1.0",
@@ -46,6 +49,7 @@ test = [
 typing = [
     "baclib",
     "ty",
+    "xy>=0.0.11",
 ]
 lint = [
     "baclib",
@@ -155,5 +159,5 @@ possibly-unresolved-reference = "warn"
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
-norecursedirs = [".venv", "dist", "build", ".agy", ".git", ".ruff_cache"]
+norecursedirs = [".venv", ".benchmarks", "dist", "build", ".agy", ".git", ".ruff_cache"]
 addopts = "-q --tb=short --show-capture=no -n auto --dist loadfile"

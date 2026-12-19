@@ -70,8 +70,7 @@ Examples:
 
 import math
 from abc import ABC, abstractmethod
-from enum import IntEnum
-from typing import ClassVar, overload
+from typing import ClassVar, Literal, overload
 
 import numpy as np
 
@@ -85,31 +84,6 @@ from baclib.seq.kmers.seeds import SeederBase
 from baclib.seq.models import Seqs
 from baclib.struct import RaggedBatch, View
 from baclib.types import Types
-
-
-# Enums ----------------------------------------------------------------------------------------------------------------
-class SketchMetric(IntEnum):
-    r"""Pairwise k-mer sketch similarity and distance metrics for [`Sketches`][baclib.seq.kmers.sketches.Sketches] and [`SketcherClusterer`][baclib.seq.clustering.SketcherClusterer].
-
-    Let $I = |Q \cap T|$ denote the shared hash count between query sketch $Q$ and target
-    sketch $T$, and $U = |Q| + |T| - I$ their union size.
-
-    Attributes:
-        ANI: Estimated Average Nucleotide Identity $1 - D_{\text{Mash}} \in [0, 1]$.
-        JACCARD: Symmetric Jaccard index $\hat{J} = I / U \in [0, 1]$.
-        CONTAINMENT: Symmetric min-containment $I / \max(|Q|, |T|) \in [0, 1]$.
-        MAX_CONTAINMENT: Overlap (Szymkiewicz–Simpson) coefficient $I / \min(|Q|, |T|) \in [0, 1]$.
-        MASH_DISTANCE: Clipped Poisson Mash distance
-            $D_{\text{Mash}} = \operatorname{clip}\!\left(-\frac{1}{k}\ln\frac{2\hat{J}}{1+\hat{J}}, 0, 1\right)$.
-        ASYMMETRIC_CONTAINMENT: Query-in-target containment $\hat{C}(Q, T) = I / |Q| \in [0, 1]$.
-    """
-
-    ANI = 0
-    JACCARD = 1
-    CONTAINMENT = 2
-    MAX_CONTAINMENT = 3
-    MASH_DISTANCE = 4
-    ASYMMETRIC_CONTAINMENT = 5
 
 
 # Sketch Containers ----------------------------------------------------------------------------------------------------
@@ -170,11 +144,41 @@ class Sketches(RaggedBatch[Sketch]):
         ```
     """
 
+    type SimilarityMetric = Literal[
+        "ani",
+        "jaccard",
+        "min_containment",
+        "max_containment",
+        "asymmetric_containment",
+    ]
+    type Metric = Sketches.SimilarityMetric | Literal["mash_distance"]
+    _METRIC_OPCODES: ClassVar[dict[str, int]] = {
+        "ani": 0,
+        "jaccard": 1,
+        "min_containment": 2,
+        "max_containment": 3,
+        "mash_distance": 4,
+        "asymmetric_containment": 5,
+    }
+
     _ragged_fields: ClassVar[tuple[str, ...]] = ("hashes",)
 
     hashes: Types.UInt64Array
     offsets: Types.Int32Array
     lengths: Types.Int32Array
+
+    @classmethod
+    def _resolve_metric(cls, metric: str, *, allow_distance: bool = True) -> int:
+        if not isinstance(metric, str) or (metric_id := cls._METRIC_OPCODES.get(metric)) is None:
+            allowed = (
+                tuple(cls._METRIC_OPCODES)
+                if allow_distance
+                else tuple(k for k in cls._METRIC_OPCODES if k != "mash_distance")
+            )
+            raise ValueError(f"Unsupported sketch metric: {metric!r}. Expected one of {allowed}.")
+        if not allow_distance and metric == "mash_distance":
+            raise ValueError("Similarity metric required; use 'ani' instead of 'mash_distance'.")
+        return metric_id
 
     def jaccard(self, other: Sketches | None = None) -> Types.Float64Array[int, int]:
         r"""Compute the $(N_q, N_t)$ pairwise Jaccard similarity matrix $\hat{J}(Q_i, T_j)$.
@@ -193,7 +197,7 @@ class Sketches(RaggedBatch[Sketch]):
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0:
             return np.zeros((len(self), len(target)), dtype=np.float64)
-        return NativeSeq.sketch_metrics_matrix(self, target, 1, int(SketchMetric.JACCARD))
+        return NativeSeq.sketch_metrics_matrix(self, target, 1, 1)
 
     def containment(self, other: Sketches | None = None) -> Types.Float64Array[int, int]:
         r"""Compute the $(N_q, N_t)$ asymmetric query-in-target containment matrix $\hat{C}(Q_i, T_j)$.
@@ -213,7 +217,7 @@ class Sketches(RaggedBatch[Sketch]):
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0:
             return np.zeros((len(self), len(target)), dtype=np.float64)
-        return NativeSeq.sketch_metrics_matrix(self, target, 1, int(SketchMetric.ASYMMETRIC_CONTAINMENT))
+        return NativeSeq.sketch_metrics_matrix(self, target, 1, 5)
 
     def mash_distance(self, other: Sketches | None = None, k: int = 21) -> Types.Float64Array[int, int]:
         r"""Compute the $(N_q, N_t)$ pairwise Mash evolutionary distance matrix.
@@ -240,7 +244,7 @@ class Sketches(RaggedBatch[Sketch]):
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0:
             return np.zeros((len(self), len(target)), dtype=np.float64)
-        return NativeSeq.sketch_metrics_matrix(self, target, int(k), int(SketchMetric.MASH_DISTANCE))
+        return NativeSeq.sketch_metrics_matrix(self, target, int(k), 4)
 
     def ani(self, other: Sketches | None = None, k: int = 21) -> Types.Float64Array[int, int]:
         r"""Compute the $(N_q, N_t)$ pairwise Average Nucleotide Identity ($\widehat{\text{ANI}}$) matrix.
@@ -261,7 +265,7 @@ class Sketches(RaggedBatch[Sketch]):
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0:
             return np.zeros((len(self), len(target)), dtype=np.float64)
-        return NativeSeq.sketch_metrics_matrix(self, target, int(k), int(SketchMetric.ANI))
+        return NativeSeq.sketch_metrics_matrix(self, target, int(k), 0)
 
     def filter_pairs(
         self,
@@ -269,7 +273,7 @@ class Sketches(RaggedBatch[Sketch]):
         min_containment: float = 0.1,
         min_shared: int = 1,
         *,
-        metric: SketchMetric | int = SketchMetric.ASYMMETRIC_CONTAINMENT,
+        metric: Sketches.Metric = "asymmetric_containment",
         k: int = 21,
         upper_triangle: bool = False,
     ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.Float64Array]:
@@ -279,17 +283,28 @@ class Sketches(RaggedBatch[Sketch]):
         only pairs that share at least `min_shared` hashes, running in $O(\text{hits})$ time
         for sparse microbial collections.
 
+        Let $I = |Q \cap T|$ denote the shared hash count between query sketch $Q$ and target
+        sketch $T$, and $U = |Q| + |T| - I$ their union size. Supported
+        `Sketches.Metric` values:
+
+        - `"ani"`: Estimated Average Nucleotide Identity $1 - D_{\text{Mash}} \in [0, 1]$.
+        - `"jaccard"`: Symmetric Jaccard index $\hat{J} = I / U \in [0, 1]$.
+        - `"min_containment"`: Symmetric min-containment $I / \max(|Q|, |T|) = \min(\hat{C}(Q, T), \hat{C}(T, Q)) \in [0, 1]$.
+        - `"max_containment"`: Overlap (Szymkiewicz–Simpson) coefficient $I / \min(|Q|, |T|) = \max(\hat{C}(Q, T), \hat{C}(T, Q)) \in [0, 1]$.
+        - `"asymmetric_containment"`: Query-in-target containment $\hat{C}(Q, T) = I / |Q| \in [0, 1]$.
+        - `"mash_distance"`: Clipped Poisson Mash distance
+          $D_{\text{Mash}} = \operatorname{clip}\!\left(-\frac{1}{k}\ln\frac{2\hat{J}}{1+\hat{J}}, 0, 1\right)$.
+
         Args:
             other: Optional target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch;
                 defaults to `self` (self-search).
-            min_containment: Minimum threshold on the selected `metric` (or maximum distance
-                when evaluating similarity metrics; note that for `SketchMetric.MASH_DISTANCE`,
-                values above `min_containment` are retained, prefer `SketchMetric.ANI` or
-                `SketchMetric.JACCARD` for similarity cutoffs).
+            min_containment: Minimum threshold on the selected `metric` (note that for
+                `"mash_distance"`, values above `min_containment` are retained; prefer `"ani"`
+                or `"jaccard"` for similarity cutoffs).
             min_shared: Minimum number of shared hashes $|Q_i \cap T_j|$ required to emit a pair.
-            metric: [`SketchMetric`][baclib.seq.kmers.sketches.SketchMetric] evaluated for
+            metric: `Sketches.Metric` evaluated for
                 thresholding and returned as the third array.
-            k: $k$-mer length used when `metric` is `ANI` or `MASH_DISTANCE`.
+            k: $k$-mer length used when `metric` is `"ani"` or `"mash_distance"`.
             upper_triangle: If `True`, emit only strictly upper-triangular pairs `i < j`
                 (intended for symmetric self-searches where `other is None`).
 
@@ -302,7 +317,7 @@ class Sketches(RaggedBatch[Sketch]):
 
             ```python
             from baclib.seq.alphabet import Alphabet
-            from baclib.seq.kmers.sketches import FracMinHashSketcher, SketchMetric
+            from baclib.seq.kmers.sketches import FracMinHashSketcher
             from baclib.seq.models import Seqs
 
             s0 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, rng=3)[0].seq.tobytes()
@@ -312,7 +327,7 @@ class Sketches(RaggedBatch[Sketch]):
             u, v, vals = sk.filter_pairs(
                 min_containment=0.95,
                 min_shared=5,
-                metric=SketchMetric.ANI,
+                metric="ani",
                 k=15,
                 upper_triangle=True,
             )
@@ -320,6 +335,7 @@ class Sketches(RaggedBatch[Sketch]):
             assert float(vals[0]) > 0.95
             ```
         """
+        metric_id = self._resolve_metric(metric)
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0 or self.total_elements == 0 or target.total_elements == 0:
             return Types.EMPTY_U32, Types.EMPTY_U32, Types.EMPTY_F64
@@ -327,7 +343,7 @@ class Sketches(RaggedBatch[Sketch]):
             self,
             target,
             int(k),
-            int(SketchMetric(int(metric))),
+            metric_id,
             float(min_containment),
             int(min_shared),
             bool(upper_triangle),
@@ -573,9 +589,9 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
 
     Attributes:
         streamable: Always `False` because pairwise distances require the complete sketch batch.
-        metric: [`SketchMetric`][baclib.seq.kmers.sketches.SketchMetric] converted to a
-            symmetric non-negative distance (`MASH_DISTANCE` directly; `1 - sim` for similarity
-            metrics; defaults to `SketchMetric.MASH_DISTANCE`).
+        metric: `Sketches.Metric` converted to a
+            symmetric non-negative distance (`"mash_distance"` directly; `1 - sim` for similarity
+            metrics; defaults to `"mash_distance"`).
         k: $k$-mer length matching the input sketches (defaults to `21`).
         max_distance: Optional maximum distance cap $D_{\max} \ge 0$; when provided, only pairs
             within `max_distance` sharing at least `min_shared` hashes are stored in sparse CSR
@@ -602,7 +618,7 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
 
     streamable: ClassVar[bool] = False
 
-    metric: SketchMetric = SketchMetric.MASH_DISTANCE
+    metric: Sketches.Metric = "mash_distance"
     k: int = 21
     max_distance: float | None = None
     min_shared: int = 1
@@ -614,7 +630,7 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
             raise ValueError(f"min_shared must be >= 1; got {self.min_shared}.")
         if self.max_distance is not None and float(self.max_distance) < 0.0:
             raise ValueError(f"max_distance must be >= 0.0; got {self.max_distance}.")
-        object.__setattr__(self, "metric", SketchMetric(int(self.metric)))
+        Sketches._resolve_metric(self.metric)
 
     def __call__(self, sketches: Sketches, /) -> DistanceMatrices:
         r"""Compute a 1-matrix dense or sparse CSR [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] batch from `sketches`.
@@ -631,26 +647,28 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
         if n == 0:
             return DistanceMatrices.empty()
         if self.max_distance is None:
-            if self.metric is SketchMetric.MASH_DISTANCE:
+            if self.metric == "mash_distance":
                 d_mat = sketches.mash_distance(k=self.k)
-            elif self.metric is SketchMetric.ANI:
+            elif self.metric == "ani":
                 d_mat = np.maximum(0.0, 1.0 - sketches.ani(k=self.k))
-            elif self.metric is SketchMetric.JACCARD:
+            elif self.metric == "jaccard":
                 d_mat = np.maximum(0.0, 1.0 - sketches.jaccard())
             else:
-                sims = NativeSeq.sketch_metrics_matrix(sketches, sketches, int(self.k), int(self.metric))
+                sims = NativeSeq.sketch_metrics_matrix(
+                    sketches, sketches, int(self.k), Sketches._METRIC_OPCODES[self.metric]
+                )
                 d_mat = np.maximum(0.0, 1.0 - 0.5 * (sims + sims.T))
             np.fill_diagonal(d_mat, 0.0)
             return DistanceMatrices.from_dense(d_mat)
 
         cap = float(self.max_distance)
-        if self.metric is SketchMetric.MASH_DISTANCE:
+        if self.metric == "mash_distance":
             exp_val = math.exp(-float(self.k) * cap)
             min_j = exp_val / (2.0 - exp_val) if exp_val < 2.0 else 1.0
             u_idx, v_idx, j_vals = sketches.filter_pairs(
                 min_containment=min_j,
                 min_shared=self.min_shared,
-                metric=SketchMetric.JACCARD,
+                metric="jaccard",
                 k=self.k,
                 upper_triangle=True,
             )
@@ -661,9 +679,7 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
             keep = dists <= cap + 1e-12
             return DistanceMatrices.from_upper_coo(n, u_idx[keep], v_idx[keep], dists[keep])
 
-        filter_metric = (
-            SketchMetric.MAX_CONTAINMENT if self.metric is SketchMetric.ASYMMETRIC_CONTAINMENT else self.metric
-        )
+        filter_metric: Sketches.Metric = "max_containment" if self.metric == "asymmetric_containment" else self.metric
         min_sim = max(0.0, 1.0 - cap)
         u_idx, v_idx, sims = sketches.filter_pairs(
             min_containment=min_sim,

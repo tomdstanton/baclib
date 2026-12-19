@@ -53,8 +53,7 @@ Examples:
 
 from collections.abc import Sequence
 from dataclasses import field
-from enum import IntEnum
-from typing import Any, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
@@ -63,23 +62,6 @@ from baclib._native.suffix import NativeSuffix
 from baclib.interval import Intervals, Strand
 from baclib.struct import Batch, Column, RaggedBatch, Struct, View
 from baclib.types import Types
-
-
-class RepeatMode(IntEnum):
-    r"""LCP-interval repeat filtering mode for [`SuffixArray.repeats`][baclib.suffix.SuffixArray.repeats].
-
-    Attributes:
-        SUPERMAXIMAL: Emit only supermaximal repeats (local maxima in `lcp` whose BWT characters
-            are pairwise distinct, i.e. not nested inside any longer repeat).
-        MAXIMAL: Emit all left- and right-maximal repeats (LCP-intervals with at least two distinct
-            preceding BWT tokens).
-        ALL: Emit every non-trivial LCP-interval meeting the length, occurrence, and document
-            thresholds regardless of left-maximality.
-    """
-
-    SUPERMAXIMAL = 0
-    MAXIMAL = 1
-    ALL = 2
 
 
 class ExactMatch(View["ExactMatches"]):
@@ -337,6 +319,9 @@ class SuffixArray(Struct):
         ```
     """
 
+    type RepeatMode = Literal["supermaximal", "maximal", "all"]
+    _REPEAT_MODE_OPCODES: ClassVar[dict[str, int]] = {"supermaximal": 0, "maximal": 1, "all": 2}
+
     tokens: Types.UInt8Array | Types.UInt32Array
     doc_offsets: Types.Int32Array
     sa: Types.Int32Array
@@ -358,21 +343,11 @@ class SuffixArray(Struct):
         r"""Whether this suffix array indexes a `uint8` byte tape (`False` for `uint32` token tapes)."""
         return self.tokens.dtype == np.uint8
 
-    @staticmethod
-    def _resolve_repeat_mode(mode: RepeatMode | Literal["supermaximal", "maximal", "all"]) -> RepeatMode:
-        match mode:
-            case RepeatMode():
-                return mode
-            case "supermaximal":
-                return RepeatMode.SUPERMAXIMAL
-            case "maximal":
-                return RepeatMode.MAXIMAL
-            case "all":
-                return RepeatMode.ALL
-            case _:
-                raise ValueError(
-                    f"Unsupported repeat mode: {mode!r}. Expected 'supermaximal', 'maximal', 'all', or RepeatMode."
-                )
+    @classmethod
+    def _resolve_repeat_mode(cls, mode: str) -> int:
+        if not isinstance(mode, str) or (mode_id := cls._REPEAT_MODE_OPCODES.get(mode)) is None:
+            raise ValueError(f"Unsupported repeat mode: {mode!r}. Expected one of {tuple(cls._REPEAT_MODE_OPCODES)}.")
+        return mode_id
 
     @staticmethod
     def _pack_doc_bounds(
@@ -871,7 +846,7 @@ class SuffixArray(Struct):
         min_length: int = 2,
         min_occurrences: int = 2,
         min_docs: int = 1,
-        mode: RepeatMode | Literal["supermaximal", "maximal", "all"] = "supermaximal",
+        mode: SuffixArray.RepeatMode = "supermaximal",
     ) -> RepeatIntervals:
         r"""Discover exact repeats or multi-genome conserved blocks in $O(N)$ time via LCP-interval traversal.
 
@@ -880,29 +855,36 @@ class SuffixArray(Struct):
         materializing quadratic pairwise match lists. Set `min_docs >= 2` to isolate blocks shared
         across multiple bacterial genomes or replicons (e.g. core operon segments or shared plasmids).
 
+        Repeat filtering modes (`mode`):
+
+        - `"supermaximal"`: Emit only supermaximal repeats (local maxima in `lcp` whose BWT
+          characters are pairwise distinct, i.e. not nested inside any longer repeat).
+        - `"maximal"`: Emit all left- and right-maximal repeats (LCP-intervals with at least two
+          distinct preceding BWT tokens).
+        - `"all"`: Emit every non-trivial LCP-interval meeting the length, occurrence, and document
+          thresholds regardless of left-maximality.
+
         Args:
             min_length: Minimum repeat length (`depth`, clamped to $\ge 1$; default `2`).
             min_occurrences: Minimum total suffix occurrences (`sa_length`, clamped to $\ge 2$;
                 default `2`).
             min_docs: Minimum number of distinct logical source documents (`1..n_docs`) that must
                 contain the repeat (default `1`).
-            mode: Repeat maximality filter (`"supermaximal"`, `"maximal"`, `"all"`, or
-                [`RepeatMode`][baclib.suffix.RepeatMode]).
+            mode: Repeat maximality filter (`"supermaximal"`, `"maximal"`, or `"all"`).
 
         Returns:
             [`RepeatIntervals`][baclib.suffix.RepeatIntervals] batch of qualifying LCP-intervals.
 
         Raises:
-            ValueError: If `mode` is not a valid [`RepeatMode`][baclib.suffix.RepeatMode] or string
-                literal.
+            ValueError: If `mode` is not a valid `SuffixArray.RepeatMode`.
 
         References:
             - Abouelhoda, M. I., Kurtz, S., & Ohlebusch, E. (2004). Replacing suffix trees with
               enhanced suffix arrays. *Journal of Discrete Algorithms*, 2(1), 53–86.
         """
+        mode_id = self._resolve_repeat_mode(mode)
         if len(self) < 2:
             return RepeatIntervals.empty()
-        mode_enum = self._resolve_repeat_mode(mode)
         return NativeSuffix.repeats(
             self.sa,
             self.lcp,
@@ -914,7 +896,7 @@ class SuffixArray(Struct):
             min_length=max(1, int(min_length)),
             min_occurrences=max(2, int(min_occurrences)),
             min_docs=max(1, int(min_docs)),
-            mode=int(mode_enum),
+            mode=mode_id,
             out_cls=RepeatIntervals,
         )
 

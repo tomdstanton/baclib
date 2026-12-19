@@ -1,7 +1,7 @@
 [project]
 site_url = "https://tomdstanton.github.io/baclib/"
 site_name = "baclib docs"
-site_description = "High-performance zero-copy Structure-of-Arrays (SoA) and Rust SIMD Python library for bacterial genomics"
+site_description = "High-performance Python library for bacterial genomics"
 site_author = "Tom Stanton"
 copyright = "Copyright &copy; 2026 Tom Stanton — baclib"
 
@@ -13,6 +13,7 @@ nav = [
   { "Overview" = [
     { "Home" = "index.md" },
     { "Architecture" = "architecture.md" },
+    { "Benchmarks" = "benchmarks.md" },
   ] },
   { "Tutorials" = "tutorials" },
   { "Python API" = "reference" },
@@ -26,10 +27,10 @@ nav = [
 ]
 
 extra_css = [
-  "stylesheets/extra.css",
   "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css",
 ]
 extra_javascript = [
+  "javascripts/xy-mount.js",
   { path = "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js", defer = true },
   { path = "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/contrib/auto-render.min.js", defer = true },
   { path = "javascripts/katex.js", defer = true },
@@ -65,12 +66,12 @@ features = [
 ]
 
 [project.theme.icon]
-logo = "lucide/dna"
+logo = "lucide/germ"
 repo = "fontawesome/brands/github"
 
 [project.theme.font]
-text = "Inter"
-code = "JetBrains Mono"
+text = "Google Sans"
+code = "IBM Plex Mono"
 
 [[project.theme.palette]]
 media = "(prefers-color-scheme)"
@@ -117,6 +118,10 @@ enabled = true
 [project.plugins.glightbox]
 enabled = true
 
+[project.plugins.markdown-exec]
+enabled = true
+languages = ["python"]
+
 [project.plugins.privacy]
 enabled = true
 
@@ -144,6 +149,7 @@ full_output = "llms-full.txt"
 "Overview & Architecture" = [
   { "index.md" = "baclib Home, Core Capabilities, Quickstart, and Installation" },
   { "architecture.md" = "Zero-copy Structure-of-Arrays (Batch, RaggedBatch, View, BitPacked) and Rust C-ABI SIMD engine (baclib-core)" },
+  { "benchmarks.md" = "Throughput, latency, and zero-copy Struct/View footprint benchmarks across baclib's Rust SIMD kernels" },
 ]
 "Tutorials" = [
   { "tutorials/jax.md" = "Out-of-core sequence DataLoaders, strobemer bags, synteny GNNs, and zero-reformat CSR/PyTree workflows with JAX" },

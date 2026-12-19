@@ -83,7 +83,6 @@ Examples:
 import math
 from collections.abc import Sequence
 from dataclasses import field
-from enum import IntEnum
 from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
@@ -100,48 +99,6 @@ from baclib.seq.models import Seqs
 from baclib.seq.motifs import Motifs, Profiles
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
-
-
-class HmmCutoff(IntEnum):
-    r"""Standard HMMER3 bit-score threshold tiers stored in `HmmProfiles.stats`.
-
-    Selects no profile-specific bit-score floor (`NONE = 0`), Pfam gathering threshold (`GA = 1`,
-    columns `2:4`), trusted cutoff (`TC = 2`, columns `4:6`), or noise cutoff (`NC = 3`, columns
-    `6:8`).
-    """
-
-    NONE = 0
-    GA = 1
-    TC = 2
-    NC = 3
-
-    @classmethod
-    def resolve(cls, value: HmmCutoff | str) -> HmmCutoff:
-        r"""Normalize an `HmmCutoff` or case-insensitive cutoff string into an `HmmCutoff`.
-
-        Args:
-            value: `HmmCutoff` member or string (`'none'`, `''`, `'ga'`/`'gathering'`,
-                `'tc'`/`'trusted'`, or `'nc'`/`'noise'`).
-
-        Returns:
-            Resolved `HmmCutoff` enum member.
-
-        Raises:
-            ValueError: If `value` is not a recognized cutoff tier.
-        """
-        if isinstance(value, cls):
-            return value
-        if isinstance(value, str):
-            match value.strip().lower():
-                case "none" | "":
-                    return cls.NONE
-                case "ga" | "gathering":
-                    return cls.GA
-                case "tc" | "trusted":
-                    return cls.TC
-                case "nc" | "noise":
-                    return cls.NC
-        raise ValueError(f"Unsupported HMM cutoff tier {value!r}; expected 'none', 'ga', 'tc', or 'nc'.")
 
 
 # 1. Plan7 Profile-HMM Containers (`HmmProfile`, `HmmProfiles`) --------------------------------------------------------
@@ -316,7 +273,16 @@ class HmmProfiles(RaggedBatch[HmmProfile]):
         ```
     """
 
+    type Cutoff = Literal["none", "ga", "tc", "nc"]
+    _CUTOFF_OPCODES: ClassVar[dict[str, int]] = {"none": 0, "ga": 1, "tc": 2, "nc": 3}
+
     _ragged_fields: ClassVar[tuple[str, ...]] = ("match_emissions", "insert_emissions", "transitions")
+
+    @classmethod
+    def _resolve_cutoff(cls, cutoff: str) -> int:
+        if not isinstance(cutoff, str) or (cut_id := cls._CUTOFF_OPCODES.get(cutoff)) is None:
+            raise ValueError(f"Unsupported HMM cutoff tier: {cutoff!r}. Expected one of {tuple(cls._CUTOFF_OPCODES)}.")
+        return cut_id
 
     AMINO_BG: ClassVar[Types.Float32Array] = Types._locked(
         np.fromstring(
@@ -809,7 +775,7 @@ class HmmHits(Batch[HmmHit]):
         ```python
         import numpy as np
         from baclib.interval import Interval
-        from baclib.seq.align.hmm import HmmCutoff, HmmHit, HmmHits, HmmProfiles
+        from baclib.seq.align.hmm import HmmHit, HmmHits, HmmProfiles
         from baclib.seq.models import Seqs
 
         hmms = HmmProfiles.from_seqs(Seqs.from_parts([b"PF00005"], [b"MKVLWAALLVTFLAGCQAKV"]))
@@ -821,7 +787,7 @@ class HmmHits(Batch[HmmHit]):
             HmmHit(0, 0, 22.0, 1e-6, 1e-5, Interval(0, 20), Interval(10, 30), seq_bit_score=24.0),
             HmmHit(0, 1, 22.0, 1e-6, 1e-5, Interval(0, 20), Interval(10, 30), seq_bit_score=30.0),
         ])
-        kept = hits.filter_cutoffs(hmms, HmmCutoff.GA)
+        kept = hits.filter_cutoffs(hmms, "ga")
         assert kept.target_indices.tolist() == [1]
         ```
     """
@@ -900,7 +866,7 @@ class HmmHits(Batch[HmmHit]):
     def filter_cutoffs(
         self,
         hmms: HmmProfiles,
-        cutoff: HmmCutoff | Literal["none", "ga", "tc", "nc"] = HmmCutoff.GA,
+        cutoff: HmmProfiles.Cutoff = "ga",
         *,
         domain: bool | None = None,
         fallback_bits: float | None = None,
@@ -911,10 +877,18 @@ class HmmHits(Batch[HmmHit]):
         (`domain=None`), a hit is retained only when BOTH `seq_bit_score >= cutoff_seq` and
         `bit_score >= cutoff_dom`.
 
+        Cutoff tiers (`cutoff`):
+
+        - `"none"`: No profile-specific bit-score floor.
+        - `"ga"`: Pfam gathering threshold (`hmms.stats[:, 2:4]`).
+        - `"tc"`: Trusted cutoff (`hmms.stats[:, 4:6]`).
+        - `"nc"`: Noise cutoff (`hmms.stats[:, 6:8]`).
+
         Args:
             hmms: Source [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch providing per-
                 profile cutoff thresholds in `hmms.stats`.
-            cutoff: Cutoff tier (`HmmCutoff.GA`, `TC`, `NC`, `NONE`, or corresponding string).
+            cutoff: Cutoff tier (`"none"`, `"ga"`, `"tc"`, or `"nc"`;
+                `HmmProfiles.Cutoff`).
             domain: Threshold mode: `None` (default) enforces both sequence and domain cutoffs;
                 `True` enforces only the per-domain cutoff; `False` enforces only the whole-
                 sequence cutoff.
@@ -930,7 +904,7 @@ class HmmHits(Batch[HmmHit]):
 
             ```python
             from baclib.interval import Interval
-            from baclib.seq.align.hmm import HmmCutoff, HmmHit, HmmHits, HmmProfiles
+            from baclib.seq.align.hmm import HmmHit, HmmHits, HmmProfiles
             from baclib.seq.models import Seqs
 
             hmms = HmmProfiles.from_seqs(Seqs.from_parts([b"PF_demo"], [b"MKVLWAALLVTFLAGCQAKV"]))
@@ -938,14 +912,14 @@ class HmmHits(Batch[HmmHit]):
             st[0, 2:4] = [28.0, 20.0]
             hmms = hmms.replace(stats=st)
             hit = HmmHit(0, 0, 22.0, 1e-6, 1e-5, Interval(0, 20), Interval(0, 20), seq_bit_score=25.0).to_batch()
-            assert len(hit.filter_cutoffs(hmms, HmmCutoff.GA)) == 0
-            assert len(hit.filter_cutoffs(hmms, HmmCutoff.GA, domain=True)) == 1
+            assert len(hit.filter_cutoffs(hmms, "ga")) == 0
+            assert len(hit.filter_cutoffs(hmms, "ga", domain=True)) == 1
             ```
         """
-        mode = HmmCutoff.resolve(cutoff)
-        if mode == HmmCutoff.NONE or len(self) == 0:
+        cut_id = HmmProfiles._resolve_cutoff(cutoff)
+        if cut_id == 0 or len(self) == 0:
             return self
-        base_col = 2 * int(mode)
+        base_col = 2 * cut_id
         if domain is None:
             t_seq = self._resolve_cutoff_col(hmms, self.query_indices, base_col, fallback_bits)
             t_dom = self._resolve_cutoff_col(hmms, self.query_indices, base_col + 1, fallback_bits)
@@ -1217,9 +1191,10 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
             defaults to `max_evalue` when `None`.
         min_bit_score: Minimum null-2-corrected bit score floor applied to both sequence and domain
             hits.
-        cutoff: Default HMMER3 bit-score cutoff tier ([`HmmCutoff`][baclib.seq.align.hmm.HmmCutoff])
-            applied during [`search`][baclib.seq.align.hmm.HmmAligner.search] (`NONE`, `GA`, `TC`,
-            or `NC`).
+        cutoff: Default HMMER3 bit-score cutoff tier
+            (`HmmProfiles.Cutoff`) applied during
+            [`search`][baclib.seq.align.hmm.HmmAligner.search] (`"none"`, `"ga"`, `"tc"`, or
+            `"nc"`).
         db_size: Effective database size $Z$ used for sequence and independent domain $E$-value
             scaling (`E = Z * P`). When `None`, defaults to `len(targets)`.
         f1: MSV striped SIMD prefilter $P$-value threshold (HMMER3 `--F1`, default `0.02`).
@@ -1262,7 +1237,7 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
     max_evalue: float = 1e-3
     dom_evalue: float | None = None
     min_bit_score: float = 0.0
-    cutoff: HmmCutoff = HmmCutoff.NONE
+    cutoff: HmmProfiles.Cutoff = "none"
     db_size: int | None = None
     f1: float = 0.02
     f2: float = 1e-3
@@ -1275,7 +1250,7 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
     def __post_init__(self) -> None:
         if self.db_size is not None and int(self.db_size) < 1:
             raise ValueError(f"db_size must be >= 1 when specified, got {self.db_size}.")
-        object.__setattr__(self, "cutoff", HmmCutoff.resolve(self.cutoff))
+        HmmProfiles._resolve_cutoff(self.cutoff)
 
     def _run_align(
         self,
@@ -1450,7 +1425,7 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
         targets: Seqs[Any],
         *,
         multi_domain: bool = True,
-        cutoff: HmmCutoff | Literal["none", "ga", "tc", "nc"] | None = None,
+        cutoff: HmmProfiles.Cutoff | None = None,
         domain_cutoff: bool | None = None,
         fallback_bits: float | None = None,
         db_size: int | None = None,
@@ -1476,15 +1451,15 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
             targets: Target protein database [`Seqs`][baclib.seq.models.Seqs].
             multi_domain: If `True`, report all resolved domains per `(query, target)` pair; if
                 `False`, retain only the highest-scoring domain.
-            cutoff: Optional override for `self.cutoff` (`'none'`, `'ga'`, `'tc'`, `'nc'`, or
-                [`HmmCutoff`][baclib.seq.align.hmm.HmmCutoff]).
+            cutoff: Optional override for `self.cutoff` (`"none"`, `"ga"`, `"tc"`, or `"nc"`;
+                `HmmProfiles.Cutoff`).
             domain_cutoff: Controls how `cutoff` is enforced (`None` requires both sequence and
                 domain cutoffs; `True` domain-only; `False` sequence-only).
             fallback_bits: Optional bit-score floor for profiles whose selected cutoff tier is
                 `NaN`.
             db_size: Optional effective database size $Z$ override (defaults to `self.db_size` or
                 `len(targets)`).
-            max_evalue: Optional whole-sequence $E$-value threshold override (when `cutoff != NONE`
+            max_evalue: Optional whole-sequence $E$-value threshold override (when `cutoff != "none"`
                 and both `max_evalue` and `dom_evalue` are omitted, $E$-value filtering is disabled
                 on models carrying valid cutoffs, matching `hmmsearch --cut_ga`).
             dom_evalue: Optional independent domain $E$-value threshold override.
@@ -1517,13 +1492,14 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
             if isinstance(queries, HmmProfiles)
             else (HmmProfiles.from_seqs(queries) if isinstance(queries, Seqs) else HmmProfiles.from_profiles(queries))
         )
-        cut_mode = self.cutoff if cutoff is None else HmmCutoff.resolve(cutoff)
+        eff_cut = self.cutoff if cutoff is None else cutoff
+        cut_id = HmmProfiles._resolve_cutoff(eff_cut)
         m_seq_floors: Types.Float32Array | None = None
         m_dom_floors: Types.Float32Array | None = None
         eff_max_ev, eff_dom_ev = max_evalue, dom_evalue
         has_nan_cut = False
-        if cut_mode != HmmCutoff.NONE:
-            base_col = 2 * int(cut_mode)
+        if cut_id != 0:
+            base_col = 2 * cut_id
             if domain_cutoff is None or not domain_cutoff:
                 m_seq_floors = hmms.stats[:, base_col].copy()
                 if fallback_bits is not None:
@@ -1551,10 +1527,10 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
             multi_domain=multi_domain,
             emit_cigar=emit_cigar,
         )
-        if cut_mode != HmmCutoff.NONE and len(hits) > 0:
-            hits = hits.filter_cutoffs(hmms, cut_mode, domain=domain_cutoff, fallback_bits=fallback_bits)
+        if cut_id != 0 and len(hits) > 0:
+            hits = hits.filter_cutoffs(hmms, eff_cut, domain=domain_cutoff, fallback_bits=fallback_bits)
             if has_nan_cut and max_evalue is None and len(hits) > 0:
-                nan_m = np.isnan(hmms.stats[hits.query_indices, 2 * int(cut_mode) + 1])
+                nan_m = np.isnan(hmms.stats[hits.query_indices, 2 * cut_id + 1])
                 if bool(np.any(nan_m)):
                     hits = hits[~nan_m | (hits.evalues <= self.max_evalue)]
         if len(hits) <= 1:

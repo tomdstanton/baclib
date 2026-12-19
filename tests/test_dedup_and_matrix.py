@@ -10,19 +10,17 @@ from baclib.io.store import BatchStore, BatchWriter
 from baclib.math.sparse import CSRMatrix
 from baclib.seq.align.anchors import AnchorFinder
 from baclib.seq.align.pairwise import PairwiseAligner
+from baclib.seq.align.profile import ProfileAligner
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.clustering import (
     AlignerClusterer,
-    AlignmentMetric,
-    CoverageMode,
     SeederClusterer,
-    SeedMetric,
     SketcherClusterer,
 )
 from baclib.seq.codons import CodonDeltas
 from baclib.seq.kmers.seeds import MinimizerSeeder
-from baclib.seq.kmers.sketches import FracMinHashSketcher, SketchMetric
+from baclib.seq.kmers.sketches import FracMinHashSketcher, SketchDistancer
 from baclib.seq.models import Seqs
 from baclib.types import Types
 
@@ -101,10 +99,10 @@ def test_self_scores_and_aligner_build_matrix_incremental_bmat() -> None:
         seeder=MinimizerSeeder(alphabet=Alphabet.MMSEQS, k=5, w=1, canonical=False),
         anchor_finder=AnchorFinder(k=5, min_score=1, matrix=SubstitutionMatrix.BLOSUM62),
         aligner=PairwiseAligner(matrix=SubstitutionMatrix.BLOSUM62, mode="block"),
-        metric=AlignmentMetric.NORMALIZED_SCORE,
+        metric="normalized_score",
         min_identity=0.50,
         min_coverage=0.70,
-        coverage_mode=CoverageMode.BIDIRECTIONAL,
+        coverage_mode="bidirectional",
         max_neighbors=16,
     )
     h_full = clust.build_matrix(prots, include_diagonal=True)
@@ -138,8 +136,9 @@ def test_self_scores_and_aligner_build_matrix_incremental_bmat() -> None:
     cl_greedy = clust.replace(greedy=True)(prots)
     assert len(cl_greedy) == 3
 
-    # Also test `IDENTITY`, `SCORE`, `BITSCORE`, and `include_diagonal=False`.
-    for metric in (AlignmentMetric.IDENTITY, AlignmentMetric.SCORE, AlignmentMetric.BITSCORE):
+    # Also test `"identity"`, `"score"`, `"bitscore"`, and `include_diagonal=False`.
+    metrics: tuple[AlignerClusterer.Metric, ...] = ("identity", "score", "bitscore")
+    for metric in metrics:
         m_no_diag = clust.replace(metric=metric).build_matrix(prots, include_diagonal=False)
         assert np.all(m_no_diag.diagonal() == 0.0)
         m_diag = clust.replace(metric=metric).build_matrix(prots, include_diagonal=True)
@@ -158,11 +157,13 @@ def test_seeder_sketcher_build_matrix_and_bmat_validation() -> None:
     )
     sc = SeederClusterer(
         seeder=MinimizerSeeder(alphabet=Alphabet.DNA, k=9, w=1, canonical=False),
-        metric=SeedMetric.CONTAINMENT,
+        metric="max_containment",
         min_shared_seeds=1,
         min_similarity=0.1,
         min_coverage=0.5,
     )
+    sc_rt = SeederClusterer.from_bytes(sc.to_bytes())
+    assert sc_rt == sc and type(sc_rt.metric) is str and type(sc_rt.coverage_mode) is str
     sm_self = sc.build_matrix(dna)
     sm_cross = sc.build_matrix(dna[2:], dna[:2])
     assert sm_self.shape == (4, 4) and np.allclose(sm_self.diagonal(), np.ones(4))
@@ -171,10 +172,19 @@ def test_seeder_sketcher_build_matrix_and_bmat_validation() -> None:
 
     skc = SketcherClusterer(
         sketcher=FracMinHashSketcher(alphabet=Alphabet.DNA, k=9, scaled=1, canonical=False),
-        metric=SketchMetric.JACCARD,
+        metric="jaccard",
         min_similarity=0.1,
         min_shared=1,
     )
+    sd = SketchDistancer(metric="ani", k=9)
+    sd_rt = SketchDistancer.from_bytes(sd.to_bytes())
+    assert sd_rt == sd and type(sd_rt.metric) is str and sd_rt.metric == "ani"
+    bad_mash: Any = "mash_distance"
+    bad_wfa: Any = "wfa"
+    with pytest.raises(ValueError):
+        SketcherClusterer(metric=bad_mash)
+    with pytest.raises(ValueError):
+        ProfileAligner(mode=bad_wfa)
     km_self = skc.build_matrix(dna)
     km_cross = skc.build_matrix(dna[:2], dna[:2])
     assert km_self.shape == (4, 4) and np.allclose(km_self.diagonal(), np.ones(4))

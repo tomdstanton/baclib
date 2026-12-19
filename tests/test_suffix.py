@@ -1,6 +1,7 @@
 r"""Tests for Generalized Enhanced Suffix Array (`SuffixArray`), `ExactMatches`, `RepeatIntervals`, and bridges."""
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -11,7 +12,7 @@ from baclib.seq.align.chaining import Chainer
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs
 from baclib.struct import Struct
-from baclib.suffix import ExactMatch, ExactMatches, RepeatInterval, RepeatIntervals, RepeatMode, SuffixArray
+from baclib.suffix import ExactMatch, ExactMatches, RepeatInterval, RepeatIntervals, SuffixArray
 
 
 class TestSuffixArraySeqs:
@@ -67,10 +68,14 @@ class TestSuffixArraySeqs:
         seqs = Seqs.from_parts([b"c0", b"c1"], [contig0, contig1])
 
         sa_fwd = seqs.suffix_array(both_strands=False)
-        cross_reps = sa_fwd.repeats(min_length=12, min_occurrences=2, min_docs=2, mode=RepeatMode.SUPERMAXIMAL)
+        cross_reps = sa_fwd.repeats(min_length=12, min_occurrences=2, min_docs=2, mode="supermaximal")
         assert len(cross_reps) == 1
         assert int(cross_reps.depths[0]) == 14
         assert int(cross_reps.doc_counts[0]) == 2
+        for bad in ("SUPERMAXIMAL", 0):
+            bad_mode: Any = bad
+            with pytest.raises(ValueError):
+                sa_fwd.repeats(mode=bad_mode)
 
         sa_rc = seqs.suffix_array(both_strands=True)
         inv_super = sa_rc.repeats(min_length=14, min_occurrences=3, mode="supermaximal")

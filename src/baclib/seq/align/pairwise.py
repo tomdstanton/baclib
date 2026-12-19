@@ -95,7 +95,6 @@ Examples:
 import math
 from collections.abc import Sequence
 from dataclasses import field
-from enum import IntEnum
 from typing import Any, ClassVar, Literal, Self, overload
 
 import numpy as np
@@ -112,54 +111,6 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs
 from baclib.struct import Batch, Column, View
 from baclib.types import Types
-
-
-# Enums ----------------------------------------------------------------------------------------------------------------
-class AlignMode(IntEnum):
-    r"""Execution kernel modes for [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] and [`ProfileAligner`][baclib.seq.align.profile.ProfileAligner].
-
-    Selects fixed-width banded SIMD DP (`BANDED = 0`), adaptive SIMD block-aligner DP
-    (`BLOCK = 1`), or gap-affine wavefront alignment (`WFA = 2`, sequence-vs-sequence only).
-    """
-
-    BANDED = 0
-    BLOCK = 1
-    WFA = 2
-
-    @classmethod
-    def resolve(cls, mode: AlignMode | str, *, allow_wfa: bool = True) -> AlignMode:
-        r"""Normalize an `AlignMode` or case-insensitive mode name into an `AlignMode`.
-
-        Args:
-            mode: `AlignMode` member or mode string (`'banded'`, `'block'`, or `'wfa'`).
-            allow_wfa: Whether `AlignMode.WFA` is permitted (set to `False` by
-                [`ProfileAligner`][baclib.seq.align.profile.ProfileAligner]).
-
-        Returns:
-            Resolved `AlignMode` enum member.
-
-        Raises:
-            ValueError: If `mode` is unrecognized or `mode='wfa'` when `allow_wfa=False`.
-        """
-        if isinstance(mode, cls):
-            resolved = mode
-        elif isinstance(mode, str):
-            match mode.strip().lower():
-                case "banded":
-                    resolved = cls.BANDED
-                case "block":
-                    resolved = cls.BLOCK
-                case "wfa":
-                    resolved = cls.WFA
-                case _:
-                    raise ValueError(
-                        f"Unsupported alignment mode: {mode!r}. Expected 'block', 'banded', 'wfa', or AlignMode."
-                    )
-        else:
-            raise ValueError(f"Unsupported alignment mode: {mode!r}. Expected 'block', 'banded', 'wfa', or AlignMode.")
-        if not allow_wfa and resolved == cls.WFA:
-            raise ValueError("ProfileAligner supports 'block' or 'banded' mode, got 'wfa'.")
-        return resolved
 
 
 # Containers -----------------------------------------------------------------------------------------------------------
@@ -513,8 +464,9 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
             $o + e \cdot \ell$).
         gap_extend: Affine gap extension penalty $e \ge 1$ per residue/base.
         k: Band half-width parameter for `BANDED` mode and anchor-guided diagonal corridors.
-        mode: Alignment kernel mode (`'block'`, `'banded'`, `'wfa'`, or
-            [`AlignMode`][baclib.seq.align.pairwise.AlignMode]).
+        mode: Alignment kernel mode (`"block"` adaptive SIMD block-aligner DP, `"banded"`
+            fixed-width banded SIMD DP, or `"wfa"` gap-affine wavefront alignment;
+            `PairwiseAligner.Mode`).
         block_size: Initial SIMD block dimension for `block-aligner` adaptive-band DP (`BLOCK`
             mode); automatically grows up to 16,384 when needed.
         z_drop: Z-drop threshold $Z$ halting extension when score drops by more than
@@ -556,18 +508,30 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         ```
     """
 
+    type Mode = Literal["block", "banded", "wfa"]
+    _MODE_OPCODES: ClassVar[dict[str, int]] = {"banded": 0, "block": 1, "wfa": 2}
+
     streamable: ClassVar[bool] = False
 
     matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62
     gap_open: int = 11
     gap_extend: int = 1
     k: int = 20
-    mode: AlignMode | Literal["block", "banded", "wfa"] = "block"
+    mode: Mode = "block"
     block_size: int = 32
     z_drop: int = 100
     emit_cigar: bool = False
     both_strands: bool = False
     alphabet: Alphabet | None = None
+
+    @classmethod
+    def _resolve_mode(cls, mode: str) -> int:
+        if not isinstance(mode, str) or (mode_id := cls._MODE_OPCODES.get(mode)) is None:
+            raise ValueError(f"Unsupported alignment mode: {mode!r}. Expected one of {tuple(cls._MODE_OPCODES)}.")
+        return mode_id
+
+    def __post_init__(self) -> None:
+        self._resolve_mode(self.mode)
 
     @property
     def effective_matrix(self) -> SubstitutionMatrix:
@@ -722,7 +686,7 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         if isinstance(guide, Chains):
             return self.align_chains(queries, targets, guide, emit_cigar=eff_cigar, split_on_zdrop=split_on_zdrop)
 
-        mode_id = int(AlignMode.resolve(self.mode))
+        mode_id = self._resolve_mode(self.mode)
         def_st = int(Strand.FORWARD if alph.supports_canonical else Strand.UNSTRANDED)
         comp_lut = alph.complement_lut if alph.supports_canonical else Alphabet.DNA.complement_lut
 

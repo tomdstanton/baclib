@@ -1,6 +1,6 @@
 <div align="center">
   <h1>baclib</h1>
-  <p><b>A high-performance Python library for microbial genomics</b></p>
+  <p><b>High-performance Python library for bacterial genomics</b></p>
   <p>
     <a href="https://github.com/tomdstanton/baclib/actions/workflows/ci.yml"><img
     src="https://github.com/tomdstanton/baclib/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -20,19 +20,35 @@
 > `baclib` is currently under alpha-phase construction - whilst everything is tested before commit,
 > the API may experience frequent breaking changes.
 
-## Array-first, columnar computing
 
-<img align="right" src="https://i.imgflip.com/b8ax0h.jpg" alt="Kaptive" width="400">
+## Quickstart
 
-lorem ipsum
+Install `baclib` from PyPI
+```shell
+uv add baclib
+# OR
+uv pip install baclib
+# OR 
+pip install baclib
+```
 
-lorem ipsum
+Now you're ready to analyse some genomes:
+```python
 
-lorem ipsum
+```
 
-lorem ipsum
+## Features
 
-## The `.bacz` file format
+### Array-first, columnar computing
+
+<img align="right" src="https://i.imgflip.com/b8ax0h.jpg" alt="arrays everywhere" width="400">
+
+`baclib` is designed around a batched, structure-of-arrays infrastructure. Think of every entity as an immutable container of columns, which are implemented as `numpy` arrays.
+
+This allows us to perform the same operation, on multiple entries at once! This is called **vectorisation**, and is
+perfect for microbial genomics when almost all operations consist of multiple entries.
+
+### A new file format, tailored for microbial genomics
 
 [`.bacz`](https://tomdstanton.github.io/baclib/reference/baclib/io/bacz/) is `baclib`'s single-file save format. 
 
@@ -65,6 +81,4 @@ code.
 Compressed .bacz files use standard Zstandard (zstd) compression under the hood, giving you .gz-style space savings 
 (actually smaller and much faster) without losing the ability to jump around randomly.
 
-
-## Vendored tools
 

@@ -63,7 +63,6 @@ Examples:
 
 from collections.abc import Sequence
 from dataclasses import field
-from enum import IntEnum
 from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
@@ -79,45 +78,6 @@ from baclib.seq.models import Seqs
 from baclib.struct import Batch, Column, View
 from baclib.suffix import ExactMatches
 from baclib.types import Types
-
-
-# Enums ----------------------------------------------------------------------------------------------------------------
-class AnchorMode(IntEnum):
-    r"""Seed-to-anchor aggregation modes for [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder].
-
-    Controls whether `AnchorFinder` emits only the single best diagonal per query (`TOP`), one
-    modal diagonal per `(query, target, strand)` pair (`AGGREGATE`), or every unaggregated seed
-    hit (`ALL`) for downstream collinear chaining.
-    """
-
-    TOP = 0
-    AGGREGATE = 1
-    ALL = 2
-
-    @classmethod
-    def resolve(cls, mode: AnchorMode | str) -> AnchorMode:
-        r"""Normalize an `AnchorMode` enum or case-insensitive mode name into an `AnchorMode`.
-
-        Args:
-            mode: `AnchorMode` member or string (`'top'`, `'aggregate'`, or `'all'`).
-
-        Returns:
-            Resolved `AnchorMode` enum member.
-
-        Raises:
-            ValueError: If `mode` is not a recognized mode identifier.
-        """
-        if isinstance(mode, cls):
-            return mode
-        if isinstance(mode, str):
-            match mode.strip().lower():
-                case "top":
-                    return cls.TOP
-                case "aggregate":
-                    return cls.AGGREGATE
-                case "all":
-                    return cls.ALL
-        raise ValueError(f"Unsupported AnchorFinder mode: {mode!r}. Expected 'aggregate', 'top', 'all', or AnchorMode.")
 
 
 # Containers -----------------------------------------------------------------------------------------------------------
@@ -402,8 +362,9 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             `[0.0, 1.0]`.
         upper_triangle: If `True`, emit only pairs with `query_index < target_index` during
             all-vs-all self-comparisons (e.g., sequence clustering or duplicate removal).
-        mode: Aggregation mode (`'aggregate'`, `'top'`, `'all'`, or
-            [`AnchorMode`][baclib.seq.align.anchors.AnchorMode]). Use `'all'` before
+        mode: Aggregation mode (`"aggregate"` one modal diagonal per `(query, target, strand)`
+            pair, `"top"` single best diagonal per query, or `"all"` every unaggregated seed hit;
+            `AnchorFinder.Mode`). Use `"all"` before
             [`Chainer`][baclib.seq.align.chaining.Chainer].
         matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] used for ungapped
             diagonal prefiltering and [`refine`][baclib.seq.align.anchors.AnchorFinder.refine].
@@ -452,11 +413,14 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
     MODAL_DIAG_TOL: ClassVar[int] = 16
 
     k: int = 10
+    type Mode = Literal["aggregate", "top", "all"]
+    _MODE_OPCODES: ClassVar[dict[str, int]] = {"top": 0, "aggregate": 1, "all": 2}
+
     min_score: int = 1
     min_ungapped_score: int = 0
     min_coverage: float = 0.0
     upper_triangle: bool = False
-    mode: AnchorMode | Literal["aggregate", "top", "all"] = "aggregate"
+    mode: Mode = "aggregate"
     matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62
     window: int = 0
     max_occurrences: int = 0
@@ -464,8 +428,14 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
     use_bloom_filter: bool = False
     both_strands: bool = False
 
+    @classmethod
+    def _resolve_mode(cls, mode: str) -> int:
+        if not isinstance(mode, str) or (mode_id := cls._MODE_OPCODES.get(mode)) is None:
+            raise ValueError(f"Unsupported AnchorFinder mode: {mode!r}. Expected one of {tuple(cls._MODE_OPCODES)}.")
+        return mode_id
+
     def __post_init__(self) -> None:
-        AnchorMode.resolve(self.mode)
+        self._resolve_mode(self.mode)
 
     def _run_search(
         self,
@@ -473,7 +443,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         t_seeds: Seeds,
         q_seqs_eff: Seqs[Any] | None,
         t_seqs_eff: Seqs[Any] | None,
-        mode_enum: AnchorMode,
+        mode_id: int,
         strand_val: int,
         is_self: bool,
         use_diag_votes: bool,
@@ -499,9 +469,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
 
         if not is_self and (self.use_bloom_filter or t_seeds._bloom_cache is not None):
             hit_idx = np.flatnonzero(t_seeds.bloom_filter().contains(q_slice))
-            if len(hit_idx) == 0 and not (
-                mode_enum == AnchorMode.TOP and self.min_score <= 0 and self.min_ungapped_score <= 0
-            ):
+            if len(hit_idx) == 0 and not (mode_id == 0 and self.min_score <= 0 and self.min_ungapped_score <= 0):
                 return Anchors.empty()
             match_starts = np.zeros(len(q_slice), dtype=np.uint32)
             match_ends = np.zeros(len(q_slice), dtype=np.uint32)
@@ -526,7 +494,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             t_seq_indices,
             t_positions,
             t_strands if canonical_both else Types.EMPTY_I8,
-            int(mode_enum),
+            mode_id,
             max(1, min(65535, int(self.k))),
             int(self.min_score),
             int(self.min_ungapped_score),
@@ -544,7 +512,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             use_diag_votes,
             Anchors,
         )
-        if len(anchors) > 0 and self.window > 0 and has_seqs and mode_enum != AnchorMode.ALL:
+        if len(anchors) > 0 and self.window > 0 and has_seqs and mode_id != 2:
             assert q_seqs_eff is not None and t_seqs_eff is not None
             return self.refine(anchors, q_seqs_eff, t_seqs_eff, _already_oriented=already_oriented)
         return anchors
@@ -617,7 +585,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             else:
                 raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {alph}.")
 
-        mode_enum = AnchorMode.resolve(eff_finder.mode)
+        mode_id = self._resolve_mode(eff_finder.mode)
         q_seqs_eff = queries if queries is not None else (targets if target_seeds is None else None)
         t_seqs_eff = targets if targets is not None else (queries if target_seeds is None else None)
         is_self = (
@@ -627,7 +595,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
 
         if not search_rc:
             return eff_finder._run_search(
-                query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_enum, fwd_strand, is_self, False, False, True
+                query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_id, fwd_strand, is_self, False, False, True
             )
 
         if rc_query_seeds is None and q_seqs_eff is None:
@@ -636,11 +604,11 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         # Single-pass canonical strand resolution directly inside `bl_search_seeds`!
         if rc_query_seeds is None and query_seeds._is_canonical and t_seeds._is_canonical:
             return eff_finder._run_search(
-                query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_enum, fwd_strand, is_self, True, True, False
+                query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_id, fwd_strand, is_self, True, True, False
             )
 
         fwd_anchors = eff_finder._run_search(
-            query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_enum, fwd_strand, is_self, True, False, True
+            query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_id, fwd_strand, is_self, True, False, True
         )
         rc_q_seqs = q_seqs_eff.reverse_complement(alph) if q_seqs_eff is not None else None
         if rc_query_seeds is not None:
@@ -652,14 +620,14 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             )
 
         rc_anchors = eff_finder._run_search(
-            rc_seeds_eff, t_seeds, rc_q_seqs, t_seqs_eff, mode_enum, int(Strand.REVERSE), is_self, True, False, True
+            rc_seeds_eff, t_seeds, rc_q_seqs, t_seqs_eff, mode_id, int(Strand.REVERSE), is_self, True, False, True
         )
         if len(rc_anchors) == 0:
             return fwd_anchors
         if len(fwd_anchors) == 0:
             return rc_anchors
         merged = Anchors.concat((fwd_anchors, rc_anchors))
-        if mode_enum == AnchorMode.TOP:
+        if mode_id == 0:
             return merged.top_hits(min_score=max(eff_finder.min_score, 0))
         order = np.lexsort((merged.q_pos, merged.t_pos, -merged.strands, merged.target_indices, merged.query_indices))
         return merged[order]

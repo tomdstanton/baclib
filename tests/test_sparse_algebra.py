@@ -1,9 +1,11 @@
 r"""Tests for fused masked/pruned `Semiring.spgemm`, `CSRMatrix` similarity normalization, scaling, row overlaps, and elementwise operators."""
 
+from typing import Any
+
 import numpy as np
 import pytest
 
-from baclib.math.sparse import CSRMatrix, MaxMin, MaxPlus, MinPlus, PlusTimes, Semiring, SimilarityMetric
+from baclib.math.sparse import CSRMatrix, MaxMin, MaxPlus, MinPlus, PlusTimes, Semiring
 
 
 def _dense_semiring_mm(a: np.ndarray, b: np.ndarray, mode: str) -> np.ndarray:
@@ -145,7 +147,7 @@ class TestCSRAlgebraAndSimilarity:
     @pytest.mark.parametrize(
         "metric",
         [
-            SimilarityMetric.COSINE,
+            "cosine",
             "jaccard",
             "dice",
             "min_containment",
@@ -153,7 +155,7 @@ class TestCSRAlgebraAndSimilarity:
             "asymmetric_containment",
         ],
     )
-    def test_normalize_similarity_all_metrics(self, metric: SimilarityMetric | str) -> None:
+    def test_normalize_similarity_all_metrics(self, metric: CSRMatrix.SimilarityMetric) -> None:
         # Incidence matrix P (4 plasmids x 6 orthogroups), weighted Gram S = P @ W @ P.T
         p = CSRMatrix.from_dense(
             [
@@ -170,25 +172,29 @@ class TestCSRAlgebraAndSimilarity:
         g_d = gram.to_dense()
         diag = np.diag(g_d)
         expected = np.zeros_like(g_d)
-        m = SimilarityMetric.resolve(metric)
         for i in range(4):
             for j in range(4):
                 if i == j or g_d[i, j] == 0.0:
                     continue
                 s, ri, cj = g_d[i, j], diag[i], diag[j]
-                if m == SimilarityMetric.COSINE:
+                if metric == "cosine":
                     expected[i, j] = s / np.sqrt(ri * cj)
-                elif m == SimilarityMetric.JACCARD:
+                elif metric == "jaccard":
                     expected[i, j] = s / (ri + cj - s)
-                elif m == SimilarityMetric.DICE:
+                elif metric == "dice":
                     expected[i, j] = 2.0 * s / (ri + cj)
-                elif m == SimilarityMetric.MIN_CONTAINMENT:
-                    expected[i, j] = s / min(ri, cj)
-                elif m == SimilarityMetric.MAX_CONTAINMENT:
+                elif metric == "min_containment":
                     expected[i, j] = s / max(ri, cj)
+                elif metric == "max_containment":
+                    expected[i, j] = s / min(ri, cj)
                 else:
                     expected[i, j] = s / ri
         np.testing.assert_allclose(normed.to_dense(), expected, rtol=1e-12, atol=1e-12)
 
         pruned = gram.normalize_similarity(metric=metric, threshold=0.3, max_keep=1, drop_diagonal=True)
         assert pruned == normed.prune(threshold=0.3, max_keep=1, drop_diagonal=True)
+
+        for bad in ("COSINE", "containment", 0):
+            bad_metric: Any = bad
+            with pytest.raises(ValueError):
+                gram.normalize_similarity(metric=bad_metric)

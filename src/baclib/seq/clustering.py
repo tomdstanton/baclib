@@ -26,17 +26,18 @@ representative clustering (`greedy=True`) inside a unified [`Pipeline`][baclib.p
 Mathematical Model:
     Given aligned query/target spans $a_q, a_t$ and sequence lengths $\ell_q, \ell_t$ with
     fractional coverages $c_q = a_q / \ell_q$ and $c_t = a_t / \ell_t$, the four CD-HIT /
-    MMseqs2 [`CoverageMode`][baclib.seq.clustering.CoverageMode] criteria evaluate:
+    MMseqs2 `SeqClusterer.CoverageMode`
+    criteria evaluate:
 
-    - `BIDIRECTIONAL`: $\min(c_q, c_t) \ge c_{\min}$ (length prefilter:
+    - `"bidirectional"`: $\min(c_q, c_t) \ge c_{\min}$ (length prefilter:
       $\min(\ell_q, \ell_t) / \max(\ell_q, \ell_t) \ge c_{\min}$).
-    - `SHORTER`: $c_{\text{short}} \ge c_{\min}$.
-    - `LONGER`: $c_{\text{long}} \ge c_{\min}$ (same length-ratio prefilter as `BIDIRECTIONAL`).
-    - `UNIDIRECTIONAL`: $\max(c_q, c_t) \ge c_{\min}$.
+    - `"shorter"`: $c_{\text{short}} \ge c_{\min}$.
+    - `"longer"`: $c_{\text{long}} \ge c_{\min}$ (same length-ratio prefilter as `"bidirectional"`).
+    - `"unidirectional"`: $\max(c_q, c_t) \ge c_{\min}$.
 
     For verified alignments with $m$ matches, $\text{mm}$ mismatches, $g$ gap columns, raw
     score $S$, and Karlin–Altschul parameters $(\lambda, \ln K)$, edge weights are computed
-    under [`AlignmentMetric`][baclib.seq.clustering.AlignmentMetric] as identity
+    under `AlignerClusterer.Metric` as identity
     $I = \frac{m}{m + \text{mm} + g}$, bitscore $S' = \frac{\lambda S - \ln K}{\ln 2}$, raw
     score $S$, or symmetric self-normalized score $S_{\text{norm}} = \frac{2 S}{S_{qq} + S_{tt}}
     \in [0, 1]$, then quantized to 31-bit integer CSR weights via
@@ -84,8 +85,7 @@ Examples:
 """
 
 from abc import ABC, abstractmethod
-from enum import IntEnum
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 
@@ -97,69 +97,12 @@ from baclib.math.sparse import CSRMatrix
 from baclib.pipeline import Pipeline
 from baclib.seq.align.anchors import AnchorFinder, Anchors
 from baclib.seq.align.chaining import Chainer
-from baclib.seq.align.pairwise import AlignMode, PairwiseAligner, PairwiseAlignments
+from baclib.seq.align.pairwise import PairwiseAligner, PairwiseAlignments
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.kmers.seeds import MinimizerSeeder, SeederBase
-from baclib.seq.kmers.sketches import FracMinHashSketcher, SketcherBase, SketchMetric
+from baclib.seq.kmers.sketches import FracMinHashSketcher, SketcherBase, Sketches
 from baclib.seq.models import Seqs
 from baclib.types import Types
-
-
-# Enums ----------------------------------------------------------------------------------------------------------------
-class CoverageMode(IntEnum):
-    r"""Sequence length-ratio and aligned-span coverage evaluation modes (CD-HIT / MMseqs2 conventions).
-
-    Attributes:
-        BIDIRECTIONAL: Both query and target must satisfy coverage $\ge c_{\min}$
-            ($\min(c_q, c_t) \ge c_{\min}$; length prefilter $\min(\ell_q, \ell_t) /
-            \max(\ell_q, \ell_t) \ge c_{\min}$).
-        SHORTER: Only the shorter sequence must be covered ($\ge c_{\min}$); allows
-            gene fragments to cluster into full-length representatives.
-        LONGER: Only the longer sequence must be covered ($\ge c_{\min}$; length prefilter
-            $\min(\ell_q, \ell_t) / \max(\ell_q, \ell_t) \ge c_{\min}$).
-        UNIDIRECTIONAL: Either query or target meets coverage ($\max(c_q, c_t) \ge c_{\min}$).
-    """
-
-    BIDIRECTIONAL = 0
-    SHORTER = 1
-    LONGER = 2
-    UNIDIRECTIONAL = 3
-
-
-class SeedMetric(IntEnum):
-    r"""Pairwise similarity and edge-weighting metrics for [`SeederClusterer`][baclib.seq.clustering.SeederClusterer].
-
-    Let $c$ denote the co-linear shared-seed count on the best diagonal between sequences $u$
-    and $v$ having $|S_u|$ and $|S_v|$ extracted seeds.
-
-    Attributes:
-        SHARED_SEEDS: Raw shared seed count $c$.
-        CONTAINMENT: Overlap-normalized seed containment $\min(1,\, c / \min(|S_u|, |S_v|))$.
-        JACCARD: Seed Jaccard index $\min(1,\, c / (|S_u| + |S_v| - c))$.
-        UNGAPPED_SCORE: Maximum diagonal ungapped substitution score evaluated via
-            `AnchorFinder.matrix.score_diagonals`.
-    """
-
-    SHARED_SEEDS = 0
-    CONTAINMENT = 1
-    JACCARD = 2
-    UNGAPPED_SCORE = 3
-
-
-class AlignmentMetric(IntEnum):
-    r"""Pairwise alignment edge-weighting metrics for [`AlignerClusterer`][baclib.seq.clustering.AlignerClusterer].
-
-    Attributes:
-        IDENTITY: Fractional alignment identity $I = m / (m + \text{mm} + g) \in [0, 1]$.
-        BITSCORE: Karlin–Altschul bitscore $S' = \max(0,\, (\lambda S - \ln K) / \ln 2)$.
-        SCORE: Raw integer alignment substitution score $S$.
-        NORMALIZED_SCORE: Self-score normalized similarity $2 S / (S_{qq} + S_{tt}) \in [0, 1]$.
-    """
-
-    IDENTITY = 0
-    BITSCORE = 1
-    SCORE = 2
-    NORMALIZED_SCORE = 3
 
 
 # Base Class -----------------------------------------------------------------------------------------------------------
@@ -187,6 +130,14 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
             quantized 31-bit CSR integer edge weights (defaults to `1000.0`).
     """
 
+    type CoverageMode = Literal["bidirectional", "shorter", "longer", "unidirectional"]
+    _COVERAGE_OPCODES: ClassVar[dict[str, int]] = {
+        "bidirectional": 0,
+        "shorter": 1,
+        "longer": 2,
+        "unidirectional": 3,
+    }
+
     streamable: ClassVar[bool] = False
 
     graph_clusterer: GraphClusterer | None = LeidenClusterer()
@@ -194,12 +145,18 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
     max_neighbors: int = 0
     weight_scale: float = 1000.0
 
-    def _validate_base(self, min_coverage: float, coverage_mode: CoverageMode | int) -> None:
+    @classmethod
+    def _resolve_coverage_mode(cls, mode: str) -> int:
+        if not isinstance(mode, str) or (cov_id := cls._COVERAGE_OPCODES.get(mode)) is None:
+            raise ValueError(f"Unsupported coverage mode: {mode!r}. Expected one of {tuple(cls._COVERAGE_OPCODES)}.")
+        return cov_id
+
+    def _validate_base(self, min_coverage: float, coverage_mode: str) -> None:
         if not (0.0 <= min_coverage <= 1.0):
             raise ValueError(f"min_coverage must be in [0.0, 1.0]; got {min_coverage}.")
         if self.weight_scale <= 0.0:
             raise ValueError(f"weight_scale must be > 0.0; got {self.weight_scale}.")
-        CoverageMode(int(coverage_mode))
+        self._resolve_coverage_mode(coverage_mode)
 
     @classmethod
     def _discover_sketch_edges_for(
@@ -207,11 +164,11 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
         sketcher: SketcherBase,
         seqs: Seqs,
         *,
-        metric: SketchMetric,
+        metric: Sketches.SimilarityMetric,
         min_similarity: float,
         min_shared: int,
         min_coverage: float,
-        cov_mode: CoverageMode,
+        cov_mode: SeqClusterer.CoverageMode,
         weight_scale: float = 1000.0,
         pack_weights: bool = True,
     ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.UInt32Array]:
@@ -232,7 +189,7 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
             sims,
             seqs.lengths,
             float(min_coverage),
-            int(cov_mode),
+            cls._resolve_coverage_mode(cov_mode),
             float(weight_scale),
             pack_weights,
         )
@@ -356,20 +313,29 @@ class SeederClusterer(SeqClusterer):
         anchor_finder: Optional custom [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder]
             template (scoring matrix and diagonal window are inherited when provided; `None`
             constructs a default aggregate finder matching `seeder.k`).
-        metric: [`SeedMetric`][baclib.seq.clustering.SeedMetric] governing similarity
-            thresholding and graph/matrix edge weights (defaults to `SeedMetric.CONTAINMENT`).
+        metric: `SeederClusterer.Metric` governing
+            similarity thresholding and graph/matrix edge weights (defaults to
+            `"max_containment"`). Let $c$ denote the co-linear shared-seed count on the best
+            diagonal between sequences $u$ and $v$ having $|S_u|$ and $|S_v|$ extracted seeds:
+
+            - `"shared_seeds"`: Raw shared seed count $c$.
+            - `"max_containment"`: Overlap-normalized seed containment
+              $\min(1,\, c / \min(|S_u|, |S_v|))$.
+            - `"jaccard"`: Seed Jaccard index $\min(1,\, c / (|S_u| + |S_v| - c))$.
+            - `"ungapped_score"`: Maximum diagonal ungapped substitution score evaluated via
+              `AnchorFinder.matrix.score_diagonals`.
         min_shared_seeds: Minimum co-linear shared seeds required per candidate pair ($\ge 1$).
         min_similarity: Minimum metric value required to retain an edge ($\ge 0.0$).
         min_coverage: Minimum sequence length-ratio coverage in `[0.0, 1.0]` (defaults to `0.8`).
-        coverage_mode: [`CoverageMode`][baclib.seq.clustering.CoverageMode] controlling how
-            sequence length ratios are tested (defaults to `CoverageMode.BIDIRECTIONAL`).
+        coverage_mode: `SeqClusterer.CoverageMode`
+            controlling how sequence length ratios are tested (defaults to `"bidirectional"`).
 
     Examples:
         Cluster closely related DNA loci using canonical minimizers:
 
         ```python
         from baclib.seq.alphabet import Alphabet
-        from baclib.seq.clustering import SeederClusterer, SeedMetric
+        from baclib.seq.clustering import SeederClusterer
         from baclib.seq.kmers.seeds import MinimizerSeeder
         from baclib.seq.models import Seqs
 
@@ -378,7 +344,7 @@ class SeederClusterer(SeqClusterer):
         seqs = Seqs.from_parts([b"a1", b"a2", b"b1"], [a, a[:200] + b"G" + a[201:], b])
         clust = SeederClusterer(
             seeder=MinimizerSeeder(k=13, w=5, canonical=True),
-            metric=SeedMetric.CONTAINMENT,
+            metric="max_containment",
             min_shared_seeds=5,
             min_similarity=0.5,
             greedy=True,
@@ -388,13 +354,29 @@ class SeederClusterer(SeqClusterer):
         ```
     """
 
+    type Metric = Literal["shared_seeds", "max_containment", "jaccard", "ungapped_score"]
+    _METRIC_OPCODES: ClassVar[dict[str, int]] = {
+        "shared_seeds": 0,
+        "max_containment": 1,
+        "jaccard": 2,
+        "ungapped_score": 3,
+    }
+
     seeder: SeederBase = MinimizerSeeder()
     anchor_finder: AnchorFinder | None = None
-    metric: SeedMetric | int = SeedMetric.CONTAINMENT
+    metric: Metric = "max_containment"
     min_shared_seeds: int = 1
     min_similarity: float = 0.0
     min_coverage: float = 0.8
-    coverage_mode: CoverageMode | int = CoverageMode.BIDIRECTIONAL
+    coverage_mode: SeqClusterer.CoverageMode = "bidirectional"
+
+    @classmethod
+    def _resolve_metric(cls, metric: str) -> int:
+        if not isinstance(metric, str) or (metric_id := cls._METRIC_OPCODES.get(metric)) is None:
+            raise ValueError(
+                f"Unsupported seed clustering metric: {metric!r}. Expected one of {tuple(cls._METRIC_OPCODES)}."
+            )
+        return metric_id
 
     def __post_init__(self) -> None:
         if self.min_shared_seeds < 1:
@@ -402,7 +384,7 @@ class SeederClusterer(SeqClusterer):
         if self.min_similarity < 0.0:
             raise ValueError(f"min_similarity must be >= 0.0; got {self.min_similarity}.")
         self._validate_base(self.min_coverage, self.coverage_mode)
-        SeedMetric(int(self.metric))
+        self._resolve_metric(self.metric)
 
     def build_graph(self, seqs: Seqs, /) -> Graphs[Any]:
         r"""Build a 1-graph undirected similarity [`Graphs`][baclib.graph.models.Graphs] batch from shared seeds.
@@ -422,9 +404,9 @@ class SeederClusterer(SeqClusterer):
         if seeds.total_elements == 0:
             return Graphs.from_coo(n, Types.EMPTY_U32, Types.EMPTY_U32, directed=False)
 
-        metric_enum = SeedMetric(int(self.metric))
-        cov_enum = CoverageMode(int(self.coverage_mode))
-        bidir_cov = float(self.min_coverage) if cov_enum == CoverageMode.BIDIRECTIONAL else 0.0
+        metric_id = self._resolve_metric(self.metric)
+        cov_id = self._resolve_coverage_mode(self.coverage_mode)
+        bidir_cov = float(self.min_coverage) if self.coverage_mode == "bidirectional" else 0.0
         eff_finder = (
             self.anchor_finder.replace(
                 min_score=self.min_shared_seeds,
@@ -442,7 +424,7 @@ class SeederClusterer(SeqClusterer):
             )
         )
 
-        need_seqs = metric_enum == SeedMetric.UNGAPPED_SCORE or eff_finder.min_ungapped_score > 0
+        need_seqs = self.metric == "ungapped_score" or eff_finder.min_ungapped_score > 0
         anchors = eff_finder(
             seeds,
             queries=seqs if need_seqs else None,
@@ -452,7 +434,7 @@ class SeederClusterer(SeqClusterer):
             return Graphs.from_coo(n, Types.EMPTY_U32, Types.EMPTY_U32, directed=False)
 
         anchor_scores = anchors.scores
-        if metric_enum == SeedMetric.UNGAPPED_SCORE:
+        if self.metric == "ungapped_score":
             diag_scores, _ = eff_finder.matrix.score_diagonals(
                 seqs, seqs, anchors.query_indices, anchors.target_indices, anchors.offsets, window=eff_finder.window
             )
@@ -464,11 +446,11 @@ class SeederClusterer(SeqClusterer):
             anchor_scores,
             seeds.lengths,
             seqs.lengths,
-            int(metric_enum),
+            metric_id,
             int(self.min_shared_seeds),
             float(self.min_similarity),
             float(self.min_coverage),
-            int(cov_enum),
+            cov_id,
             float(self.weight_scale),
         )
         return Graphs.from_coo(n, u_idx, v_idx, et_arr, directed=False, expand_undirected=True)
@@ -483,8 +465,8 @@ class SeederClusterer(SeqClusterer):
         r"""Build a sparse `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from shared seeds (self or cross-search).
 
         During self-search with `include_diagonal=True`, diagonal entries are `1.0` for
-        `CONTAINMENT`/`JACCARD` (when `seed_count > 0`), raw seed counts for `SHARED_SEEDS`,
-        or substitution self-scores for `UNGAPPED_SCORE`.
+        `"max_containment"`/`"jaccard"` (when `seed_count > 0`), raw seed counts for
+        `"shared_seeds"`, or substitution self-scores for `"ungapped_score"`.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] defining rows.
@@ -501,9 +483,9 @@ class SeederClusterer(SeqClusterer):
         if n_q == 0 or n_t == 0:
             return CSRMatrix.empty(n_q, n_t)
 
-        metric_enum = SeedMetric(int(self.metric))
-        cov_enum = CoverageMode(int(self.coverage_mode))
-        bidir_cov = float(self.min_coverage) if cov_enum == CoverageMode.BIDIRECTIONAL else 0.0
+        metric_id = self._resolve_metric(self.metric)
+        cov_id = self._resolve_coverage_mode(self.coverage_mode)
+        bidir_cov = float(self.min_coverage) if self.coverage_mode == "bidirectional" else 0.0
         eff_finder = (
             self.anchor_finder.replace(
                 min_score=self.min_shared_seeds,
@@ -525,9 +507,9 @@ class SeederClusterer(SeqClusterer):
 
         diag: Types.Float64Array | None = None
         if is_self and include_diagonal:
-            if metric_enum in (SeedMetric.CONTAINMENT, SeedMetric.JACCARD):
+            if self.metric in ("max_containment", "jaccard"):
                 diag = np.where(q_seeds.lengths > 0, 1.0, 0.0).astype(np.float64)
-            elif metric_enum == SeedMetric.SHARED_SEEDS:
+            elif self.metric == "shared_seeds":
                 diag = q_seeds.lengths.astype(np.float64)
             else:
                 diag = np.maximum(0, eff_finder.matrix.self_scores(queries)).astype(np.float64)
@@ -537,7 +519,7 @@ class SeederClusterer(SeqClusterer):
                 n_q, n_t, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_F64, is_self=is_self, diag=diag
             )
 
-        need_seqs = metric_enum == SeedMetric.UNGAPPED_SCORE or eff_finder.min_ungapped_score > 0
+        need_seqs = self.metric == "ungapped_score" or eff_finder.min_ungapped_score > 0
         anchors = eff_finder(
             q_seeds,
             None if is_self else t_seeds,
@@ -550,7 +532,7 @@ class SeederClusterer(SeqClusterer):
             )
 
         anchor_scores = anchors.scores
-        if metric_enum == SeedMetric.UNGAPPED_SCORE:
+        if self.metric == "ungapped_score":
             diag_scores, _ = eff_finder.matrix.score_diagonals(
                 queries,
                 eff_targets,
@@ -569,11 +551,11 @@ class SeederClusterer(SeqClusterer):
             queries.lengths,
             t_seeds.lengths,
             eff_targets.lengths,
-            int(metric_enum),
+            metric_id,
             int(self.min_shared_seeds),
             float(self.min_similarity),
             float(self.min_coverage),
-            int(cov_enum),
+            cov_id,
             is_self,
         )
         return self._finalize_similarity_matrix(n_q, n_t, rows, cols, vals, is_self=is_self, diag=diag)
@@ -590,21 +572,21 @@ class SketcherClusterer(SeqClusterer):
     whole microbial genomes, plasmids, or metagenome-assembled genomes (MAGs).
 
     Note:
-        `metric` must be a similarity metric (`SketchMetric.ANI`, `JACCARD`, `CONTAINMENT`,
-        `MAX_CONTAINMENT`, or `ASYMMETRIC_CONTAINMENT`); passing `SketchMetric.MASH_DISTANCE`
-        raises `ValueError`, use `SketchMetric.ANI` with `min_similarity = 1 - max_distance`.
+        `metric` must be a similarity metric (`"ani"`, `"jaccard"`, `"min_containment"`,
+        `"max_containment"`, or `"asymmetric_containment"`); `"mash_distance"` is rejected,
+        use `"ani"` with `min_similarity = 1 - max_distance`.
 
     Attributes:
         sketcher: Coordinate-free [`SketcherBase`][baclib.seq.kmers.sketches.SketcherBase]
             engine (defaults to `FracMinHashSketcher()`).
-        metric: Similarity [`SketchMetric`][baclib.seq.kmers.sketches.SketchMetric] evaluated
-            per pair (defaults to `SketchMetric.ANI`).
+        metric: `Sketches.SimilarityMetric`
+            evaluated per pair (defaults to `"ani"`).
         min_similarity: Minimum similarity in `[0.0, 1.0]` required to keep an edge (defaults
             to `0.9`).
         min_shared: Minimum shared sketch hashes required per pair ($\ge 1$; defaults to `1`).
         min_coverage: Minimum sequence length-ratio coverage in `[0.0, 1.0]` (defaults to `0.0`).
-        coverage_mode: [`CoverageMode`][baclib.seq.clustering.CoverageMode] governing length
-            filtering (defaults to `CoverageMode.BIDIRECTIONAL`).
+        coverage_mode: `SeqClusterer.CoverageMode`
+            governing length filtering (defaults to `"bidirectional"`).
 
     Examples:
         Dereplicate synthetic chromosomes at 95% ANI using FracMinHash sketches:
@@ -612,7 +594,7 @@ class SketcherClusterer(SeqClusterer):
         ```python
         from baclib.seq.alphabet import Alphabet
         from baclib.seq.clustering import SketcherClusterer
-        from baclib.seq.kmers.sketches import FracMinHashSketcher, SketchMetric
+        from baclib.seq.kmers.sketches import FracMinHashSketcher
         from baclib.seq.models import Seqs
 
         ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, rng=7)[0].seq.tobytes()
@@ -624,7 +606,7 @@ class SketcherClusterer(SeqClusterer):
 
         clust = SketcherClusterer(
             sketcher=FracMinHashSketcher(k=15, scaled=5),
-            metric=SketchMetric.ANI,
+            metric="ani",
             min_similarity=0.95,
             min_shared=5,
         )
@@ -634,11 +616,11 @@ class SketcherClusterer(SeqClusterer):
     """
 
     sketcher: SketcherBase = FracMinHashSketcher()
-    metric: SketchMetric | int = SketchMetric.ANI
+    metric: Sketches.SimilarityMetric = "ani"
     min_similarity: float = 0.9
     min_shared: int = 1
     min_coverage: float = 0.0
-    coverage_mode: CoverageMode | int = CoverageMode.BIDIRECTIONAL
+    coverage_mode: SeqClusterer.CoverageMode = "bidirectional"
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.min_similarity <= 1.0):
@@ -646,10 +628,7 @@ class SketcherClusterer(SeqClusterer):
         if self.min_shared < 1:
             raise ValueError(f"min_shared must be >= 1; got {self.min_shared}.")
         self._validate_base(self.min_coverage, self.coverage_mode)
-        if SketchMetric(int(self.metric)) == SketchMetric.MASH_DISTANCE:
-            raise ValueError(
-                "SketcherClusterer requires a similarity metric; use SketchMetric.ANI instead of MASH_DISTANCE."
-            )
+        Sketches._resolve_metric(self.metric, allow_distance=False)
 
     def build_graph(self, seqs: Seqs, /) -> Graphs[Any]:
         r"""Build a 1-graph undirected similarity [`Graphs`][baclib.graph.models.Graphs] batch from k-mer sketches.
@@ -668,11 +647,11 @@ class SketcherClusterer(SeqClusterer):
         u_idx, v_idx, et_arr = self._discover_sketch_edges_for(
             self.sketcher,
             seqs,
-            metric=SketchMetric(int(self.metric)),
+            metric=self.metric,
             min_similarity=self.min_similarity,
             min_shared=self.min_shared,
             min_coverage=self.min_coverage,
-            cov_mode=CoverageMode(int(self.coverage_mode)),
+            cov_mode=self.coverage_mode,
             weight_scale=self.weight_scale,
             pack_weights=True,
         )
@@ -714,7 +693,7 @@ class SketcherClusterer(SeqClusterer):
             None if is_self else t_sk,
             min_containment=self.min_similarity,
             min_shared=self.min_shared,
-            metric=SketchMetric(int(self.metric)),
+            metric=self.metric,
             k=self.sketcher._resolve_params()[0],
             upper_triangle=is_self,
         )
@@ -725,7 +704,7 @@ class SketcherClusterer(SeqClusterer):
             queries.lengths,
             eff_targets.lengths,
             float(self.min_coverage),
-            int(CoverageMode(int(self.coverage_mode))),
+            self._resolve_coverage_mode(self.coverage_mode),
             is_self,
         )
         return self._finalize_similarity_matrix(n_q, n_t, rows, cols, vals, is_self=is_self, diag=diag)
@@ -764,22 +743,27 @@ class AlignerClusterer(SeqClusterer):
             alignment (`PairwiseAligner.align_chains`).
         aligner: Pairwise DP [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner]
             scoring candidate pairs (defaults to `PairwiseAligner()`).
-        metric: [`AlignmentMetric`][baclib.seq.clustering.AlignmentMetric] stored as graph and
-            matrix edge weights (defaults to `AlignmentMetric.IDENTITY`).
+        metric: `AlignerClusterer.Metric` stored
+            as graph and matrix edge weights (defaults to `"identity"`):
+
+            - `"identity"`: Fractional alignment identity $I = m / (m + \text{mm} + g) \in [0, 1]$.
+            - `"bitscore"`: Karlin–Altschul bitscore $S' = \max(0,\, (\lambda S - \ln K) / \ln 2)$.
+            - `"score"`: Raw integer alignment substitution score $S$.
+            - `"normalized_score"`: Self-score normalized similarity $2 S / (S_{qq} + S_{tt}) \in [0, 1]$.
         min_identity: Minimum fractional alignment identity $I \in [0.0, 1.0]$ (defaults to `0.9`).
         min_coverage: Minimum aligned-span coverage $c_{\min} \in [0.0, 1.0]$ (defaults to `0.8`).
-        coverage_mode: [`CoverageMode`][baclib.seq.clustering.CoverageMode] applied to aligned
-            spans and length prefilters (defaults to `CoverageMode.BIDIRECTIONAL`).
+        coverage_mode: `SeqClusterer.CoverageMode`
+            applied to aligned spans and length prefilters (defaults to `"bidirectional"`).
         min_score: Minimum raw integer alignment score required to keep an edge (defaults to `0`).
         min_bitscore: Minimum Karlin–Altschul bitscore required to keep an edge (defaults to `0.0`).
-        min_prefilter_similarity: Minimum `MAX_CONTAINMENT` similarity threshold when
+        min_prefilter_similarity: Minimum `"max_containment"` similarity threshold when
             `sketcher` prefiltering is enabled (defaults to `0.0`).
         min_prefilter_shared: Minimum shared sketch hashes or seed hits required to pass
             prefiltering ($\ge 1$; defaults to `1`).
 
     References:
-        - Li, W., & Godzik, A. (2006). Cd-hit: a fast program for clustering and comparing
-          large sets of protein or nucleotide sequences. *Bioinformatics*, 22(13), 1658–1659.
+        - Li, W., & Godzik, A. (2006). Cd-hit: a fast program for clustering and comparing large
+          sets of protein or nucleotide sequences. *Bioinformatics*, 22(13), 1658–1659.
         - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence
           searching for the analysis of massive data sets. *Nature Biotechnology*, 35(11),
           1026–1028.
@@ -794,7 +778,7 @@ class AlignerClusterer(SeqClusterer):
         from baclib.seq.align.pairwise import PairwiseAligner
         from baclib.seq.align.score import SubstitutionMatrix
         from baclib.seq.alphabet import Alphabet
-        from baclib.seq.clustering import AlignerClusterer, AlignmentMetric
+        from baclib.seq.clustering import AlignerClusterer
         from baclib.seq.kmers.seeds import MinimizerSeeder
         from baclib.seq.models import Seqs
 
@@ -809,7 +793,7 @@ class AlignerClusterer(SeqClusterer):
         clust = AlignerClusterer(
             seeder=MinimizerSeeder(alphabet=Alphabet.MMSEQS, k=5, w=1, canonical=False),
             aligner=PairwiseAligner(matrix=SubstitutionMatrix.BLOSUM62),
-            metric=AlignmentMetric.NORMALIZED_SCORE,
+            metric="normalized_score",
             min_identity=0.80,
             min_coverage=0.80,
         )
@@ -820,19 +804,35 @@ class AlignerClusterer(SeqClusterer):
         ```
     """
 
+    type Metric = Literal["identity", "bitscore", "score", "normalized_score"]
+    _METRIC_OPCODES: ClassVar[dict[str, int]] = {
+        "identity": 0,
+        "bitscore": 1,
+        "score": 2,
+        "normalized_score": 3,
+    }
+
     sketcher: SketcherBase | None = None
     seeder: SeederBase | None = None
     anchor_finder: AnchorFinder | None = None
     chainer: Chainer | None = None
     aligner: PairwiseAligner = PairwiseAligner()
-    metric: AlignmentMetric | int = AlignmentMetric.IDENTITY
+    metric: Metric = "identity"
     min_identity: float = 0.9
     min_coverage: float = 0.8
-    coverage_mode: CoverageMode | int = CoverageMode.BIDIRECTIONAL
+    coverage_mode: SeqClusterer.CoverageMode = "bidirectional"
     min_score: int = 0
     min_bitscore: float = 0.0
     min_prefilter_similarity: float = 0.0
     min_prefilter_shared: int = 1
+
+    @classmethod
+    def _resolve_metric(cls, metric: str) -> int:
+        if not isinstance(metric, str) or (metric_id := cls._METRIC_OPCODES.get(metric)) is None:
+            raise ValueError(
+                f"Unsupported alignment clustering metric: {metric!r}. Expected one of {tuple(cls._METRIC_OPCODES)}."
+            )
+        return metric_id
 
     def __post_init__(self) -> None:
         if self.sketcher is not None and (
@@ -846,7 +846,7 @@ class AlignerClusterer(SeqClusterer):
         if self.min_prefilter_shared < 1:
             raise ValueError(f"min_prefilter_shared must be >= 1; got {self.min_prefilter_shared}.")
         self._validate_base(self.min_coverage, self.coverage_mode)
-        AlignmentMetric(int(self.metric))
+        self._resolve_metric(self.metric)
 
     def _resolve_seed_engines(self, *, upper_triangle: bool = True) -> tuple[SeederBase, AnchorFinder]:
         r"""Resolve effective `(seeder, anchor_finder)` when seed/anchor/chain prefiltering is active."""
@@ -879,7 +879,7 @@ class AlignerClusterer(SeqClusterer):
     def _prefilter_sketch_pairs(
         self,
         queries: Seqs,
-        cov_enum: CoverageMode,
+        cov_mode: SeqClusterer.CoverageMode,
         targets: Seqs | None = None,
     ) -> tuple[Types.UInt32Array, Types.UInt32Array]:
         assert self.sketcher is not None
@@ -887,11 +887,11 @@ class AlignerClusterer(SeqClusterer):
             u_idx, v_idx, _ = self._discover_sketch_edges_for(
                 self.sketcher,
                 queries,
-                metric=SketchMetric.MAX_CONTAINMENT,
+                metric="max_containment",
                 min_similarity=self.min_prefilter_similarity,
                 min_shared=self.min_prefilter_shared,
                 min_coverage=self.min_coverage,
-                cov_mode=cov_enum,
+                cov_mode=cov_mode,
                 pack_weights=False,
             )
             return u_idx, v_idx
@@ -903,7 +903,7 @@ class AlignerClusterer(SeqClusterer):
             t_sk,
             min_containment=self.min_prefilter_similarity,
             min_shared=self.min_prefilter_shared,
-            metric=SketchMetric.MAX_CONTAINMENT,
+            metric="max_containment",
             k=self.sketcher._resolve_params()[0],
             upper_triangle=False,
         )
@@ -914,7 +914,7 @@ class AlignerClusterer(SeqClusterer):
             queries.lengths,
             targets.lengths,
             float(self.min_coverage),
-            int(cov_enum),
+            self._resolve_coverage_mode(cov_mode),
             False,
         )
         return rows.astype(np.uint32, copy=False), cols.astype(np.uint32, copy=False)
@@ -922,7 +922,7 @@ class AlignerClusterer(SeqClusterer):
     def _prefilter_seed_anchors(
         self,
         queries: Seqs,
-        cov_enum: CoverageMode,
+        cov_mode: SeqClusterer.CoverageMode,
         *,
         targets: Seqs | None = None,
         aggregate_only: bool = False,
@@ -934,7 +934,7 @@ class AlignerClusterer(SeqClusterer):
         t_seeds = q_seeds if is_self else eff_seeder(eff_targets)
         if q_seeds.total_elements == 0 or t_seeds.total_elements == 0:
             return Anchors.empty()
-        bidir_cov = float(self.min_coverage) if cov_enum == CoverageMode.BIDIRECTIONAL else 0.0
+        bidir_cov = float(self.min_coverage) if cov_mode == "bidirectional" else 0.0
         updates: dict[str, Any] = {"min_coverage": bidir_cov, "upper_triangle": is_self}
         if aggregate_only:
             updates["mode"] = "aggregate"
@@ -948,14 +948,14 @@ class AlignerClusterer(SeqClusterer):
     def _prefilter_and_align(
         self,
         queries: Seqs,
-        cov_enum: CoverageMode,
+        cov_mode: SeqClusterer.CoverageMode,
         targets: Seqs | None = None,
     ) -> PairwiseAlignments:
         r"""Run configured prefilter (`sketcher`, `seeder`/`anchor_finder`/`chainer`, or all-pairs) and align pairs."""
         is_self = targets is None
         eff_targets = queries if is_self else targets
         if self.sketcher is not None:
-            u_idx, v_idx = self._prefilter_sketch_pairs(queries, cov_enum, targets)
+            u_idx, v_idx = self._prefilter_sketch_pairs(queries, cov_mode, targets)
             return (
                 PairwiseAlignments.empty()
                 if len(u_idx) == 0
@@ -963,7 +963,7 @@ class AlignerClusterer(SeqClusterer):
             )
 
         if self.seeder is not None or self.anchor_finder is not None or self.chainer is not None:
-            anchors = self._prefilter_seed_anchors(queries, cov_enum, targets=targets)
+            anchors = self._prefilter_seed_anchors(queries, cov_mode, targets=targets)
             if len(anchors) == 0:
                 return PairwiseAlignments.empty()
             if self.chainer is not None:
@@ -972,13 +972,12 @@ class AlignerClusterer(SeqClusterer):
                 return self.aligner.align_chains(queries, eff_targets, chains, emit_cigar=False)
             return self.aligner(queries, eff_targets, guide=anchors, emit_cigar=False)
 
+        cov_id = self._resolve_coverage_mode(cov_mode)
         if is_self:
-            u_idx, v_idx = NativeSeq.cluster_upper_triangle_pairs(
-                queries.lengths, float(self.min_coverage), int(cov_enum)
-            )
+            u_idx, v_idx = NativeSeq.cluster_upper_triangle_pairs(queries.lengths, float(self.min_coverage), cov_id)
         else:
             u_idx, v_idx = NativeSeq.cluster_cross_pairs(
-                queries.lengths, eff_targets.lengths, float(self.min_coverage), int(cov_enum)
+                queries.lengths, eff_targets.lengths, float(self.min_coverage), cov_id
             )
         return (
             PairwiseAlignments.empty()
@@ -1001,25 +1000,25 @@ class AlignerClusterer(SeqClusterer):
         if n == 0:
             return Graphs.empty()
 
-        metric_enum = AlignmentMetric(int(self.metric))
-        cov_enum = CoverageMode(int(self.coverage_mode))
-        alns = self._prefilter_and_align(seqs, cov_enum)
+        metric_id = self._resolve_metric(self.metric)
+        cov_id = self._resolve_coverage_mode(self.coverage_mode)
+        alns = self._prefilter_and_align(seqs, self.coverage_mode)
         if len(alns) == 0:
             empty = np.empty(0, dtype=np.uint32)
             return Graphs.from_coo(n, empty, empty, directed=False)
 
         mat = self.aligner.effective_matrix
-        self_sc = mat.self_scores(seqs) if metric_enum == AlignmentMetric.NORMALIZED_SCORE else None
+        self_sc = mat.self_scores(seqs) if self.metric == "normalized_score" else None
         kept_u, kept_v, et_arr = NativeSeq.cluster_filter_alignments(
             alns,
             seqs.lengths,
             self_sc,
             mat.lambda_,
             mat.ln_k,
-            int(metric_enum),
+            metric_id,
             float(self.min_identity),
             float(self.min_coverage),
-            int(cov_enum),
+            cov_id,
             int(self.min_score),
             float(self.min_bitscore),
             float(self.weight_scale),
@@ -1036,8 +1035,8 @@ class AlignerClusterer(SeqClusterer):
         r"""Build a sparse `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from verified pairwise alignments (self or cross-search).
 
         During self-search with `include_diagonal=True`, diagonal entries are `1.0` for
-        `IDENTITY` / `NORMALIZED_SCORE` (for non-empty / positive-self-score sequences), raw
-        self-alignment scores for `SCORE`, or self-bitscores for `BITSCORE`.
+        `"identity"` / `"normalized_score"` (for non-empty / positive-self-score sequences), raw
+        self-alignment scores for `"score"`, or self-bitscores for `"bitscore"`.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] defining rows.
@@ -1055,27 +1054,23 @@ class AlignerClusterer(SeqClusterer):
         if n_q == 0 or n_t == 0:
             return CSRMatrix.empty(n_q, n_t)
 
-        metric_enum = AlignmentMetric(int(self.metric))
-        cov_enum = CoverageMode(int(self.coverage_mode))
+        metric_id = self._resolve_metric(self.metric)
+        cov_id = self._resolve_coverage_mode(self.coverage_mode)
         mat = self.aligner.effective_matrix
-        need_q_self = metric_enum == AlignmentMetric.NORMALIZED_SCORE or (
-            is_self and include_diagonal and metric_enum in (AlignmentMetric.SCORE, AlignmentMetric.BITSCORE)
+        need_q_self = self.metric == "normalized_score" or (
+            is_self and include_diagonal and self.metric in ("score", "bitscore")
         )
         q_self = mat.self_scores(queries) if need_q_self else None
-        t_self = (
-            q_self
-            if is_self
-            else (mat.self_scores(eff_targets) if metric_enum == AlignmentMetric.NORMALIZED_SCORE else None)
-        )
+        t_self = q_self if is_self else (mat.self_scores(eff_targets) if self.metric == "normalized_score" else None)
 
         diag: Types.Float64Array | None = None
         if is_self and include_diagonal:
-            if metric_enum == AlignmentMetric.IDENTITY:
+            if self.metric == "identity":
                 diag = np.where(queries.lengths > 0, 1.0, 0.0).astype(np.float64)
-            elif metric_enum == AlignmentMetric.NORMALIZED_SCORE:
+            elif self.metric == "normalized_score":
                 assert q_self is not None
                 diag = np.where(q_self > 0, 1.0, 0.0).astype(np.float64)
-            elif metric_enum == AlignmentMetric.SCORE:
+            elif self.metric == "score":
                 assert q_self is not None
                 diag = np.maximum(0, q_self).astype(np.float64)
             else:
@@ -1087,7 +1082,7 @@ class AlignerClusterer(SeqClusterer):
                 n_q, n_t, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_F64, is_self=is_self, diag=diag
             )
 
-        alns = self._prefilter_and_align(queries, cov_enum, targets)
+        alns = self._prefilter_and_align(queries, self.coverage_mode, targets)
         if len(alns) == 0:
             return self._finalize_similarity_matrix(
                 n_q, n_t, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_F64, is_self=is_self, diag=diag
@@ -1096,15 +1091,15 @@ class AlignerClusterer(SeqClusterer):
         rows, cols, vals = NativeSeq.cluster_alignment_matrix_pairs(
             alns,
             queries.lengths,
-            q_self if metric_enum == AlignmentMetric.NORMALIZED_SCORE else None,
+            q_self if self.metric == "normalized_score" else None,
             eff_targets.lengths,
-            t_self if metric_enum == AlignmentMetric.NORMALIZED_SCORE else None,
+            t_self if self.metric == "normalized_score" else None,
             mat.lambda_,
             mat.ln_k,
-            int(metric_enum),
+            metric_id,
             float(self.min_identity),
             float(self.min_coverage),
-            int(cov_enum),
+            cov_id,
             int(self.min_score),
             float(self.min_bitscore),
             is_self,
@@ -1124,8 +1119,8 @@ class AlignerClusterer(SeqClusterer):
         if self.aligner.both_strands and not alph.supports_canonical:
             raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {alph}.")
 
-        cov_enum = CoverageMode(int(self.coverage_mode))
-        metric_enum = AlignmentMetric(int(self.metric))
+        cov_id = self._resolve_coverage_mode(self.coverage_mode)
+        metric_id = self._resolve_metric(self.metric)
         has_prefilter = False
         use_seeded_guide = False
         cand_indptr = np.zeros(1, dtype=np.uint32)
@@ -1134,19 +1129,19 @@ class AlignerClusterer(SeqClusterer):
 
         if self.sketcher is not None:
             has_prefilter = True
-            u_idx, v_idx = self._prefilter_sketch_pairs(seqs, cov_enum)
+            u_idx, v_idx = self._prefilter_sketch_pairs(seqs, self.coverage_mode)
             cand_indptr, cand_targets, cand_offsets = NativeSeq.cluster_candidate_csr(
                 n, u_idx, v_idx, np.zeros(len(u_idx), dtype=np.int32)
             )
         elif self.seeder is not None or self.anchor_finder is not None:
             has_prefilter = True
             use_seeded_guide = True
-            anchors = self._prefilter_seed_anchors(seqs, cov_enum, aggregate_only=True)
+            anchors = self._prefilter_seed_anchors(seqs, self.coverage_mode, aggregate_only=True)
             cand_indptr, cand_targets, cand_offsets = NativeSeq.cluster_candidate_csr(
                 n, anchors.query_indices, anchors.target_indices, anchors.offsets
             )
 
-        mode_id = int(AlignMode.resolve(self.aligner.mode))
+        mode_id = PairwiseAligner._resolve_mode(self.aligner.mode)
         comp_lut = alph.complement_lut if alph.supports_canonical else Alphabet.DNA.complement_lut
 
         return NativeSeq.align_greedy_cluster(
@@ -1167,10 +1162,10 @@ class AlignerClusterer(SeqClusterer):
             both_strands=bool(self.aligner.both_strands),
             lambda_=mat.lambda_,
             ln_k=mat.ln_k,
-            metric_id=int(metric_enum),
+            metric_id=metric_id,
             min_identity=float(self.min_identity),
             min_coverage=float(self.min_coverage),
-            cov_mode=int(cov_enum),
+            cov_mode=cov_id,
             min_score=int(self.min_score),
             min_bitscore=float(self.min_bitscore),
             out_cls=Clusters,

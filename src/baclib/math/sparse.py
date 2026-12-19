@@ -33,7 +33,7 @@ presence/abundance profiles:
 Examples:
     ```python
     import numpy as np
-    from baclib.math.sparse import CSRMatrix, SimilarityMetric
+    from baclib.math.sparse import CSRMatrix
 
     # Binary genome-by-gene presence matrix (3 genomes x 4 loci: dnaA, recA, cirA, wzy)
     presence = CSRMatrix.from_dense(
@@ -44,14 +44,13 @@ Examples:
         ]
     )
     overlaps = presence @ presence.T
-    jaccard = overlaps.normalize_similarity(metric=SimilarityMetric.JACCARD, drop_diagonal=True)
+    jaccard = overlaps.normalize_similarity(metric="jaccard", drop_diagonal=True)
     assert jaccard.shape == (3, 3)
     assert np.isclose(jaccard.to_dense()[0, 1], 0.5)
     ```
 """
 
 from collections.abc import Mapping, Sequence
-from enum import IntEnum
 from typing import Any, ClassVar, Literal, Never, final, overload
 
 import numpy as np
@@ -61,65 +60,6 @@ from baclib._native.sparse import NativeSparse
 from baclib.arrow import Arrow
 from baclib.struct import Struct
 from baclib.types import Types
-
-
-# 0. Sparse Similarity Metric Enum -------------------------------------------------------------------------------------
-class SimilarityMetric(IntEnum):
-    r"""Normalized pairwise similarity metrics for [`CSRMatrix.normalize_similarity`][baclib.math.sparse.CSRMatrix.normalize_similarity].
-
-    Given raw overlap $s_{ij} = (A B^\top)_{ij}$ and nonnegative row/column norms
-    $r_i, c_j$ (typically set sizes or squared $L_2$ norms):
-
-    - `COSINE`: $s_{ij} / \sqrt{r_i c_j}$
-    - `JACCARD`: $s_{ij} / (r_i + c_j - s_{ij})$
-    - `DICE`: $2 s_{ij} / (r_i + c_j)$
-    - `MIN_CONTAINMENT`: $s_{ij} / \min(r_i, c_j)$ (Szymkiewicz–Simpson overlap coefficient)
-    - `MAX_CONTAINMENT`: $s_{ij} / \max(r_i, c_j)$
-    - `ASYMMETRIC_CONTAINMENT`: $s_{ij} / r_i$ (fraction of query $i$ contained in target $j$)
-    """
-
-    COSINE = 0
-    JACCARD = 1
-    DICE = 2
-    MIN_CONTAINMENT = 3
-    MAX_CONTAINMENT = 4
-    ASYMMETRIC_CONTAINMENT = 5
-
-    @classmethod
-    def resolve(cls, metric: SimilarityMetric | str) -> SimilarityMetric:
-        r"""Resolve a `SimilarityMetric` member or case-insensitive name string into a `SimilarityMetric`.
-
-        Accepts `"cosine"`, `"jaccard"`, `"dice"`, `"min_containment"` (alias
-        `"containment"`), `"max_containment"`, and `"asymmetric_containment"`.
-
-        Args:
-            metric: Existing `SimilarityMetric` value or string alias.
-
-        Returns:
-            Canonical [`SimilarityMetric`][baclib.math.sparse.SimilarityMetric] enum member.
-
-        Raises:
-            ValueError: If `metric` does not match any supported similarity metric.
-        """
-        if isinstance(metric, cls):
-            return metric
-        if isinstance(metric, str):
-            match metric.strip().lower():
-                case "cosine":
-                    return cls.COSINE
-                case "jaccard":
-                    return cls.JACCARD
-                case "dice":
-                    return cls.DICE
-                case "min_containment" | "containment":
-                    return cls.MIN_CONTAINMENT
-                case "max_containment":
-                    return cls.MAX_CONTAINMENT
-                case "asymmetric_containment":
-                    return cls.ASYMMETRIC_CONTAINMENT
-                case _:
-                    raise ValueError(f"Unsupported similarity metric: {metric!r}.")
-        raise ValueError(f"Unsupported similarity metric: {metric!r}.")
 
 
 # 1. Canonical Compressed Sparse Row Matrix ----------------------------------------------------------------------------
@@ -157,6 +97,23 @@ class CSRMatrix(Struct):
         assert a.has_entry(0, 2) and not a.has_entry(1, 0)
         ```
     """
+
+    type SimilarityMetric = Literal[
+        "cosine",
+        "jaccard",
+        "dice",
+        "min_containment",
+        "max_containment",
+        "asymmetric_containment",
+    ]
+    _SIMILARITY_OPCODES: ClassVar[dict[str, int]] = {
+        "cosine": 0,
+        "jaccard": 1,
+        "dice": 2,
+        "max_containment": 3,
+        "min_containment": 4,
+        "asymmetric_containment": 5,
+    }
 
     n_rows: int
     n_cols: int
@@ -551,7 +508,7 @@ class CSRMatrix(Struct):
         row_norms: Types.Float64Array | ArrayLike | None = None,
         col_norms: Types.Float64Array | ArrayLike | None = None,
         *,
-        metric: SimilarityMetric | str = SimilarityMetric.COSINE,
+        metric: CSRMatrix.SimilarityMetric = "cosine",
         threshold: float = 0.0,
         max_keep: int = 0,
         drop_diagonal: bool = False,
@@ -560,18 +517,28 @@ class CSRMatrix(Struct):
 
         Designed to follow sparse Gram/cross-overlap products ($S = X Y^\top$) over
         k-mer sets, gene-presence tables, or domain profiles. Evaluates the requested
-        [`SimilarityMetric`][baclib.math.sparse.SimilarityMetric] on each stored entry
-        $s_{ij}$ using row norm $r_i$ and column norm $c_j$, then optionally filters by
-        `threshold`, keeps the top `max_keep` entries per row, and drops the diagonal in
-        a single parallel pass.
+        `CSRMatrix.SimilarityMetric` on
+        each stored entry $s_{ij}$ using nonnegative row norm $r_i$ and column norm $c_j$,
+        then optionally filters by `threshold`, keeps the top `max_keep` entries per row,
+        and drops the diagonal in a single parallel pass:
+
+        - `"cosine"`: $s_{ij} / \sqrt{r_i c_j}$
+        - `"jaccard"`: $s_{ij} / (r_i + c_j - s_{ij})$
+        - `"dice"`: $2 s_{ij} / (r_i + c_j)$
+        - `"min_containment"`: $s_{ij} / \max(r_i, c_j) = \min(s_{ij} / r_i, s_{ij} / c_j)$
+        - `"max_containment"`: $s_{ij} / \min(r_i, c_j) = \max(s_{ij} / r_i, s_{ij} / c_j)$
+          (Szymkiewicz–Simpson overlap coefficient)
+        - `"asymmetric_containment"`: $s_{ij} / r_i$ (fraction of query $i$ contained in
+          target $j$)
 
         Args:
             row_norms: Per-row norms $r_i$ (e.g., set cardinalities or squared $L_2$
                 norms). Defaults to `self.diagonal()` for square matrices.
             col_norms: Per-column norms $c_j$. Defaults to `row_norms` for square
                 matrices.
-            metric: Similarity formula from [`SimilarityMetric`][baclib.math.sparse.SimilarityMetric]
-                or its string alias (default `COSINE`).
+            metric: Similarity formula from
+                `CSRMatrix.SimilarityMetric`
+                (default `"cosine"`).
             threshold: Minimum similarity required to retain an entry.
             max_keep: Maximum entries retained per row (`0` disables top-$k$ truncation).
             drop_diagonal: When `True`, remove self-entries `i == j`.
@@ -593,7 +560,10 @@ class CSRMatrix(Struct):
             assert np.isclose(sim.to_dense()[0, 1], 2.0 / 3.0)
             ```
         """
-        m_id = int(SimilarityMetric.resolve(metric))
+        if not isinstance(metric, str) or (m_id := self._SIMILARITY_OPCODES.get(metric)) is None:
+            raise ValueError(
+                f"Unsupported similarity metric: {metric!r}. Expected one of {tuple(self._SIMILARITY_OPCODES)}."
+            )
         if row_norms is None:
             if self.n_rows != self.n_cols:
                 raise ValueError(f"row_norms must be provided for non-square CSRMatrix of shape {self.shape}.")

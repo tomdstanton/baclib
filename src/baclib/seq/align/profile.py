@@ -78,9 +78,9 @@ from baclib._native.align import NativeAlign
 from baclib.hashing import SplitMix64
 from baclib.interval import Strand
 from baclib.pipeline import Tool
-from baclib.seq.align.anchors import AnchorFinder, AnchorMode, Anchors
+from baclib.seq.align.anchors import AnchorFinder, Anchors
 from baclib.seq.align.cigar import Cigars
-from baclib.seq.align.pairwise import AlignMode, PairwiseAlignments
+from baclib.seq.align.pairwise import PairwiseAlignments
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.kmers.seeds import MinimizerSeeder, ProfileSeeder
@@ -106,8 +106,8 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
         gap_extend: Affine gap extension penalty $e \ge 1$ per residue/base.
         k: Band half-width parameter for `BANDED` mode and anchor-guided diagonal corridors
             (`>= 1`).
-        mode: SIMD DP execution mode (`'block'`, `'banded'`, or
-            [`AlignMode`][baclib.seq.align.pairwise.AlignMode]; `'wfa'` is not supported).
+        mode: SIMD DP execution mode (`"block"` adaptive SIMD block-aligner DP or `"banded"`
+            fixed-width banded SIMD DP; `ProfileAligner.Mode`).
         block_size: Initial adaptive SIMD block size for `'block'` mode (`>= 1`).
         z_drop: Z-drop termination threshold for guided extension.
         emit_cigar: Default flag controlling whether packed CIGAR operations are reconstructed.
@@ -143,24 +143,33 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
         ```
     """
 
+    type Mode = Literal["block", "banded"]
+    _MODE_OPCODES: ClassVar[dict[str, int]] = {"banded": 0, "block": 1}
+
     streamable: ClassVar[bool] = False
 
     matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62
     gap_open: int = 11
     gap_extend: int = 1
     k: int = 20
-    mode: AlignMode | Literal["block", "banded"] = "block"
+    mode: Mode = "block"
     block_size: int = 32
     z_drop: int = 100
     emit_cigar: bool = False
     both_strands: bool = False
+
+    @classmethod
+    def _resolve_mode(cls, mode: str) -> int:
+        if not isinstance(mode, str) or (mode_id := cls._MODE_OPCODES.get(mode)) is None:
+            raise ValueError(f"Unsupported ProfileAligner mode: {mode!r}. Expected one of {tuple(cls._MODE_OPCODES)}.")
+        return mode_id
 
     def __post_init__(self) -> None:
         if self.gap_open < 0 or self.gap_extend < 1:
             raise ValueError(f"Expected gap_open >= 0 and gap_extend >= 1, got ({self.gap_open}, {self.gap_extend}).")
         if self.k < 1 or self.block_size < 1:
             raise ValueError("k and block_size must be >= 1.")
-        AlignMode.resolve(self.mode, allow_wfa=False)
+        self._resolve_mode(self.mode)
 
     def _score_scale(self, queries: Motifs[Any], eff_mat: SubstitutionMatrix) -> float:
         if isinstance(queries, Profiles):
@@ -292,7 +301,7 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
 
         eff_mat = self.matrix.for_alphabet(alph)
         scale = self._score_scale(queries, eff_mat)
-        mode_id = int(AlignMode.resolve(self.mode, allow_wfa=False))
+        mode_id = self._resolve_mode(self.mode)
         def_st = int(Strand.FORWARD if alph.supports_canonical else Strand.UNSTRANDED)
         comp_lut = alph.complement_lut if alph.supports_canonical else None
 
@@ -490,7 +499,7 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
             min_score=1,
             min_ungapped_score=0,
             window=0,
-            mode=AnchorMode.AGGREGATE,
+            mode="aggregate",
             matrix=eff_mat,
             both_strands=eff_both,
         )

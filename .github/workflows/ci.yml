@@ -215,3 +215,51 @@ jobs:
           if [ "${{ runner.os }}" = "Linux" ]; then
             echo "- **Linux extra gates**: \`lowest-direct\` (\`numpy==2.4.0\`), \`pyarrow\`/\`polars\` Arrow interop, isolated \`sdist\` build" >> $GITHUB_STEP_SUMMARY
           fi
+
+  benchmark:
+    name: Benchmark Regression Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          python-version: "3.14"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Python 3.14 & test dependencies
+        run: uv sync --frozen --python 3.14 --group test
+
+      - name: Record base branch benchmark baseline
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+          git worktree add --detach /tmp/baclib-base "${{ github.event.pull_request.base.sha }}"
+          if grep -q "pytest-benchmark" /tmp/baclib-base/pyproject.toml 2>/dev/null; then
+            CARGO_TARGET_DIR="$PWD/rust/target" cargo build --release --manifest-path /tmp/baclib-base/rust/Cargo.toml
+            cp "$PWD/rust/target/release/libbaclib_core.so" /tmp/baclib-base/src/baclib/_native/_baclib_core.so
+            BACLIB_SKIP_REBUILD=1 PYTHONPATH=/tmp/baclib-base/src uv run --no-sync python /tmp/baclib-base/benchmarks/bench_baclib.py --save --storage .benchmarks
+            cargo build --release --manifest-path rust/Cargo.toml
+            cp rust/target/release/libbaclib_core.so src/baclib/_native/_baclib_core.so
+          fi
+          git worktree remove --force /tmp/baclib-base
+
+      - name: Run pytest-benchmark regression gate
+        env:
+          BACLIB_SKIP_REBUILD: "1"
+        run: uv run --no-sync python benchmarks/bench_baclib.py --fail-pct 20 --storage .benchmarks

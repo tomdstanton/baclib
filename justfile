@@ -65,6 +65,10 @@ arch:
 py-test *ARGS:
     .venv/bin/python -m pytest {{ARGS}}
 
+# Run pytest-benchmark regression gate (`--save` refreshes baseline, `--update` refreshes `docs/assets/benchmarks/summary.json`)
+bench *ARGS:
+    .venv/bin/python benchmarks/bench_baclib.py {{ARGS}}
+
 # Build clean wheel + sdist distributions into `dist/`
 dist:
     rm -rf dist

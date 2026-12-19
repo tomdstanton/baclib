@@ -44,8 +44,7 @@ Examples:
 """
 
 from abc import ABC, abstractmethod
-from enum import IntEnum
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from baclib._native.graph import NativeGraph
 from baclib.graph.models import Graphs
@@ -53,17 +52,6 @@ from baclib.hashing import SplitMix64
 from baclib.math.clustering import Clusters
 from baclib.pipeline import Tool
 from baclib.types import Types
-
-
-class PottsObjective(IntEnum):
-    r"""Spin-glass Potts Hamiltonian objective tokens for [`LeidenClusterer`][baclib.graph.clustering.LeidenClusterer] and [`GraphClusterer.modularity`][baclib.graph.clustering.GraphClusterer.modularity].
-
-    - `MODULARITY`: Newman–Girvan Modularity $Q = \frac{1}{2m} \sum_{ij} \left(A_{ij} - \gamma \frac{k_i k_j}{2m}\right)\delta(c_i, c_j)$.
-    - `CPM`: Constant Potts Model $H = \sum_c \left(e_c - \gamma \binom{n_c}{2}\right)$, free of the modularity resolution limit.
-    """
-
-    MODULARITY = 0
-    CPM = 1
 
 
 # Abstract Base Class --------------------------------------------------------------------------------------------------
@@ -75,7 +63,19 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
     graph's communities are disjoint and concatenated in batch order.
     """
 
+    type Objective = Literal["modularity", "cpm"]
+    _OBJECTIVE_OPCODES: ClassVar[dict[str, int]] = {"modularity": 0, "cpm": 1}
+
     streamable: ClassVar[bool] = False
+
+    @classmethod
+    def _resolve_objective(cls, objective: str) -> int:
+        if not isinstance(objective, str) or (obj_id := cls._OBJECTIVE_OPCODES.get(objective)) is None:
+            raise ValueError(
+                f"Unsupported graph clustering objective: {objective!r}. "
+                f"Expected one of {tuple(cls._OBJECTIVE_OPCODES)}."
+            )
+        return obj_id
 
     @abstractmethod
     def __call__(self, graphs: Graphs[Any], /) -> Clusters:
@@ -97,7 +97,7 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
         clusters: Clusters,
         *,
         resolution: float = 1.0,
-        objective: PottsObjective | int = PottsObjective.MODULARITY,
+        objective: GraphClusterer.Objective = "modularity",
         weighted: bool = True,
     ) -> Types.Float64Array:
         r"""Evaluate Newman–Girvan Modularity $Q$ or Constant Potts Model $H$ per graph.
@@ -108,11 +108,11 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
         $k_i = \sum_j A_{ij}$, resolution parameter $\gamma > 0$, and community internal
         edge weight $e_c = \frac{1}{2} \sum_{i,j \in c} A_{ij}$:
 
-        - **`PottsObjective.MODULARITY`** (Newman & Girvan, 2004; Reichardt & Bornholdt, 2006):
+        - **`"modularity"`** (Newman & Girvan, 2004; Reichardt & Bornholdt, 2006):
 
           $$Q = \frac{1}{2m} \sum_{i,j} \left(A_{ij} - \gamma \frac{k_i k_j}{2m}\right) \delta(c_i, c_j).$$
 
-        - **`PottsObjective.CPM`** (Traag, Van Dooren & Nesterov, 2011):
+        - **`"cpm"`** (Traag, Van Dooren & Nesterov, 2011):
 
           $$H = \sum_{c} \left(e_c - \gamma \binom{n_c}{2}\right).$$
 
@@ -122,17 +122,17 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
                 `n_nodes` equals `graphs.total_nodes`.
             resolution: Positive resolution parameter $\gamma > 0$ controlling community
                 granularity.
-            objective: Quality function selector (`PottsObjective.MODULARITY` or
-                `PottsObjective.CPM`).
+            objective: Quality function selector (`"modularity"` or `"cpm"`).
             weighted: When `True`, unpack edge weights from `graphs`; when `False`, treat
                 every edge as unit weight.
 
         Returns:
             1D `float64` array of length `len(graphs)` containing the per-graph objective
-            value (`0.0` for edgeless graphs under `MODULARITY`).
+            value (`0.0` for edgeless graphs under `"modularity"`).
 
         Raises:
-            ValueError: If `resolution <= 0` or `graphs.total_nodes != clusters.n_nodes`.
+            ValueError: If `resolution <= 0`, `objective` is invalid, or
+                `graphs.total_nodes != clusters.n_nodes`.
 
         References:
             Newman, M. E. J., & Girvan, M. (2004). Finding and evaluating community
@@ -143,20 +143,20 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
 
         Examples:
             ```python
-            from baclib.graph.clustering import GraphClusterer, PottsObjective
+            from baclib.graph.clustering import GraphClusterer
             from baclib.graph.models import Graphs
             from baclib.math.clustering import Clusters
 
             g = Graphs.from_coo(4, [0, 2], [1, 3], directed=False)
             part = Clusters.from_labels([0, 0, 1, 1])
-            q = GraphClusterer.modularity(g, part, objective=PottsObjective.MODULARITY)
+            q = GraphClusterer.modularity(g, part, objective="modularity")
             assert float(q[0]) == 0.5
             ```
         """
         res = float(resolution)
         if res <= 0.0:
             raise ValueError(f"resolution must be > 0, got {res}.")
-        obj = PottsObjective(int(objective))
+        obj_id = cls._resolve_objective(objective)
         if len(graphs) == 0:
             return Types.EMPTY_F64
         if graphs.total_nodes != clusters.n_nodes:
@@ -171,7 +171,7 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
             graphs.edge_types,
             clusters.cluster_ids,
             res,
-            int(obj),
+            obj_id,
             w_sh,
             w_mx,
         )
@@ -200,7 +200,7 @@ class LeidenClusterer(GraphClusterer):
     Attributes:
         resolution: Positive resolution parameter $\gamma > 0$; higher values yield
             smaller, tighter communities.
-        objective: Quality objective (`PottsObjective.MODULARITY` or `PottsObjective.CPM`).
+        objective: Quality objective (`"modularity"` or `"cpm"`).
         weighted: Whether to unpack edge weights from `graphs` (`True`) or use unweighted
             topology (`False`).
         max_levels: Maximum multi-level coarsening depth per iteration.
@@ -218,18 +218,18 @@ class LeidenClusterer(GraphClusterer):
 
     Examples:
         ```python
-        from baclib.graph.clustering import LeidenClusterer, PottsObjective
+        from baclib.graph.clustering import LeidenClusterer
         from baclib.graph.models import Graphs
 
         g = Graphs.from_coo(6, [0, 0, 1, 3, 3, 4], [1, 2, 2, 4, 5, 5], directed=False)
-        engine = LeidenClusterer(resolution=0.5, objective=PottsObjective.CPM, seed=0)
+        engine = LeidenClusterer(resolution=0.5, objective="cpm", seed=0)
         clusters = engine(g)
         assert len(clusters) == 2 and clusters.n_nodes == 6
         ```
     """
 
     resolution: float = 1.0
-    objective: PottsObjective = PottsObjective.MODULARITY
+    objective: GraphClusterer.Objective = "modularity"
     weighted: bool = True
     max_levels: int = 20
     theta: float = 0.01
@@ -239,7 +239,7 @@ class LeidenClusterer(GraphClusterer):
 
     def __post_init__(self) -> None:
         res = float(self.resolution)
-        obj = PottsObjective(int(self.objective))
+        GraphClusterer._resolve_objective(self.objective)
         if res <= 0.0:
             raise ValueError(f"resolution must be > 0, got {res}.")
         if self.max_levels < 1:
@@ -251,7 +251,6 @@ class LeidenClusterer(GraphClusterer):
         if self.tol <= 0.0:
             raise ValueError(f"tol must be > 0, got {self.tol}.")
         object.__setattr__(self, "resolution", res)
-        object.__setattr__(self, "objective", obj)
         object.__setattr__(self, "weighted", bool(self.weighted))
         object.__setattr__(self, "max_levels", int(self.max_levels))
         object.__setattr__(self, "theta", float(self.theta))
@@ -296,7 +295,7 @@ class LeidenClusterer(GraphClusterer):
             w_sh,
             w_mx,
             self.resolution,
-            int(self.objective),
+            GraphClusterer._OBJECTIVE_OPCODES[self.objective],
             self.max_levels,
             self.n_iterations,
             self.theta,

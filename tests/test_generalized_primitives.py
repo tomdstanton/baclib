@@ -10,7 +10,7 @@ from baclib.interval import Interval, Strand
 from baclib.io.gfa import GfaReader
 from baclib.io.hmm import HmmWriter
 from baclib.math.sparse import CSRMatrix
-from baclib.seq.align.hmm import Domain, Domains, HmmAligner, HmmCutoff, HmmProfile, HmmProfiles
+from baclib.seq.align.hmm import Domain, Domains, HmmAligner, HmmProfile, HmmProfiles
 from baclib.seq.assembly import ContigNode
 from baclib.seq.genome import GeneEdge, Genomes, IntergenicOrientation
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
@@ -88,7 +88,7 @@ class TestSparseMaxWeightMatching:
 
 
 class TestMultiDomainHmmAndCutoffs:
-    r"""Verify multi-domain `HmmAligner.search`, short-profile seeding, `HmmCutoff`, and `Domains`."""
+    r"""Verify multi-domain `HmmAligner.search`, short-profile seeding, `HmmProfiles.Cutoff`, and `Domains`."""
 
     @staticmethod
     def _peaked_profile(seq_bytes: bytes, prf_id: bytes, *, ga: tuple[float, float] | None = None) -> HmmProfile:
@@ -134,7 +134,7 @@ class TestMultiDomainHmmAndCutoffs:
         assert int(np.sum((hits_single.query_indices == 0) & (hits_single.target_indices == 0))) == 1
 
         # Cutoff filtering (`GA`/`TC`/`NC` + fallback_bits on NaN-cutoff decoy)
-        ga_hits = hits_multi.filter_cutoffs(hmms, HmmCutoff.GA, domain=True, fallback_bits=9999.0)
+        ga_hits = hits_multi.filter_cutoffs(hmms, "ga", domain=True, fallback_bits=9999.0)
         assert not np.any(ga_hits.query_indices == 2)
         assert int(np.sum((ga_hits.query_indices == 0) & (ga_hits.target_indices == 0))) == 4
 
