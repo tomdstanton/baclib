@@ -43,10 +43,10 @@ Examples:
 
     # Single-cache-line blocked Bloom & 4-bit counting Bloom filters
     bf = BloomFilter.from_hashes(hashed, fpr=0.01)
-    assert bf.contains(hashed).all()
+    assert bf(hashed).all()
 
     cbf = CountingBloomFilter.from_hashes(np.repeat(hashed, [1, 3, 5]), fpr=0.01)
-    assert (cbf.counts(hashed) >= np.array([1, 3, 5], dtype=np.uint8)).all()
+    assert (cbf(hashed) >= np.array([1, 3, 5], dtype=np.uint8)).all()
     ```
 """
 
@@ -109,23 +109,6 @@ class HasherBase(Struct, ABC):
         if isinstance(x, np.ndarray):
             return cls._hash_array(x)
         return int(cls._kernel(np.uint64(x)))
-
-    @overload
-    def __call__(self, x: int | np.integer[Any]) -> int: ...
-
-    @overload
-    def __call__(self, x: Types.UInt64Array) -> Types.UInt64Array: ...
-
-    def __call__(self, x: int | np.integer[Any] | Types.UInt64Array) -> int | Types.UInt64Array:
-        r"""Hash `x` by delegating to [`hash`][baclib.hashing.HasherBase.hash].
-
-        Args:
-            x: Single 64-bit integer key or 1D `Types.UInt64Array` of keys.
-
-        Returns:
-            Hashed `int` or `Types.UInt64Array` matching the input shape.
-        """
-        return self.hash(x)
 
 
 class SplitMix64(HasherBase):
@@ -697,9 +680,9 @@ class BloomFilter(Struct):
         absent = SplitMix64.hash(np.arange(10_000, 10_500, dtype=np.uint64))
         bf = BloomFilter.from_hashes(present, fpr=0.01)
 
-        assert bf.contains(present).all()
+        assert bf(present).all()
         assert int(present[0]) in bf
-        assert float(bf.contains(absent).mean()) < 0.05
+        assert float(bf(absent).mean()) < 0.05
         ```
     """
 
@@ -735,7 +718,7 @@ class BloomFilter(Struct):
     def _as_u64_array(hashes: Types.UInt64Array | Iterable[int]) -> Types.UInt64Array:
         if isinstance(hashes, np.ndarray):
             return np.ascontiguousarray(hashes, dtype=np.uint64).ravel()
-        return np.asarray(list(hashes), dtype=np.uint64)
+        return np.fromiter((int(x) & HasherBase.MASK64 for x in hashes), dtype=np.uint64)
 
     @property
     def n_blocks(self) -> int:
@@ -782,31 +765,34 @@ class BloomFilter(Struct):
         return cls(words=words, k_hashes=k)
 
     @overload
-    def contains(self, hashes: int | np.integer[Any]) -> bool: ...
+    def __call__(self, hashes: int | np.integer[Any]) -> bool: ...
 
     @overload
-    def contains(self, hashes: Types.UInt64Array) -> Types.BoolArray: ...
+    def __call__(self, hashes: Types.UInt64Array | Iterable[int]) -> Types.BoolArray: ...
 
-    def contains(self, hashes: int | np.integer[Any] | Types.UInt64Array) -> bool | Types.BoolArray:
-        r"""Test membership of one 64-bit key or a 1D `UInt64Array` of keys with zero false negatives.
+    def __call__(self, hashes: int | np.integer[Any] | Types.UInt64Array | Iterable[int]) -> bool | Types.BoolArray:
+        r"""Test membership of one 64-bit key or a batch of keys with zero false negatives.
 
         Evaluates up to `k_hashes` bit probes within a single 64-byte cache line per key in $O(k)$
         time (early-exiting on the first zero bit), parallelized across batch queries in Rust.
 
         Args:
-            hashes: Single 64-bit integer key or 1D `Types.UInt64Array` of query keys.
+            hashes: Single 64-bit integer key, 1D `Types.UInt64Array`, or iterable of query keys.
 
         Returns:
             Python `bool` for a scalar key, or a 1D `Types.BoolArray` of equal length where `True`
             indicates probable membership and `False` guarantees absence.
         """
-        if isinstance(hashes, np.ndarray):
-            if self.n_blocks == 0:
-                return np.zeros(len(hashes), dtype=np.bool_)
-            return NativeHash.bloom_contains_batch(self.words, hashes, self.n_blocks, self.k_hashes)
+        if isinstance(hashes, (int, np.integer)):
+            return self.n_blocks > 0 and NativeHash.bloom_contains_one(
+                self.words, int(hashes), self.n_blocks, self.k_hashes
+            )
+        arr = self._as_u64_array(hashes)
+        if len(arr) == 0:
+            return Types.EMPTY_BOOL
         if self.n_blocks == 0:
-            return False
-        return NativeHash.bloom_contains_one(self.words, int(hashes), self.n_blocks, self.k_hashes)
+            return np.zeros(len(arr), dtype=np.bool_)
+        return NativeHash.bloom_contains_batch(self.words, arr, self.n_blocks, self.k_hashes)
 
     def __contains__(self, key: object) -> bool:
         r"""Return `True` if integer `key` tests positive in this Bloom filter."""
@@ -858,8 +844,8 @@ class CountingBloomFilter(Struct):
         stream = np.concatenate([singleton, np.repeat(solid, 5)])
 
         cbf = CountingBloomFilter.from_hashes(stream, fpr=0.01, conservative=True)
-        assert (cbf.counts(singleton) >= 1).all()
-        assert (cbf.counts(solid) >= 5).all()
+        assert (cbf(singleton) >= 1).all()
+        assert (cbf(solid) >= 5).all()
         ```
     """
 
@@ -924,18 +910,30 @@ class CountingBloomFilter(Struct):
             NativeHash.cbf_insert_row(words, arr, n_blocks, k, bool(conservative))
         return cls(words=words, k_hashes=k)
 
-    def counts(self, hashes: Types.UInt64Array | Iterable[int]) -> Types.UInt8Array:
-        r"""Query saturating count estimates in `[0, 15]` for a batch of 64-bit keys in parallel.
+    @overload
+    def __call__(self, hashes: int | np.integer[Any]) -> int: ...
+
+    @overload
+    def __call__(self, hashes: Types.UInt64Array | Iterable[int]) -> Types.UInt8Array: ...
+
+    def __call__(self, hashes: int | np.integer[Any] | Types.UInt64Array | Iterable[int]) -> int | Types.UInt8Array:
+        r"""Query saturating count estimates in `[0, 15]` for one 64-bit key or a batch of keys.
 
         Computes $\min_{0 \le i < k} C[b(x), s_i(x)]$ per query in $O(k)$ time with early exit at
         `0`, parallelized in Rust across all $M$ queries.
 
         Args:
-            hashes: 1D `Types.UInt64Array` or iterable of $M$ 64-bit query keys.
+            hashes: Single 64-bit integer key, 1D `Types.UInt64Array`, or iterable of query keys.
 
         Returns:
-            1D `uint8` array of length $M$ containing upper-bound saturating counts in `0..15`.
+            Python `int` in `0..15` for a scalar key, or a 1D `uint8` array of equal length
+            containing upper-bound saturating counts in `0..15`.
         """
+        if isinstance(hashes, (int, np.integer)):
+            if self.n_blocks == 0:
+                return 0
+            one = np.array([int(hashes) & HasherBase.MASK64], dtype=np.uint64)
+            return int(NativeHash.cbf_counts_batch(self.words, one, self.n_blocks, self.k_hashes)[0])
         arr = BloomFilter._as_u64_array(hashes)
         if len(arr) == 0:
             return Types.EMPTY_U8

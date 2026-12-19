@@ -468,7 +468,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         )
 
         if not is_self and (self.use_bloom_filter or t_seeds._bloom_cache is not None):
-            hit_idx = np.flatnonzero(t_seeds.bloom_filter().contains(q_slice))
+            hit_idx = np.flatnonzero(t_seeds.bloom_filter()(q_slice))
             if len(hit_idx) == 0 and not (mode_id == 0 and self.min_score <= 0 and self.min_ungapped_score <= 0):
                 return Anchors.empty()
             match_starts = np.zeros(len(q_slice), dtype=np.uint32)

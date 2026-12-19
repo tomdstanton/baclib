@@ -341,9 +341,9 @@ class ReactionCatalog(Struct):
         # Reaction R00200 catalyzed by complex (K00161 AND K00162) OR isoenzyme K00163
         clauses = ReactionCatalog.parse_dnf_bytes(b"K00161+K00162, K00163")
         cat = ReactionCatalog.from_dnf([b"R00200"], reaction_complexes=[clauses])
-        assert not bool(cat.evaluate([b"K00161"])[0])
-        assert bool(cat.evaluate([b"K00161", b"K00162"])[0])
-        assert bool(cat.evaluate([b"K00163"])[0])
+        assert not bool(cat([b"K00161"])[0])
+        assert bool(cat([b"K00161", b"K00162"])[0])
+        assert bool(cat([b"K00163"])[0])
         ```
     """
 
@@ -579,7 +579,7 @@ class ReactionCatalog(Struct):
             idx = np.asarray(i_keys, dtype=np.int64)
             mask[idx[(idx >= 0) & (idx < m_len)]] = True
 
-    def evaluate(self, catalysts: Iterable[bytes | int] = ()) -> Types.BoolArray:
+    def __call__(self, catalysts: Iterable[bytes | int] = ()) -> Types.BoolArray:
         r"""Evaluate the DNF enzyme-complex rules against a genome's present `catalysts`.
 
         Marks all present catalysts in a boolean vector and runs a native Rust CSR pass
@@ -955,7 +955,7 @@ class Pathways(Graphs[Pathway]):
         Returns:
             1D boolean array of length `len(self.reactions)`.
         """
-        return self.reactions.evaluate(catalysts)
+        return self.reactions(catalysts)
 
     def completeness(
         self,

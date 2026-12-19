@@ -120,11 +120,12 @@ class TestBitPackedAndHashing:
             assert len(np.unique(vec)) == len(keys)
             assert int(vec[3]) == hasher.hash(42)
 
+        assert not callable(SplitMix64())
         bf = BloomFilter.from_hashes(keys, fpr=0.001)
-        assert np.all(bf.contains(keys)) and (42 in bf)
+        assert np.all(bf(keys)) and bf(int(keys[3])) is True and (42 in bf) and not hasattr(bf, "contains")
         assert BloomFilter.from_bytes(bf.to_bytes()) == bf
         cbf = CountingBloomFilter.from_hashes(np.repeat(keys, 3), expected_items=64)
-        assert np.all(cbf.counts(keys) >= 3)
+        assert np.all(cbf(keys) >= 3) and cbf(int(keys[0])) >= 3 and not hasattr(cbf, "counts")
         assert CountingBloomFilter.from_bytes(cbf.to_bytes()) == cbf
 
         idx = BytesIndex.build(np.array([b"K02847", b"K00975", b"K01710"], dtype="S"))

@@ -57,7 +57,7 @@ Examples:
     fwd = seeder(dna)
     rev = seeder(dna.reverse_complement())
     assert np.array_equal(np.sort(fwd[0].hashes), np.sort(rev[0].hashes))
-    assert bool(fwd.bloom_filter().contains(fwd[0].hashes).all())
+    assert bool(fwd.bloom_filter()(fwd[0].hashes).all())
     ```
 """
 

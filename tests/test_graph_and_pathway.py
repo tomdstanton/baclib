@@ -150,8 +150,9 @@ class TestReactionCatalogAndPathways:
                 [[b"K02", b"K03"]],  # R00002 requires BOTH K02 AND K03
             ],
         )
-        np.testing.assert_array_equal(cat.evaluate([b"K01", b"K02"]), np.array([True, False]))
-        np.testing.assert_array_equal(cat.evaluate([b"K01", b"K02", b"K03"]), np.array([True, True]))
+        np.testing.assert_array_equal(cat([b"K01", b"K02"]), np.array([True, False]))
+        np.testing.assert_array_equal(cat([b"K01", b"K02", b"K03"]), np.array([True, True]))
+        assert not hasattr(cat, "evaluate")
 
         # Regression: MetaboliteNode(raw_word) must not double-shift when mol_id <= 8191 and flags == 0
         raw_n = MetaboliteNode(mol_id=5)
