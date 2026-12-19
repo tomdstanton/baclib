@@ -286,8 +286,10 @@ class BenchmarkSuite:
         benchmark(fn)
         if benchmark.stats is not None:
             median_ms = benchmark.stats.stats.median * 1_000.0
-            assert median_ms <= case.max_median_ms, (
-                f"{case.case_id} median {median_ms:.2f} ms exceeded ceiling budget {case.max_median_ms:.0f} ms"
+            eff_threads = max(int(os.environ.get("BACLIB_THREADS") or os.cpu_count() or 1), 1)
+            budget_ms = case.max_median_ms * max(1.0, 4.0 / float(eff_threads))
+            assert median_ms <= budget_ms, (
+                f"{case.case_id} median {median_ms:.2f} ms exceeded ceiling budget {budget_ms:.0f} ms"
             )
 
     @staticmethod

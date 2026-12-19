@@ -9,7 +9,7 @@ use std::arch::x86_64::*;
 use crate::soa::simd::neon_movemask_nibble;
 use crate::soa::simd::{SimdLut16, SimdLut32};
 
-use super::pvalue::{PreparedPssm, TailCdfTable};
+use super::pvalue::PreparedPssm;
 
 // 2. Zero-Transpose 4x4 Dinucleotide `SimdLut16` / `SimdLut32` + IC-Early-Exit Scanner --------------------------------
 
@@ -53,7 +53,6 @@ pub(super) struct CompiledOrientation {
     eval_order: Vec<usize>,
     suffix_max: Vec<f32>,
     filter: Stage1Filter,
-    tail_cdf: TailCdfTable,
 }
 
 #[derive(Copy, Clone)]
@@ -64,7 +63,6 @@ pub(super) struct RawHit {
     pub(super) end: i32,
     pub(super) strand: i8,
     pub(super) score: f32,
-    pub(super) pvalue: f32,
 }
 
 /// Resolve IUPAC nucleotide mask over `symbols` (`b"ACGT"` or `b"ACGU"`).
@@ -117,32 +115,29 @@ impl CompiledOrientation {
         bg: &[f32],
         thresh: f64,
         is_dna4: bool,
-    ) -> Self {
+    ) -> (PreparedPssm, Self) {
         let prep = PreparedPssm::new(log_odds, len, k, bg);
         let thresh_tol = thresh - 1e-5;
         if len == 0 || thresh_tol > prep.max_score {
-            return Self {
-                motif_idx,
-                strand,
-                len,
-                thresh_tol,
-                impossible: true,
-                ascii_f32: Vec::new(),
-                eval_order: Vec::new(),
-                suffix_max: Vec::new(),
-                filter: Stage1Filter::GeneralCols {
-                    steps: Vec::new(),
-                    core_steps: 0,
-                    core_thresh: 255,
-                    q_thresh: 255,
+            return (
+                prep,
+                Self {
+                    motif_idx,
+                    strand,
+                    len,
+                    thresh_tol,
+                    impossible: true,
+                    ascii_f32: Vec::new(),
+                    eval_order: Vec::new(),
+                    suffix_max: Vec::new(),
+                    filter: Stage1Filter::GeneralCols {
+                        steps: Vec::new(),
+                        core_steps: 0,
+                        core_thresh: 255,
+                        q_thresh: 255,
+                    },
                 },
-                tail_cdf: TailCdfTable {
-                    base_q: 0,
-                    delta: 0.0,
-                    inv_g: 1e4,
-                    cdf: Vec::new(),
-                },
-            };
+            );
         }
 
         // Build per-column 256-entry exact `f32` ASCII lookup table (with FIMO IUPAC log-odds)
@@ -351,20 +346,20 @@ impl CompiledOrientation {
             }
         };
 
-        let tail_cdf = prep.build_tail_cdf_table(thresh_tol);
-
-        Self {
-            motif_idx,
-            strand,
-            len,
-            thresh_tol,
-            impossible: false,
-            ascii_f32,
-            eval_order: order,
-            suffix_max,
-            filter,
-            tail_cdf,
-        }
+        (
+            prep,
+            Self {
+                motif_idx,
+                strand,
+                len,
+                thresh_tol,
+                impossible: false,
+                ascii_f32,
+                eval_order: order,
+                suffix_max,
+                filter,
+            },
+        )
     }
 
     #[inline(always)]
@@ -379,7 +374,6 @@ impl CompiledOrientation {
             }
         }
         if f64::from(sc) >= self.thresh_tol {
-            let pv = self.tail_cdf.lookup_pvalue(f64::from(sc));
             hits.push(RawHit {
                 seq_idx,
                 motif_idx: self.motif_idx,
@@ -387,7 +381,6 @@ impl CompiledOrientation {
                 end: (pos + self.len) as i32,
                 strand: self.strand,
                 score: sc,
-                pvalue: pv,
             });
         }
     }

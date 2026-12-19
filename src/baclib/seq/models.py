@@ -294,7 +294,7 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T]):
         """
         s, e = self.active_bounds
         engine = AlphabetSniffer.DEFAULT if sniffer is None else sniffer
-        return engine.sniff(self.seqs[s:e])
+        return engine(self.seqs[s:e])
 
     @overload
     def index(self, key_or_keys: bytes | np.bytes_) -> int: ...
@@ -537,8 +537,15 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T]):
         """
         if len(self) == 0:
             return Seqs.empty()
-        out_seqs, offsets, lengths = code.translate(
-            self.seqs, self.offsets, self.lengths, frames=frames, to_stop=to_stop
+        out_seqs, offsets, lengths = NativeSeq.seqs_translate(
+            self.seqs,
+            self.offsets,
+            self.lengths,
+            frames,
+            Alphabet.DNA.kmer_lut,
+            code.codon_map,
+            int(code.STOP_BYTE),
+            bool(to_stop),
         )
         return Seqs(self.ids, out_seqs, offsets, lengths)
 

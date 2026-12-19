@@ -54,3 +54,26 @@ class TestMotifsAndScanner:
 
         feats = non_ov.to_features(motifs)
         assert len(feats) == len(non_ov)
+
+    def test_motif_scanner_dense_and_sparse_pvalue_consistency(self) -> None:
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=4_000, rng=77)
+        rng = np.random.default_rng(77)
+        probs = rng.dirichlet([0.5, 0.5, 0.5, 0.5], size=(16,)).astype(np.float32)
+        motifs = Motifs.from_probs(
+            [b"M0", b"M1"],
+            probs,
+            offsets=np.array([0, 8], dtype=np.int32),
+            lengths=np.array([8, 8], dtype=np.int32),
+            alphabet=Alphabet.DNA,
+        )
+
+        sparse_hits = MotifScanner(pvalue=1e-3, both_strands=True)(seqs, motifs)
+        assert 0 < len(sparse_hits) <= 64
+        assert np.all((sparse_hits.pvalues > 0.0) & (sparse_hits.pvalues <= 1e-3 + 1e-5))
+        sparse_ref = motifs.pvalues(sparse_hits.scores, motif_indices=sparse_hits.motif_indices)
+        assert np.allclose(sparse_hits.pvalues, sparse_ref, atol=1e-6, rtol=1e-5)
+
+        dense_hits = MotifScanner(pvalue=0.25, both_strands=True)(seqs, motifs)
+        assert len(dense_hits) > 64
+        dense_ref = motifs.pvalues(dense_hits.scores, motif_indices=dense_hits.motif_indices)
+        assert np.allclose(dense_hits.pvalues, dense_ref, atol=5e-3, rtol=5e-2)

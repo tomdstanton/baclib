@@ -37,8 +37,12 @@ class TestSeqsReadsAndTranslation:
             ResidueScale.LENGTH,
             ResidueScale.WIDTH,
         ):
-            mapped = scale.map_bytes(prot[0].seq)
+            mapped = scale(prot[0].seq)
             assert len(mapped) == 4 and len(scale) == 20
+            assert np.array_equal(mapped, scale(b"MKGP"))
+            assert np.array_equal(mapped, scale(prot[0]))
+            assert not hasattr(scale, "map_bytes")
+        assert not hasattr(GeneticCode, "translate")
 
         # GeneticCode start_mask_64 must retain all configured alternative starts + Table 4 (`MYCOPLASMA`)
         lut = Alphabet.DNA.kmer_lut

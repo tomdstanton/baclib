@@ -39,9 +39,9 @@ Examples:
     assert Alphabet.DNA.complement_lut[ord("G")] == ord("C")
 
     # Vectorized alphabet sniffing across DNA, RNA, and amino-acid bytes
-    assert AlphabetSniffer.DEFAULT.sniff(b"ATGGCCCGTTAA") is Alphabet.DNA
-    assert AlphabetSniffer.DEFAULT.sniff(b"AUGGCCCGUUAA") is Alphabet.RNA
-    assert AlphabetSniffer.DEFAULT.sniff(b"MKQLEDKVEELLSKNYHLENEVARLKKLV") is Alphabet.AMINO
+    assert AlphabetSniffer.DEFAULT(b"ATGGCCCGTTAA") is Alphabet.DNA
+    assert AlphabetSniffer.DEFAULT(b"AUGGCCCGUUAA") is Alphabet.RNA
+    assert AlphabetSniffer.DEFAULT(b"MKQLEDKVEELLSKNYHLENEVARLKKLV") is Alphabet.AMINO
 
     # Table 11 treats TGA as stop (*), whereas Table 4 translates TGA as tryptophan (W)
     cds = Seqs.from_parts([b"orf_1"], [b"GTGTGAGCTTAA"])
@@ -52,7 +52,7 @@ Examples:
     assert bytes(GeneticCode.BACTERIAL.patch_initiator_met(cds, p11)[0].seq) == b"M*A*"
 
     # Physicochemical projection via L1-resident float64 LUT
-    hydro = ResidueScale.KYTE_DOOLITTLE.map_bytes(np.frombuffer(b"AILV", dtype=np.uint8))
+    hydro = ResidueScale.KYTE_DOOLITTLE(b"AILV")
     assert float(hydro.mean()) > 3.0
     ```
 """
@@ -63,7 +63,6 @@ from typing import Any, ClassVar
 
 import numpy as np
 
-from baclib._native.seq import NativeSeq
 from baclib.struct import Struct
 from baclib.types import Types
 
@@ -381,9 +380,9 @@ class AlphabetSniffer(Struct, eq=False):
         from baclib.seq.alphabet import Alphabet, AlphabetSniffer
 
         sniffer = AlphabetSniffer.DEFAULT
-        assert sniffer.sniff(b"ATGRYNNACGTACGT") is Alphabet.DNA
-        assert sniffer.sniff(b"AUGCGAUUACCG") is Alphabet.RNA
-        assert sniffer.sniff(b"MKKLLVAG") is Alphabet.AMINO
+        assert sniffer(b"ATGRYNNACGTACGT") is Alphabet.DNA
+        assert sniffer(b"AUGCGAUUACCG") is Alphabet.RNA
+        assert sniffer(b"MKKLLVAG") is Alphabet.AMINO
         assert sniffer(b"NNNNN") is Alphabet.DNA
         ```
     """
@@ -418,7 +417,7 @@ class AlphabetSniffer(Struct, eq=False):
             lut[arr | 0x20] = cls_id
         object.__setattr__(self, "lut", lut)
 
-    def sniff(self, data: Buffer | Types.UInt8Array | Any) -> Alphabet:
+    def __call__(self, data: Buffer | Types.UInt8Array | Any) -> Alphabet:
         r"""Infer `Alphabet.DNA`, `Alphabet.RNA`, or `Alphabet.AMINO` from raw bytes or a sequence container.
 
         Inspects at most `self.max_bytes` active bytes in $O(\min(N, \text{max\_bytes}))$ time. Accepts
@@ -459,17 +458,6 @@ class AlphabetSniffer(Struct, eq=False):
             return Alphabet.AMINO
         return Alphabet.RNA if int(counts[3]) > int(counts[2]) else Alphabet.DNA
 
-    def __call__(self, data: Buffer | Types.UInt8Array | Any) -> Alphabet:
-        r"""Infer the biological alphabet of `data` by delegating to [`sniff`][baclib.seq.alphabet.AlphabetSniffer.sniff].
-
-        Args:
-            data: Input sequence buffer, NumPy array, or sequence container.
-
-        Returns:
-            Inferred [`Alphabet`][baclib.seq.alphabet.Alphabet] singleton.
-        """
-        return self.sniff(data)
-
 
 AlphabetSniffer.DEFAULT = AlphabetSniffer()
 
@@ -509,10 +497,10 @@ class ResidueScale(Struct, eq=False):
         import numpy as np
         from baclib.seq.alphabet import ResidueScale
 
-        tm_helix = np.frombuffer(b"AILVFFIILV", dtype=np.uint8)
-        basic_tail = np.frombuffer(b"KKRRK", dtype=np.uint8)
-        assert float(ResidueScale.KYTE_DOOLITTLE.map_bytes(tm_helix).mean()) > 3.0
-        assert float(ResidueScale.CHARGE.map_bytes(basic_tail).sum()) == 5.0
+        tm_helix = b"AILVFFIILV"
+        basic_tail = b"KKRRK"
+        assert float(ResidueScale.KYTE_DOOLITTLE(tm_helix).mean()) > 3.0
+        assert float(ResidueScale.CHARGE(basic_tail).sum()) == 5.0
         assert ResidueScale.AROMATICITY[b"W"] == 1.0
         ```
     """
@@ -571,18 +559,26 @@ class ResidueScale(Struct, eq=False):
                 raise IndexError(f"ASCII byte index must be in [0, 255], got {idx}.")
         return float(self.lut[idx])
 
-    def map_bytes(self, seq_bytes: Types.UInt8Array) -> Types.Float64Array:
-        r"""Map an array of ASCII sequence bytes to `float64` property values via vectorized LUT indexing.
+    def __call__(self, seq_bytes: Buffer | Types.UInt8Array | Any) -> Types.Float64Array:
+        r"""Map ASCII sequence bytes (or a `Seq` cursor / `Buffer`) to `float64` property values via LUT indexing.
 
-        Runs in $O(N)$ time with a single contiguous gather `self.lut[seq_bytes]`.
+        Runs in $O(N)$ time with a single contiguous gather `self.lut[u8]`.
 
         Args:
-            seq_bytes: 1D `uint8` array of ASCII sequence bytes.
+            seq_bytes: 1D `uint8` NumPy array, Python `Buffer` (`bytes`, `bytearray`, `memoryview`),
+                or sequence cursor exposing `.seq`.
 
         Returns:
             1D `float64` array of residue property values aligned element-wise with `seq_bytes`.
         """
-        return self.lut[seq_bytes]
+        seq_attr: Any = getattr(seq_bytes, "seq", None)
+        if seq_attr is not None:
+            u8 = np.asarray(seq_attr, dtype=np.uint8)
+        elif isinstance(seq_bytes, np.ndarray):
+            u8 = seq_bytes if seq_bytes.dtype == np.uint8 else seq_bytes.view(np.uint8)
+        else:
+            u8 = np.frombuffer(memoryview(seq_bytes).cast("B"), dtype=np.uint8)
+        return self.lut[u8]
 
 
 # Ordered by Alphabet.AMINO.symbols: b"ACDEFGHIKLMNPQRSTVWY"
@@ -897,46 +893,6 @@ class GeneticCode(Struct, eq=False):
                 return cls.BACTERIAL
             case _:
                 raise ValueError(f"Unsupported NCBI translation table: {table_id}")
-
-    def translate(
-        self,
-        seqs: Types.UInt8Array,
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-        frames: Types.Int8Array | None = None,
-        to_stop: bool = False,
-    ) -> tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
-        r"""Translate a ragged batch of nucleotide sequences into amino-acid bytes in parallel via Rust SIMD.
-
-        Processes 16 codons per SIMD iteration across Rayon worker threads in $O(\sum_i L_i / P)$ time.
-        Each codon triplet `(b0, b1, b2)` is looked up in `self.codon_map[25 * c0 + 5 * c1 + c2]`,
-        translating any codon containing an ambiguous base (`N`, IUPAC degenerate symbol) to `X`.
-
-        Args:
-            seqs: Flat concatenated `uint8` nucleotide byte buffer.
-            offsets: 1D `int32` start offsets into `seqs` for each record.
-            lengths: 1D `int32` nucleotide lengths for each record.
-            frames: Optional 1D `int8` reading-frame offset (`0`, `1`, or `2`) per sequence.
-                Defaults to `None` (frame `0` for all sequences).
-            to_stop: If `True`, terminate each sequence's translation before the first stop codon (`*`).
-                Defaults to `False`.
-
-        Returns:
-            Tuple `(prot_seqs, prot_offsets, prot_lengths)` forming the ragged `uint8` amino-acid
-            output buffer aligned 1-to-1 with the input sequences.
-        """
-        if len(offsets) == 0:
-            return Types.EMPTY_U8, Types.EMPTY_I32, Types.EMPTY_I32
-        return NativeSeq.seqs_translate(
-            seqs,
-            offsets,
-            lengths,
-            frames,
-            Alphabet.DNA.kmer_lut,
-            self.codon_map,
-            int(self.STOP_BYTE),
-            bool(to_stop),
-        )
 
     def patch_initiator_met(
         self,

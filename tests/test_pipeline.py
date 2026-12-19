@@ -98,6 +98,9 @@ class TestPipelineArchitecture:
         assert isinstance(sparse_dist, DistanceMatrices) and len(sparse_dist) == 1
 
         contigs = _make_orf_contigs()
+        assert Translator().init_met is True
+        ttg_pipe = OrfFinder(min_length=15, include_partial=False) | Translator()
+        assert ttg_pipe(Seqs.from_parts([b"c1"], [b"TTGGCTGAAGGCTAA"]))[0].seq.tobytes() == b"MAEG"
         prots = Translator()(OrfFinder(min_length=30)(contigs))
         hmms = HmmProfiles.from_seqs(prots[:2])
         bound_hmm = HmmAligner(max_evalue=10.0).bind_queries(hmms)

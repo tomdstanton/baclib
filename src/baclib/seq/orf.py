@@ -560,7 +560,7 @@ class Translator(Tool[Seqs | Orfs, Seqs]):
             Defaults to `True`.
         init_met: If `True` and `source` is an [`Orfs`][baclib.seq.orf.Orfs] or
             [`Genes`][baclib.seq.gene.Genes] batch, rewrite N-terminal residues of 5'-complete
-            alternative start codons (`GTG`/`TTG`, etc.) to `M`. Defaults to `False`.
+            alternative start codons (`GTG`/`TTG`, etc.) to `M`. Defaults to `True`.
 
     Examples:
         Chain `OrfFinder` and `Translator` into a single reusable pipeline:
@@ -569,7 +569,7 @@ class Translator(Tool[Seqs | Orfs, Seqs]):
         from baclib.seq.models import Seqs
         from baclib.seq.orf import OrfFinder, Translator
 
-        pipe = OrfFinder(min_length=15, include_partial=False) | Translator(to_stop=True, init_met=True)
+        pipe = OrfFinder(min_length=15, include_partial=False) | Translator()
         prots = pipe(Seqs.from_parts([b"c1"], [b"TTGGCTGAAGGCTAA"]))
         assert len(prots) == 1 and bytes(prots[0].seq) == b"MAEG"
         ```
@@ -577,7 +577,7 @@ class Translator(Tool[Seqs | Orfs, Seqs]):
 
     genetic_code: GeneticCode | None = None
     to_stop: bool = True
-    init_met: bool = False
+    init_met: bool = True
 
     def __call__(self, source: Seqs[Any] | Orfs[Any], /) -> Seqs[Any]:
         r"""Translate `source` (`Seqs`, `Orfs`, or `Genes`) into 1-to-1 aligned protein `Seqs`.

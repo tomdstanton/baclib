@@ -4,7 +4,7 @@
 //!   scanner with IC-sorted superblock early-exit and L1-tiled multi-motif Rayon parallelism.
 
 use crate::soa::buf::{BlBuf, BlIntervalsResult, BlSeqsView, slice_or_empty};
-use crate::soa::pool::{parallel_map, parallel_map_init};
+use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map, parallel_map_init};
 use crate::soa::simd::SimdAsciiLut;
 
 pub mod compile;
@@ -116,49 +116,55 @@ pub unsafe extern "C" fn bl_motif_scan(
     }
 
     let n_oris = if has_rc { n_motifs * 2 } else { n_motifs };
-    let ori_pairs: Vec<(CompiledOrientation, Option<CompiledOrientation>)> =
-        parallel_map(n_motifs, |m| {
-            let off = offsets[m].max(0) as usize;
-            let ln = lengths[m].max(0) as usize;
-            let th = f64::from(thresholds[m]);
-            let (m_probs, m_lo) = if ln > 0 && off.checked_add(ln).is_some_and(|e| e <= total_len) {
-                (
-                    &probs[off * k_alpha..(off + ln) * k_alpha],
-                    &log_odds[off * k_alpha..(off + ln) * k_alpha],
-                )
-            } else {
-                (&[][..], &[][..])
-            };
-            let eff_ln = if m_probs.is_empty() { 0 } else { ln };
-            let fwd = CompiledOrientation::compile(
-                m as u32, 1, m_probs, m_lo, eff_ln, k_alpha, symbols, bg, th, is_dna4,
-            );
-            let rev = if has_rc {
-                let mut rc_p = vec![0.0f32; eff_ln * 4];
-                let mut rc_lo = vec![0.0f32; eff_ln * 4];
-                let mut rc_bg = [0.0f32; 4];
+    let ori_triples: Vec<(
+        PreparedPssm,
+        CompiledOrientation,
+        Option<CompiledOrientation>,
+    )> = parallel_map(n_motifs, |m| {
+        let off = offsets[m].max(0) as usize;
+        let ln = lengths[m].max(0) as usize;
+        let th = f64::from(thresholds[m]);
+        let (m_probs, m_lo) = if ln > 0 && off.checked_add(ln).is_some_and(|e| e <= total_len) {
+            (
+                &probs[off * k_alpha..(off + ln) * k_alpha],
+                &log_odds[off * k_alpha..(off + ln) * k_alpha],
+            )
+        } else {
+            (&[][..], &[][..])
+        };
+        let eff_ln = if m_probs.is_empty() { 0 } else { ln };
+        let (prep, fwd) = CompiledOrientation::compile(
+            m as u32, 1, m_probs, m_lo, eff_ln, k_alpha, symbols, bg, th, is_dna4,
+        );
+        let rev = if has_rc {
+            let mut rc_p = vec![0.0f32; eff_ln * 4];
+            let mut rc_lo = vec![0.0f32; eff_ln * 4];
+            let mut rc_bg = [0.0f32; 4];
+            for a in 0..4 {
+                rc_bg[comp_perm[a]] = bg[a];
+            }
+            for i in 0..eff_ln {
+                let src_i = eff_ln - 1 - i;
                 for a in 0..4 {
-                    rc_bg[comp_perm[a]] = bg[a];
+                    let ca = comp_perm[a];
+                    rc_p[i * 4 + ca] = m_probs[src_i * 4 + a];
+                    rc_lo[i * 4 + ca] = m_lo[src_i * 4 + a];
                 }
-                for i in 0..eff_ln {
-                    let src_i = eff_ln - 1 - i;
-                    for a in 0..4 {
-                        let ca = comp_perm[a];
-                        rc_p[i * 4 + ca] = m_probs[src_i * 4 + a];
-                        rc_lo[i * 4 + ca] = m_lo[src_i * 4 + a];
-                    }
-                }
-                Some(CompiledOrientation::compile(
-                    m as u32, -1, &rc_p, &rc_lo, eff_ln, 4, symbols, &rc_bg, th, true,
-                ))
-            } else {
-                None
-            };
-            (fwd, rev)
-        });
+            }
+            let (_, rev_ori) = CompiledOrientation::compile(
+                m as u32, -1, &rc_p, &rc_lo, eff_ln, 4, symbols, &rc_bg, th, true,
+            );
+            Some(rev_ori)
+        } else {
+            None
+        };
+        (prep, fwd, rev)
+    });
 
+    let mut preps = Vec::with_capacity(n_motifs);
     let mut compiled = Vec::with_capacity(n_oris);
-    for (fwd, rev_opt) in ori_pairs {
+    for (prep, fwd, rev_opt) in ori_triples {
+        preps.push(prep);
         compiled.push(fwd);
         if let Some(rev) = rev_opt {
             compiled.push(rev);
@@ -265,7 +271,7 @@ pub unsafe extern "C" fn bl_motif_scan(
     let mut ends = Vec::with_capacity(total_hits);
     let mut strands = Vec::with_capacity(total_hits);
     let mut scores = Vec::with_capacity(total_hits);
-    let mut pvalues = Vec::with_capacity(total_hits);
+    let mut hit_counts = vec![0usize; n_motifs];
 
     for vec in parts {
         for h in vec {
@@ -275,9 +281,39 @@ pub unsafe extern "C" fn bl_motif_scan(
             ends.push(h.end);
             strands.push(h.strand);
             scores.push(h.score);
-            pvalues.push(h.pvalue);
+            hit_counts[h.motif_idx as usize] += 1;
         }
     }
+
+    // Lazily build one `TailCdfTable` per motif only when dense hits (`> 64`) amortize its DP;
+    // sparse hits evaluate exact iterative `TFM-PVALUE` `score_to_pvalue` directly.
+    const CDF_TABLE_MIN_HITS: usize = 64;
+    let cdf_tables: Vec<Option<TailCdfTable>> = parallel_map(n_motifs, |m| {
+        if hit_counts[m] > CDF_TABLE_MIN_HITS {
+            Some(preps[m].build_tail_cdf_table(f64::from(thresholds[m]) - 1e-5))
+        } else {
+            None
+        }
+    });
+
+    let mut pvalues = vec![0.0f32; total_hits];
+    let p_out = SendMutPtr(pvalues.as_mut_ptr());
+    let mi_ref = &motif_indices;
+    let sc_ref = &scores;
+    let preps_ref = &preps;
+    let cdfs_ref = &cdf_tables;
+    parallel_for(total_hits, 16, |hs, he| {
+        for i in hs..he {
+            let m = mi_ref[i] as usize;
+            let sc = f64::from(sc_ref[i]);
+            let pv = if let Some(ref tbl) = cdfs_ref[m] {
+                tbl.lookup_pvalue(sc)
+            } else {
+                preps_ref[m].score_to_pvalue(sc) as f32
+            };
+            unsafe { *p_out.ptr().add(i) = pv };
+        }
+    });
 
     unsafe {
         *out = BlMotifScanResult {

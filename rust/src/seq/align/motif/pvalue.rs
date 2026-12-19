@@ -84,12 +84,13 @@ impl PreparedPssm {
     }
 
     /// Run floor-discretized DP at granularity `g` on `[alpha_q, beta_q]`, returning
-    /// `(delta, alpha_q, dist_slice, p_above_beta)` where `dist_slice[q - alpha_q] = P(S_g == q * g)`.
-    fn dp_band(&self, g: f64, alpha: f64, beta: f64) -> (f64, i64, Vec<f64>, f64) {
+    /// `(delta, alpha_q, dist_slice, p_above_beta, peak_states)` where
+    /// `dist_slice[q - alpha_q] = P(S_g == q * g)`.
+    fn dp_band(&self, g: f64, alpha: f64, beta: f64) -> (f64, i64, Vec<f64>, f64, usize) {
         let l = self.len;
         let k = self.k;
         if l == 0 || k == 0 {
-            return (0.0, 0, vec![1.0], 0.0);
+            return (0.0, 0, vec![1.0], 0.0, 1);
         }
         let inv_g = 1.0 / g;
         let mut q_mat = vec![0i64; l * k];
@@ -131,7 +132,9 @@ impl PreparedPssm {
 
         let mut cur_lo = 0i64;
         let mut cur_dp = vec![1.0f64];
+        let mut next_dp: Vec<f64> = Vec::new();
         let mut p_above_beta = 0.0f64;
+        let mut peak_states = 1usize;
 
         for i in 0..l {
             let req_min = alpha_q - suf_max[i + 1];
@@ -163,7 +166,9 @@ impl PreparedPssm {
             }
 
             let next_len = (next_hi - next_lo + 1) as usize;
-            let mut next_dp = vec![0.0f64; next_len];
+            peak_states = peak_states.max(next_len);
+            next_dp.clear();
+            next_dp.resize(next_len, 0.0);
             for (off, &p) in cur_dp.iter().enumerate() {
                 if p == 0.0 {
                     continue;
@@ -186,7 +191,7 @@ impl PreparedPssm {
                 }
             }
             cur_lo = next_lo;
-            cur_dp = next_dp;
+            std::mem::swap(&mut cur_dp, &mut next_dp);
         }
 
         let out_len = (beta_q - alpha_q + 1).max(0) as usize;
@@ -202,11 +207,11 @@ impl PreparedPssm {
                 band[(q - alpha_q) as usize] += p;
             }
         }
-        (delta, alpha_q, band, p_above_beta)
+        (delta, alpha_q, band, p_above_beta, peak_states)
     }
 
     /// Exact `TFM-PVALUE` survival probability `P(S >= target_score)`.
-    fn score_to_pvalue(&self, target_score: f64) -> f64 {
+    pub(super) fn score_to_pvalue(&self, target_score: f64) -> f64 {
         if self.len == 0 {
             return if target_score <= 0.0 { 1.0 } else { 0.0 };
         }
@@ -221,7 +226,8 @@ impl PreparedPssm {
         let mut g = ((self.max_score - self.min_score) / 256.0).clamp(1e-5, 0.1);
         let mut best_p = 0.0f64;
         for _step in 0..6 {
-            let (delta, alpha_q, band, p_above) = self.dp_band(g, target_score, target_score + g);
+            let (delta, alpha_q, band, p_above, peak_states) =
+                self.dp_band(g, target_score, target_score + g);
             // Guaranteed hits: S_g(w) >= target_score <=> q * g >= target_score - 1e-12
             let mut p_sure = p_above;
             let mut p_poss = p_above;
@@ -238,12 +244,12 @@ impl PreparedPssm {
                 }
             }
             best_p = 0.5 * (p_sure + p_poss);
-            if (p_poss - p_sure) <= 1e-12 * p_poss.max(1e-15) || g <= 1e-6 {
+            if (p_poss - p_sure) <= 1e-6 * p_poss.max(1e-15) || g <= 1e-6 {
                 best_p = p_poss.clamp(0.0, 1.0);
                 break;
             }
-            // Bound active DP array growth if motif is very wide
-            if ((delta / (g * 0.1)) as usize) > 250_000 {
+            // Bound active DP array growth at next 10x granularity refinement
+            if peak_states.saturating_mul(10) > 131_072 {
                 break;
             }
             g *= 0.1;
@@ -269,7 +275,7 @@ impl PreparedPssm {
         let mut chosen = self.max_score;
 
         for _step in 0..6 {
-            let (delta, alpha_q, band, p_above) = self.dp_band(g, alpha, beta);
+            let (delta, alpha_q, band, p_above, peak_states) = self.dp_band(g, alpha, beta);
             if band.is_empty() {
                 break;
             }
@@ -310,7 +316,13 @@ impl PreparedPssm {
                 alpha = new_alpha;
                 beta = new_beta;
             }
-            if (((beta - alpha + delta) / (g * 0.1)) as usize) > 250_000 {
+            if peak_states.saturating_mul(10) > 131_072 {
+                if found_hi {
+                    let cand_lo = (q_hi as f64) * g;
+                    if self.score_to_pvalue(cand_lo) <= target_pvalue + 1e-12 {
+                        chosen = cand_lo;
+                    }
+                }
                 break;
             }
             g *= 0.1;
@@ -329,8 +341,9 @@ impl PreparedPssm {
             };
         }
         let span = (self.max_score - thresh).max(1e-4);
-        let g = (span / 32_768.0).clamp(1e-6, 1e-4);
-        let (delta, alpha_q, mut band, p_above) =
+        let full_span = (self.max_score - self.min_score).max(span);
+        let g = (full_span / 32_768.0).max(span / 8_192.0).clamp(1e-4, 2e-3);
+        let (delta, alpha_q, mut band, p_above, _) =
             self.dp_band(g, thresh - 16.0 * g, self.max_score + g);
         let mut acc = p_above;
         for idx in (0..band.len()).rev() {

@@ -187,7 +187,8 @@ class TestAlphabetSniffer:
         assert sniffer(b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELR") is Alphabet.AMINO
         # Short peptide with zero EFILPQZJO letters still exceeds 20% class-5 threshold
         assert sniffer(b"DKMRSVWYACGT") is Alphabet.AMINO
-        assert AlphabetSniffer(default=Alphabet.RNA).sniff(b"NNNN---***") is Alphabet.RNA
+        assert AlphabetSniffer(default=Alphabet.RNA)(b"NNNN---***") is Alphabet.RNA
+        assert not hasattr(AlphabetSniffer, "sniff")
 
         mixed = Seqs.from_parts(
             [b"dna", b"rna", b"prot"],
