@@ -527,9 +527,10 @@ class BaczCodec:
             return out
 
         shared = batch_cls._shared_fields_set
-        for f, dt in batch_cls._field_dtypes.items():
+        for f in batch_cls._field_dtypes:
             if f not in shared:
-                reg_col(f"{prefix}{f}", dt, getattr(proto, f))
+                p_arr = getattr(proto, f)
+                reg_col(f"{prefix}{f}", p_arr.dtype, p_arr)
         for f, child_cls in batch_cls._nested_fields.items():
             if f not in shared:
                 out.extend(cls.build_batch_schema(child_cls, getattr(proto, f), f"{prefix}{f}."))

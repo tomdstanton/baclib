@@ -297,7 +297,7 @@ class TestClientOfflineParsers:
         assert dedup_panel.accessions.tolist() == [b"TIGR01778"]
 
         # Strict allow_missing=False vs lenient allow_missing=True
-        with pytest.raises(ValueError, match="PF99999"):
+        with pytest.raises(KeyError, match="PF99999"):
             client.fetch_hmms(["PF00593", "PF99999"])
         partial = client.fetch_hmms(["PF00593", "PF99999", "PR00385"], allow_missing=True)
         assert partial.accessions.tolist() == [b"PF00593"]

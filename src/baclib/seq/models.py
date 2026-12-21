@@ -58,7 +58,7 @@ from baclib._native.seq import NativeSeq
 from baclib.hashing import BytesIndex
 from baclib.interval import Interval, Intervals, Strand
 from baclib.seq.alphabet import Alphabet, AlphabetSniffer, GeneticCode
-from baclib.struct import Column, RaggedBatch, View
+from baclib.struct import Column, Padded, RaggedBatch, View
 from baclib.suffix import SuffixArray
 from baclib.types import Types
 
@@ -576,6 +576,47 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T]):
         )
         mapped = np.ascontiguousarray(byte_lut[self.seqs[s:e]], dtype=np.uint8)
         return Seqs(self.ids, mapped, norm_offs, self.lengths.copy())
+
+    def tokenize(
+        self,
+        alphabet: Alphabet | None = None,
+        *,
+        max_len: int | None = None,
+        pad_value: int | None = None,
+    ) -> Padded:
+        r"""Tokenize sequences into a dense 2D [`Padded`][baclib.struct.Padded] `uint8` matrix in Rust SIMD.
+
+        Maps ASCII bytes through `alphabet.kmer_lut` (`0 .. len(alphabet) - 1` for canonical
+        symbols, `len(alphabet)` for unknown/ambiguous residues) and right-pads or right-truncates
+        to `max_len` with `pad_value` (defaulting to `len(alphabet) + 1`, e.g., `5` for DNA and
+        `21` for amino acids) in a single fused Rayon + NEON/AVX2 pass.
+
+        Args:
+            alphabet: Target [`Alphabet`][baclib.seq.alphabet.Alphabet] (auto-inferred via
+                [`infer_alphabet`][baclib.seq.models.Seqs.infer_alphabet] when `None`).
+            max_len: Static target width `>= 0` (defaults to `max(self.lengths)`, or `0` when empty).
+            pad_value: Byte token written in padded positions (`0..255`; defaults to
+                `len(alphabet) + 1`).
+
+        Returns:
+            Immutable [`Padded`][baclib.struct.Padded] batch with `(len(self), width)` `uint8`
+            tokens, boolean validity mask, and clipped `int32` lengths.
+
+        Raises:
+            ValueError: If `max_len < 0` or `pad_value` is outside `[0, 255]`.
+        """
+        alph = self.infer_alphabet() if alphabet is None else alphabet
+        pad_u8 = (len(alph) + 1) if pad_value is None else int(pad_value)
+        if not (0 <= pad_u8 <= 255):
+            raise ValueError(f"pad_value must be in [0, 255], got {pad_value}.")
+        if max_len is None:
+            width = int(self.lengths.max()) if len(self) > 0 else 0
+        else:
+            width = int(max_len)
+            if width < 0:
+                raise ValueError(f"max_len must be >= 0, got {max_len}.")
+        tokens, mask, clipped = Native.seqs_tokenize_2d(self, alph.kmer_lut, width, pad_u8)
+        return Padded._from_native(values=tokens, mask=mask, lengths=clipped)
 
     def suffix_array(
         self,

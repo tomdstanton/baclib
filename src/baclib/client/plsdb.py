@@ -1034,23 +1034,6 @@ class PlsdbClient(Client):
         )
 
     @classmethod
-    def _normalize_accessions(
-        cls,
-        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
-    ) -> list[str]:
-        if isinstance(accessions, (str, bytes, np.bytes_)):
-            raw_items: Sequence[Any] = (accessions,)
-        elif isinstance(accessions, np.ndarray):
-            raw_items = accessions.tolist()
-        else:
-            raw_items = accessions
-        seen: dict[str, None] = {}
-        for item in raw_items:
-            if acc := cls._to_str(item).strip():
-                seen.setdefault(acc, None)
-        return list(seen)
-
-    @classmethod
     def _join_csv(cls, value: str | bytes | Sequence[str | bytes] | None) -> str:
         if value is None:
             return ""
@@ -1252,7 +1235,7 @@ class PlsdbClient(Client):
     # 2. Plasmid Summaries (/summary) ----------------------------------------------------------------------------------
     def fetch_plasmids(
         self,
-        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
+        accessions: Client.IdInput | Types.BytesArray,
         *,
         allow_missing: bool = False,
     ) -> PlsdbPlasmids:
@@ -1270,7 +1253,7 @@ class PlsdbClient(Client):
         Raises:
             KeyError: If one or more accessions are missing when `allow_missing=False`.
         """
-        acc_list = self._normalize_accessions(accessions)
+        acc_list = self._normalize_tokens(accessions)
         if not acc_list:
             return PlsdbPlasmids.empty()
 
@@ -1294,7 +1277,7 @@ class PlsdbClient(Client):
     # 3. FASTA Downloads (POST/GET /fasta) -----------------------------------------------------------------------------
     def fetch_seqs(
         self,
-        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
+        accessions: Client.IdInput | Types.BytesArray,
         *,
         allow_missing: bool = False,
         poll_interval: float = 2.0,
@@ -1322,7 +1305,7 @@ class PlsdbClient(Client):
             TimeoutError: If the server job does not complete within `max_wait` seconds.
             RuntimeError: If the server returns an unexpected payload or terminal error state.
         """
-        pending = self._normalize_accessions(accessions)
+        pending = self._normalize_tokens(accessions)
         if not pending:
             return Seqs.empty()
 
@@ -1368,7 +1351,7 @@ class PlsdbClient(Client):
     # 4. Annotated Sequences (/summary + /fasta -> AnnotatedSeqs) ------------------------------------------------------
     def fetch_annotated_seqs(
         self,
-        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
+        accessions: Client.IdInput | Types.BytesArray,
         *,
         allow_missing: bool = False,
         poll_interval: float = 2.0,

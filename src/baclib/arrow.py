@@ -907,6 +907,16 @@ class Arrow:
                 out.update(cls.to_columns(getattr(batch, f), prefix=f"{key}."))
         return out
 
+    @staticmethod
+    def _resolve_target_dtype(batch_cls: type[Any], field_name: str, val: Any) -> np.dtype[Any]:
+        default_dt = batch_cls._field_dtypes[field_name]
+        arr = val.values if isinstance(val, Arrow.Column) else val
+        if isinstance(arr, np.ndarray):
+            for fn, allowed, _, _ in getattr(batch_cls, "_init_array_specs", ()):
+                if fn == field_name and arr.dtype in allowed:
+                    return arr.dtype
+        return default_dt
+
     @classmethod
     def from_columns(cls, batch_cls: type[Any], cols: Mapping[str, Any], prefix: str = "") -> Any:
         r"""Reconstruct a [`Batch`][baclib.struct.Batch] or [`RaggedBatch`][baclib.struct.RaggedBatch] from flattened Arrow columns.
@@ -940,7 +950,7 @@ class Arrow:
                         kwargs[f] = np.empty((0,) * batch_cls._field_ndims.get(f, 1), dtype=batch_cls._field_dtypes[f])
                         continue
                     raise KeyError(f"Missing required Arrow column {key!r} for {batch_cls.__name__}")
-                kwargs[f] = cls.coerce_column(cols[key], batch_cls._field_dtypes[f])
+                kwargs[f] = cls.coerce_column(cols[key], cls._resolve_target_dtype(batch_cls, f, cols[key]))
             elif f in batch_cls._nested_fields:
                 child_cls = batch_cls._nested_fields[f]
                 if f in shared and not any(ck.startswith(f"{key}.") for ck in cols):
@@ -1032,7 +1042,7 @@ class Arrow:
             key = f"{prefix}{f}"
             if key not in cols:
                 raise KeyError(f"Missing required Arrow record column {key!r} for {batch_cls.__name__}")
-            kwargs[f] = cls.coerce_column(cols[key], batch_cls._field_dtypes[f])
+            kwargs[f] = cls.coerce_column(cols[key], cls._resolve_target_dtype(batch_cls, f, cols[key]))
 
         for f, child_cls in batch_cls._record_nested_fields.items():
             kwargs[f] = cls.from_columns(child_cls, cols, prefix=f"{prefix}{f}.")
@@ -1042,7 +1052,7 @@ class Arrow:
             if key not in cols:
                 raise KeyError(f"Missing required Arrow ragged column {key!r} for {batch_cls.__name__}")
             raw_col = cols[key]
-            dt = batch_cls._field_dtypes[f]
+            dt = cls._resolve_target_dtype(batch_cls, f, raw_col)
             if isinstance(raw_col, cls.Column):
                 if offsets is None:
                     offsets, lengths = raw_col.offsets, raw_col.lengths

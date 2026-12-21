@@ -44,7 +44,6 @@ test = [
     "pytest-testmon>=2.1.0",
     "pytest-xdist",
     "pytest-cov>=7.1.0",
-    "cassetter>=0.17.0",
 ]
 typing = [
     "baclib",
@@ -58,6 +57,7 @@ lint = [
 ]
 dev = [
     "baclib",
+    "marimo>=0.26.1",
     { include-group = "docs" },
     { include-group = "test" },
     { include-group = "typing" },
@@ -144,6 +144,7 @@ convention = "google"
 "tests/*.py" = ["D"]
 "benchmarks/*.py" = ["D"]
 "scripts/*.py" = ["ANN", "B018", "D"]
+"notebooks/*.py" = ["ANN", "B018", "D"]
 
 [tool.ruff.format]
 quote-style = "double"

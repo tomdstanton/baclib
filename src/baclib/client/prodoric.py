@@ -760,8 +760,9 @@ class ProdoricClient(Client):
 
     def fetch_motifs(
         self,
-        accessions: bytes | str | Sequence[bytes | str] | Types.BytesArray,
+        accessions: Client.IdInput | Types.BytesArray,
         *,
+        allow_missing: bool = False,
         pseudocount: float = 0.01,
         background: Types.Float32Array | None = None,
     ) -> Motifs:
@@ -770,6 +771,8 @@ class ProdoricClient(Client):
         Args:
             accessions: Single PRODORIC accession (`"MX000001"` or numeric `"1"`), sequence of
                 accessions, or 1D `BytesArray`.
+            allow_missing: If `False` (default), raise `KeyError` when any accession returns
+                HTTP 404 or a non-mapping payload; if `True`, silently skip missing accessions.
             pseudocount: Non-negative additive pseudocount applied before row normalization.
             background: Optional length-4 `float32` background frequency vector.
 
@@ -777,55 +780,79 @@ class ProdoricClient(Client):
             DNA [`Motifs`][baclib.seq.motifs.Motifs] batch.
 
         Raises:
-            ValueError: If any accession fails validation or the server returns a non-mapping
-                JSON payload.
+            ValueError: If any accession fails format validation while `allow_missing=False`.
+            KeyError: If any accession is missing while `allow_missing=False`.
         """
-        raw_seq: Sequence[Any] = (
-            (accessions,)
-            if isinstance(accessions, (bytes, str, np.bytes_))
-            else (accessions.tolist() if isinstance(accessions, np.ndarray) else accessions)
-        )
-        acc_list = [self._format_matrix_accession(a) for a in raw_seq]
+        acc_list: list[str] = []
+        for raw_tok in self._normalize_tokens(accessions):
+            try:
+                acc_list.append(self._format_matrix_accession(raw_tok))
+            except ValueError:
+                if not allow_missing:
+                    raise
+        acc_list = list(dict.fromkeys(acc_list))
         if not acc_list:
             return Motifs.empty(alphabet=Alphabet.DNA)
 
-        def _fetch_one(acc_str: str) -> dict[str, Any]:
-            data = self.get_json(f"matrix/{acc_str}")
+        def _fetch_one(acc_str: str) -> dict[str, Any] | None:
+            data = self.get_json(f"matrix/{acc_str}", allow_404=True)
             if not isinstance(data, Mapping):
-                raise ValueError(f"Invalid PRODORIC matrix payload for {acc_str!r}.")
+                return None
             payload = dict(data)
             payload.setdefault("accession", acc_str)
             return payload
 
-        payloads = self.map_concurrent(_fetch_one, acc_list)
-        return self.parse_motif_dicts(payloads, pseudocount=pseudocount, background=background)
+        fetched = self.map_concurrent(_fetch_one, acc_list)
+        missing = [acc for acc, p in zip(acc_list, fetched, strict=True) if p is None]
+        self._check_missing(missing, label="PRODORIC matrix", allow_missing=allow_missing)
+        valid = [p for p in fetched if p is not None]
+        if not valid:
+            return Motifs.empty(alphabet=Alphabet.DNA)
+        return self.parse_motif_dicts(valid, pseudocount=pseudocount, background=background)
 
     def fetch_regulator_motifs(
         self,
-        regulator: bytes | str,
+        regulators: Client.IdInput | Types.BytesArray,
         *,
         catalog: ProdoricCatalog | None = None,
+        allow_missing: bool = False,
         pseudocount: float = 0.01,
         background: Types.Float32Array | None = None,
     ) -> Motifs:
-        """Filter the PRODORIC catalog by regulator symbol and fetch all matching DNA `Motifs`.
+        """Filter the PRODORIC catalog by one or more regulator symbols and fetch DNA `Motifs`.
 
         Args:
-            regulator: Case-insensitive transcription factor symbol (e.g. `b"Fur"`, `b"IdeR"`).
+            regulators: Single case-insensitive transcription factor symbol (e.g. `b"Fur"`,
+                `b"IdeR"`), sequence of symbols, or 1D `BytesArray`.
             catalog: Optional pre-fetched [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog]
                 reused to avoid an extra `/matrix` network call.
+            allow_missing: If `False` (default), raise `KeyError` when any requested regulator
+                has no catalog match or any linked matrix is missing; if `True`, skip missing.
             pseudocount: Non-negative additive pseudocount applied during probability
                 normalization.
             background: Optional length-4 `float32` nucleotide background distribution.
 
         Returns:
-            DNA [`Motifs`][baclib.seq.motifs.Motifs] batch (empty if no catalog entry matches).
+            DNA [`Motifs`][baclib.seq.motifs.Motifs] batch.
+
+        Raises:
+            KeyError: If any regulator or linked matrix is missing while `allow_missing=False`.
         """
-        cat = self.fetch_catalog() if catalog is None else catalog
-        matched = cat.filter_regulator(regulator)
-        if len(matched) == 0:
+        if not (reg_list := self._normalize_tokens(regulators)):
             return Motifs.empty(alphabet=Alphabet.DNA)
-        return self.fetch_motifs(matched.accessions, pseudocount=pseudocount, background=background)
+        cat = self.fetch_catalog() if catalog is None else catalog
+        accs: list[bytes] = []
+        missing_regs: list[str] = []
+        for reg in reg_list:
+            matched = cat.filter_regulator(reg)
+            if len(matched) == 0:
+                missing_regs.append(reg)
+            else:
+                accs.extend(matched.accessions.tolist())
+        self._check_missing(missing_regs, label="PRODORIC regulator", allow_missing=allow_missing)
+        if not accs:
+            return Motifs.empty(alphabet=Alphabet.DNA)
+        return self.fetch_motifs(accs, allow_missing=allow_missing, pseudocount=pseudocount, background=background)
 
     @classmethod
     def parse_regulon_dicts(
@@ -956,19 +983,23 @@ class ProdoricClient(Client):
 
     def fetch_regulons(
         self,
-        network_ids: bytes | str | Sequence[bytes | str] | Types.BytesArray,
+        network_ids: Client.IdInput | Types.BytesArray,
+        *,
+        allow_missing: bool = False,
     ) -> Regulons:
         """Concurrently fetch one or more PRODORIC `prodonet` regulatory networks into `Regulons`.
 
         Args:
             network_ids: Single network/matrix identifier (numeric IDs are zero-padded to
                 `MX######`), sequence of identifiers, or 1D `BytesArray`.
+            allow_missing: If `False` (default), raise `KeyError` when any `/prodonet/{id}`
+                returns HTTP 404 or a non-mapping payload; if `True`, silently skip missing IDs.
 
         Returns:
             CSR-backed [`Regulons`][baclib.client.prodoric.Regulons] batch.
 
         Raises:
-            ValueError: If any `/prodonet/{id}` endpoint returns a non-mapping JSON payload.
+            KeyError: If any regulon ID is missing while `allow_missing=False`.
 
         Examples:
             <!-- live-network -->
@@ -980,27 +1011,18 @@ class ProdoricClient(Client):
                 assert len(regs) == 1
             ```
         """
-        raw_seq: Sequence[Any] = (
-            (network_ids,)
-            if isinstance(network_ids, (bytes, str, np.bytes_))
-            else (network_ids.tolist() if isinstance(network_ids, np.ndarray) else network_ids)
+        id_list = list(
+            dict.fromkeys(f"MX{int(cid):06d}" if cid.isdigit() else cid for cid in self._normalize_tokens(network_ids))
         )
-        id_list: list[str] = []
-        for nid in raw_seq:
-            clean_id = self._to_str(nid).strip()
-            if not clean_id:
-                continue
-            if clean_id.isdigit():
-                clean_id = f"MX{int(clean_id):06d}"
-            id_list.append(clean_id)
         if not id_list:
             return Regulons.empty()
 
-        def _fetch_one(clean_id: str) -> tuple[str, Mapping[str, Any]]:
-            data = self.get_json(f"prodonet/{urllib.parse.quote(clean_id)}")
-            if not isinstance(data, Mapping):
-                raise ValueError(f"Invalid PRODORIC prodonet payload for {clean_id!r}.")
-            return clean_id, data
+        def _fetch_one(clean_id: str) -> tuple[str, Mapping[str, Any] | None]:
+            data = self.get_json(f"prodonet/{urllib.parse.quote(clean_id)}", allow_404=True)
+            return clean_id, (data if isinstance(data, Mapping) else None)
 
-        pairs = self.map_concurrent(_fetch_one, id_list)
-        return self.parse_regulon_dicts(pairs)
+        fetched = self.map_concurrent(_fetch_one, id_list)
+        missing = [cid for cid, data in fetched if data is None]
+        self._check_missing(missing, label="PRODORIC regulon", allow_missing=allow_missing)
+        valid = [(cid, data) for cid, data in fetched if data is not None]
+        return self.parse_regulon_dicts(valid) if valid else Regulons.empty()

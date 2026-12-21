@@ -66,7 +66,8 @@ import urllib.parse
 import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from enum import IntEnum
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Literal, Self
+from urllib.error import HTTPError
 
 import numpy as np
 
@@ -428,13 +429,21 @@ class NcbiDatasetsClient(Client):
                 511145,
                 reference_only=True,
                 assembly_level=AssemblyLevel.COMPLETE_GENOME,
-                max_results=5,
+                limit=5,
             )
             assert len(reports) >= 1
         ```
     """
 
+    type SeqType = Literal["genome", "protein", "cds", "rna"]
+
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.ncbi.nlm.nih.gov/datasets/v2"
+    _SEQ_ARCHIVE_SPEC: ClassVar[dict[str, tuple[str, tuple[str, ...]]]] = {
+        "genome": ("GENOME_FASTA", (".fna", ".fa", ".fasta")),
+        "protein": ("PROT_FASTA", (".faa", ".fa", ".fasta")),
+        "cds": ("CDS_FASTA", (".fna", ".fa", ".fasta")),
+        "rna": ("RNA_FASTA", (".fna", ".fa", ".fasta")),
+    }
 
     def __init__(
         self,
@@ -460,20 +469,12 @@ class NcbiDatasetsClient(Client):
             headers={"Accept": "application/json"},
         )
 
-    @staticmethod
-    def _normalize_accessions(
-        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
-    ) -> list[str]:
-        if isinstance(accessions, (str, bytes, np.bytes_)):
-            return [s] if (s := Client._to_str(accessions).strip()) else []
-        raw_iter = accessions.tolist() if isinstance(accessions, np.ndarray) else accessions
-        return list(dict.fromkeys(s for item in raw_iter if (s := Client._to_str(item).strip())))
-
     # 1. Assembly Report Queries ---------------------------------------------------------------------------------------
     def fetch_reports(
         self,
-        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
+        accessions: Client.IdInput | Types.BytesArray,
         *,
+        allow_missing: bool = False,
         batch_size: int = 100,
     ) -> AssemblyReports:
         """Batch-fetch assembly reports for one or more `GCF_`/`GCA_` accessions.
@@ -483,11 +484,15 @@ class NcbiDatasetsClient(Client):
 
         Args:
             accessions: Single assembly accession, sequence of accessions, or 1D `BytesArray`.
+            allow_missing: If `False` (default), raise `KeyError` when any requested accession
+                returns no assembly report; if `True`, silently skip missing accessions.
             batch_size: Maximum number of accessions combined into each HTTP request.
 
         Returns:
-            Contiguous [`AssemblyReports`][baclib.client.ncbi.AssemblyReports] batch (empty if
-            no accessions match).
+            Contiguous [`AssemblyReports`][baclib.client.ncbi.AssemblyReports] batch.
+
+        Raises:
+            KeyError: If one or more accessions are not found while `allow_missing=False`.
 
         Examples:
             <!-- live-network -->
@@ -499,7 +504,7 @@ class NcbiDatasetsClient(Client):
                 assert reports[0].accession == b"GCF_000005845.2"
             ```
         """
-        if not (unique_accs := self._normalize_accessions(accessions)):
+        if not (unique_accs := self._normalize_tokens(accessions)):
             return AssemblyReports.empty()
 
         async def _fetch_chunk(chunk: Sequence[str]) -> list[Mapping[str, Any]]:
@@ -516,7 +521,21 @@ class NcbiDatasetsClient(Client):
         batches = self.map_batches(
             unique_accs, batch_size, _fetch_chunk, label="NCBI Datasets reports", report_single=True
         )
-        return AssemblyReports.from_raw_dicts(r for batch_res in batches for r in batch_res)
+        all_raw = [r for batch_res in batches for r in batch_res]
+        if not allow_missing:
+            found_tokens: set[str] = set()
+            for rep in all_raw:
+                for key in ("accession", "current_accession", "paired_accession"):
+                    if tok := str(rep.get(key) or "").strip().lower():
+                        found_tokens.add(tok)
+                        found_tokens.add(tok.partition(".")[0])
+            missing = [
+                acc
+                for acc in unique_accs
+                if acc.lower() not in found_tokens and acc.lower().partition(".")[0] not in found_tokens
+            ]
+            self._check_missing(missing, label="NCBI Datasets assembly", allow_missing=False)
+        return AssemblyReports.from_raw_dicts(all_raw)
 
     def search_by_taxon(
         self,
@@ -525,11 +544,11 @@ class NcbiDatasetsClient(Client):
         reference_only: bool = False,
         assembly_level: AssemblyLevel | Sequence[AssemblyLevel] | None = None,
         page_size: int = 1000,
-        max_results: int | None = None,
+        limit: int | None = None,
     ) -> AssemblyReports:
         """Query genome assembly reports for a taxon name or NCBI TaxID across paginated pages.
 
-        Follows `next_page_token` cursors until exhaustion or `max_results` is reached,
+        Follows `next_page_token` cursors until exhaustion or `limit` is reached,
         emitting progress updates to the active
         [`ProgressReporter`][baclib.client.progress.ProgressReporter].
 
@@ -541,11 +560,13 @@ class NcbiDatasetsClient(Client):
             assembly_level: Single [`AssemblyLevel`][baclib.client.ncbi.AssemblyLevel] or
                 sequence of levels restricting assembly completeness.
             page_size: Number of reports requested per page (clamped to `[1, 1000]`).
-            max_results: Optional hard cap on total assembly reports returned.
+            limit: Optional hard cap on total assembly reports returned.
 
         Returns:
             Contiguous [`AssemblyReports`][baclib.client.ncbi.AssemblyReports] batch.
         """
+        if limit is not None and limit <= 0:
+            return AssemblyReports.empty()
         if not (taxon_str := str(taxon) if isinstance(taxon, int) else self._to_str(taxon).strip()):
             return AssemblyReports.empty()
 
@@ -575,8 +596,8 @@ class NcbiDatasetsClient(Client):
                 for r in reps:
                     if isinstance(r, Mapping):
                         raw_reports.append(r)
-                        if max_results is not None and len(raw_reports) >= max_results:
-                            return AssemblyReports.from_raw_dicts(raw_reports[:max_results])
+                        if limit is not None and len(raw_reports) >= limit:
+                            return AssemblyReports.from_raw_dicts(raw_reports[:limit])
             if prog.is_active and (total_count := int(payload.get("total_count") or 0)) > 0:
                 prog.report(
                     min(1.0, len(raw_reports) / total_count),
@@ -589,87 +610,205 @@ class NcbiDatasetsClient(Client):
         return AssemblyReports.from_raw_dicts(raw_reports)
 
     # 2. In-Memory Sequence & Annotation Downloads ---------------------------------------------------------------------
-    def _download_archive_payload(
+    @staticmethod
+    def _extract_zip_members(
+        zip_bytes: bytes,
+        requested: Sequence[str],
+        suffixes: tuple[str, ...],
+    ) -> tuple[list[bytes], list[str]]:
+        """Extract matching non-empty archive members and detect unresolved accessions."""
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                extracted = [
+                    (info.filename, payload)
+                    for info in zf.infolist()
+                    if not info.is_dir()
+                    and info.filename.lower().endswith(suffixes)
+                    and (payload := zf.read(info.filename)).strip()
+                ]
+        except zipfile.BadZipFile:
+            return [], list(requested)
+        if not extracted:
+            return [], list(requested)
+        payloads = [p for _, p in extracted]
+        if len(requested) == 1:
+            return payloads, []
+        found_tokens: set[str] = set()
+        for fname, _ in extracted:
+            for seg in fname.replace("\\", "/").split("/"):
+                low = seg.lower()
+                found_tokens.add(low)
+                base = low.partition(".")[0]
+                if base.startswith(("gcf_", "gca_")):
+                    found_tokens.add(base)
+                    parts = low.split("_")
+                    if len(parts) >= 2:
+                        acc_tok = f"{parts[0]}_{parts[1]}"
+                        found_tokens.add(acc_tok)
+                        found_tokens.add(acc_tok.partition(".")[0])
+        missing = [
+            acc
+            for acc in requested
+            if acc.lower() not in found_tokens and acc.lower().partition(".")[0] not in found_tokens
+        ]
+        return payloads, missing
+
+    def _download_archive_members(
         self,
-        accession: str | bytes,
+        accessions: Client.IdInput | Types.BytesArray,
         annotation_type: str,
         suffixes: tuple[str, ...],
-    ) -> bytes:
-        """Stream an NCBI Datasets v2 ZIP package into memory and extract files matching `suffixes`."""
-        if not (acc_s := urllib.parse.quote(self._to_str(accession).strip())):
-            return b""
-        if not (
-            zip_bytes := self.get_bytes(
-                f"genome/accession/{acc_s}/download",
-                params={"include_annotation_type": annotation_type},
-                headers={"Accept": "application/zip"},
-                allow_404=True,
-            )
-        ):
-            return b""
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            chunks = [
-                zf.read(info.filename)
-                for info in zf.infolist()
-                if not info.is_dir() and info.filename.lower().endswith(suffixes)
-            ]
-        return b"\n".join(chunks)
+        *,
+        allow_missing: bool = False,
+        batch_size: int = 20,
+    ) -> list[bytes]:
+        """Download NCBI Datasets v2 ZIP package(s) in batches and extract matching file payloads."""
+        if not (unique_accs := self._normalize_tokens(accessions)):
+            return []
 
-    def fetch_genome_seqs(self, accession: str | bytes) -> Seqs:
-        """Download and parse genomic contig sequences (`GENOME_FASTA`) directly in memory.
+        async def _fetch_zip(accs: Sequence[str]) -> bytes:
+            joined = ",".join(urllib.parse.quote(acc) for acc in accs)
+            try:
+                return await self.aget_bytes(
+                    f"genome/accession/{joined}/download",
+                    params={"include_annotation_type": annotation_type},
+                    headers={"Accept": "application/zip"},
+                    allow_404=True,
+                )
+            except HTTPError as exc:
+                if exc.code == 400 and len(accs) > 1:
+                    return b""
+                raise
+
+        async def _fetch_chunk(chunk: Sequence[str]) -> tuple[list[bytes], list[str]]:
+            raw_zip = await _fetch_zip(chunk)
+            chunks, missing = self._extract_zip_members(raw_zip, chunk, suffixes) if raw_zip else ([], list(chunk))
+            if missing and len(chunk) > 1 and not chunks:
+                chunks, missing = [], []
+                for acc in chunk:
+                    one_zip = await _fetch_zip((acc,))
+                    one_chunks, one_missing = (
+                        self._extract_zip_members(one_zip, (acc,), suffixes) if one_zip else ([], [acc])
+                    )
+                    chunks.extend(one_chunks)
+                    missing.extend(one_missing)
+            return chunks, missing
+
+        results = self.map_batches(
+            unique_accs,
+            max(1, int(batch_size)),
+            _fetch_chunk,
+            label=f"NCBI Datasets {annotation_type}",
+            report_single=True,
+        )
+        all_chunks: list[bytes] = []
+        all_missing: list[str] = []
+        for chunks, missing in results:
+            all_chunks.extend(chunks)
+            all_missing.extend(missing)
+        self._check_missing(all_missing, label="NCBI Datasets assembly", allow_missing=allow_missing)
+        return all_chunks
+
+    def fetch_seqs(
+        self,
+        accessions: Client.IdInput | Types.BytesArray,
+        *,
+        seq_type: SeqType = "genome",
+        allow_missing: bool = False,
+        batch_size: int = 20,
+        truncate_id: bool = True,
+        uppercase: bool = True,
+    ) -> Seqs:
+        """Download and parse assembly FASTA sequences directly in memory into `Seqs`.
+
+        Batches one or more RefSeq (`GCF_*`) or GenBank (`GCA_*`) assembly accessions into
+        concurrent NCBI Datasets v2 ZIP downloads.
 
         Args:
-            accession: RefSeq (`GCF_*`) or GenBank (`GCA_*`) assembly accession.
+            accessions: Single assembly accession, sequence of accessions, or 1D `BytesArray`.
+            seq_type: Sequence archive type (`"genome"`, `"protein"`, `"cds"`, or `"rna"`).
+            allow_missing: If `False` (default), raise `KeyError` when any accession lacks
+                matching FASTA payloads; if `True`, silently skip missing accessions.
+            batch_size: Maximum number of accessions combined per ZIP download request.
+            truncate_id: If `True`, store only the first whitespace-delimited FASTA header token.
+            uppercase: If `True`, normalize sequence bytes to ASCII uppercase.
 
         Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of nucleotide contigs (empty on
-            HTTP 404 or missing FASTA member).
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch.
+
+        Raises:
+            ValueError: If `seq_type` is not one of `"genome"`, `"protein"`, `"cds"`, `"rna"`.
+            KeyError: If any accession is missing while `allow_missing=False`.
         """
-        if not (raw_fna := self._download_archive_payload(accession, "GENOME_FASTA", (".fna", ".fa", ".fasta"))):
+        if (spec := self._SEQ_ARCHIVE_SPEC.get(seq_type)) is None:
+            valid = ", ".join(repr(k) for k in self._SEQ_ARCHIVE_SPEC)
+            raise ValueError(f"Unsupported NCBI Datasets seq_type {seq_type!r}; expected one of: {valid}.")
+        ann_type, suffixes = spec
+        chunks = self._download_archive_members(
+            accessions, ann_type, suffixes, allow_missing=allow_missing, batch_size=batch_size
+        )
+        if not chunks:
             return Seqs.empty()
-        return FastaReader.parse_bytes(raw_fna)
+        return FastaReader.parse_bytes(b"\n".join(chunks), truncate_id=truncate_id, uppercase=uppercase)
 
-    def fetch_protein_seqs(self, accession: str | bytes) -> Seqs:
-        """Download and parse annotated protein sequences (`PROT_FASTA`) directly in memory.
-
-        Args:
-            accession: RefSeq (`GCF_*`) or GenBank (`GCA_*`) assembly accession.
-
-        Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of amino-acid sequences (empty on
-            HTTP 404 or missing protein FASTA).
-        """
-        if not (raw_faa := self._download_archive_payload(accession, "PROT_FASTA", (".faa", ".fa", ".fasta"))):
-            return Seqs.empty()
-        return FastaReader.parse_bytes(raw_faa)
-
-    def fetch_features(self, accession: str | bytes) -> Features:
+    def fetch_features(
+        self,
+        accessions: Client.IdInput | Types.BytesArray,
+        *,
+        allow_missing: bool = False,
+        batch_size: int = 20,
+    ) -> Features:
         """Download and parse GFF3 genomic annotations (`GENOME_GFF`) directly in memory.
 
         Args:
-            accession: RefSeq (`GCF_*`) or GenBank (`GCA_*`) assembly accession.
+            accessions: Single assembly accession, sequence of accessions, or 1D `BytesArray`.
+            allow_missing: If `False` (default), raise `KeyError` when any accession lacks GFF3
+                annotations; if `True`, silently skip missing accessions.
+            batch_size: Maximum number of accessions combined per ZIP download request.
 
         Returns:
             Contiguous [`Features`][baclib.seq.models.Features] batch parsed from GFF3 archive
-            entries (empty on HTTP 404 or missing GFF3 file).
-        """
-        if not (raw_gff := self._download_archive_payload(accession, "GENOME_GFF", (".gff", ".gff3"))):
-            return Features.empty()
-        return GffReader.parse_features(raw_gff)
+            entries.
 
-    def fetch_annotated_seqs(self, accession: str | bytes) -> AnnotatedSeqs:
+        Raises:
+            KeyError: If any accession is missing while `allow_missing=False`.
+        """
+        chunks = self._download_archive_members(
+            accessions, "GENOME_GFF", (".gff", ".gff3"), allow_missing=allow_missing, batch_size=batch_size
+        )
+        batches = [b for chunk in chunks if len(b := GffReader.parse_features(chunk)) > 0]
+        if not batches:
+            return Features.empty()
+        return batches[0] if len(batches) == 1 else Features.concat(batches)
+
+    def fetch_annotated_seqs(
+        self,
+        accessions: Client.IdInput | Types.BytesArray,
+        *,
+        allow_missing: bool = False,
+        batch_size: int = 20,
+    ) -> AnnotatedSeqs:
         """Download and parse GenBank genomic records (`GENOME_GBFF`) directly in memory.
 
         Args:
-            accession: RefSeq (`GCF_*`) or GenBank (`GCA_*`) assembly accession.
+            accessions: Single assembly accession, sequence of accessions, or 1D `BytesArray`.
+            allow_missing: If `False` (default), raise `KeyError` when any accession lacks
+                GenBank records; if `True`, silently skip missing accessions.
+            batch_size: Maximum number of accessions combined per ZIP download request.
 
         Returns:
             Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch pairing contig
             sequences, circularity flags, and GenBank features.
+
+        Raises:
+            KeyError: If any accession is missing while `allow_missing=False`.
         """
-        if not (raw_gbff := self._download_archive_payload(accession, "GENOME_GBFF", (".gbff", ".gbk", ".gb"))):
+        chunks = self._download_archive_members(
+            accessions, "GENOME_GBFF", (".gbff", ".gbk", ".gb"), allow_missing=allow_missing, batch_size=batch_size
+        )
+        if not chunks:
             return AnnotatedSeqs.empty()
-        return GenBankReader.parse_bytes(raw_gbff)
+        return GenBankReader.parse_bytes(b"\n".join(chunks))
 
 
 class NuccoreQuery(Struct):
@@ -830,6 +969,8 @@ class NcbiNuccoreClient(Client):
         ```
     """
 
+    type QueryInput = Client.IdLike | NuccoreQuery | Sequence[Client.IdLike | NuccoreQuery]
+
     DEFAULT_BASE_URL: ClassVar[str] = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
     def __init__(
@@ -838,6 +979,7 @@ class NcbiNuccoreClient(Client):
         *,
         base_url: str | bytes = DEFAULT_BASE_URL,
         timeout: float = 60.0,
+        max_concurrency: int = 2,
         polite_delay: float | None = None,
         recorder: Any | None = None,
     ) -> None:
@@ -848,10 +990,36 @@ class NcbiNuccoreClient(Client):
             base_url=base_url,
             user_agent="baclib-ncbi-nuccore-client/0.1",
             timeout=timeout,
-            max_concurrency=2,
+            max_concurrency=max_concurrency,
             polite_delay=eff_delay,
             recorder=recorder,
         )
+
+    @classmethod
+    def _normalize_queries(cls, queries: QueryInput | Types.BytesArray) -> list[NuccoreQuery]:
+        if isinstance(queries, NuccoreQuery):
+            return [queries]
+        if isinstance(queries, (str, bytes, np.bytes_)):
+            return list(dict.fromkeys(NuccoreQuery.parse_many(queries))) if cls._to_str(queries).strip() else []
+        raw_iter = queries.tolist() if isinstance(queries, np.ndarray) else queries
+        parsed: list[NuccoreQuery] = []
+        for item in raw_iter:
+            if isinstance(item, NuccoreQuery):
+                parsed.append(item)
+            elif tok := cls._to_str(item).strip():
+                parsed.extend(NuccoreQuery.parse_many(tok))
+        return list(dict.fromkeys(parsed))
+
+    @staticmethod
+    def _fasta_id_tokens(seqs: Seqs) -> set[str]:
+        tokens: set[str] = set()
+        for raw_id in seqs.ids.tolist():
+            sid = raw_id.decode("utf-8", errors="ignore").strip().lower()
+            for part in sid.split("|"):
+                if part:
+                    tokens.add(part)
+                    tokens.add(part.partition(".")[0])
+        return tokens
 
     def _efetch_params(
         self,
@@ -944,26 +1112,112 @@ class NcbiNuccoreClient(Client):
         raw = self.get_bytes("efetch.fcgi", params=params, allow_404=True)
         return raw if (raw and raw.lstrip().startswith(b">")) else b""
 
-    def fetch_annotated_seqs(self, query: str | bytes | NuccoreQuery) -> AnnotatedSeqs:
-        """Fetch and parse a `nuccore` record or slice into an `AnnotatedSeqs` batch.
+    def fetch_seqs(
+        self,
+        queries: QueryInput | Types.BytesArray,
+        *,
+        allow_missing: bool = False,
+        batch_size: int = 100,
+        truncate_id: bool = True,
+        uppercase: bool = True,
+    ) -> Seqs:
+        """Fetch one or more `nuccore` FASTA sequences or coordinate slices into `Seqs`.
 
-        Requests full GenBank (`gbwithparts`) annotations first and falls back to FASTA when
-        a GenBank record omits embedded sequence bases (such as master WGS records). For
-        single-record sliced queries, sets the sequence identifier to `canonical_spec`.
+        Batches unsliced forward accessions into comma-separated `efetch.fcgi` requests and
+        fetches sliced or reverse-complemented queries concurrently.
 
         Args:
-            query: Accession string/bytes (optionally sliced) or a
-                [`NuccoreQuery`][baclib.client.ncbi.NuccoreQuery].
+            queries: Single accession/slice string or bytes (supporting comma/semicolon-separated
+                specs), [`NuccoreQuery`][baclib.client.ncbi.NuccoreQuery], sequence of queries,
+                or 1D `BytesArray`.
+            allow_missing: If `False` (default), raise `KeyError` when any query returns no
+                sequence; if `True`, silently skip missing records.
+            batch_size: Maximum unsliced accessions combined into one `efetch.fcgi` call.
+            truncate_id: If `True`, store only the first whitespace-delimited FASTA header token
+                (and rewrite single sliced records to `canonical_spec`).
+            uppercase: If `True`, normalize sequence bytes to ASCII uppercase.
 
         Returns:
-            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch (empty if
-            neither GenBank nor FASTA retrieval succeeds).
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch.
 
         Raises:
-            ValueError: If `query` is a string/bytes that fails
-                [`NuccoreQuery.parse`][baclib.client.ncbi.NuccoreQuery.parse].
+            ValueError: If any accession specification fails `NuccoreQuery.parse`.
+            KeyError: If any query is missing while `allow_missing=False`.
         """
-        q = query if isinstance(query, NuccoreQuery) else NuccoreQuery.parse(query)
+        if not (qs := self._normalize_queries(queries)):
+            return Seqs.empty()
+
+        def _fetch_one(q: NuccoreQuery) -> tuple[Seqs, str | None]:
+            raw_fa = self.fetch_fasta_bytes(q)
+            if not raw_fa:
+                return Seqs.empty(), q.canonical_spec
+            fa_seqs = FastaReader.parse_bytes(raw_fa, truncate_id=truncate_id, uppercase=uppercase)
+            if len(fa_seqs) == 0:
+                return Seqs.empty(), q.canonical_spec
+            if truncate_id and (q.is_sliced or q.strand == Strand.REVERSE) and len(fa_seqs) == 1:
+                spec_b = q.canonical_spec.encode("ascii")
+                fa_seqs = fa_seqs.replace(ids=np.array([spec_b], dtype=f"|S{len(spec_b)}"))
+            return fa_seqs, None
+
+        if all(not q.is_sliced and q.strand == Strand.FORWARD for q in qs):
+
+            async def _fetch_chunk(chunk: Sequence[NuccoreQuery]) -> tuple[Seqs, list[str]]:
+                params: dict[str, str] = {
+                    "db": "nuccore",
+                    "id": ",".join(q.accession for q in chunk),
+                    "rettype": "fasta",
+                    "retmode": "text",
+                }
+                if self._ncbi_api_key:
+                    params["api_key"] = self._ncbi_api_key
+                try:
+                    raw = await self.aget_bytes("efetch.fcgi", params=params, allow_404=True)
+                except HTTPError as exc:
+                    if exc.code == 400 and len(chunk) > 1:
+                        raw = b""
+                    else:
+                        raise
+                if raw and raw.lstrip().startswith(b">"):
+                    parsed = FastaReader.parse_bytes(raw, truncate_id=truncate_id, uppercase=uppercase)
+                    found = self._fasta_id_tokens(parsed)
+                    missing = [
+                        q.canonical_spec
+                        for q in chunk
+                        if q.accession.lower() not in found and q.accession.lower().partition(".")[0] not in found
+                    ]
+                    return parsed, missing
+                if len(chunk) == 1:
+                    return Seqs.empty(), [chunk[0].canonical_spec]
+                parts: list[Seqs] = []
+                miss_list: list[str] = []
+                for q in chunk:
+                    one_seqs, one_miss = _fetch_one(q)
+                    if len(one_seqs) > 0:
+                        parts.append(one_seqs)
+                    if one_miss is not None:
+                        miss_list.append(one_miss)
+                combined = parts[0] if len(parts) == 1 else (Seqs.concat(parts) if parts else Seqs.empty())
+                return combined, miss_list
+
+            batch_res = self.map_batches(
+                qs, max(1, int(batch_size)), _fetch_chunk, label="NCBI nuccore FASTA", report_single=True
+            )
+            batches = [s for s, _ in batch_res if len(s) > 0]
+            all_missing = [m for _, ms in batch_res for m in ms]
+            self._check_missing(all_missing, label="NCBI nuccore", allow_missing=allow_missing)
+            if not batches:
+                return Seqs.empty()
+            return batches[0] if len(batches) == 1 else Seqs.concat(batches)
+
+        per_query = [_fetch_one(qs[0])] if len(qs) == 1 else self.map_concurrent(_fetch_one, qs)
+        batches = [s for s, _ in per_query if len(s) > 0]
+        all_missing = [m for _, m in per_query if m is not None]
+        self._check_missing(all_missing, label="NCBI nuccore", allow_missing=allow_missing)
+        if not batches:
+            return Seqs.empty()
+        return batches[0] if len(batches) == 1 else Seqs.concat(batches)
+
+    def _fetch_single_annotated(self, q: NuccoreQuery) -> AnnotatedSeqs:
         raw_gb = self.fetch_genbank_bytes(q)
         ann = GenBankReader.parse_bytes(raw_gb) if raw_gb else AnnotatedSeqs.empty()
         if len(ann) > 0 and int(ann.seqs.lengths.sum()) > 0:
@@ -983,3 +1237,44 @@ class NcbiNuccoreClient(Client):
         if len(ann) == len(fa_seqs):
             return ann.replace(seqs=fa_seqs)
         return AnnotatedSeqs.from_parts(fa_seqs)
+
+    def fetch_annotated_seqs(
+        self,
+        queries: QueryInput | Types.BytesArray,
+        *,
+        allow_missing: bool = False,
+    ) -> AnnotatedSeqs:
+        """Fetch and parse one or more `nuccore` records or slices into `AnnotatedSeqs`.
+
+        Requests full GenBank (`gbwithparts`) annotations first and falls back to FASTA when
+        a GenBank record omits embedded sequence bases (such as master WGS records). For
+        single-record sliced queries, sets the sequence identifier to `canonical_spec`.
+
+        Args:
+            queries: Single accession/slice string or bytes (supporting comma/semicolon-separated
+                specs), [`NuccoreQuery`][baclib.client.ncbi.NuccoreQuery], sequence of queries,
+                or 1D `BytesArray`.
+            allow_missing: If `False` (default), raise `KeyError` when any query yields no
+                sequence; if `True`, silently skip missing records.
+
+        Returns:
+            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
+
+        Raises:
+            ValueError: If any accession specification fails
+                [`NuccoreQuery.parse`][baclib.client.ncbi.NuccoreQuery.parse].
+            KeyError: If any query is missing while `allow_missing=False`.
+        """
+        if not (qs := self._normalize_queries(queries)):
+            return AnnotatedSeqs.empty()
+        fetched = (
+            [self._fetch_single_annotated(qs[0])]
+            if len(qs) == 1
+            else self.map_concurrent(self._fetch_single_annotated, qs)
+        )
+        missing = [q.canonical_spec for q, ann in zip(qs, fetched, strict=True) if len(ann) == 0]
+        self._check_missing(missing, label="NCBI nuccore", allow_missing=allow_missing)
+        non_empty = [ann for ann in fetched if len(ann) > 0]
+        if not non_empty:
+            return AnnotatedSeqs.empty()
+        return non_empty[0] if len(non_empty) == 1 else AnnotatedSeqs.concat(non_empty)

@@ -361,7 +361,13 @@ class StrainInfoClient(Client):
         """
         return self._search_ids(f"search/strain/cc/{urllib.parse.quote(self._to_str(collection_code).strip())}")
 
-    def fetch_passports(self, si_ids: Sequence[int] | Types.Int32Array, batch_size: int = 50) -> StrainPassports:
+    def fetch_passports(
+        self,
+        si_ids: Client.IntIdInput | Types.Int32Array | Types.UInt32Array,
+        *,
+        allow_missing: bool = False,
+        batch_size: int = 50,
+    ) -> StrainPassports:
         """Batch-fetch strain passports for one or more `SI-ID`s via `/v2/data/strain/max/{ids}`.
 
         Deduplicates positive `SI-ID`s, partitions them into chunks of `batch_size`, dispatches
@@ -369,11 +375,16 @@ class StrainInfoClient(Client):
         and packs all responses into a single SoA batch.
 
         Args:
-            si_ids: Sequence or 1D `int32` array of StrainInfo numeric IDs.
+            si_ids: Single integer `SI-ID`, sequence of IDs, or 1D `int32`/`uint32` array.
+            allow_missing: If `False` (default), raise `KeyError` when any requested `SI-ID` is
+                absent from the response; if `True`, silently skip missing IDs.
             batch_size: Maximum number of `SI-ID`s combined into a single HTTP request.
 
         Returns:
             Contiguous [`StrainPassports`][baclib.client.dsmz.StrainPassports] batch.
+
+        Raises:
+            KeyError: If any requested `SI-ID` is missing while `allow_missing=False`.
 
         Examples:
             <!-- live-network -->
@@ -385,8 +396,7 @@ class StrainInfoClient(Client):
                 assert len(passports) >= 1
             ```
         """
-        raw_seq = si_ids.tolist() if isinstance(si_ids, np.ndarray) else si_ids
-        if not (unique_ids := list(dict.fromkeys(v for x in raw_seq if (v := int(x)) > 0))):
+        if not (unique_ids := self._normalize_int_ids(si_ids, positive_only=True)):
             return StrainPassports.empty()
 
         async def _fetch_chunk(chunk: Sequence[int]) -> list[dict[str, Any]]:
@@ -398,9 +408,14 @@ class StrainInfoClient(Client):
         batches = self.map_batches(
             unique_ids, batch_size, _fetch_chunk, label="StrainInfo passports", report_single=True
         )
-        return StrainPassports.from_raw_dicts(d for res in batches for d in res)
+        passports = StrainPassports.from_raw_dicts(d for res in batches for d in res)
+        if not allow_missing:
+            found = set(passports.si_ids.tolist())
+            missing = [str(uid) for uid in unique_ids if uid not in found]
+            self._check_missing(missing, label="StrainInfo SI-ID", allow_missing=False)
+        return passports
 
-    def fetch_taxon_passports(self, taxon_name: str | bytes, batch_size: int = 50) -> StrainPassports:
+    def fetch_taxon_passports(self, taxon_name: str | bytes, *, batch_size: int = 50) -> StrainPassports:
         """Search all strains for `taxon_name` and batch-fetch their full strain passports.
 
         Args:
@@ -412,4 +427,4 @@ class StrainInfoClient(Client):
             Contiguous [`StrainPassports`][baclib.client.dsmz.StrainPassports] batch for all
             matching strains.
         """
-        return self.fetch_passports(self.search_by_taxon(taxon_name), batch_size=batch_size)
+        return self.fetch_passports(self.search_by_taxon(taxon_name), allow_missing=True, batch_size=batch_size)

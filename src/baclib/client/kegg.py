@@ -431,7 +431,7 @@ class KeggClient(Client):
 
     Supports raw REST primitives as well as higher-level SoA loaders for flatfile records
     ([`fetch_entries`][baclib.client.kegg.KeggClient.fetch_entries]), nucleotide/protein
-    sequences ([`fetch_sequences`][baclib.client.kegg.KeggClient.fetch_sequences]), and
+    sequences ([`fetch_seqs`][baclib.client.kegg.KeggClient.fetch_seqs]), and
     reconstructed metabolic graphs ([`fetch_pathways`][baclib.client.kegg.KeggClient.fetch_pathways]).
 
     Attributes:
@@ -444,7 +444,7 @@ class KeggClient(Client):
 
         with KeggClient() as client:
             ko_entries = client.fetch_entries(["K02847", "K00844"])
-            seqs = client.fetch_sequences(["eco:b0002"], seq_type="aaseq")
+            seqs = client.fetch_seqs(["eco:b0002"], seq_type="aaseq")
             assert len(ko_entries) == 2
             assert len(seqs) == 1
         ```
@@ -452,8 +452,6 @@ class KeggClient(Client):
 
     type GetOption = Literal["aaseq", "ntseq", "image", "image2x", "conf", "kgml", "json"]
     type FindOption = Literal["formula", "exact_mass", "mol_weight", "nop"]
-    type IdLike = bytes | str | np.bytes_
-    type IdInput = IdLike | Sequence[IdLike]
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://rest.kegg.jp"
     _MAX_GET_BATCH: ClassVar[int] = 10
@@ -490,7 +488,7 @@ class KeggClient(Client):
         )
 
     @staticmethod
-    def _clean_token(val: IdLike) -> bytes:
+    def _clean_token(val: Client.IdLike) -> bytes:
         if isinstance(val, bytes):
             return val.strip()
         if isinstance(val, str):
@@ -498,7 +496,7 @@ class KeggClient(Client):
         return bytes(val).strip()
 
     @classmethod
-    def _normalize_entries(cls, entries: IdInput | Types.BytesArray) -> list[bytes]:
+    def _normalize_entries(cls, entries: Client.IdInput | Types.BytesArray) -> list[bytes]:
         if isinstance(entries, (bytes, str, np.bytes_)):
             raw_items: Iterable[Any] = (cls._clean_token(entries),)
         elif isinstance(entries, np.ndarray):
@@ -543,7 +541,7 @@ class KeggClient(Client):
         return [raw for raw in self.map_batches(ids, batch_size, _fetch_chunk, label=f"KEGG {op}") if raw]
 
     # Core REST Operations (`info`, `list`, `find`, `get`, `conv`, `link`) ---------------------------------------------
-    def info(self, database: IdLike = b"kegg") -> bytes:
+    def info(self, database: Client.IdLike = b"kegg") -> bytes:
         """Fetch release version and entry statistics via `/info/{database}`.
 
         Translates legacy `b"organism"` requests to `b"genome"` automatically.
@@ -562,7 +560,7 @@ class KeggClient(Client):
         return self.get_bytes(f"info/{self._quote_token(b'genome' if db == b'organism' else db)}", allow_404=True)
 
     def list_entries(
-        self, target: IdInput | Types.BytesArray, *, org: IdLike | None = None, batch_size: int = 100
+        self, target: Client.IdInput | Types.BytesArray, *, org: Client.IdLike | None = None, batch_size: int = 100
     ) -> KeggPairs:
         """List entries in a KEGG database or resolve metadata for explicit entry IDs via `/list`.
 
@@ -616,7 +614,7 @@ class KeggClient(Client):
             return KeggOrganisms.from_tsv_bytes(genome_raw, brite_raw=brite_raw)
         return KeggOrganisms.from_tsv_bytes(self.get_bytes("list/genome", allow_404=True))
 
-    def find(self, database: IdLike, query: IdLike, *, option: FindOption | None = None) -> KeggPairs:
+    def find(self, database: Client.IdLike, query: Client.IdLike, *, option: FindOption | None = None) -> KeggPairs:
         """Search a KEGG database by keyword, formula, or molecular mass via `/find`.
 
         Args:
@@ -640,7 +638,7 @@ class KeggClient(Client):
         return KeggPairs.from_tsv_bytes(self.get_bytes(endpoint, allow_404=True))
 
     def get(
-        self, dbentries: IdInput | Types.BytesArray, *, option: GetOption | None = None, batch_size: int = 10
+        self, dbentries: Client.IdInput | Types.BytesArray, *, option: GetOption | None = None, batch_size: int = 10
     ) -> bytes:
         """Fetch raw `/get/<dbentries>[/<option>]` payload bytes in KEGG-compliant batches.
 
@@ -662,8 +660,8 @@ class KeggClient(Client):
     def _pair_operation(
         self,
         op: Literal["conv", "link"],
-        target_db: IdLike,
-        source: IdInput | Types.BytesArray,
+        target_db: Client.IdLike,
+        source: Client.IdInput | Types.BytesArray,
         *,
         batch_size: int = 100,
     ) -> KeggPairs:
@@ -682,7 +680,9 @@ class KeggClient(Client):
         )
         return KeggPairs.from_tsv_bytes(chunks)
 
-    def conv(self, target_db: IdLike, source: IdInput | Types.BytesArray, *, batch_size: int = 100) -> KeggPairs:
+    def conv(
+        self, target_db: Client.IdLike, source: Client.IdInput | Types.BytesArray, *, batch_size: int = 100
+    ) -> KeggPairs:
         """Convert identifiers between KEGG and external databases via `/conv/{target_db}/{source}`.
 
         Args:
@@ -698,7 +698,9 @@ class KeggClient(Client):
         """
         return self._pair_operation("conv", target_db, source, batch_size=batch_size)
 
-    def link(self, target_db: IdLike, source: IdInput | Types.BytesArray, *, batch_size: int = 100) -> KeggPairs:
+    def link(
+        self, target_db: Client.IdLike, source: Client.IdInput | Types.BytesArray, *, batch_size: int = 100
+    ) -> KeggPairs:
         """Retrieve cross-database relationships via `/link/{target_db}/{source}`.
 
         Args:
@@ -716,28 +718,54 @@ class KeggClient(Client):
         return self._pair_operation("link", target_db, source, batch_size=batch_size)
 
     # High-Level Domain Helpers ----------------------------------------------------------------------------------------
-    def fetch_entries(self, dbentries: IdInput | Types.BytesArray, *, batch_size: int = 10) -> KeggEntries:
+    def fetch_entries(
+        self,
+        dbentries: Client.IdInput | Types.BytesArray,
+        *,
+        allow_missing: bool = False,
+        batch_size: int = 10,
+    ) -> KeggEntries:
         """Fetch and parse one or more KEGG flatfile records into a `KeggEntries` batch.
 
         Args:
             dbentries: Single KEGG entry ID, sequence of IDs, or 1D `BytesArray` (e.g.
                 `["K02847", "R00200"]`).
+            allow_missing: If `False` (default), raise `KeyError` when any requested entry is
+                missing from the response; if `True`, silently skip missing entries.
             batch_size: Maximum entries requested per `/get` call (clamped to `[1, 10]`).
 
         Returns:
             Contiguous [`KeggEntries`][baclib.client.kegg.KeggEntries] SoA batch.
+
+        Raises:
+            KeyError: If any entry is missing while `allow_missing=False`.
         """
         ids = self._normalize_entries(dbentries)
         if not ids:
             return KeggEntries.empty()
         eff_batch = min(max(1, int(batch_size)), self._MAX_GET_BATCH)
-        return KeggEntries.from_flatfile_bytes(self._batched_get_bytes("get", ids, batch_size=eff_batch))
+        entries = KeggEntries.from_flatfile_bytes(self._batched_get_bytes("get", ids, batch_size=eff_batch))
+        if not allow_missing:
+            found: set[bytes] = set()
+            for eid in entries.entry_ids.tolist():
+                low = bytes(eid).strip().lower()
+                if low:
+                    found.add(low)
+                    found.add(self._strip_kegg_prefix(low))
+            missing = [
+                req.decode("utf-8", errors="ignore")
+                for req in ids
+                if req.lower() not in found and self._strip_kegg_prefix(req.lower()) not in found
+            ]
+            self._check_missing(missing, label="KEGG entry", allow_missing=False)
+        return entries
 
-    def fetch_sequences(
+    def fetch_seqs(
         self,
-        dbentries: IdInput | Types.BytesArray,
+        dbentries: Client.IdInput | Types.BytesArray,
         *,
         seq_type: Literal["aaseq", "ntseq"] = "aaseq",
+        allow_missing: bool = False,
         batch_size: int = 10,
         truncate_id: bool = True,
         uppercase: bool = True,
@@ -747,19 +775,41 @@ class KeggClient(Client):
         Args:
             dbentries: One or more KEGG gene identifiers (e.g. `["eco:b0002", "eco:b0003"]`).
             seq_type: Sequence alphabet suffix (`"aaseq"` for protein, `"ntseq"` for DNA).
+            allow_missing: If `False` (default), raise `KeyError` when any requested identifier
+                returns no FASTA sequence; if `True`, silently skip missing identifiers.
             batch_size: Maximum entries requested per `/get` call (clamped to `[1, 10]`).
             truncate_id: If `True`, keep only the first whitespace-delimited FASTA header token.
             uppercase: If `True`, normalize sequence bytes to ASCII uppercase.
 
         Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch (empty if no sequences returned).
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch.
+
+        Raises:
+            KeyError: If any sequence is missing while `allow_missing=False`.
         """
-        raw_fasta = self.get(dbentries, option=seq_type, batch_size=batch_size)
-        return (
+        ids = self._normalize_entries(dbentries)
+        if not ids:
+            return Seqs.empty()
+        raw_fasta = self.get(ids, option=seq_type, batch_size=batch_size)
+        seqs = (
             Seqs.empty()
             if not raw_fasta
             else FastaReader.parse_bytes(raw_fasta, truncate_id=truncate_id, uppercase=uppercase)
         )
+        if not allow_missing:
+            found: set[bytes] = set()
+            for sid in seqs.ids.tolist():
+                low = bytes(sid).strip().lower()
+                if low:
+                    found.add(low)
+                    found.add(self._strip_kegg_prefix(low))
+            missing = [
+                req.decode("utf-8", errors="ignore")
+                for req in ids
+                if req.lower() not in found and self._strip_kegg_prefix(req.lower()) not in found
+            ]
+            self._check_missing(missing, label="KEGG sequence", allow_missing=False)
+        return seqs
 
     # Chemical Structure & Pathway Synthesis Helpers -------------------------------------------------------------------
     @staticmethod
@@ -934,9 +984,10 @@ class KeggClient(Client):
 
     def fetch_pathways(
         self,
-        pathway_ids: IdInput | Types.BytesArray,
+        pathway_ids: Client.IdInput | Types.BytesArray,
         *,
         include_cofactors: bool = True,
+        allow_missing: bool = False,
         batch_size: int = 10,
     ) -> Pathways:
         """Fetch and synthesize CSR metabolic `Pathways` graphs from KEGG Pathway or Module IDs.
@@ -951,11 +1002,16 @@ class KeggClient(Client):
             include_cofactors: If `True`, retain ubiquitous cofactors (ATP, NAD, H2O, etc.)
                 tagged as `TransitionRole.COFACTOR` and expand reactions using full `EQUATION`
                 stoichiometry; if `False`, filter out ubiquitous cofactors.
+            allow_missing: If `False` (default), raise `KeyError` when any requested pathway or
+                module ID is missing; if `True`, silently skip missing IDs.
             batch_size: Maximum entry IDs requested per `/get` call (clamped to `[1, 10]`).
 
         Returns:
             CSR-backed [`Pathways`][baclib.graph.pathway.Pathways] batch with 2D coordinates,
             metabolite roles, and DNF reaction-catalyst catalogs.
+
+        Raises:
+            KeyError: If any pathway or module ID is missing while `allow_missing=False`.
 
         Examples:
             <!-- live-network -->
@@ -973,7 +1029,7 @@ class KeggClient(Client):
         ):
             return Pathways.empty()
 
-        pw_entries = self.fetch_entries(clean_pw_ids, batch_size=batch_size)
+        pw_entries = self.fetch_entries(clean_pw_ids, allow_missing=allow_missing, batch_size=batch_size)
         entry_by_id: dict[bytes, KeggEntry] = {self._strip_kegg_prefix(e.entry_id): e for e in pw_entries}
 
         map_pids = [p for p in clean_pw_ids if not (p.startswith(b"M") and len(p) == 6 and p[1:].isdigit())]

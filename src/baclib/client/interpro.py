@@ -838,15 +838,9 @@ class InterProClient(Client):
             params["integrated"] = int_str
         return params
 
-    @staticmethod
-    def _coerce_accessions_seq(accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray) -> Sequence[Any]:
-        if isinstance(accessions, (str, bytes, np.bytes_)):
-            return (accessions,)
-        return accessions.tolist() if isinstance(accessions, np.ndarray) else accessions
-
     def fetch_entries(
         self,
-        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
+        accessions: Client.IdInput | Types.BytesArray,
         *,
         allow_missing: bool = False,
     ) -> InterProEntries:
@@ -858,25 +852,21 @@ class InterProClient(Client):
         Args:
             accessions: Single accession (`"IPR003439"`, `"PF00005.31"`, `"ncbifam:NF000181"`),
                 sequence of accessions, or 1D `BytesArray`.
-            allow_missing: If `False` (default), raise `ValueError` for unrecognized accessions
+            allow_missing: If `False` (default), raise `KeyError` for unrecognized accessions
                 or HTTP 404/204 misses; if `True`, silently skip missing entries.
 
         Returns:
             Contiguous [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
 
         Raises:
-            ValueError: If any accession cannot be parsed or is not found when
+            KeyError: If any accession cannot be parsed or is not found when
                 `allow_missing=False`.
         """
-        raw_seq = self._coerce_accessions_seq(accessions)
         targets: list[tuple[InterProDb, str]] = []
         seen: set[tuple[InterProDb, str]] = set()
         invalid: list[str] = []
 
-        for item in raw_seq:
-            raw_tok = self._to_str(item).strip()
-            if not raw_tok:
-                continue
+        for raw_tok in self._normalize_tokens(accessions):
             db, canon = InterProEntries.parse_accession(raw_tok)
             if db == InterProDb.UNKNOWN or not canon:
                 invalid.append(raw_tok)
@@ -887,7 +877,7 @@ class InterProClient(Client):
                 targets.append(key)
 
         if invalid and not allow_missing:
-            raise ValueError(f"Unrecognized InterPro accession(s): {', '.join(invalid)}")
+            raise KeyError(f"Unrecognized InterPro accession(s): {', '.join(invalid)}")
         if not targets:
             return InterProEntries.empty()
 
@@ -902,8 +892,7 @@ class InterProClient(Client):
         missing = [
             f"{db.to_api_str()}:{acc}" for (db, acc), data in zip(targets, payloads, strict=True) if data is None
         ]
-        if missing and not allow_missing:
-            raise ValueError(f"InterPro entries not found (HTTP 404/204): {', '.join(missing)}")
+        self._check_missing(missing, label="InterPro entry", allow_missing=allow_missing)
 
         valid_dicts = [d for d in payloads if d is not None]
         return InterProEntries.from_raw_dicts(valid_dicts) if valid_dicts else InterProEntries.empty()
@@ -1055,7 +1044,7 @@ class InterProClient(Client):
 
     def resolve_hmm_targets(
         self,
-        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
+        accessions: Client.IdInput | Types.BytesArray,
         *,
         sources: Sequence[InterProDb | str | bytes | int] | None = None,
         prefer_single: bool = False,
@@ -1074,28 +1063,24 @@ class InterProClient(Client):
             prefer_single: If `True`, stop expanding an `IPR*` entry after the highest-priority
                 source database with at least one signature is matched.
             allow_missing: If `True`, ignore unsupported accessions and unresolved `IPR*`
-                umbrellas instead of raising `ValueError`.
+                umbrellas instead of raising `KeyError`.
 
         Returns:
             Deduplicated list of `(InterProDb, canonical_accession)` pairs ready for HMM
             download.
 
         Raises:
-            ValueError: If `sources` contains a non-HMMER3 database or if any input cannot be
-                resolved when `allow_missing=False`.
+            ValueError: If `sources` contains a non-HMMER3 database.
+            KeyError: If any input accession cannot be resolved when `allow_missing=False`.
         """
         resolved_sources = self._normalize_hmm_sources(sources)
-        raw_seq = self._coerce_accessions_seq(accessions)
 
         parsed_inputs: list[tuple[InterProDb, str, str]] = []
         ipr_keys: list[str] = []
         ipr_seen: set[str] = set()
         invalid: list[str] = []
 
-        for item in raw_seq:
-            raw_tok = self._to_str(item).strip()
-            if not raw_tok:
-                continue
+        for raw_tok in self._normalize_tokens(accessions):
             db, canon = InterProEntries.parse_accession(raw_tok)
             if db == InterProDb.INTERPRO:
                 parsed_inputs.append((db, canon, raw_tok))
@@ -1108,7 +1093,7 @@ class InterProClient(Client):
                 invalid.append(raw_tok)
 
         if invalid and not allow_missing:
-            raise ValueError(f"Accession(s) do not map to an HMMER3-backed InterPro database: {', '.join(invalid)}")
+            raise KeyError(f"Accession(s) do not map to an HMMER3-backed InterPro database: {', '.join(invalid)}")
 
         ipr_map: dict[str, dict[str, Any] | None] = {}
         if ipr_keys:
@@ -1157,7 +1142,7 @@ class InterProClient(Client):
 
         if unresolved_iprs and not allow_missing:
             src_names = ", ".join(s.to_api_str() for s in resolved_sources)
-            raise ValueError(
+            raise KeyError(
                 f"InterPro umbrella accession(s) missing or have no member HMMs in ({src_names}): "
                 f"{', '.join(unresolved_iprs)}"
             )
@@ -1166,7 +1151,7 @@ class InterProClient(Client):
 
     def fetch_hmms(
         self,
-        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
+        accessions: Client.IdInput | Types.BytesArray,
         *,
         sources: Sequence[InterProDb | str | bytes | int] | None = None,
         prefer_single: bool = False,
@@ -1191,7 +1176,8 @@ class InterProClient(Client):
             profile-HMM scanning.
 
         Raises:
-            ValueError: If any target fails resolution or returns no valid HMMER3 payload when
+            ValueError: If `sources` contains a non-HMMER3 database.
+            KeyError: If any target fails resolution or returns no valid HMMER3 payload when
                 `allow_missing=False`.
 
         Examples:
@@ -1223,8 +1209,7 @@ class InterProClient(Client):
         )
 
         missing = [f"{db.to_api_str()}:{acc}" for (db, acc), blob in zip(targets, raw_blobs, strict=True) if not blob]
-        if missing and not allow_missing:
-            raise ValueError(f"HMMER3 profile(s) not found on InterPro: {', '.join(missing)}")
+        self._check_missing(missing, label="InterPro HMM", allow_missing=allow_missing)
 
         valid_pairs = [(acc.encode("ascii"), blob) for (_, acc), blob in zip(targets, raw_blobs, strict=True) if blob]
         if not valid_pairs:

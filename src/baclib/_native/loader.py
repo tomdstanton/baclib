@@ -298,6 +298,8 @@ class Native:
             ("bl_ragged_expand_offsets_u32", [vp, vp, sz, sz, vp], None),
             ("bl_ragged_expand_indices", [vp, sz, vp, vp, vp, sz, sz, vp], None),
             ("bl_ragged_gather_bytes", [vp, sz, sz, vp, sz, vp, vp, vp, sz, sz, vp], None),
+            ("bl_ragged_pad_2d_bytes", [vp, sz, sz, vp, vp, sz, sz, vp, vp, vp, vp], None),
+            ("bl_seqs_tokenize_2d_u8", [BlSeqsView, vp, sz, u8, vp, vp, vp], None),
             ("bl_bucket_by_u32", [vp, sz, sz, p_buf, p_buf], None),
             ("bl_ragged_reduce_f64", [vp, sz, sz, vp, vp, sz, i32, vp], None),
             ("bl_ragged_compress_bytes", [vp, sz, sz, vp, vp, sz, vp, sz, u8, p_buf, p_buf, p_buf], None),
@@ -728,6 +730,76 @@ class Native:
             cls.ptr(out),
         )
         return out
+
+    @classmethod
+    def ragged_pad_2d(
+        cls,
+        data: np.ndarray[Any, Any],
+        offsets: Types.Int32Array,
+        lengths: Types.Int32Array,
+        width: int,
+        pad_scalar: np.ndarray[Any, Any],
+    ) -> tuple[np.ndarray[Any, Any], Types.BoolArray[int, int], Types.Int32Array]:
+        r"""Pad and right-truncate a 1D ragged tape into dense `(N, width)` values, boolean mask, and clipped lengths."""
+        n_recs = len(offsets)
+        w = max(int(width), 0)
+        values = np.empty((n_recs, w), dtype=data.dtype)
+        mask_u8 = np.empty((n_recs, w), dtype=np.uint8)
+        clipped = np.empty(n_recs, dtype=np.int32)
+        if n_recs > 0:
+            src_c = np.ascontiguousarray(data)
+            offs_c = np.ascontiguousarray(offsets, dtype=np.int32)
+            lens_c = np.ascontiguousarray(lengths, dtype=np.int32)
+            pad_c = np.ascontiguousarray(pad_scalar, dtype=data.dtype)
+            cls.lib().bl_ragged_pad_2d_bytes(
+                cls.ptr(src_c),
+                int(src_c.shape[0]),
+                int(src_c.dtype.itemsize),
+                cls.ptr(offs_c),
+                cls.ptr(lens_c),
+                n_recs,
+                w,
+                cls.ptr(pad_c),
+                cls.ptr(values),
+                cls.ptr(mask_u8),
+                cls.ptr(clipped),
+            )
+        mask = mask_u8.view(np.bool_)
+        values.flags.writeable = False
+        mask.flags.writeable = False
+        clipped.flags.writeable = False
+        return values, mask, clipped
+
+    @classmethod
+    def seqs_tokenize_2d(
+        cls,
+        seqs_batch: Any,
+        lut: Types.UInt8Array,
+        width: int,
+        pad_val: int,
+    ) -> tuple[Types.UInt8Array[int, int], Types.BoolArray[int, int], Types.Int32Array]:
+        r"""Fused SIMD LUT tokenization and right-padding of a `Seqs` batch into `(N, width)` `uint8` tokens and mask."""
+        n_seqs = len(seqs_batch.offsets)
+        w = max(int(width), 0)
+        tokens = np.empty((n_seqs, w), dtype=np.uint8)
+        mask_u8 = np.empty((n_seqs, w), dtype=np.uint8)
+        clipped = np.empty(n_seqs, dtype=np.int32)
+        if n_seqs > 0:
+            lut_c = np.ascontiguousarray(lut, dtype=np.uint8)
+            cls.lib().bl_seqs_tokenize_2d_u8(
+                cls.seqs_view(seqs_batch),
+                cls.ptr(lut_c),
+                w,
+                int(pad_val) & 0xFF,
+                cls.ptr(tokens),
+                cls.ptr(mask_u8),
+                cls.ptr(clipped),
+            )
+        mask = mask_u8.view(np.bool_)
+        tokens.flags.writeable = False
+        mask.flags.writeable = False
+        clipped.flags.writeable = False
+        return tokens, mask, clipped
 
     @classmethod
     def bucket_by_u32(

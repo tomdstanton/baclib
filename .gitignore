@@ -218,3 +218,4 @@ __marimo__/
 /rust/target/
 src/baclib/_version.py
 src/baclib/_native/_baclib_core.*
+notebooks/

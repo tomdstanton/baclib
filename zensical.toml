@@ -152,7 +152,7 @@ full_output = "llms-full.txt"
   { "benchmarks.md" = "Throughput, latency, and zero-copy Struct/View footprint benchmarks across baclib's Rust SIMD kernels" },
 ]
 "Tutorials" = [
-  { "tutorials/jax.md" = "Out-of-core sequence DataLoaders, strobemer bags, synteny GNNs, and zero-reformat CSR/PyTree workflows with JAX" },
+  { "tutorials/ml.md" = "Out-of-core sequence Tokenizers, DataLoaders, strobemer bags, synteny GNNs, and zero-copy tensor bridges for JAX, PyTorch, and Apple MLX" },
 ]
 "Python API" = [
   "reference/**/*.md",

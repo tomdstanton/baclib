@@ -62,7 +62,7 @@ import numpy as np
 from baclib.client.base import Client
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.fasta import FastaReader, FastaWriter
-from baclib.seq.models import Seqs
+from baclib.seq.models import Seq, Seqs
 from baclib.struct import Batch, Column, View
 from baclib.types import Types
 
@@ -1102,11 +1102,31 @@ class BIGSdbClient(Client):
         stream = self.stream_reader("GET", endpoint, params=params, headers={"Accept": "text/plain"}, decompress=True)
         return FastaReader(stream, truncate_id=truncate_id, uppercase=uppercase)
 
-    def _fetch_fasta(
-        self, endpoint: str, *, params: dict[str, str] | None = None, truncate_id: bool = True, uppercase: bool = True
+    def _fetch_fasta_batch(
+        self,
+        items: Sequence[tuple[str, str]],
+        *,
+        label: str,
+        params: dict[str, str] | None = None,
+        allow_missing: bool = False,
+        truncate_id: bool = True,
+        uppercase: bool = True,
     ) -> Seqs:
-        raw = self.get_bytes(endpoint, params=params, headers={"Accept": "text/plain"}, allow_404=True, decompress=True)
-        return FastaReader.parse_bytes(raw, truncate_id=truncate_id, uppercase=uppercase)
+        if not items:
+            return Seqs.empty()
+        hdrs = {"Accept": "text/plain"}
+        blobs = (
+            [self.get_bytes(items[0][1], params=params, headers=hdrs, allow_404=True, decompress=True)]
+            if len(items) == 1
+            else self.map_concurrent(
+                lambda pair: self.get_bytes(pair[1], params=params, headers=hdrs, allow_404=True, decompress=True),
+                items,
+            )
+        )
+        missing = [tok for (tok, _), raw in zip(items, blobs, strict=True) if not raw.strip()]
+        self._check_missing(missing, label=label, allow_missing=allow_missing)
+        joined = b"\n".join(raw for raw in blobs if raw.strip())
+        return FastaReader.parse_bytes(joined, truncate_id=truncate_id, uppercase=uppercase) if joined else Seqs.empty()
 
     # Databases & Schemes ----------------------------------------------------------------------------------------------
     def list_databases(self) -> BigsdbDatabases:
@@ -1147,18 +1167,6 @@ class BIGSdbClient(Client):
             self.get_json(f"db/{self._quote_token(database, 'database')}/schemes", params=params)
         )
 
-    def get_scheme_loci_names(self, database: bytes | str, scheme_id: int) -> Types.BytesArray:
-        """Fetch the ordered 1D `BytesArray` of locus names belonging to `scheme_id`.
-
-        Args:
-            database: BIGSdb `seqdef` database slug.
-            scheme_id: Integer scheme identifier.
-
-        Returns:
-            1D fixed-width `BytesArray` of locus identifiers.
-        """
-        return self.list_loci(database, scheme_id=int(scheme_id)).ids
-
     def list_loci(
         self,
         database: bytes | str,
@@ -1188,32 +1196,35 @@ class BIGSdbClient(Client):
     def fetch_loci(
         self,
         database: bytes | str,
-        loci: bytes | str | Sequence[bytes | str] | Types.BytesArray,
+        loci: Client.IdInput | Types.BytesArray,
+        *,
+        allow_missing: bool = False,
     ) -> BigsdbLoci:
         """Concurrently fetch detailed locus metadata for one or more locus names.
 
         Args:
             database: BIGSdb `seqdef` database slug.
             loci: Single locus name, sequence of locus names, or 1D `BytesArray`.
+            allow_missing: If `False` (default), raise `KeyError` when any locus returns HTTP
+                404; if `True`, silently skip missing loci.
 
         Returns:
             Contiguous [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch populated with
             per-locus `data_type`, `allele_count`, and length fields.
+
+        Raises:
+            KeyError: If any locus is missing while `allow_missing=False`.
         """
-        raw_seq: Sequence[Any] = (
-            (loci,)
-            if isinstance(loci, (bytes, str, np.bytes_))
-            else (loci.tolist() if isinstance(loci, np.ndarray) else loci)
-        )
-        clean_loci = [tok for loc in raw_seq if (tok := self._to_str(loc).strip())]
-        if not clean_loci:
+        if not (clean_loci := self._normalize_tokens(loci)):
             return BigsdbLoci.empty()
         db_q = self._quote_token(database, "database")
         payloads = self.map_concurrent(
-            lambda loc: self.get_json(f"db/{db_q}/loci/{self._quote_token(loc, 'locus')}"),
+            lambda loc: self.get_json(f"db/{db_q}/loci/{self._quote_token(loc, 'locus')}", allow_404=True),
             clean_loci,
         )
-        return BigsdbLoci.from_raw_items(payloads)
+        missing = [loc for loc, p in zip(clean_loci, payloads, strict=True) if not isinstance(p, Mapping)]
+        self._check_missing(missing, label="BIGSdb locus", allow_missing=allow_missing)
+        return BigsdbLoci.from_raw_items(p for p in payloads if isinstance(p, Mapping))
 
     # Allele FASTA & Profile Matrices ----------------------------------------------------------------------------------
     def stream_locus_alleles(
@@ -1235,21 +1246,42 @@ class BIGSdbClient(Client):
         return self._stream_fasta(ep, truncate_id=truncate_id, uppercase=uppercase)
 
     def fetch_locus_alleles(
-        self, database: bytes | str, locus: bytes | str, *, truncate_id: bool = True, uppercase: bool = True
+        self,
+        database: bytes | str,
+        loci: Client.IdInput | Types.BytesArray,
+        *,
+        allow_missing: bool = False,
+        truncate_id: bool = True,
+        uppercase: bool = True,
     ) -> Seqs:
-        """Download all allele sequences for a locus into a contiguous `Seqs` batch.
+        """Download allele sequences for one or more loci into a contiguous `Seqs` batch.
 
         Args:
             database: BIGSdb `seqdef` database slug.
-            locus: Target locus name (e.g. `"BACT000001"` or `"adk"`).
+            loci: Single locus name (e.g. `"BACT000001"` or `"adk"`), sequence of locus names,
+                or 1D `BytesArray`.
+            allow_missing: If `False` (default), raise `KeyError` when any locus yields no
+                FASTA payload; if `True`, silently skip missing loci.
             truncate_id: If `True`, truncate FASTA IDs at the first whitespace character.
             uppercase: If `True`, uppercase sequence bytes.
 
         Returns:
             Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of allele sequences.
+
+        Raises:
+            KeyError: If any locus is missing while `allow_missing=False`.
         """
-        ep = f"db/{self._quote_token(database, 'database')}/loci/{self._quote_token(locus, 'locus')}/alleles_fasta"
-        return self._fetch_fasta(ep, truncate_id=truncate_id, uppercase=uppercase)
+        if not (clean_loci := self._normalize_tokens(loci)):
+            return Seqs.empty()
+        db_q = self._quote_token(database, "database")
+        items = [(loc, f"db/{db_q}/loci/{self._quote_token(loc, 'locus')}/alleles_fasta") for loc in clean_loci]
+        return self._fetch_fasta_batch(
+            items,
+            label="BIGSdb locus alleles",
+            allow_missing=allow_missing,
+            truncate_id=truncate_id,
+            uppercase=uppercase,
+        )
 
     def fetch_scheme_alleles(
         self, database: bytes | str, scheme_id: int, *, truncate_id: bool = True, uppercase: bool = True
@@ -1266,7 +1298,7 @@ class BIGSdbClient(Client):
             Dictionary mapping each locus name `bytes` to its parsed
             [`Seqs`][baclib.seq.models.Seqs] batch.
         """
-        loci_names = [bytes(loc) for loc in self.get_scheme_loci_names(database, scheme_id)]
+        loci_names = [bytes(loc) for loc in self.list_loci(database, scheme_id=int(scheme_id)).ids]
         if not loci_names:
             return {}
         db_q = self._quote_token(database, "database")
@@ -1369,27 +1401,31 @@ class BIGSdbClient(Client):
     def fetch_isolates(
         self,
         database: bytes | str,
-        isolate_ids: int | Sequence[int] | Types.Int32Array | Types.UInt32Array,
+        isolate_ids: Client.IntIdInput | Types.Int32Array | Types.UInt32Array,
+        *,
+        allow_missing: bool = False,
     ) -> BigsdbIsolates:
         """Concurrently fetch provenance and assembly statistics for specific `isolate_ids`.
 
         Args:
             database: BIGSdb `isolates` database slug.
             isolate_ids: Single integer isolate ID, sequence of IDs, or `int32`/`uint32` array.
+            allow_missing: If `False` (default), raise `KeyError` when any isolate returns HTTP
+                404; if `True`, silently skip missing isolates.
 
         Returns:
             Contiguous [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
+
+        Raises:
+            KeyError: If any isolate is missing while `allow_missing=False`.
         """
-        if isinstance(isolate_ids, (int, np.integer)):
-            id_list = [int(isolate_ids)]
-        else:
-            raw_seq = isolate_ids.tolist() if isinstance(isolate_ids, np.ndarray) else isolate_ids
-            id_list = [int(iid) for iid in raw_seq]
-        if not id_list:
+        if not (id_list := self._normalize_int_ids(isolate_ids)):
             return BigsdbIsolates.empty()
         db_q = self._quote_token(database, "database")
-        payloads = self.map_concurrent(lambda iid: self.get_json(f"db/{db_q}/isolates/{iid}"), id_list)
-        return BigsdbIsolates.from_raw_items(payloads)
+        payloads = self.map_concurrent(lambda iid: self.get_json(f"db/{db_q}/isolates/{iid}", allow_404=True), id_list)
+        missing = [str(iid) for iid, p in zip(id_list, payloads, strict=True) if not isinstance(p, Mapping)]
+        self._check_missing(missing, label="BIGSdb isolate", allow_missing=allow_missing)
+        return BigsdbIsolates.from_raw_items(p for p in payloads if isinstance(p, Mapping))
 
     def stream_isolate_contigs(
         self,
@@ -1421,34 +1457,48 @@ class BIGSdbClient(Client):
     def fetch_isolate_contigs(
         self,
         database: bytes | str,
-        isolate_id: int,
+        isolate_ids: Client.IntIdInput | Types.Int32Array | Types.UInt32Array,
         *,
+        allow_missing: bool = False,
         header: str | None = None,
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Seqs:
-        """Download assembled genome contigs for `isolate_id` into a contiguous `Seqs` batch.
+        """Download assembled genome contigs for one or more `isolate_ids` into `Seqs`.
 
         Args:
             database: BIGSdb `isolates` database slug.
-            isolate_id: Integer isolate identifier.
+            isolate_ids: Single integer isolate ID, sequence of IDs, or `int32`/`uint32` array.
+            allow_missing: If `False` (default), raise `KeyError` when any isolate yields no
+                FASTA contigs; if `True`, silently skip missing isolates.
             header: Optional BIGSdb FASTA header format query parameter.
             truncate_id: If `True`, truncate FASTA header IDs at whitespace.
             uppercase: If `True`, uppercase nucleotide bases.
 
         Returns:
             Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of assembled contigs.
+
+        Raises:
+            KeyError: If any isolate is missing while `allow_missing=False`.
         """
-        ep = f"db/{self._quote_token(database, 'database')}/isolates/{int(isolate_id)}/contigs_fasta"
-        return self._fetch_fasta(
-            ep, params={"header": header} if header is not None else None, truncate_id=truncate_id, uppercase=uppercase
+        if not (id_list := self._normalize_int_ids(isolate_ids)):
+            return Seqs.empty()
+        db_q = self._quote_token(database, "database")
+        items = [(str(iid), f"db/{db_q}/isolates/{iid}/contigs_fasta") for iid in id_list]
+        return self._fetch_fasta_batch(
+            items,
+            label="BIGSdb isolate contigs",
+            params={"header": header} if header is not None else None,
+            allow_missing=allow_missing,
+            truncate_id=truncate_id,
+            uppercase=uppercase,
         )
 
     # Sequence & Profile Designation Queries ---------------------------------------------------------------------------
     def query_sequence(
         self,
         database: bytes | str,
-        sequence: bytes | str | Seqs,
+        sequence: Seqs | Seq | bytes | str,
         *,
         locus: bytes | str | None = None,
         scheme_id: int | None = None,
@@ -1463,8 +1513,8 @@ class BIGSdbClient(Client):
 
         Args:
             database: BIGSdb `seqdef` database slug.
-            sequence: Raw FASTA/bare sequence bytes/string or a [`Seqs`][baclib.seq.models.Seqs]
-                batch serialized automatically to FASTA.
+            sequence: [`Seqs`][baclib.seq.models.Seqs] batch, scalar
+                [`Seq`][baclib.seq.models.Seq] cursor, or raw FASTA/bare sequence bytes/string.
             locus: Optional single locus name restricting the search (mutually exclusive with
                 `scheme_id`).
             scheme_id: Optional integer scheme ID restricting the search (mutually exclusive
@@ -1480,9 +1530,9 @@ class BIGSdbClient(Client):
         """
         if locus is not None and scheme_id is not None:
             raise ValueError("Specify at most one of locus or scheme_id in BIGSdbClient.query_sequence().")
-        if isinstance(sequence, Seqs):
-            if len(sequence) == 0:
-                return AlleleHits.empty()
+        if isinstance(sequence, Seqs) and len(sequence) == 0:
+            return AlleleHits.empty()
+        if isinstance(sequence, (Seqs, Seq)):
             seq_str = FastaWriter.to_bytes(sequence).decode("ascii")
         elif not (seq_str := self._to_str(sequence).strip()):
             return AlleleHits.empty()

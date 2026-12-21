@@ -103,7 +103,7 @@ Every algorithm in `baclib` (`GeneFinder`, `PairwiseAligner`, `HmmAligner`, `Mot
 - **Process datasets larger than RAM:** call `.stream(source)` or `.to_store(source, "out.bacz")` to run any streamable tool or pipeline chunk by chunk in bounded memory, like `pipe.to_store(BioIO.iter_batches("huge.fna.gz", Seqs), "proteins.bacz")`.
 
 > [!NOTE]
-> **Zero-copy handoff to Polars, PyArrow, and JAX:** every `Batch` implements the Apache Arrow C Stream protocol (`__arrow_c_stream__`), so `polars.from_arrow(genes)` and `pyarrow.table(genes)` work out of the box without copying columns. Because sequences and matrices already live in flat `numpy` buffers, they also drop straight into JAX and PyTorch workflows (see the [JAX tutorial](https://tomdstanton.github.io/baclib/tutorials/jax/)).
+> **Zero-copy handoff to Polars, PyArrow, JAX, PyTorch, and MLX:** every `Batch` implements the Apache Arrow C Stream protocol (`__arrow_c_stream__`), so `polars.from_arrow(genes)` and `pyarrow.table(genes)` work out of the box without copying columns. Every `Struct` and `Batch` also exports cached `NamedTuple` PyTrees via `.to_jax()`, `.to_torch()`, and `.to_mlx()` and imports DLPack tensors back via `Cls.from_tensors(...)` (see the [Machine Learning tutorial](https://tomdstanton.github.io/baclib/tutorials/ml/)).
 
 ## The `.bacz` File Format
 
@@ -244,7 +244,7 @@ from baclib.client.ncbi import NcbiDatasetsClient
 from baclib.client.plsdb import PlsdbClient
 
 with NcbiDatasetsClient() as ncbi:
-    k12_genome = ncbi.fetch_genome_seqs("GCF_000005845.2")
+    k12_genome = ncbi.fetch_seqs("GCF_000005845.2")
 
 with PlsdbClient() as plsdb:
     plasmids = plsdb.fetch_plasmids(["NZ_CP009273.1"])
@@ -257,6 +257,6 @@ df = pl.from_arrow(genes)
 
 - **[Architecture & Invariants](https://tomdstanton.github.io/baclib/architecture/):** how `Struct`, `Batch`, `View`, and the Rust C-ABI fit together under the hood.
 - **[Performance Benchmarks](https://tomdstanton.github.io/baclib/benchmarks/):** interactive throughput, latency, and shallow wrapper memory footprint benchmarks across all 17 core kernels.
-- **[Machine Learning with `baclib` + JAX](https://tomdstanton.github.io/baclib/tutorials/jax/):** out-of-core sequence DataLoaders, strobemer bags, and synteny GNNs directly on `baclib` buffers.
+- **[Machine Learning with `baclib`](https://tomdstanton.github.io/baclib/tutorials/ml/):** out-of-core sequence tokenizers, DataLoaders, strobemer bags, synteny GNNs, and zero-copy JAX, PyTorch, and Apple MLX bridges.
 - **[Python API Reference](https://tomdstanton.github.io/baclib/reference/baclib/)** and **[Rust Core API (`baclib_core`)](https://baclib.github.io/baclib/rust/baclib_core/index.html):** full auto-generated module documentation.
 - **[Contributing](https://tomdstanton.github.io/baclib/contributing/)** and **[Releases](https://tomdstanton.github.io/baclib/releases/):** local dev setup and changelog.

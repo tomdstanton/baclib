@@ -38,7 +38,7 @@ Examples:
 
     with UniProtClient() as client:
         entries = client.fetch_entries(["P0A7V0"])
-        seqs = client.fetch_sequences("gene:dnaA AND taxonomy_id:83333 AND reviewed:true", limit=5)
+        seqs = client.search_seqs("gene:dnaA AND taxonomy_id:83333 AND reviewed:true", limit=5)
         assert len(entries) == 1
         assert len(seqs) >= 1
     ```
@@ -305,7 +305,7 @@ class UniProtClient(Client):
         DEFAULT_BASE_URL: Default UniProt REST API root URL (`https://rest.uniprot.org`).
         DEFAULT_TSV_FIELDS: Mapping from database slug (`"uniprotkb"`, `"uniref"`, `"uniparc"`)
             to the default comma-separated `fields` list requested by
-            [`search`][baclib.client.uniprot.UniProtClient.search].
+            [`search_entries`][baclib.client.uniprot.UniProtClient.search_entries].
 
     Examples:
         <!-- live-network -->
@@ -313,7 +313,7 @@ class UniProtClient(Client):
         from baclib.client.uniprot import UniProtClient
 
         with UniProtClient() as client:
-            batch = client.search("gene:recA AND reviewed:true AND taxonomy_id:83333", limit=5)
+            batch = client.search_entries("gene:recA AND reviewed:true AND taxonomy_id:83333", limit=5)
             assert len(batch) >= 1
         ```
     """
@@ -389,7 +389,17 @@ class UniProtClient(Client):
             params["includeIsoform"] = "true"
         return endpoint, params
 
-    def stream_sequences(
+    @staticmethod
+    def _accession_field(database: Database) -> str:
+        match database:
+            case "uniprotkb":
+                return "accession"
+            case "uniref":
+                return "id"
+            case _:
+                return "upi"
+
+    def stream_seqs(
         self,
         query: str | bytes,
         *,
@@ -432,7 +442,7 @@ class UniProtClient(Client):
             from baclib.client.uniprot import UniProtClient
 
             with UniProtClient() as client:
-                records = list(client.stream_sequences("accession:P0A7V0", limit=1))
+                records = list(client.stream_seqs("accession:P0A7V0", limit=1))
                 assert len(records) == 1
             ```
         """
@@ -460,7 +470,7 @@ class UniProtClient(Client):
             records: Iterator[Seq] = islice(reader, limit) if limit is not None else reader
             yield from records
 
-    def fetch_sequences(
+    def search_seqs(
         self,
         query: str | bytes,
         *,
@@ -472,7 +482,7 @@ class UniProtClient(Client):
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Seqs:
-        """Fetch matching UniProt sequences directly into a contiguous `Seqs` batch.
+        """Search UniProt protein sequences by query expression into a contiguous `Seqs` batch.
 
         Args:
             query: UniProt query expression (string or UTF-8 bytes).
@@ -526,7 +536,77 @@ class UniProtClient(Client):
         ):
             return reader.load(limit=limit)
 
-    def search(
+    def fetch_seqs(
+        self,
+        accessions: Client.IdInput | Types.BytesArray,
+        *,
+        database: Database = "uniprotkb",
+        allow_missing: bool = False,
+        compressed: bool = False,
+        include_isoform: bool = False,
+        truncate_id: bool = True,
+        uppercase: bool = True,
+    ) -> Seqs:
+        """Batch-fetch UniProt FASTA sequences by accession into a contiguous `Seqs` batch.
+
+        Deduplicates accessions and queries chunks of 100 using `OR`-joined accession predicates
+        (`accession:` for `uniprotkb`, `id:` for `uniref`, `upi:` for `uniparc`), retaining
+        fragments (`include_fragments=True`).
+
+        Args:
+            accessions: Single accession, sequence of accessions, or 1D `BytesArray`.
+            database: Target UniProt database (`"uniprotkb"`, `"uniref"`, or `"uniparc"`).
+            allow_missing: If `False` (default), raise `KeyError` when any accession is absent
+                from the response; if `True`, silently skip missing accessions.
+            compressed: If `True`, request gzip-compressed responses from UniProt.
+            include_isoform: If `True` on `uniprotkb`, include isoform sequences.
+            truncate_id: If `True`, truncate FASTA headers at the first whitespace character.
+            uppercase: If `True`, convert residue bytes to ASCII uppercase.
+
+        Returns:
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] SoA batch.
+
+        Raises:
+            KeyError: If any accession is missing while `allow_missing=False`.
+        """
+        if not (clean_accs := self._normalize_tokens(accessions)):
+            return Seqs.empty()
+
+        key_field = self._accession_field(database)
+        batches: list[Seqs] = []
+        for start in range(0, len(clean_accs), 100):
+            chunk = clean_accs[start : start + 100]
+            query = " OR ".join(f"{key_field}:{acc}" for acc in chunk)
+            batch = self.search_seqs(
+                query,
+                database=database,
+                limit=None if include_isoform else len(chunk),
+                include_fragments=True,
+                compressed=compressed,
+                include_isoform=include_isoform,
+                truncate_id=truncate_id,
+                uppercase=uppercase,
+            )
+            if len(batch) > 0:
+                batches.append(batch)
+
+        result = batches[0] if len(batches) == 1 else (Seqs.concat(batches) if batches else Seqs.empty())
+        if not allow_missing:
+            found: set[str] = set()
+            for raw_id in result.ids.tolist():
+                sid = raw_id.decode("utf-8", errors="ignore").strip().lower()
+                for part in sid.split("|"):
+                    if part:
+                        found.add(part)
+                        found.add(part.partition("-")[0])
+                        found.add(part.partition(".")[0])
+            missing = [
+                acc for acc in clean_accs if acc.lower() not in found and acc.lower().partition("-")[0] not in found
+            ]
+            self._check_missing(missing, label="UniProt", allow_missing=False)
+        return result
+
+    def search_entries(
         self,
         query: str | bytes,
         *,
@@ -585,10 +665,11 @@ class UniProtClient(Client):
 
     def fetch_entries(
         self,
-        accessions: str | bytes | Sequence[str | bytes] | Types.BytesArray,
+        accessions: Client.IdInput | Types.BytesArray,
         *,
         database: Database = "uniprotkb",
         fields: Sequence[str | bytes] | None = None,
+        allow_missing: bool = False,
     ) -> UniProtEntries:
         """Batch-fetch UniProt entries by accession into a single `UniProtEntries` batch.
 
@@ -601,9 +682,14 @@ class UniProtClient(Client):
             accessions: Single accession, sequence of accessions, or 1D `BytesArray`.
             database: Target UniProt database (`"uniprotkb"`, `"uniref"`, or `"uniparc"`).
             fields: Optional sequence of UniProt TSV return-field names.
+            allow_missing: If `False` (default), raise `KeyError` when any accession is absent
+                from the response; if `True`, silently skip missing accessions.
 
         Returns:
             Concatenated [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] batch.
+
+        Raises:
+            KeyError: If any accession is missing while `allow_missing=False`.
 
         Examples:
             <!-- live-network -->
@@ -615,35 +701,15 @@ class UniProtClient(Client):
                 assert len(entries) == 2
             ```
         """
-        raw_seq: Sequence[Any] = (
-            (accessions,)
-            if isinstance(accessions, (str, bytes, np.bytes_))
-            else (accessions.tolist() if isinstance(accessions, np.ndarray) else accessions)
-        )
-        clean_accs: list[str] = []
-        seen: set[str] = set()
-        for item in raw_seq:
-            tok = self._to_str(item).strip()
-            if tok and tok not in seen:
-                seen.add(tok)
-                clean_accs.append(tok)
-        if not clean_accs:
+        if not (clean_accs := self._normalize_tokens(accessions)):
             return UniProtEntries.empty()
 
-        match database:
-            case "uniprotkb":
-                key_field = "accession"
-            case "uniref":
-                key_field = "id"
-            case _:
-                key_field = "upi"
-
-        chunk_size = 100
+        key_field = self._accession_field(database)
         batches: list[UniProtEntries] = []
-        for start in range(0, len(clean_accs), chunk_size):
-            chunk = clean_accs[start : start + chunk_size]
+        for start in range(0, len(clean_accs), 100):
+            chunk = clean_accs[start : start + 100]
             query = " OR ".join(f"{key_field}:{acc}" for acc in chunk)
-            batch = self.search(
+            batch = self.search_entries(
                 query,
                 database=database,
                 limit=len(chunk),
@@ -652,4 +718,18 @@ class UniProtClient(Client):
             )
             if len(batch) > 0:
                 batches.append(batch)
-        return UniProtEntries.concat(batches) if batches else UniProtEntries.empty()
+
+        result = UniProtEntries.concat(batches) if batches else UniProtEntries.empty()
+        if not allow_missing:
+            found: set[str] = set()
+            for raw_acc in result.accessions.tolist():
+                tok = raw_acc.decode("utf-8", errors="ignore").strip().lower()
+                if tok:
+                    found.add(tok)
+                    found.add(tok.partition("-")[0])
+                    found.add(tok.partition(".")[0])
+            missing = [
+                acc for acc in clean_accs if acc.lower() not in found and acc.lower().partition("-")[0] not in found
+            ]
+            self._check_missing(missing, label="UniProt", allow_missing=False)
+        return result

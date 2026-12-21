@@ -82,6 +82,7 @@ from baclib._native.loader import Native
 from baclib._native.zstd import NativeZstd
 from baclib.arrow import Arrow
 from baclib.io.bacz import BaczCodec
+from baclib.tensor import Tensors
 from baclib.types import Types
 
 
@@ -191,6 +192,7 @@ class Struct(ABC, metaclass=_StructMeta):
     ) -> np.ndarray[Any, Any] | None:
         if val is None and allow_none:
             return None
+        val = Tensors.coerce_input(val, allowed, ndim)
         dt0 = allowed[0]
         if dt0.kind == "S":
             if (
@@ -437,6 +439,66 @@ class Struct(ABC, metaclass=_StructMeta):
         if hdr == BaczCodec.ZSTD_MAGIC:
             return cls.from_bytes(NativeZstd.decompress_file_buffer(in_path), compressed=False)
         return cls.from_bytes(in_path.read_bytes(), compressed=False)
+
+    def to_jax(self, *, device: Any = None) -> Any:
+        r"""Export this `Struct` or `Batch` to a cached `NamedTuple` PyTree of `jax.Array` leaves.
+
+        Views fixed-width `|S_k` byte columns as `(*shape, k)` `uint8` arrays and, when JAX runs in
+        default 32-bit mode (`jax_enable_x64=False`), views `uint64` columns as `(*shape, 2)`
+        `uint32` little-endian pairs so 64-bit k-mer hashes never truncate.
+
+        Args:
+            device: Optional JAX device or `Sharding` forwarded to `jax.device_put`.
+
+        Returns:
+            Cached `NamedTuple` PyTree mirroring this `Struct`'s fields with `jax.Array` leaves.
+        """
+        return Tensors.to_jax(self, device=device)
+
+    def to_torch(self, *, device: Any = None) -> Any:
+        r"""Export this `Struct` or `Batch` to a cached `NamedTuple` PyTree of `torch.Tensor` leaves.
+
+        Views `|S_k` byte columns as `(*shape, k)` `uint8`, widens `uint16` to `int32` and `uint32`
+        to `int64` for PyTorch indexing compatibility, and bit-preserves `uint64` as `int64`.
+
+        Args:
+            device: Optional PyTorch device (`"cpu"`, `"cuda"`, `"mps"`, or `torch.device`).
+
+        Returns:
+            Cached `NamedTuple` PyTree mirroring this `Struct`'s fields with `torch.Tensor` leaves.
+        """
+        return Tensors.to_torch(self, device=device)
+
+    def to_mlx(self, *, device: Any = None) -> Any:
+        r"""Export this `Struct` or `Batch` to a cached `NamedTuple` PyTree of `mlx.core.array` leaves.
+
+        Views `|S_k` byte columns as `(*shape, k)` `uint8`, retains native unsigned integer widths
+        (`uint8`..`uint64`), and downcasts `float64` to `float32` by default for Metal GPU execution
+        (pass `device="cpu"` or `device=mx.cpu` to preserve `float64`).
+
+        Args:
+            device: Optional MLX device selector (`None`, `"gpu"`, `"cpu"`, `mx.gpu`, or `mx.cpu`).
+
+        Returns:
+            Cached `NamedTuple` PyTree mirroring this `Struct`'s fields with `mlx.core.array` leaves.
+        """
+        return Tensors.to_mlx(self, device=device)
+
+    @classmethod
+    def from_tensors(cls, tree: Any) -> Self:
+        r"""Reconstruct an immutable `cls` instance from a JAX, PyTorch, MLX, or DLPack tensor tree.
+
+        Accepts the `NamedTuple` returned by `to_jax`/`to_torch`/`to_mlx`, any `Mapping[str, Any]`
+        keyed by field name, or another `cls` instance, using zero-copy CPU DLPack views when
+        available and automatically reversing `|S_k`, 64-bit hash, and unsigned integer mappings.
+
+        Args:
+            tree: `NamedTuple`, `Mapping`, or `Struct` whose leaves are ML tensors or NumPy arrays.
+
+        Returns:
+            Reconstructed immutable `cls` instance backed by locked C-contiguous CPU arrays.
+        """
+        return Tensors.from_tensors(cls, tree)
 
 
 # Column & Standalone Zero-Copy View Cursor ----------------------------------------------------------------------------
@@ -1252,6 +1314,60 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
         start, end = self.active_bounds
         return end - start
 
+    @property
+    def segment_ids(self) -> Types.UInt32Array:
+        r"""1D `uint32` array of length `total_elements` mapping each active element to its 0-based record index."""
+        return self.expand_offsets_u32(self.offsets, self.lengths)
+
+    def pad(
+        self,
+        field: str | None = None,
+        *,
+        max_len: int | None = None,
+        pad_value: float | bool = 0,
+    ) -> Padded:
+        r"""Pack a 1D ragged field into a static-shape 2D [`Padded`][baclib.struct.Padded] batch in Rust.
+
+        Right-pads records shorter than `max_len` with `pad_value` and right-truncates longer
+        records in a single Rayon-parallel pass, emitting a `(B, width)` value matrix, boolean
+        attention/validity mask, and clipped length vector ready for `.to_jax()`, `.to_torch()`,
+        or `.to_mlx()`.
+
+        Args:
+            field: Name of a 1D ragged array field in `_ragged_array_fields` (optional when this
+                `RaggedBatch` defines exactly one ragged array field, such as `Seqs.seqs`).
+            max_len: Static target width `>= 0`. Defaults to `max(self.lengths)` (or `0` when empty).
+            pad_value: Scalar fill value cast to the selected field's dtype (default `0`).
+
+        Returns:
+            Immutable [`Padded`][baclib.struct.Padded] batch with `(len(self), width)` arrays.
+
+        Raises:
+            ValueError: If `field` is ambiguous or not a 1D ragged array field, or `max_len < 0`.
+        """
+        if field is None:
+            if len(self._ragged_array_fields) != 1:
+                raise ValueError(
+                    f"{type(self).__name__} defines ragged fields {self._ragged_array_fields}; specify `field=`."
+                )
+            field = self._ragged_array_fields[0]
+        elif field not in self._ragged_array_fields:
+            raise ValueError(
+                f"{field!r} is not a ragged array field of {type(self).__name__} ({self._ragged_array_fields})."
+            )
+        tape = getattr(self, field)
+        if tape.ndim != 1:
+            raise ValueError(f"{type(self).__name__}.{field} must be 1D for pad(), got {tape.ndim}D.")
+        if max_len is None:
+            width = int(self.lengths.max()) if len(self) > 0 else 0
+        else:
+            width = int(max_len)
+            if width < 0:
+                raise ValueError(f"max_len must be >= 0, got {max_len}.")
+        pad_scalar = np.asarray(pad_value, dtype=tape.dtype)
+        values, mask, clipped = Native.ragged_pad_2d(tape, self.offsets, self.lengths, width, pad_scalar)
+        return Padded._from_native(values=values, mask=mask, lengths=clipped)
+
     @staticmethod
     def lengths_to_offsets(lengths: Types.Int32Array) -> Types.Int32Array:
         r"""Compute 0-based exclusive prefix-sum offsets from per-record element lengths in $O(N)$ time.
@@ -1416,3 +1532,92 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
         for f in cls._shared_fields:
             kwargs[f] = getattr(batches_list[0], f)
         return cls(**kwargs)
+
+
+class PaddedRow(View["Padded"]):
+    r"""Zero-copy single-row cursor over a dense 2D [`Padded`][baclib.struct.Padded] batch."""
+
+    __slots__ = ()
+    _batch: Padded
+    length: Column[int] = Column("lengths", int)
+
+    def __init__(
+        self,
+        values: Any,
+        mask: Types.BoolArray | Sequence[bool] | None = None,
+        length: int | None = None,
+    ) -> None:
+        v_arr = np.ascontiguousarray(values)
+        if v_arr.ndim != 1:
+            raise ValueError(f"PaddedRow values must be 1D, got {v_arr.ndim}D {v_arr.shape}.")
+        if mask is None:
+            eff_len = len(v_arr) if length is None else int(length)
+            m_arr = np.arange(len(v_arr), dtype=np.int32) < eff_len
+        else:
+            m_arr = np.ascontiguousarray(mask, dtype=np.bool_)
+            eff_len = int(m_arr.sum()) if length is None else int(length)
+        self._bind_batch(
+            Padded(
+                values=v_arr.reshape(1, -1),
+                mask=m_arr.reshape(1, -1),
+                lengths=np.array([eff_len], dtype=np.int32),
+            ),
+            0,
+        )
+
+    @property
+    def values(self) -> np.ndarray[Any, Any]:
+        r"""Zero-copy 1D slice of padded row elements."""
+        return self._batch.values[self._index]
+
+    @property
+    def mask(self) -> Types.BoolArray:
+        r"""Zero-copy 1D boolean validity mask (`True` for real positions, `False` for padding)."""
+        return self._batch.mask[self._index]
+
+    def __len__(self) -> int:
+        r"""Return the unpadded (clipped) valid element count for this row."""
+        return int(self._batch.lengths[self._index])
+
+
+class Padded(Batch[PaddedRow]):
+    r"""Fixed-width 2D padded batch (`values`, `mask`, `lengths`) for static-shape ML workflows.
+
+    Produced by [`RaggedBatch.pad`][baclib.struct.RaggedBatch.pad],
+    [`Seqs.tokenize`][baclib.seq.models.Seqs.tokenize], and
+    [`Tokenizer`][baclib.seq.tokenize.Tokenizer]. Because `Padded` is a first-class
+    [`Batch`][baclib.struct.Batch], it chains directly into `.to_jax()`, `.to_torch()`,
+    `.to_mlx()`, `.save(".bacz")`, `BatchStore`, and `__arrow_c_stream__`.
+
+    Attributes:
+        values: 2D `(B, W)` padded numeric or token matrix.
+        mask: 2D `(B, W)` boolean mask where `True` marks real positions and `False` marks padding.
+        lengths: 1D `(B,)` `int32` vector of clipped valid lengths in `[0, W]`.
+    """
+
+    values: (
+        Types.UInt8Array[int, int]
+        | Types.Int8Array[int, int]
+        | Types.UInt16Array[int, int]
+        | Types.Int16Array[int, int]
+        | Types.UInt32Array[int, int]
+        | Types.Int32Array[int, int]
+        | Types.UInt64Array[int, int]
+        | Types.Int64Array[int, int]
+        | Types.Float32Array[int, int]
+        | Types.Float64Array[int, int]
+        | Types.BoolArray[int, int]
+    )
+    mask: Types.BoolArray[int, int]
+    lengths: Types.Int32Array
+
+    def __post_init__(self) -> None:
+        if self.values.shape != self.mask.shape:
+            raise ValueError(f"Padded values shape {self.values.shape} must match mask shape {self.mask.shape}.")
+        if len(self.lengths) != self.values.shape[0]:
+            raise ValueError(f"Padded lengths ({len(self.lengths)}) must match batch size ({self.values.shape[0]}).")
+
+    @property
+    def width(self) -> int:
+        r"""Static padded sequence/row width `W = values.shape[1]`."""
+        return int(self.values.shape[1])

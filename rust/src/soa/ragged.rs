@@ -1,9 +1,9 @@
 //! Generic byte-stride `RaggedBatch` gather/expand/bucket/compress/reduce kernels and `Arrow` binary codecs.
 
-use crate::soa::buf::{BlBuf, alloc_vec_with, slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlSeqsView, alloc_vec_with, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
-use crate::soa::simd::trimmed_nul_span;
-use std::ptr;
+use crate::soa::simd::{SimdAsciiLut, trimmed_nul_span};
+use std::{ptr, slice};
 
 pub const POOL_MEAN: i32 = 0;
 pub const POOL_MAX: i32 = 2;
@@ -662,5 +662,164 @@ pub unsafe extern "C" fn bl_arrow_decode_binary_view(
         *out_offsets = BlBuf::from_vec(offsets);
         *out_lengths = BlBuf::from_vec(lengths);
         *out_data = BlBuf::from_vec(data);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_ragged_pad_2d_bytes(
+    src_ptr: *const u8,
+    src_elems: usize,
+    elem_bytes: usize,
+    offsets_ptr: *const i32,
+    lengths_ptr: *const i32,
+    n_recs: usize,
+    width: usize,
+    pad_ptr: *const u8,
+    dst_ptr: *mut u8,
+    mask_ptr: *mut u8,
+    clipped_lengths_ptr: *mut i32,
+) {
+    if n_recs == 0 || elem_bytes == 0 || clipped_lengths_ptr.is_null() {
+        return;
+    }
+    if width == 0 {
+        unsafe {
+            ptr::write_bytes(clipped_lengths_ptr, 0, n_recs);
+        }
+        return;
+    }
+    if dst_ptr.is_null() || mask_ptr.is_null() {
+        return;
+    }
+    let offsets = unsafe { slice_or_empty(offsets_ptr, n_recs) };
+    let lengths = unsafe { slice_or_empty(lengths_ptr, n_recs) };
+    let src_bytes = unsafe { slice_or_empty(src_ptr, src_elems.saturating_mul(elem_bytes)) };
+    let pad_slice = unsafe { slice_or_empty(pad_ptr, elem_bytes) };
+    let uniform_pad: Option<u8> = if pad_slice.is_empty() {
+        Some(0)
+    } else if pad_slice.iter().all(|&b| b == pad_slice[0]) {
+        Some(pad_slice[0])
+    } else {
+        None
+    };
+
+    let p_dst = SendMutPtr(dst_ptr);
+    let p_mask = SendMutPtr(mask_ptr);
+    let p_lens = SendMutPtr(clipped_lengths_ptr);
+
+    let fill_row = |i: usize| {
+        let raw_len = lengths[i].max(0) as usize;
+        let off = offsets[i].max(0) as usize;
+        let avail = if off < src_elems {
+            (src_elems - off).min(raw_len)
+        } else {
+            0
+        };
+        let ln = avail.min(width);
+        let row_elem_off = i * width;
+        let row_byte_off = row_elem_off * elem_bytes;
+        unsafe {
+            *p_lens.ptr().add(i) = ln as i32;
+            if ln > 0 && !src_bytes.is_empty() {
+                ptr::copy_nonoverlapping(
+                    src_bytes.as_ptr().add(off * elem_bytes),
+                    p_dst.ptr().add(row_byte_off),
+                    ln * elem_bytes,
+                );
+                ptr::write_bytes(p_mask.ptr().add(row_elem_off), 1, ln);
+            }
+            if ln < width {
+                let rem = width - ln;
+                ptr::write_bytes(p_mask.ptr().add(row_elem_off + ln), 0, rem);
+                let pad_dst = p_dst.ptr().add((row_elem_off + ln) * elem_bytes);
+                if let Some(b0) = uniform_pad {
+                    ptr::write_bytes(pad_dst, b0, rem * elem_bytes);
+                } else {
+                    for k in 0..rem {
+                        ptr::copy_nonoverlapping(
+                            pad_slice.as_ptr(),
+                            pad_dst.add(k * elem_bytes),
+                            elem_bytes,
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    let total_bytes = n_recs.saturating_mul(width).saturating_mul(elem_bytes);
+    if total_bytes < 65_536 || n_recs < 64 {
+        for i in 0..n_recs {
+            fill_row(i);
+        }
+    } else {
+        parallel_for(n_recs, 64, |s, e| {
+            for i in s..e {
+                fill_row(i);
+            }
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_seqs_tokenize_2d_u8(
+    seqs: BlSeqsView,
+    lut_ptr: *const u8,
+    width: usize,
+    pad_val: u8,
+    dst_ptr: *mut u8,
+    mask_ptr: *mut u8,
+    clipped_lengths_ptr: *mut i32,
+) {
+    let n_seqs = seqs.n_seqs;
+    if n_seqs == 0 || lut_ptr.is_null() || clipped_lengths_ptr.is_null() {
+        return;
+    }
+    if width == 0 {
+        unsafe {
+            ptr::write_bytes(clipped_lengths_ptr, 0, n_seqs);
+        }
+        return;
+    }
+    if dst_ptr.is_null() || mask_ptr.is_null() {
+        return;
+    }
+    let mut lut_arr = [pad_val; 256];
+    lut_arr.copy_from_slice(unsafe { slice::from_raw_parts(lut_ptr, 256) });
+    let mapper = SimdAsciiLut::new(&lut_arr);
+
+    let p_dst = SendMutPtr(dst_ptr);
+    let p_mask = SendMutPtr(mask_ptr);
+    let p_lens = SendMutPtr(clipped_lengths_ptr);
+
+    let fill_row = |i: usize| {
+        let s = unsafe { seqs.seq_slice(i) };
+        let ln = s.len().min(width);
+        let row_off = i * width;
+        unsafe {
+            *p_lens.ptr().add(i) = ln as i32;
+            if ln > 0 {
+                let dst_slice = slice::from_raw_parts_mut(p_dst.ptr().add(row_off), ln);
+                mapper.map_slice(&s[..ln], dst_slice);
+                ptr::write_bytes(p_mask.ptr().add(row_off), 1, ln);
+            }
+            if ln < width {
+                let rem = width - ln;
+                ptr::write_bytes(p_dst.ptr().add(row_off + ln), pad_val, rem);
+                ptr::write_bytes(p_mask.ptr().add(row_off + ln), 0, rem);
+            }
+        }
+    };
+
+    if n_seqs.saturating_mul(width) < 65_536 || n_seqs < 64 {
+        for i in 0..n_seqs {
+            fill_row(i);
+        }
+    } else {
+        parallel_for(n_seqs, 64, |s, e| {
+            for i in s..e {
+                fill_row(i);
+            }
+        });
     }
 }

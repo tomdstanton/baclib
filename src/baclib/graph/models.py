@@ -548,6 +548,14 @@ class Graphs[T: Graph = Graph](Batch[T]):
         return np.repeat(np.arange(n_e - n_s, dtype=np.uint32), np.diff(self.edge_indptr[n_s : n_e + 1]))
 
     @property
+    def graph_indices(self) -> Types.UInt32Array:
+        r"""1D `uint32` array mapping each active vertex (`0 .. total_nodes - 1`) to its 0-based graph index."""
+        if len(self.node_offsets) <= 1 or self.total_nodes == 0:
+            return Types.EMPTY_U32
+        n_lens = self.node_lengths.astype(np.int32, copy=False)
+        return RaggedBatch.expand_offsets_u32(RaggedBatch.lengths_to_offsets(n_lens), n_lens)
+
+    @property
     def node_lengths(self) -> Types.UInt32Array:
         """1D `uint32` array giving the vertex count of each graph in the batch."""
         return np.diff(self.node_offsets)

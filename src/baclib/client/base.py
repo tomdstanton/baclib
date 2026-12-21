@@ -87,8 +87,11 @@ from typing import Any, ClassVar, Self
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urljoin, urlsplit
 
+import numpy as np
+
 from baclib.client.progress import ProgressReporter
 from baclib.io.base import _BaseIO
+from baclib.types import Types
 
 
 class HttpStreamReader(RawIOBase):
@@ -466,6 +469,9 @@ class Client:
     """
 
     type PoolKey = tuple[str, str, int]
+    type IdLike = str | bytes | np.bytes_
+    type IdInput = IdLike | Sequence[IdLike]
+    type IntIdInput = int | np.integer | Sequence[int | np.integer]
 
     REDIRECT_STATUSES: ClassVar[frozenset[int]] = frozenset((301, 302, 303, 307, 308))
     MAX_REDIRECTS: ClassVar[int] = 10
@@ -529,9 +535,9 @@ class Client:
         self.headers: dict[str, str] = req_headers
 
     @staticmethod
-    def _to_str(val: str | bytes) -> str:
+    def _to_str(val: str | bytes | np.bytes_) -> str:
         """Convert an ASCII/UTF-8 `bytes` or `str` token to `str` for URL and header builders."""
-        return val.decode("utf-8") if isinstance(val, bytes) else val
+        return val.decode("utf-8") if isinstance(val, (bytes, np.bytes_)) else val
 
     @staticmethod
     def _to_bytes(val: str | Buffer) -> bytes:
@@ -554,6 +560,50 @@ class Client:
         if collapse_whitespace:
             s = " ".join(s.split())
         return s.encode("utf-8")
+
+    @classmethod
+    def _normalize_tokens(cls, values: IdInput | Types.BytesArray, *, deduplicate: bool = True) -> list[str]:
+        """Normalize scalar, sequence, or 1D `BytesArray` string/byte identifiers to stripped strings."""
+        if isinstance(values, (str, bytes, np.bytes_)):
+            raw_iter: Iterable[Any] = (values,)
+        elif isinstance(values, np.ndarray):
+            raw_iter = values.tolist()
+        else:
+            raw_iter = values
+        tokens = [s for item in raw_iter if (s := cls._to_str(item).strip())]
+        return list(dict.fromkeys(tokens)) if deduplicate else tokens
+
+    @classmethod
+    def _normalize_int_ids(
+        cls,
+        values: IntIdInput | Types.Int32Array | Types.UInt32Array,
+        *,
+        positive_only: bool = False,
+        deduplicate: bool = True,
+    ) -> list[int]:
+        """Normalize scalar, sequence, or 1D integer-array IDs to Python integers."""
+        if isinstance(values, bool):
+            raise TypeError("Expected integer ID(s), got bool.")
+        if isinstance(values, (int, np.integer)):
+            raw_iter: Iterable[Any] = (int(values),)
+        elif isinstance(values, np.ndarray):
+            raw_iter = values.tolist()
+        else:
+            raw_iter = values
+        ids: list[int] = []
+        for item in raw_iter:
+            if isinstance(item, bool):
+                raise TypeError("Expected integer ID(s), got bool.")
+            val = int(item)
+            if not positive_only or val > 0:
+                ids.append(val)
+        return list(dict.fromkeys(ids)) if deduplicate else ids
+
+    @staticmethod
+    def _check_missing(missing: Sequence[str], *, label: str, allow_missing: bool) -> None:
+        """Raise `KeyError` when `missing` identifiers exist and `allow_missing` is `False`."""
+        if missing and not allow_missing:
+            raise KeyError(f"{label} identifier(s) not found: {', '.join(missing)}")
 
     @property
     def api_key(self) -> str | None:

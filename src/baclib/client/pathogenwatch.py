@@ -7,7 +7,8 @@ for programmatic retrieval of genome collections, paginated assembly record list
 analysis CSV exports (such as ST/cgMLST/typing jobs), isolate metadata tables, pairwise
 genomic distance matrices, and Newick trees from `https://pathogen.watch/api`.
 
-Authentication requires a non-empty `api_key`, sent via the `X-API-Key` HTTP header.
+Authentication requires a non-empty `api_key` (or `PW_API_KEY` / `PATHOGENWATCH_API_KEY`
+environment variable), sent via the `X-API-Key` HTTP header.
 
 Examples:
     Pack collection JSON records offline into a `PathogenwatchCollections` SoA batch:
@@ -21,15 +22,17 @@ Examples:
                 "uuid": "col-001",
                 "name": "Reference cgMLST panel",
                 "size": 42,
-                "organismId": 562,
-                "organismName": "Escherichia coli",
-                "access": "public",
+                "organismId": "562",
+                "organismName": "Taxon 562",
+                "access": "PUBLIC",
+                "showcase": True,
             }
         ]
     )
     assert len(cols) == 1
     assert cols[0].uuid == b"col-001"
     assert cols[0].size == 42
+    assert cols[0].showcase is True
 
     bundle = PathogenwatchCollectionBundle(uuid=b"col-001", name=b"Reference cgMLST panel", collections=cols)
     assert len(bundle.collections) == 1
@@ -42,7 +45,7 @@ Examples:
     from baclib.client.pathogenwatch import PathogenwatchClient
 
     with PathogenwatchClient(api_key="YOUR_API_KEY") as client:
-        collections = client.get_collections(limit=10)
+        collections = client.list_collections(limit=10)
         if len(collections) > 0:
             bundle = client.fetch_collection_bundle(collections[0].uuid, with_distances=True)
             assert bundle.uuid == collections[0].uuid
@@ -50,8 +53,9 @@ Examples:
 """
 
 import json
+import os
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import field
 from typing import Any, ClassVar, Self
 
@@ -69,14 +73,14 @@ class PathogenwatchCollection(View["PathogenwatchCollections"]):
     Attributes:
         uuid: Collection UUID bytes.
         name: Human-readable collection title bytes.
-        id: Short collection identifier bytes, if distinct from `uuid`.
         description: Optional collection description text bytes.
         size: Number of genome assemblies in the collection (`-1` if unreported).
         organism_id: Numeric NCBI Taxonomy ID associated with the collection (`0` if absent).
-        organism_name: Organism name bytes reported for the collection.
-        owner: Account identifier bytes of the collection owner.
-        access: Access visibility level bytes (e.g. `b"public"`, `b"private"`).
+        organism_name: Organism name bytes reported or resolved for the collection.
+        owner: Ownership scope or owner identifier bytes (e.g. `b"me"`, `b"shared"`).
+        access: Access visibility level bytes (e.g. `b"PUBLIC"`, `b"PRIVATE"`).
         binned: Whether the collection has been moved to the archive/bin.
+        showcase: Whether the collection is flagged as a featured showcase collection.
         created_at: ISO-8601 creation timestamp bytes.
     """
 
@@ -85,7 +89,6 @@ class PathogenwatchCollection(View["PathogenwatchCollections"]):
 
     uuid = Column("uuids", bytes)
     name = Column("names", bytes)
-    id = Column("ids", bytes)
     description = Column("descriptions", bytes)
     size = Column("sizes", int)
     organism_id = Column("organism_ids", int)
@@ -93,13 +96,13 @@ class PathogenwatchCollection(View["PathogenwatchCollections"]):
     owner = Column("owners", bytes)
     access = Column("access_levels", bytes)
     binned = Column("binned", bool)
+    showcase = Column("showcase", bool)
     created_at = Column("created_at", bytes)
 
     def __init__(
         self,
         uuid: bytes,
         name: bytes = b"",
-        id: bytes = b"",
         description: bytes = b"",
         size: int = -1,
         organism_id: int = 0,
@@ -107,12 +110,12 @@ class PathogenwatchCollection(View["PathogenwatchCollections"]):
         owner: bytes = b"",
         access: bytes = b"",
         binned: bool = False,
+        showcase: bool = False,
         created_at: bytes = b"",
     ) -> None:
         self._bind_row(
             uuids=uuid,
             names=name,
-            ids=id,
             descriptions=description,
             sizes=int(size),
             organism_ids=int(organism_id),
@@ -120,6 +123,7 @@ class PathogenwatchCollection(View["PathogenwatchCollections"]):
             owners=owner,
             access_levels=access,
             binned=bool(binned),
+            showcase=bool(showcase),
             created_at=created_at,
         )
 
@@ -130,20 +134,19 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection]):
     Attributes:
         uuids: 1D fixed-width byte array of collection UUIDs.
         names: 1D fixed-width byte array of collection names.
-        ids: 1D fixed-width byte array of collection IDs.
         descriptions: 1D fixed-width byte array of collection descriptions.
         sizes: 1D `int32` array of assembly counts (`-1` when unavailable).
         organism_ids: 1D `int32` array of numeric taxon identifiers.
         organism_names: 1D fixed-width byte array of taxon names.
-        owners: 1D fixed-width byte array of collection owners.
-        access_levels: 1D fixed-width byte array of visibility labels.
+        owners: 1D fixed-width byte array of collection ownership scopes (`b"me"`, `b"shared"`).
+        access_levels: 1D fixed-width byte array of visibility labels (`b"PUBLIC"`, `b"PRIVATE"`).
         binned: 1D boolean array flagging archived/binned collections.
+        showcase: 1D boolean array flagging featured showcase collections.
         created_at: 1D fixed-width byte array of ISO-8601 creation timestamps.
     """
 
     uuids: Types.BytesArray
     names: Types.BytesArray
-    ids: Types.BytesArray
     descriptions: Types.BytesArray
     sizes: Types.Int32Array
     organism_ids: Types.Int32Array
@@ -151,19 +154,28 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection]):
     owners: Types.BytesArray
     access_levels: Types.BytesArray
     binned: Types.BoolArray
+    showcase: Types.BoolArray
     created_at: Types.BytesArray
 
     @classmethod
-    def from_dicts(cls, items: Iterable[dict[str, Any]]) -> Self:
+    def from_dicts(
+        cls,
+        items: Iterable[dict[str, Any]],
+        organism_names: Mapping[int, str | bytes] | None = None,
+    ) -> Self:
         """Pack collection JSON dictionaries into a `PathogenwatchCollections` SoA batch.
 
-        Normalizes camelCase and snake_case API keys (`genomeCount`/`genome_count`,
-        `organismId`/`organism_id`, `createdAt`/`created_at`) and skips records missing both
-        `uuid` and `id`.
+        Normalizes payloads from `collections/list`, `collections/binned`, `collections/recent`,
+        and `collections/details`, resolving assembly counts from `size`, `genomeCount`,
+        `genome_count`, or `len(genomeIds)`, and resolving organism names from `organismName`,
+        `supportedOrganism.name`, or an optional `organism_names` lookup mapping. Records missing
+        a non-empty `uuid` are skipped.
 
         Args:
-            items: Iterable of JSON collection metadata dictionaries from `collections/list`
-                or `collections/details`.
+            items: Iterable of JSON collection metadata dictionaries.
+            organism_names: Optional mapping of numeric `organism_id` to taxon name (`str` or
+                `bytes`), used when collection rows omit inline organism names (as in
+                `collections/list`).
 
         Returns:
             Contiguous [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
@@ -174,15 +186,16 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection]):
             from baclib.client.pathogenwatch import PathogenwatchCollections
 
             batch = PathogenwatchCollections.from_dicts(
-                [{"uuid": "abc123", "name": "ST131 panel", "genomeCount": 12, "organismId": 562}]
+                [{"uuid": "abc123", "name": "ST131 panel", "size": 12, "organismId": "562"}],
+                organism_names={562: b"Taxon 562"},
             )
             assert batch[0].size == 12
             assert batch[0].organism_id == 562
+            assert batch[0].organism_name == b"Taxon 562"
             ```
         """
         uuid_list: list[bytes] = []
         name_list: list[bytes] = []
-        id_list: list[bytes] = []
         desc_list: list[bytes] = []
         size_list: list[int] = []
         org_id_list: list[int] = []
@@ -190,17 +203,22 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection]):
         owner_list: list[bytes] = []
         access_list: list[bytes] = []
         binned_list: list[bool] = []
+        showcase_list: list[bool] = []
         created_list: list[bytes] = []
 
         for data in items:
-            if not isinstance(data, dict) or not (uuid_str := str(data.get("uuid") or data.get("id") or "").strip()):
+            if not isinstance(data, dict) or not (uuid_str := str(data.get("uuid") or "").strip()):
                 continue
             name_b = str(data.get("name") or "").strip().encode("utf-8")
-            id_b = str(data.get("id") or "").strip().encode("utf-8")
             desc_b = str(data.get("description") or "").strip().encode("utf-8")
 
-            if (size_val := data.get("size")) is None and (size_val := data.get("genomeCount")) is None:
+            size_val = data.get("size")
+            if size_val is None:
+                size_val = data.get("genomeCount")
+            if size_val is None:
                 size_val = data.get("genome_count")
+            if size_val is None and isinstance(genome_ids := data.get("genomeIds"), list):
+                size_val = len(genome_ids)
             try:
                 size_int = int(size_val) if size_val is not None else -1
             except ValueError, TypeError:
@@ -209,17 +227,25 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection]):
             org_id_raw = raw_oid if (raw_oid := data.get("organismId")) is not None else data.get("organism_id")
             org_id_int = int(org_id_str) if (org_id_str := str(org_id_raw or "").strip()).isdigit() else 0
 
-            org_name_raw = data.get("organismName") or data.get("organism_name")
-            org_name_b = str(org_name_raw or "").strip().encode("utf-8")
+            org_name_raw: Any = data.get("organismName") or data.get("organism_name")
+            if not org_name_raw and isinstance(sup_org := data.get("supportedOrganism"), Mapping):
+                org_name_raw = sup_org.get("name") or sup_org.get("fullName")
+            if not org_name_raw and organism_names is not None and org_id_int in organism_names:
+                org_name_raw = organism_names[org_id_int]
+            if isinstance(org_name_raw, bytes):
+                org_name_b = org_name_raw.strip()
+            else:
+                org_name_b = str(org_name_raw or "").strip().encode("utf-8")
 
-            owner_b = str(data.get("owner") or "").strip().encode("utf-8")
+            owner_raw = data["group"] if data.get("group") in ("me", "shared") else (data.get("owner") or "")
+            owner_b = str(owner_raw).strip().encode("utf-8")
             access_b = str(data.get("access") or "").strip().encode("utf-8")
             is_binned = bool(data.get("binned"))
+            is_showcase = bool(data.get("showcase"))
             created_b = str(data.get("createdAt") or data.get("created_at") or "").strip().encode("utf-8")
 
             uuid_list.append(uuid_str.encode("utf-8"))
             name_list.append(name_b)
-            id_list.append(id_b)
             desc_list.append(desc_b)
             size_list.append(size_int)
             org_id_list.append(org_id_int)
@@ -227,6 +253,7 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection]):
             owner_list.append(owner_b)
             access_list.append(access_b)
             binned_list.append(is_binned)
+            showcase_list.append(is_showcase)
             created_list.append(created_b)
 
         if not uuid_list:
@@ -234,7 +261,6 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection]):
         return cls(
             uuids=np.array(uuid_list, dtype="S"),
             names=np.array(name_list, dtype="S"),
-            ids=np.array(id_list, dtype="S"),
             descriptions=np.array(desc_list, dtype="S"),
             sizes=np.array(size_list, dtype=np.int32),
             organism_ids=np.array(org_id_list, dtype=np.int32),
@@ -242,6 +268,7 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection]):
             owners=np.array(owner_list, dtype="S"),
             access_levels=np.array(access_list, dtype="S"),
             binned=np.array(binned_list, dtype=np.bool_),
+            showcase=np.array(showcase_list, dtype=np.bool_),
             created_at=np.array(created_list, dtype="S"),
         )
 
@@ -281,8 +308,9 @@ class PathogenwatchCollectionBundle(Struct):
 class PathogenwatchClient(Client):
     """Authenticated binary-first client for the genomic collection REST API.
 
-    Attaches the required `api_key` via the `X-API-Key` HTTP header and normalizes `base_url`
-    so paths resolve cleanly under `/api`.
+    Attaches the required `api_key` (falling back to `PW_API_KEY` or `PATHOGENWATCH_API_KEY`)
+    via the `X-API-Key` HTTP header and normalizes `base_url` so paths resolve cleanly under
+    `/api`.
 
     Attributes:
         DEFAULT_BASE_URL: Default REST API base URL (`https://pathogen.watch/api`).
@@ -293,7 +321,7 @@ class PathogenwatchClient(Client):
         from baclib.client.pathogenwatch import PathogenwatchClient
 
         with PathogenwatchClient(api_key="YOUR_API_KEY") as client:
-            cols = client.get_collections(binned=False, limit=5)
+            cols = client.list_collections(binned=False, limit=5)
             assert len(cols) >= 0
         ```
     """
@@ -302,16 +330,21 @@ class PathogenwatchClient(Client):
 
     def __init__(
         self,
-        api_key: str | bytes,
+        api_key: str | bytes | None = None,
+        *,
         base_url: str | bytes = DEFAULT_BASE_URL,
         timeout: float = 30.0,
-        *,
         max_concurrency: int = 8,
         polite_delay: float = 0.0,
         recorder: Any | None = None,
     ) -> None:
-        if not (clean_key := self._to_str(api_key).strip()):
-            raise ValueError("A non-empty Pathogenwatch API key is required.")
+        clean_key = (
+            self._to_str(api_key).strip()
+            if api_key is not None
+            else (os.environ.get("PW_API_KEY") or os.environ.get("PATHOGENWATCH_API_KEY") or "").strip()
+        )
+        if not clean_key:
+            raise ValueError("A non-empty Pathogenwatch API key is required (pass api_key or set PW_API_KEY).")
         resolved_url = f"{self._to_str(base_url).rstrip('/').removesuffix('/api')}/api"
 
         super().__init__(
@@ -325,39 +358,109 @@ class PathogenwatchClient(Client):
             recorder=recorder,
             headers={"Accept": "application/json"},
         )
+        self._organism_names: dict[int, bytes] | None = None
 
-    def get_collections(
+    def _get_organism_names(self) -> dict[int, bytes]:
+        if self._organism_names is not None:
+            return self._organism_names
+        mapping: dict[int, bytes] = {}
+        try:
+            res = self.get_json("organisms/supported")
+        except Exception:
+            return mapping
+        if isinstance(res, list):
+            for item in res:
+                if not isinstance(item, Mapping):
+                    continue
+                oid_str = str(item.get("organismId") or "").strip()
+                name_str = str(item.get("fullName") or item.get("name") or "").strip()
+                if oid_str.isdigit() and name_str:
+                    mapping[int(oid_str)] = name_str.encode("utf-8")
+            self._organism_names = mapping
+        return mapping
+
+    def list_collections(
         self,
         owner: str | bytes | None = None,
-        exclude: str | bytes | None = None,
-        binned: bool | None = None,
+        organism_id: int | str | bytes | None = None,
+        binned: bool | None = False,
         limit: int | None = None,
     ) -> PathogenwatchCollections:
         """List genome collections visible to the authenticated API key.
 
+        Resolves missing inline taxon names from `organisms/supported` concurrently on the
+        first call and caches the lookup table on the client instance.
+
         Args:
-            owner: Optional owner identifier filtering returned collections.
-            exclude: Optional comma-separated field list or filter token passed as `exclude`.
-            binned: If specified, filter collections by archive/binned state (`True` or `False`).
-            limit: Optional maximum number of collections returned by the server.
+            owner: Optional ownership filter (`"me"`, `"shared"`, or `"me,shared"`).
+            organism_id: Optional numeric NCBI Taxonomy ID filter (`organismId`).
+            binned: Archive selection mode. `False` (default) queries active collections via
+                `collections/list`, `True` queries archived collections via `collections/binned`,
+                and `None` merges both endpoints concurrently.
+            limit: Optional maximum number of collections returned.
 
         Returns:
             Contiguous [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
             batch.
         """
-        params: dict[str, str] = {}
-        if owner is not None:
-            params["owner"] = self._to_str(owner)
-        if exclude is not None:
-            params["exclude"] = self._to_str(exclude)
-        if binned is not None:
-            params["binned"] = "true" if binned else "false"
-        if limit is not None:
-            params["limit"] = str(limit)
+        owner_str = self._to_str(owner).strip() if owner is not None else None
+        if organism_id is None:
+            oid_str: str | None = None
+        elif isinstance(organism_id, int):
+            oid_str = str(organism_id)
+        else:
+            oid_str = self._to_str(organism_id).strip() or None
 
-        if isinstance(res := self.get_json("collections/list", params=params or None), list):
-            return PathogenwatchCollections.from_dicts(res)
-        return PathogenwatchCollections.empty()
+        list_params: dict[str, str] = {}
+        if owner_str:
+            list_params["owner"] = owner_str
+        if oid_str:
+            list_params["organismId"] = oid_str
+        if limit is not None:
+            list_params["limit"] = str(limit)
+
+        binned_params = (
+            {"limit": str(limit)} if (binned is True and limit is not None and not owner_str and not oid_str) else None
+        )
+
+        tasks: list[str] = []
+        if binned is False or binned is None:
+            tasks.append("list")
+        if binned is True or binned is None:
+            tasks.append("binned")
+        if self._organism_names is None:
+            tasks.append("organisms")
+
+        def _fetch_task(kind: str) -> tuple[str, Any]:
+            if kind == "list":
+                return kind, self.get_json("collections/list", params=list_params or None)
+            if kind == "binned":
+                return kind, self.get_json("collections/binned", params=binned_params)
+            return kind, self._get_organism_names()
+
+        results = [_fetch_task(tasks[0])] if len(tasks) == 1 else self.map_concurrent(_fetch_task, tasks)
+        raw_items: list[dict[str, Any]] = []
+        org_map: Mapping[int, bytes] | None = self._organism_names
+        for kind, payload in results:
+            if kind == "organisms" and isinstance(payload, Mapping):
+                org_map = payload
+            elif isinstance(payload, list):
+                raw_items.extend(item for item in payload if isinstance(item, dict))
+
+        batch = PathogenwatchCollections.from_dicts(raw_items, organism_names=org_map)
+        if binned is not False and len(batch) > 0:
+            mask = np.ones(len(batch), dtype=np.bool_)
+            if oid_str and oid_str.isdigit():
+                mask &= batch.organism_ids == int(oid_str)
+            if owner_str:
+                allowed = [part.strip().encode("utf-8") for part in owner_str.split(",") if part.strip()]
+                if allowed:
+                    mask &= np.isin(batch.owners, np.array(allowed, dtype="S"))
+            if not bool(np.all(mask)):
+                batch = batch[mask]
+            if limit is not None and len(batch) > limit:
+                batch = batch[:limit]
+        return batch
 
     def get_collection(self, uuid: str | bytes) -> dict[str, Any]:
         """Fetch full collection metadata, available typing download jobs, and tree records.
@@ -512,7 +615,9 @@ class PathogenwatchClient(Client):
         if not g_ids:
             raise ValueError(f"No genomes found for collection '{uuid_str}'.")
 
-        params: dict[str, str] = dict(extra_params) if extra_params else {}
+        params: dict[str, str] = {"collection": uuid_str}
+        if extra_params:
+            params.update(extra_params)
         if prefix is not None:
             params["prefix"] = self._to_str(prefix)
 
@@ -719,7 +824,7 @@ class PathogenwatchClient(Client):
         return PathogenwatchCollectionBundle(
             uuid=uuid_b,
             name=resolved_name_str.encode("utf-8"),
-            collections=PathogenwatchCollections.from_dicts([detail_record]),
+            collections=PathogenwatchCollections.from_dicts([detail_record], organism_names=self._organism_names),
             details_json=json.dumps(details, separators=(",", ":")).encode("utf-8"),
             records_json=json.dumps(records, separators=(",", ":")).encode("utf-8"),
             analyses=tuple(geno_items),
