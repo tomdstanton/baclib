@@ -3,12 +3,12 @@
 import io
 from compression import zstd
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pytest
 
-from baclib.catalog import Record, RecordIndex, Records
-from baclib.hashing import BloomFilter
+from baclib.hashing import BloomFilter, KeyedBase
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.array import NpyReader, NpyWriter
 from baclib.io.auto import BioIO
@@ -24,24 +24,27 @@ from baclib.seq.kmers.seeds import MinimizerSeeder
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
 from baclib.seq.motifs import Motifs
 from baclib.seq.reads import Reads
-from baclib.struct import Struct
+from baclib.struct import Batch, Column, Struct, View
 from baclib.types import Types
 
 
-class _DemoEntry(Record["_DemoCatalog"]):
+class _DemoEntry(View["_DemoCatalog"]):
     __slots__ = ()
+    _batch: _DemoCatalog
+    name: Column[bytes] = Column("names")
+    weight: Column[float] = Column("weights", float)
 
 
-class _DemoCatalog(Records[_DemoEntry]):
-    class Index(RecordIndex):
-        ALPHA = 0
-        BETA = 1
-        GAMMA = 2
+class _DemoCatalog(Batch[_DemoEntry], KeyedBase):
+    _key_field: ClassVar[str] = "names"
+    _key_strip_whitespace: ClassVar[bool] = True
+    _key_skip_empty: ClassVar[bool] = True
 
+    names: Types.BytesArray
     weights: Types.Float32Array
 
     @classmethod
-    def _compile(cls) -> _DemoCatalog:
+    def sample(cls) -> _DemoCatalog:
         return cls(
             names=np.array([b"PF00001", b"PF00593", b"NF007792"], dtype="|S12"),
             weights=np.array([1.25, 4.5, 9.75], dtype=np.float32),
@@ -302,12 +305,13 @@ def test_batch_store_nested_ragged_shared_and_records(tmp_path: Path) -> None:
         assert a_store[1:3] == ann[1:3]
         assert a_store[[2, 0, 1, 0]] == ann[[2, 0, 1, 0]]
 
-    cat = _DemoCatalog.catalog()
+    cat = _DemoCatalog.sample()
+    assert b"PF00593" in cat and b"MISSING" not in cat
+    assert cat.index(b"NF007792") == 2 and cat[b"PF00593"].weight == 4.5
     with BatchStore.from_batch(tmp_path / "cat.bacz", cat) as c_store:
         assert b"PF00593" in c_store
-        assert _DemoCatalog.Index.GAMMA in c_store
         assert c_store[b"PF00593"] == cat[b"PF00593"]
-        assert c_store[_DemoCatalog.Index.GAMMA] == cat[_DemoCatalog.Index.GAMMA]
+        assert c_store[2] == cat[2]
         assert c_store[[b"NF007792", b"PF00001"]] == cat[[b"NF007792", b"PF00001"]]
 
     # 0-row batches with custom `_shared_fields` must retain shared metadata across `.to_bytes()` and `BatchWriter`.

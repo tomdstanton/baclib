@@ -108,7 +108,7 @@ import numpy as np
 
 from baclib.client.base import Client
 from baclib.client.progress import ProgressReporter
-from baclib.hashing import BytesIndex
+from baclib.hashing import BytesIndex, KeyedBase
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.fasta import FastaReader, FastaWriter
 from baclib.phylo.ranks import TaxonomicRank
@@ -370,7 +370,7 @@ class PlsdbPlasmid(View["PlsdbPlasmids"]):
         return self._batch.features[off : off + int(self._batch.lengths[self._index])]
 
 
-class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid]):
+class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
     """Ragged Structure-of-Arrays (SoA) batch of PLSDB 2025 plasmids and coordinate features.
 
     Stores scalar metadata arrays aligned 1-to-1 per plasmid alongside a flattened ragged
@@ -415,6 +415,7 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid]):
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("features",)
+    _key_field: ClassVar[str] = "accessions"
 
     accessions: Types.BytesArray
     descriptions: Types.BytesArray

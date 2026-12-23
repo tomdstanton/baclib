@@ -145,6 +145,9 @@ class Genes(Orfs[Gene]):
         ```
     """
 
+    _score_field: ClassVar[str | None] = "scores"
+    _score_shift_positive: ClassVar[bool] = True
+
     scores: Types.Float32Array = field(default_factory=lambda: Types.EMPTY_F32)
     translation_tables: Types.UInt8Array = field(default_factory=lambda: Types.EMPTY_U8)
 

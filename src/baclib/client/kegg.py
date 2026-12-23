@@ -67,6 +67,7 @@ from baclib.graph.pathway import (
     ReactionEdge,
     TransitionRole,
 )
+from baclib.hashing import KeyedBase
 from baclib.io.fasta import FastaReader
 from baclib.seq.models import Seqs
 from baclib.struct import Batch, Column, View
@@ -167,7 +168,7 @@ class KeggOrganism(View["KeggOrganisms"]):
         self._bind_row(t_numbers=t_number, org_codes=org_code, species_names=species_name, phylogenies=phylogeny)
 
 
-class KeggOrganisms(Batch[KeggOrganism]):
+class KeggOrganisms(Batch[KeggOrganism], KeyedBase):
     """Contiguous Structure-of-Arrays (SoA) batch of KEGG organisms from `/list/genome`.
 
     Attributes:
@@ -177,6 +178,7 @@ class KeggOrganisms(Batch[KeggOrganism]):
         phylogenies: 1D fixed-width byte array of `;`-delimited taxonomic hierarchies.
     """
 
+    _key_field: ClassVar[str] = "org_codes"
     t_numbers: Types.BytesArray
     org_codes: Types.BytesArray
     species_names: Types.BytesArray
@@ -322,7 +324,7 @@ class KeggEntry(View["KeggEntries"]):
         )
 
 
-class KeggEntries(Batch[KeggEntry]):
+class KeggEntries(Batch[KeggEntry], KeyedBase):
     """Contiguous Structure-of-Arrays (SoA) batch of parsed KEGG flatfile records.
 
     Attributes:
@@ -337,6 +339,7 @@ class KeggEntries(Batch[KeggEntry]):
         raws: 1D fixed-width byte array of full raw flatfile blocks.
     """
 
+    _key_field: ClassVar[str] = "entry_ids"
     entry_ids: Types.BytesArray
     divisions: Types.BytesArray
     names: Types.BytesArray

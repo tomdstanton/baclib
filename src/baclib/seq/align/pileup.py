@@ -88,7 +88,7 @@ import numpy as np
 from baclib._native.loader import Native
 from baclib._native.variants import NativeVariants
 from baclib.arrow import Arrow
-from baclib.interval import Interval, Intervals, Strand
+from baclib.interval import Interval, Intervals, LocusBase, Strand
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
@@ -150,7 +150,7 @@ class Indel(View["Indels"]):
         return self._batch.alt_bytes[off : off + int(self._batch.lengths[self._index])]
 
 
-class Indels(RaggedBatch[Indel]):
+class Indels(RaggedBatch[Indel], LocusBase):
     r"""Ragged Structure-of-Arrays (SoA) batch of parsimony left-aligned indel alleles across targets.
 
     Stores canonical 0-based indel alleles produced by
@@ -187,6 +187,9 @@ class Indels(RaggedBatch[Indel]):
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("alt_bytes",)
+    _input_index_fields: ClassVar[tuple[str, ...]] = ("target_indices",)
+    _seq_index_field: ClassVar[str | None] = "target_indices"
+    _score_field: ClassVar[str | None] = "counts"
 
     target_indices: Types.UInt32Array
     positions: Types.Int32Array
@@ -197,6 +200,11 @@ class Indels(RaggedBatch[Indel]):
     counts_fwd: Types.UInt32Array
     counts_rev: Types.UInt32Array
     qual_sums: Types.UInt32Array
+
+    @property
+    def intervals(self) -> Intervals:
+        r"""Synthesized unstranded 0-based target [`Intervals`][baclib.interval.Intervals] (`[pos, pos + max(ref_length, 1))`)."""
+        return Intervals.unstranded(self.positions, self.positions + np.maximum(self.ref_lengths, 1))
 
     @property
     def counts(self) -> Types.UInt32Array:
@@ -243,8 +251,12 @@ class IntervalCoverage(View["IntervalCoverages"]):
         )
 
 
-class IntervalCoverages(Batch[IntervalCoverage]):
+class IntervalCoverages(Batch[IntervalCoverage], LocusBase):
     r"""Structure-of-Arrays batch of per-interval mean depth, breadth, and minimum depth metrics."""
+
+    _input_index_fields: ClassVar[tuple[str, ...]] = ("target_indices",)
+    _seq_index_field: ClassVar[str | None] = "target_indices"
+    _score_field: ClassVar[str | None] = "mean_depths"
 
     target_indices: Types.UInt32Array
     intervals: Intervals

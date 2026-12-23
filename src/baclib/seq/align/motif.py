@@ -74,13 +74,13 @@ Examples:
 """
 
 from collections.abc import Sequence
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar
 
 import numpy as np
 
 from baclib._native.align import NativeAlign
 from baclib._native.loader import Native
-from baclib.interval import Interval, Intervals
+from baclib.interval import Interval, Intervals, LocusBase
 from baclib.pipeline import Tool
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
 from baclib.seq.motifs import Motif, Motifs
@@ -125,7 +125,7 @@ class MotifHit(View["MotifHits"]):
         )
 
 
-class MotifHits(Batch[MotifHit]):
+class MotifHits(Batch[MotifHit], LocusBase):
     r"""Relational Structure-of-Arrays (SoA) batch of ungapped motif matches with `FIMO`-grade statistics.
 
     Stores matched sequence and motif indices, stranded genomic [`Intervals`][baclib.interval.Intervals],
@@ -159,6 +159,9 @@ class MotifHits(Batch[MotifHit]):
     """
 
     _input_index_fields: ClassVar[tuple[str, ...]] = ("seq_indices", "motif_indices")
+    _seq_index_field: ClassVar[str | None] = "seq_indices"
+    _score_field: ClassVar[str | None] = "scores"
+    _score_shift_positive: ClassVar[bool] = True
 
     seq_indices: Types.UInt32Array
     motif_indices: Types.UInt32Array
@@ -166,56 +169,6 @@ class MotifHits(Batch[MotifHit]):
     scores: Types.Float32Array
     pvalues: Types.Float32Array
     qvalues: Types.Float32Array
-
-    def select_non_overlapping(
-        self,
-        *,
-        max_overlap: int = 0,
-        strand_aware: bool = False,
-    ) -> Self:
-        r"""Select an exact maximum-score subset of hits per sequence overlapping by at most `max_overlap` bp.
-
-        Solves weighted interval scheduling independently per `seq_index` in $O(n \log n)$ time.
-        If any hit carries a non-positive log-odds score (valid under permissive `min_score`
-        thresholds), shifts all weights strictly positive by `abs(min_score) + 1.0` before DP so
-        every candidate remains eligible.
-
-        Args:
-            max_overlap: Maximum tolerated coordinate overlap in base pairs/residues between two
-                retained hits.
-            strand_aware: If `True`, resolve overlaps independently on `+` and `-` strands; if
-                `False`, enforce non-overlap across both strands jointly.
-
-        Returns:
-            Filtered [`MotifHits`][baclib.seq.align.motif.MotifHits] batch maximizing total score.
-
-        Examples:
-            Compare strand-agnostic vs. strand-aware overlap resolution for a palindromic site:
-
-            ```python
-            from baclib.interval import Interval, Strand
-            from baclib.seq.align.motif import MotifHit, MotifHits
-
-            hits = MotifHits.from_list([
-                MotifHit(0, 0, Interval(20, 32, Strand.FORWARD), score=15.0, pvalue=1e-5, qvalue=1e-3),
-                MotifHit(0, 0, Interval(20, 32, Strand.REVERSE), score=14.0, pvalue=2e-5, qvalue=2e-3),
-            ])
-            assert len(hits.select_non_overlapping(strand_aware=False)) == 1
-            assert len(hits.select_non_overlapping(strand_aware=True)) == 2
-            ```
-        """
-        if len(self) <= 1:
-            return self
-        # Shift scores above 0 so legitimate negative-threshold log-odds hits still participate in max-weight DP
-        min_sc = float(np.min(self.scores))
-        weights = self.scores.astype(np.float64) + (abs(min_sc) + 1.0 if min_sc <= 0.0 else 0.0)
-        kept = self.intervals.select_non_overlapping(
-            weights,
-            max_overlap=int(max_overlap),
-            seq_ids=self.seq_indices,
-            strand_aware=bool(strand_aware),
-        )
-        return self._get_slice(kept)
 
     def to_features(
         self,

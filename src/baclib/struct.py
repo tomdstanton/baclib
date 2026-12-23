@@ -108,6 +108,20 @@ class _StructMeta(ABCMeta):
         for fname in annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF):
             if fname not in cls.__dict__ and isinstance(getattr(cls, fname, None), property):
                 setattr(cls, fname, field())
+        inh = {f for b in bases for a in b.__mro__ for f in a.__dict__.get("__dataclass_fields__", ())}
+        extra = [
+            s
+            for b in bases
+            for a in b.__mro__
+            for s in a.__dict__.get("_mixin_cache_slots", ())
+            if s not in inh and s not in cls.__dict__
+        ]
+        if extra:
+            anns = dict(annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF))
+            for sname in dict.fromkeys(extra):
+                anns.setdefault(sname, Any)
+                setattr(cls, sname, field(default=None, init=False, repr=False, compare=False, hash=False))
+            cls.__annotations__ = anns
         eff_kw_only = any(getattr(b, "_DEFAULT_KW_ONLY", False) for b in bases) if kw_only is None else kw_only
         cls = dataclass(frozen=True, slots=True, init=init, eq=eq, kw_only=eff_kw_only)(cls)
         if classcell is not None:
@@ -783,6 +797,7 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
     _IS_COLUMNAR_BATCH: ClassVar[bool] = False
     _IS_RAGGED: ClassVar[bool] = False
     _IS_GRAPH_BATCH: ClassVar[bool] = False
+    _IS_KEYED: ClassVar[bool] = False
     _nested_fields: ClassVar[dict[str, type[Any]]] = {}
     _all_fields: ClassVar[tuple[str, ...]] = ()
     _shared_fields: ClassVar[tuple[str, ...]] = ()
@@ -833,14 +848,17 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
         if "__dataclass_fields__" not in cls.__dict__:
             return
 
-        shared_acc: list[str] = []
-        for mro_cls in reversed(cls.__mro__):
-            if mro_cls is not object:
-                for sf in mro_cls.__dict__.get("_shared_fields", ()):
-                    if sf not in shared_acc:
-                        shared_acc.append(sf)
-        cls._shared_fields = tuple(shared_acc)
-        cls._shared_fields_set = frozenset(shared_acc)
+        shared_acc = list(
+            dict.fromkeys(
+                sf for m in reversed(cls.__mro__) if m is not object for sf in m.__dict__.get("_shared_fields", ())
+            )
+        )
+        cls._shared_fields, cls._shared_fields_set = tuple(shared_acc), frozenset(shared_acc)
+        mro_sub = [m for m in cls.__mro__ if m is not Batch]
+        cls._IS_KEYED = any(m.__dict__.get("_IS_KEYED", False) for m in mro_sub)
+        cls._input_index_fields = next(
+            (m.__dict__["_input_index_fields"] for m in mro_sub if "_input_index_fields" in m.__dict__), ()
+        )
 
         hints = cls._collect_mro_hints()
         nested: dict[str, type[Any]] = {}
@@ -923,36 +941,55 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
         )
 
     @overload
-    def __getitem__(self, item: int | np.integer[Any]) -> T: ...
+    def __getitem__(self, item: int | np.integer[Any] | bytes | np.bytes_) -> T: ...
     @overload
-    def __getitem__(self, item: slice | np.ndarray[tuple[int], Any] | list[Any]) -> Self: ...
+    def __getitem__(self, item: slice | np.ndarray[Any, Any] | Sequence[Any]) -> Self: ...
     @overload
     def __getitem__(
-        self, item: int | np.integer[Any] | slice | np.ndarray[tuple[int], Any] | list[Any]
+        self, item: int | np.integer[Any] | bytes | np.bytes_ | slice | np.ndarray[Any, Any] | Sequence[Any]
     ) -> T | Self: ...
 
-    def __getitem__(self, item: int | np.integer[Any] | slice | np.ndarray[tuple[int], Any] | list[Any]) -> T | Self:
+    def __getitem__(
+        self, item: int | np.integer[Any] | bytes | np.bytes_ | slice | np.ndarray[Any, Any] | Sequence[Any]
+    ) -> T | Self:
         r"""Retrieve a single [`View`][baclib.struct.View] cursor or a sliced sub-batch.
 
         - Integer index (`batch[i]`): $O(1)$ zero-copy `View` cursor supporting negative indices.
+        - Byte key (`batch[b"id"]`, on [`KeyedBase`][baclib.hashing.KeyedBase] batches): $O(1)$
+          hash-indexed `View` lookup.
         - Contiguous step-1 slice (`batch[a:b]`): $O(1)$ zero-copy NumPy view across all columns.
-        - Stepped slice, boolean mask, or integer index sequence/array: gathers selected rows across
-          all columns and nested batches while preserving `_shared_fields`.
+        - Stepped slice, boolean mask, integer sequence/array, or byte-key sequence/array (on
+          `KeyedBase` batches): gathers selected rows across all columns and nested batches while
+          preserving `_shared_fields`.
 
         Args:
-            item: Integer position, `slice`, 1D boolean mask, or 1D integer index array/list.
+            item: Integer position, byte key (`KeyedBase`), `slice`, 1D boolean mask, or 1D
+                integer/byte-key sequence or array.
 
         Returns:
-            Zero-copy `View` cursor `T` for scalar integer indices, or a new `Batch` of type `Self`
-            for slices, masks, and index sequences.
+            Zero-copy `View` cursor `T` for scalar integer or byte keys, or a new `Batch` of type
+            `Self` for slices, masks, and sequences.
 
         Raises:
             IndexError: If an integer index falls outside `[-len(self), len(self))`.
-            TypeError: If `item` is not a supported index type.
+            KeyError: If a byte key is absent from a `KeyedBase` batch.
+            TypeError: If `item` is a byte key on a non-`KeyedBase` batch or an unsupported type.
         """
-        return (
-            self._get_view(self._resolve_index(item)) if isinstance(item, (int, np.integer)) else self._get_slice(item)
-        )
+        if isinstance(item, (int, np.integer)):
+            return self._get_view(self._resolve_index(item))
+        keyed: Any = self
+        if isinstance(item, (bytes, np.bytes_)):
+            if not self._IS_KEYED:
+                raise TypeError(f"{type(self).__name__} does not support byte-key indexing.")
+            return self._get_view(int(keyed.index(item)))
+        if isinstance(item, (str, bytearray)):
+            raise TypeError(f"Unsupported index type: {type(item).__name__}")
+        is_bseq = isinstance(item, Sequence) and len(item) > 0 and isinstance(item[0], (bytes, np.bytes_))
+        if (isinstance(item, np.ndarray) and item.dtype.kind in ("S", "a")) or is_bseq:
+            if not self._IS_KEYED:
+                raise TypeError(f"{type(self).__name__} does not support byte-key indexing.")
+            return self._get_slice(keyed.index(item))
+        return self._get_slice(list(item) if isinstance(item, Sequence) and not isinstance(item, list) else item)
 
     def __iter__(self) -> Iterator[T]:
         r"""Yield zero-copy [`View`][baclib.struct.View] cursors in row order `0..len(self)-1`."""

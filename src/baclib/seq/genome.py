@@ -78,6 +78,7 @@ from baclib.arrow import Arrow
 from baclib.bitfield import BitField
 from baclib.coloring import ColoredBase, ColorSets
 from baclib.graph.models import Edge, Graph, Graphs, Node
+from baclib.hashing import KeyedBase
 from baclib.interval import Intervals, Strand
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seq, Seqs
@@ -416,7 +417,7 @@ class Genome[B: Genomes = Any](Graph[B]):
         return self._node_slice(self._batch.color_ids)
 
 
-class Genomes[T: Genome = Genome](Graphs[T], ColoredBase):
+class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
     r"""CSR-native Structure-of-Arrays (SoA) batch of bidirected gene and feature synteny graphs.
 
     Represents one or more bacterial chromosomes, plasmids, or multi-contig draft genomes as
@@ -465,6 +466,8 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase):
 
     _node_fields: ClassVar[tuple[str, ...]] = ("contig_indices", "color_ids", "intervals", "seqs", "features")
     _record_fields: ClassVar[tuple[str, ...]] = ("names", "lengths_bp", "circular")
+    _key_field: ClassVar[str] = "names"
+    _key_skip_empty: ClassVar[bool] = True
     _view_type: ClassVar[type[Any] | None] = Genome
     _type_mask: ClassVar[int] = int(GeneNode.ID.mask)
 

@@ -43,7 +43,7 @@ import numpy as np
 
 from baclib._native.loader import Native
 from baclib._native.orf import NativeOrf
-from baclib.interval import Interval, Intervals
+from baclib.interval import Interval, Intervals, LocusBase
 from baclib.pipeline import Tool
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.genome import Genomes
@@ -92,7 +92,7 @@ class Orf[B: Orfs[Any] = Any](View[B]):
         return int(self._batch.intervals.ends[self._index] - self._batch.intervals.starts[self._index])
 
 
-class Orfs[T: Orf[Any] = Orf](Batch[T]):
+class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
     r"""Structure-of-Arrays (SoA) batch container for extracted 6-frame open reading frames.
 
     Stores 1-to-1 genomic coordinates (`intervals`), oriented 5'$\to$3' coding nucleotide sequences
@@ -130,6 +130,7 @@ class Orfs[T: Orf[Any] = Orf](Batch[T]):
     """
 
     _input_index_fields: ClassVar[tuple[str, ...]] = ("contig_indices",)
+    _seq_index_field: ClassVar[str | None] = "contig_indices"
 
     intervals: Intervals = field(default_factory=Intervals.empty)
     seqs: Seqs = field(default_factory=Seqs.empty)

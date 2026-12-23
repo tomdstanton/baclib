@@ -203,8 +203,6 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
         ```
     """
 
-    _input_index_fields: ClassVar[tuple[str, ...]] = ("query_indices", "target_indices")
-
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array
     scores: Types.Int32Array

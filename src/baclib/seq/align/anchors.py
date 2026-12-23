@@ -69,7 +69,7 @@ import numpy as np
 
 from baclib._native.align import NativeAlign
 from baclib._native.loader import Native
-from baclib.interval import Strand
+from baclib.interval import Intervals, Strand
 from baclib.pipeline import Tool
 from baclib.seq.align.base import PairMatchBase
 from baclib.seq.align.score import SubstitutionMatrix
@@ -125,7 +125,7 @@ class Anchor(View):
         )
 
 
-class Anchors(Batch[Anchor]):
+class Anchors(Batch[Anchor], PairMatchBase):
     r"""Pure Structure-of-Arrays (SoA) batch container for alignment anchors.
 
     Stores candidate seed hits or aggregated modal diagonals in parallel contiguous arrays. Query
@@ -162,8 +162,6 @@ class Anchors(Batch[Anchor]):
         ```
     """
 
-    _input_index_fields: ClassVar[tuple[str, ...]] = ("query_indices", "target_indices")
-
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array
     scores: Types.UInt32Array
@@ -184,39 +182,17 @@ class Anchors(Batch[Anchor]):
         if n > 0 and len(self.strands) == 0:
             object.__setattr__(self, "strands", np.ones(n, dtype=np.int8))
 
-    def top_hits(self, min_score: int = 1) -> Anchors:
-        r"""Reduce the batch to the single highest-scoring anchor per unique query sequence.
+    @property
+    def query_intervals(self) -> Intervals:
+        r"""Stranded 0-based [`Intervals`][baclib.interval.Intervals] spanning `[q_pos, q_pos + spans)` in oriented query space."""
+        sp = self.spans.astype(np.int32)
+        return Intervals(self.q_pos, self.q_pos + sp, self.strands)
 
-        Runs in $O(n \log n)$ via vectorized lexicographic sorting on `(query_indices, -scores)`.
-
-        Args:
-            min_score: Minimum `score` required to retain a query's winning anchor (`<= 0` keeps
-                all winners regardless of score).
-
-        Returns:
-            Filtered [`Anchors`][baclib.seq.align.anchors.Anchors] batch containing at most one
-            anchor per query index, ordered by original batch position.
-        """
-        if len(self) == 0:
-            return self
-        best_batch = self[PairMatchBase._select_top_per_query(self.query_indices, self.scores)]
-        if min_score > 0:
-            return best_batch.filter(best_batch.scores >= min_score)
-        return best_batch
-
-    def extract_sequences(self, queries: Seqs, targets: Seqs) -> tuple[Seqs, Seqs]:
-        r"""Gather parallel `(query, target)` sequence batches aligned with this anchor batch.
-
-        Args:
-            queries: Source query [`Seqs`][baclib.seq.models.Seqs] batch indexed by
-                `self.query_indices`.
-            targets: Source target [`Seqs`][baclib.seq.models.Seqs] batch indexed by
-                `self.target_indices`.
-
-        Returns:
-            Two-tuple `(matched_queries, matched_targets)` where row `i` corresponds to `self[i]`.
-        """
-        return queries[self.query_indices], targets[self.target_indices]
+    @property
+    def target_intervals(self) -> Intervals:
+        r"""Forward-strand 0-based [`Intervals`][baclib.interval.Intervals] spanning `[t_pos, t_pos + spans)` on targets."""
+        sp = self.spans.astype(np.int32)
+        return Intervals(self.t_pos, self.t_pos + sp, np.ones(len(self), dtype=np.int8))
 
     @classmethod
     def from_matches(

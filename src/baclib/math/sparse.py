@@ -51,7 +51,7 @@ Examples:
 """
 
 from collections.abc import Mapping, Sequence
-from typing import Any, ClassVar, Literal, Never, final, overload
+from typing import Any, ClassVar, Literal, Never, Self, final, overload
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -137,6 +137,8 @@ class CSRMatrix(Struct):
         "max_containment",
         "asymmetric_containment",
     ]
+    type DupOp = Literal["sum", "max"]
+
     _SIMILARITY_OPCODES: ClassVar[dict[str, int]] = {
         "cosine": 0,
         "jaccard": 1,
@@ -341,7 +343,7 @@ class CSRMatrix(Struct):
         cols: Types.Int32Array | ArrayLike,
         values: Types.Float64Array | ArrayLike | None = None,
         *,
-        dup_op: Literal["sum", "max"] = "sum",
+        dup_op: DupOp = "sum",
         drop_diagonal: bool = False,
     ) -> CSRMatrix:
         r"""Build a canonical sorted `CSRMatrix` from Coordinate (COO) triplets in $O(\text{nnz} \log \text{nnz})$.
@@ -1178,3 +1180,136 @@ class MaxMin(Semiring):
     ZERO: ClassVar[float] = -np.inf
     ONE: ClassVar[float] = np.inf
     _SEMIRING_ID: ClassVar[int] = 4
+
+
+# 3. Pairwise Relational Hit Mixin -------------------------------------------------------------------------------------
+class PairHitsBase:
+    r"""Zero-slot (`__slots__ = ()`) mixin for `(query_indices, target_indices, scores)` relational hit batches.
+
+    Equips [`Batch`][baclib.struct.Batch] and [`RaggedBatch`][baclib.struct.RaggedBatch] containers
+    (such as [`GraphMatchings`][baclib.graph.matching.GraphMatchings],
+    [`ExactMatches`][baclib.suffix.ExactMatches], and all
+    [`PairMatchBase`][baclib.seq.align.base.PairMatchBase] sequence alignment batches) with
+    automatic streaming index shifting (`_input_index_fields = ("query_indices", "target_indices")`),
+    $O(n \log n)$ per-query best-hit selection (`top_hits`), and sparse similarity matrix export
+    (`to_csr`).
+    """
+
+    __slots__ = ()
+    _input_index_fields: ClassVar[tuple[str, ...]] = ("query_indices", "target_indices")
+
+    @property
+    def query_indices(self) -> Types.UInt32Array:
+        r"""1D `uint32` 0-based query record index per hit."""
+        raise NotImplementedError
+
+    @property
+    def target_indices(self) -> Types.UInt32Array:
+        r"""1D `uint32` 0-based target record index per hit."""
+        raise NotImplementedError
+
+    @property
+    def scores(self) -> np.ndarray[Any, Any]:
+        r"""1D numeric score array per hit (`int32`, `uint32`, `float32`, or `float64`)."""
+        raise NotImplementedError
+
+    def __len__(self) -> int:
+        r"""Number of hit records in this batch."""
+        raise NotImplementedError
+
+    def __getitem__(self, item: Any) -> Any:
+        r"""Index or slice hit records from this batch."""
+        raise NotImplementedError
+
+    @staticmethod
+    def _select_top_per_query(
+        query_indices: Types.UInt32Array,
+        scores: np.ndarray[Any, Any],
+    ) -> Types.Int64Array:
+        r"""Return sorted row indices selecting the highest-scoring record per unique `query_index`."""
+        if scores.dtype == np.uint32:
+            neg_scores: np.ndarray[Any, Any] = ~scores
+        elif scores.dtype.kind == "f":
+            neg_scores = -scores.astype(np.float64, copy=False)
+        else:
+            neg_scores = -scores.astype(np.int64, copy=False)
+        order = np.lexsort((neg_scores, query_indices))
+        sorted_q = query_indices[order]
+        unique_mask = np.empty(len(sorted_q), dtype=np.bool_)
+        unique_mask[0] = True
+        unique_mask[1:] = sorted_q[1:] != sorted_q[:-1]
+        best_idx = order[unique_mask].astype(np.int64, copy=False)
+        best_idx.sort()
+        return best_idx
+
+    def top_hits(self, min_score: float | None = None) -> Self:
+        r"""Select the single highest-scoring record per unique `query_index` in $O(n \log n)$ time.
+
+        Args:
+            min_score: Optional minimum `score` threshold applied after selecting each query's
+                winning hit (`None` retains all winning hits regardless of score).
+
+        Returns:
+            Filtered sub-batch containing at most one winning record per unique query index,
+            preserving original batch order.
+        """
+        if len(self) == 0:
+            return self
+        best: Self = self[self._select_top_per_query(self.query_indices, self.scores)]
+        if min_score is not None:
+            return best[best.scores >= min_score]
+        return best
+
+    def to_csr(
+        self,
+        n_queries: int | None = None,
+        n_targets: int | None = None,
+        *,
+        values: np.ndarray[Any, Any] | Sequence[float] | None = None,
+        symmetric: bool = False,
+        dup_op: CSRMatrix.DupOp = "max",
+    ) -> CSRMatrix:
+        r"""Assemble pairwise hit scores into a `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
+
+        Converts relational query-to-target hits into a sorted sparse similarity or adjacency
+        matrix suitable for graph clustering (`LeidenClusterer`, `MarkovClusterer`,
+        `GreedyCoverClusterer`) or sparse matrix algebra.
+
+        Args:
+            n_queries: Optional row count (inferred as `max(query_indices) + 1` when `None`).
+            n_targets: Optional column count (defaults to `n_queries` when `n_queries` is given
+                or `symmetric=True`, otherwise `max(target_indices) + 1`).
+            values: Optional 1D numeric edge weights aligned with `self` (defaults to `self.scores`).
+            symmetric: When `True`, mirror off-diagonal `(i, j)` entries to `(j, i)` (requires a
+                square output shape).
+            dup_op: Duplicate `(query_index, target_index)` coalescing rule (`"max"` or `"sum"`).
+
+        Returns:
+            Sorted `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
+
+        Raises:
+            ValueError: If `symmetric=True` with non-square explicit dimensions.
+        """
+        n = len(self)
+        nq = (int(self.query_indices.max()) + 1 if n > 0 else 0) if n_queries is None else max(0, int(n_queries))
+        if n_targets is None:
+            nt = nq if (n_queries is not None or symmetric) else (int(self.target_indices.max()) + 1 if n > 0 else 0)
+        else:
+            nt = max(0, int(n_targets))
+        if symmetric:
+            if n_queries is None and n_targets is None:
+                nq = nt = max(nq, nt)
+            elif nq != nt:
+                raise ValueError(f"symmetric=True requires square output dimensions, got ({nq}, {nt}).")
+        if n == 0 or nq == 0 or nt == 0:
+            return CSRMatrix.empty(nq, nt)
+        vals = np.ascontiguousarray(self.scores if values is None else values, dtype=np.float64).ravel()
+        rows = self.query_indices.astype(np.int32, copy=False)
+        cols = self.target_indices.astype(np.int32, copy=False)
+        if symmetric:
+            off_diag = rows != cols
+            if bool(np.any(off_diag)):
+                rows = np.concatenate((rows, cols[off_diag]))
+                cols = np.concatenate((cols, self.query_indices.astype(np.int32, copy=False)[off_diag]))
+                vals = np.concatenate((vals, vals[off_diag]))
+        return CSRMatrix.from_coo(nq, nt, rows, cols, vals, dup_op=dup_op)

@@ -144,7 +144,8 @@ class TestMultiDomainHmmAndCutoffs:
         d0: Domain = domains[0]
         assert len(d0) == 4
         assert d0.query_indices.tolist() == [0, 0, 0, 0]
-        assert np.all(d0.t_starts[1:] >= d0.t_ends[:-1])
+        assert np.all(d0.target_intervals.starts[1:] >= d0.target_intervals.ends[:-1])
+        assert len(d0.query_intervals) == 4
         assert domains[1].query_indices.tolist() == [1]
         assert len(domains[2]) == 0
 

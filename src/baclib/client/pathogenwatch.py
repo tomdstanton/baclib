@@ -63,6 +63,7 @@ import numpy as np
 
 from baclib.client.base import Client
 from baclib.client.progress import ProgressReporter
+from baclib.hashing import KeyedBase
 from baclib.struct import Batch, Column, Struct, View
 from baclib.types import Types
 
@@ -128,7 +129,7 @@ class PathogenwatchCollection(View["PathogenwatchCollections"]):
         )
 
 
-class PathogenwatchCollections(Batch[PathogenwatchCollection]):
+class PathogenwatchCollections(Batch[PathogenwatchCollection], KeyedBase):
     """Contiguous Structure-of-Arrays (SoA) batch of genome collection metadata records.
 
     Attributes:
@@ -145,6 +146,7 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection]):
         created_at: 1D fixed-width byte array of ISO-8601 creation timestamps.
     """
 
+    _key_field: ClassVar[str] = "uuids"
     uuids: Types.BytesArray
     names: Types.BytesArray
     descriptions: Types.BytesArray

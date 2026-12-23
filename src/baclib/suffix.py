@@ -60,6 +60,7 @@ import numpy as np
 from baclib._native.loader import Native
 from baclib._native.suffix import NativeSuffix
 from baclib.interval import Intervals, Strand
+from baclib.math.sparse import PairHitsBase
 from baclib.struct import Batch, Column, RaggedBatch, Struct, View
 from baclib.types import Types
 
@@ -121,7 +122,7 @@ class ExactMatch(View["ExactMatches"]):
         return int(self._batch.lengths[self._index])
 
 
-class ExactMatches(Batch[ExactMatch]):
+class ExactMatches(Batch[ExactMatch], PairHitsBase):
     r"""Structure-of-Arrays (SoA) batch of exact substring/subsequence matches, MEMs, MUMs, or repeat hits.
 
     Stores parallel coordinate columns for query-to-target exact matches produced by
@@ -153,6 +154,11 @@ class ExactMatches(Batch[ExactMatch]):
         n = len(self.query_indices)
         if n > 0 and len(self.strands) == 0:
             object.__setattr__(self, "strands", np.ones(n, dtype=np.int8))
+
+    @property
+    def scores(self) -> Types.Int32Array:
+        r"""1D `int32` exact match lengths used as default hit scores by [`PairHitsBase`][baclib.math.sparse.PairHitsBase]."""
+        return self.lengths
 
     @property
     def q_ends(self) -> Types.Int32Array:

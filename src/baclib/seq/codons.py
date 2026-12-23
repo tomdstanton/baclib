@@ -71,13 +71,13 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import field, replace
 from enum import IntFlag
-from typing import Any, ClassVar, Self, overload
+from typing import Any, ClassVar, Self
 
 import numpy as np
 
 from baclib._native.codons import NativeCodons
 from baclib.arrow import Arrow
-from baclib.hashing import BytesIndex
+from baclib.hashing import KeyedBase
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.models import Seqs
@@ -199,7 +199,7 @@ class CodonDelta(View["CodonDeltas"]):
         return int(self._batch.seq_lengths[self._index])
 
 
-class CodonDeltas(RaggedBatch[CodonDelta]):
+class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
     r"""Lossless immutable-keyframe 6-bit codon-delta `RaggedBatch` with $O(k_{\mathrm{diff}})$ $d_N / d_S$ queries.
 
     Compresses homologous coding sequences against an append-only catalog of immutable representative
@@ -253,7 +253,6 @@ class CodonDeltas(RaggedBatch[CodonDelta]):
     offsets: Types.Int32Array
     lengths: Types.Int32Array
     keyframes: Seqs[Any] = field(default_factory=Seqs.empty)
-    _lookup_cache: BytesIndex | None = field(default=None, init=False, repr=False, compare=False, hash=False)
     _genetic_code: GeneticCode = field(default=GeneticCode.BACTERIAL, init=False, repr=False, compare=False, hash=False)
 
     @property
@@ -386,69 +385,6 @@ class CodonDeltas(RaggedBatch[CodonDelta]):
             starts = st_arr if (st_arr is not None and len(st_arr) > 0) else GeneticCode.DEFAULT_START_CODONS
             return out.with_genetic_code(GeneticCode(codons=cod_arr, starts=starts, table_id=tid))
         return out
-
-    @overload
-    def index(self, key_or_keys: bytes | np.bytes_) -> int: ...
-
-    @overload
-    def index(self, key_or_keys: Types.BytesArray | Iterable[bytes]) -> Types.Int32Array: ...
-
-    def index(
-        self,
-        key_or_keys: bytes | np.bytes_ | Types.BytesArray | Iterable[bytes],
-    ) -> int | Types.Int32Array:
-        r"""Resolve byte identifier(s) to 0-based allele index or `int32` index array in $O(1)$ amortized time.
-
-        Args:
-            key_or_keys: Single allele byte identifier or array/iterable of byte identifiers.
-
-        Returns:
-            Scalar `int` index for a single identifier, or 1D `int32` array of indices for batch queries.
-
-        Raises:
-            KeyError: If any requested identifier is absent from `self.ids`.
-        """
-        if (cache := self._lookup_cache) is None:
-            cache = BytesIndex.build(self.ids)
-            object.__setattr__(self, "_lookup_cache", cache)
-        resolved = cache.resolve_batch(key_or_keys, label="CodonDelta identifier")
-        if isinstance(key_or_keys, (bytes, np.bytes_)):
-            return int(resolved[0])
-        return resolved
-
-    @overload
-    def __getitem__(self, item: int | np.integer[Any] | bytes | np.bytes_) -> CodonDelta: ...
-
-    @overload
-    def __getitem__(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self: ...
-
-    @overload
-    def __getitem__(
-        self,
-        item: int | np.integer[Any] | slice | np.ndarray[Any, Any] | list[Any] | bytes | np.bytes_,
-    ) -> CodonDelta | Self: ...
-
-    def __getitem__(
-        self,
-        item: int | np.integer[Any] | slice | np.ndarray[Any, Any] | list[Any] | bytes | np.bytes_,
-    ) -> CodonDelta | Self:
-        r"""Retrieve a [`CodonDelta`][baclib.seq.codons.CodonDelta] view or sliced `CodonDeltas` sub-batch.
-
-        Args:
-            item: Integer index or byte ID (returns a `CodonDelta` cursor), or a slice, boolean mask,
-                integer index array, or sequence of byte IDs (returns a sliced `CodonDeltas` batch).
-
-        Returns:
-            Single [`CodonDelta`][baclib.seq.codons.CodonDelta] cursor or sliced `CodonDeltas` batch
-            preserving `keyframes` and `genetic_code`.
-        """
-        if isinstance(item, (bytes, np.bytes_)):
-            return self._get_view(self.index(item))
-        if (isinstance(item, np.ndarray) and item.dtype.kind in ("S", "a")) or (
-            isinstance(item, list) and len(item) > 0 and isinstance(item[0], (bytes, np.bytes_))
-        ):
-            return self._get_slice(self.index(item))
-        return super().__getitem__(item)
 
     @staticmethod
     def _validate_hints(keyframe_hints: Types.Int32Array | Sequence[int] | None, n_new: int) -> Types.Int32Array | None:

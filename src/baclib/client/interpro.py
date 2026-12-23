@@ -76,6 +76,7 @@ from typing import Any, ClassVar, Self
 import numpy as np
 
 from baclib.client.base import Client
+from baclib.hashing import KeyedBase
 from baclib.io.hmm import HmmReader
 from baclib.seq.align.hmm import HmmProfiles
 from baclib.struct import Batch, Column, View
@@ -358,7 +359,7 @@ class InterProEntry(View["InterProEntries"]):
         )
 
 
-class InterProEntries(Batch[InterProEntry]):
+class InterProEntries(Batch[InterProEntry], KeyedBase):
     """Contiguous Structure-of-Arrays (SoA) batch of InterPro and member-database entries.
 
     Attributes:
@@ -423,6 +424,7 @@ class InterProEntries(Batch[InterProEntry]):
         InterProDb.PRINTS,
     )
 
+    _key_field: ClassVar[str] = "accessions"
     accessions: Types.BytesArray
     short_names: Types.BytesArray
     names: Types.BytesArray

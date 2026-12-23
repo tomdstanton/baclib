@@ -223,7 +223,6 @@ class Chains(RaggedBatch[Chain], MappedBase):
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("anchor_q_pos", "anchor_t_pos", "anchor_spans")
-    _input_index_fields: ClassVar[tuple[str, ...]] = ("query_indices", "target_indices")
 
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array

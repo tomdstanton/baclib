@@ -47,7 +47,6 @@ Examples:
 """
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import field
 from enum import IntEnum
 from typing import Any, ClassVar, Self, overload
 
@@ -55,8 +54,8 @@ import numpy as np
 
 from baclib._native.loader import Native
 from baclib._native.seq import NativeSeq
-from baclib.hashing import BytesIndex
-from baclib.interval import Interval, Intervals, Strand
+from baclib.hashing import KeyedBase
+from baclib.interval import Interval, Intervals, LocusBase, Strand
 from baclib.seq.alphabet import Alphabet, AlphabetSniffer, GeneticCode
 from baclib.struct import Column, Padded, RaggedBatch, View
 from baclib.suffix import SuffixArray
@@ -129,7 +128,7 @@ class Seq[B: Seqs[Any] = Any](View[B]):
         return self.seq[item]
 
 
-class Seqs[T: Seq[Any] = Seq](RaggedBatch[T]):
+class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
     r"""Ragged Structure-of-Arrays (SoA) batch container for biological nucleotide or protein sequences.
 
     Concatenates all sequence ASCII bytes into a single contiguous 1D `uint8` tape (`seqs`) indexed
@@ -165,7 +164,6 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T]):
     seqs: Types.UInt8Array  # concatenated sequences
     offsets: Types.Int32Array  # start index per sequence
     lengths: Types.Int32Array  # length per sequence
-    _lookup_cache: BytesIndex | None = field(default=None, init=False, repr=False, compare=False, hash=False)
 
     @classmethod
     def normalize_seq_bytes(cls, raw: bytes, *, uppercase: bool = True) -> bytes:
@@ -295,73 +293,6 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T]):
         s, e = self.active_bounds
         engine = AlphabetSniffer.DEFAULT if sniffer is None else sniffer
         return engine(self.seqs[s:e])
-
-    @overload
-    def index(self, key_or_keys: bytes | np.bytes_) -> int: ...
-
-    @overload
-    def index(self, key_or_keys: Types.BytesArray | Iterable[bytes]) -> Types.Int32Array: ...
-
-    def index(
-        self,
-        key_or_keys: bytes | np.bytes_ | Types.BytesArray | Iterable[bytes],
-    ) -> int | Types.Int32Array:
-        r"""Resolve byte identifier(s) to 0-based row indices via a lazily cached $O(1)$ hash map.
-
-        Builds and caches a [`BytesIndex`][baclib.hashing.BytesIndex] on first lookup, preserving the
-        first-occurrence index whenever duplicate identifiers exist.
-
-        Args:
-            key_or_keys: Single sequence byte identifier (`bytes` / `np.bytes_`), `BytesArray`, or
-                iterable of byte identifiers.
-
-        Returns:
-            Scalar `int` index for a single identifier, or 1D `int32` array of indices for batch queries.
-
-        Raises:
-            KeyError: If any requested sequence identifier is absent from `self.ids`.
-        """
-        if (cache := self._lookup_cache) is None:
-            cache = BytesIndex.build(self.ids)
-            object.__setattr__(self, "_lookup_cache", cache)
-
-        resolved = cache.resolve_batch(key_or_keys, label="Sequence identifier")
-        if isinstance(key_or_keys, (bytes, np.bytes_)):
-            return int(resolved[0])
-        return resolved
-
-    @overload
-    def __getitem__(self, item: int | np.integer[Any] | bytes | np.bytes_) -> T: ...
-
-    @overload
-    def __getitem__(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self: ...
-
-    @overload
-    def __getitem__(
-        self,
-        item: int | np.integer[Any] | slice | np.ndarray[Any, Any] | list[Any] | bytes | np.bytes_,
-    ) -> T | Self: ...
-
-    def __getitem__(
-        self,
-        item: int | np.integer[Any] | slice | np.ndarray[Any, Any] | list[Any] | bytes | np.bytes_,
-    ) -> T | Self:
-        r"""Retrieve a single [`Seq`][baclib.seq.models.Seq] cursor or sliced `Seqs` sub-batch.
-
-        Args:
-            item: Integer index or byte ID (returns a `Seq` view), or a slice, boolean mask,
-                integer index array, or array/list of byte IDs (returns a sliced `Seqs` batch).
-
-        Returns:
-            Single sequence view cursor for scalar keys, or a zero-copy/sliced `Seqs` sub-batch.
-        """
-        if isinstance(item, (bytes, np.bytes_)):
-            return self._get_view(self.index(item))
-        if (isinstance(item, np.ndarray) and item.dtype.kind in ("S", "a")) or (
-            isinstance(item, list) and len(item) > 0 and isinstance(item[0], (bytes, np.bytes_))
-        ):
-            return self._get_slice(self.index(item))
-        return super().__getitem__(item)
 
     def extract(
         self,
@@ -853,20 +784,20 @@ class Qualifiers(RaggedBatch[Qualifier]):
                 return False
 
     @overload
-    def __getitem__(self, item: int | np.integer[Any] | bytes) -> Qualifier: ...
+    def __getitem__(self, item: int | np.integer[Any] | bytes | np.bytes_) -> Qualifier: ...
 
     @overload
-    def __getitem__(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self: ...
+    def __getitem__(self, item: slice | np.ndarray[Any, Any] | Sequence[Any]) -> Self: ...
 
     @overload
     def __getitem__(
         self,
-        item: int | np.integer[Any] | bytes | slice | np.ndarray[Any, Any] | list[Any],
+        item: int | np.integer[Any] | bytes | np.bytes_ | slice | np.ndarray[Any, Any] | Sequence[Any],
     ) -> Qualifier | Self: ...
 
     def __getitem__(
         self,
-        item: int | np.integer[Any] | bytes | slice | np.ndarray[Any, Any] | list[Any],
+        item: int | np.integer[Any] | bytes | np.bytes_ | slice | np.ndarray[Any, Any] | Sequence[Any],
     ) -> Qualifier | Self:
         r"""Access a [`Qualifier`][baclib.seq.models.Qualifier] by index or tag key, or slice the batch.
 
@@ -952,7 +883,7 @@ class Feature(View):
         return self._batch.qualifiers[off : off + int(self._batch.lengths[self._index])]
 
 
-class Features(RaggedBatch[Feature]):
+class Features(RaggedBatch[Feature], LocusBase):
     r"""Ragged Structure-of-Arrays (SoA) batch of annotated genomic features and their qualifiers.
 
     Pairs per-feature [`FeatureKey`][baclib.seq.models.FeatureKey] codes and 1-to-1 genomic

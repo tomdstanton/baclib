@@ -41,7 +41,8 @@ from typing import Any, Self
 import numpy as np
 
 from baclib._native.variants import NativeVariants
-from baclib.interval import Intervals, Strand
+from baclib.interval import Intervals, LocusBase, Strand
+from baclib.math.sparse import PairHitsBase
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.pileup import IntervalCoverages, Pileups
 from baclib.seq.alphabet import Alphabet
@@ -49,31 +50,16 @@ from baclib.seq.models import Seqs
 from baclib.types import Types
 
 
-class PairMatchBase:
+class PairMatchBase(PairHitsBase):
     r"""Zero-slot (`__slots__ = ()`) mixin shared across interval-paired sequence hit batches.
 
-    Equips [`Batch`][baclib.struct.Batch] and [`RaggedBatch`][baclib.struct.RaggedBatch] containers
-    holding `(query_indices, target_indices, scores, query_intervals, target_intervals)` with
-    unified `_input_index_fields`, strand extraction, best-hit selection per query, and matched
-    sequence gathering.
+    Extends [`PairHitsBase`][baclib.math.sparse.PairHitsBase] (`query_indices`, `target_indices`,
+    `scores`, `_input_index_fields`, `top_hits`, `to_csr`) with paired genomic
+    `query_intervals`/`target_intervals`, vectorized `strands`, matched sequence gathering
+    (`extract_sequences`), and coordinate-level `interval_coverage`.
     """
 
     __slots__ = ()
-
-    @property
-    def query_indices(self) -> Types.UInt32Array:
-        r"""1D `uint32` query sequence index per hit."""
-        raise NotImplementedError
-
-    @property
-    def target_indices(self) -> Types.UInt32Array:
-        r"""1D `uint32` target sequence index per hit."""
-        raise NotImplementedError
-
-    @property
-    def scores(self) -> Types.Int32Array:
-        r"""1D `int32` score per hit."""
-        raise NotImplementedError
 
     @property
     def query_intervals(self) -> Intervals:
@@ -85,56 +71,14 @@ class PairMatchBase:
         r"""Aligned or mapped target [`Intervals`][baclib.interval.Intervals]."""
         raise NotImplementedError
 
-    def __len__(self) -> int:
-        r"""Number of hit records in this batch."""
-        raise NotImplementedError
-
-    def __getitem__(self, item: Any) -> Any:
-        r"""Index or slice records from this batch."""
-        raise NotImplementedError
-
     def replace(self, **changes: Any) -> Self:
         r"""Return a shallow immutable copy with specified fields replaced."""
         raise NotImplementedError
-
-    @staticmethod
-    def _select_top_per_query(
-        query_indices: Types.UInt32Array,
-        scores: np.ndarray[Any, Any],
-    ) -> Types.Int64Array:
-        r"""Return sorted row indices selecting the highest-scoring record per unique `query_index`."""
-        neg_scores = ~scores if scores.dtype == np.uint32 else -scores.astype(np.int64, copy=False)
-        order = np.lexsort((neg_scores, query_indices))
-        sorted_q = query_indices[order]
-        unique_mask = np.empty(len(sorted_q), dtype=np.bool_)
-        unique_mask[0] = True
-        unique_mask[1:] = sorted_q[1:] != sorted_q[:-1]
-        best_idx = order[unique_mask].astype(np.int64, copy=False)
-        best_idx.sort()
-        return best_idx
 
     @property
     def strands(self) -> Types.Int8Array:
         r"""1D `int8` array of query strand orientations (`+1`, `-1`, or `0`) per record."""
         return self.query_intervals.strands
-
-    def top_hits(self, min_score: int | None = None) -> Self:
-        r"""Select the single highest-scoring record per unique `query_index` in $O(n \log n)$ time.
-
-        Args:
-            min_score: Optional minimum `score` threshold applied after selecting each query's
-                winning hit (`None` retains all winning hits regardless of score).
-
-        Returns:
-            Filtered sub-batch containing at most one winning record per unique query index,
-            preserving original batch order.
-        """
-        if len(self) == 0:
-            return self
-        best: Self = self[self._select_top_per_query(self.query_indices, self.scores)]
-        if min_score is not None:
-            return best[best.scores >= int(min_score)]
-        return best
 
     def extract_sequences(self, queries: Seqs[Any], targets: Seqs[Any]) -> tuple[Seqs[Any], Seqs[Any]]:
         r"""Gather parallel `(query, target)` sequence batches aligned row-for-row with `self`.
@@ -159,7 +103,7 @@ class PairMatchBase:
     def interval_coverage(
         self,
         targets: Seqs[Any] | Types.Int32Array | Sequence[int],
-        intervals: Intervals | None = None,
+        intervals: Intervals | LocusBase | None = None,
         *,
         target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
         min_depth: float = 1.0,
@@ -176,10 +120,12 @@ class PairMatchBase:
 
         Args:
             targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch or 1D `int32` target lengths.
-            intervals: Optional query [`Intervals`][baclib.interval.Intervals] (defaults to full
-                target spans `[0, L_t)` for every target in `targets`).
+            intervals: Optional query [`Intervals`][baclib.interval.Intervals] or
+                [`LocusBase`][baclib.interval.LocusBase] batch (defaults to full target spans
+                `[0, L_t)` for every target in `targets`).
             target_indices: Optional 1D target index per interval (defaults to `0..len(targets)-1`
-                when `intervals is None`, or all `0` when `intervals` is supplied).
+                when `intervals is None`, `intervals.locus_seq_indices` when `intervals` is an
+                indexed `LocusBase`, or all `0` otherwise).
             min_depth: Minimum fractional depth threshold used to compute coverage breadth.
             min_mapq: Inclusive minimum `mapq` required when `self` carries mapping qualities.
             use_weights: If `True` (default), weight depth by `self.weights` when available; if
@@ -199,11 +145,16 @@ class PairMatchBase:
                 strands=np.full(n_t, int(Strand.FORWARD), dtype=np.int8),
             )
         else:
-            ivs = intervals
-            if target_indices is None:
+            if isinstance(intervals, LocusBase):
+                ivs = intervals.intervals
+                eff_t = intervals.locus_seq_indices if target_indices is None else target_indices
+            else:
+                ivs = intervals
+                eff_t = target_indices
+            if eff_t is None:
                 iv_t = np.zeros(len(ivs), dtype=np.uint32)
             else:
-                raw_t = np.ascontiguousarray(target_indices).ravel()
+                raw_t = np.ascontiguousarray(eff_t).ravel()
                 if len(raw_t) != len(ivs):
                     raise ValueError(f"target_indices length ({len(raw_t)}) must match len(intervals) ({len(ivs)}).")
                 if len(raw_t) > 0 and np.any(raw_t < 0):

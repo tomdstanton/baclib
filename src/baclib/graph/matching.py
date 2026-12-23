@@ -61,7 +61,7 @@ from numpy.typing import ArrayLike
 
 from baclib._native.graph import NativeGraph
 from baclib.graph.models import Graphs
-from baclib.math.sparse import CSRMatrix
+from baclib.math.sparse import CSRMatrix, PairHitsBase
 from baclib.pipeline import Tool
 from baclib.struct import Column, RaggedBatch, View
 from baclib.types import Types
@@ -133,7 +133,7 @@ class GraphMatching(View["GraphMatchings"]):
         return int(self._batch.lengths[self._index])
 
 
-class GraphMatchings(RaggedBatch[GraphMatching]):
+class GraphMatchings(RaggedBatch[GraphMatching], PairHitsBase):
     r"""Ragged Structure-of-Arrays (SoA) batch of pairwise attributed graph matchings.
 
     Stores alignment scores and matched 1-to-1 vertex correspondences produced by
@@ -168,7 +168,6 @@ class GraphMatchings(RaggedBatch[GraphMatching]):
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("query_nodes", "target_nodes")
-    _input_index_fields: ClassVar[tuple[str, ...]] = ("query_indices", "target_indices")
 
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array
@@ -183,10 +182,12 @@ class GraphMatchings(RaggedBatch[GraphMatching]):
 
     def to_csr(
         self,
-        n_queries: int,
+        n_queries: int | None = None,
         n_targets: int | None = None,
         *,
+        values: np.ndarray[Any, Any] | Sequence[float] | None = None,
         symmetric: bool = False,
+        dup_op: CSRMatrix.DupOp = "max",
         metric: Literal["score", "edge_score", "node_score"] = "score",
     ) -> CSRMatrix:
         r"""Assemble pairwise matching scores into a `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
@@ -194,15 +195,17 @@ class GraphMatchings(RaggedBatch[GraphMatching]):
         Converts graph-pair alignment outcomes into a sparse similarity matrix suitable
         for downstream clustering with [`LeidenClusterer`][baclib.graph.clustering.LeidenClusterer]
         or [`MarkovClusterer`][baclib.graph.clustering.MarkovClusterer]. Duplicate
-        `(query_index, target_index)` pairs are coalesced by taking the maximum score.
+        `(query_index, target_index)` pairs are coalesced according to `dup_op` (default `"max"`).
 
         Args:
-            n_queries: Number of rows in the output matrix.
-            n_targets: Number of columns in the output matrix; defaults to `n_queries`.
+            n_queries: Optional number of rows in the output matrix (inferred when `None`).
+            n_targets: Optional number of columns in the output matrix (defaults to `n_queries`).
+            values: Optional explicit edge weight array overriding `metric`.
             symmetric: When `True`, mirror off-diagonal `(i, j)` entries to `(j, i)`
-                (requires `n_queries == n_targets`).
-            metric: Score column to populate values from: `"score"`, `"edge_score"`, or
-                `"node_score"`.
+                (requires square dimensions).
+            dup_op: Duplicate `(query_index, target_index)` coalescing rule.
+            metric: Score column to populate values from when `values is None`: `"score"`,
+                `"edge_score"`, or `"node_score"`.
 
         Returns:
             Sorted `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
@@ -210,30 +213,19 @@ class GraphMatchings(RaggedBatch[GraphMatching]):
         Raises:
             ValueError: If `symmetric=True` with non-square shape or `metric` is invalid.
         """
-        nq = max(0, int(n_queries))
-        nt = nq if n_targets is None else max(0, int(n_targets))
-        if symmetric and nq != nt:
-            raise ValueError(f"symmetric=True requires square output dimensions, got ({nq}, {nt}).")
-        match metric:
-            case "score":
-                vals = self.scores
-            case "edge_score":
-                vals = self.edge_scores
-            case "node_score":
-                vals = self.node_scores
-            case _:
-                raise ValueError(f"metric must be 'score', 'edge_score', or 'node_score'; got {metric!r}.")
-        if len(self) == 0 or nq == 0 or nt == 0:
-            return CSRMatrix.empty(nq, nt)
-        rows = self.query_indices.astype(np.int32, copy=False)
-        cols = self.target_indices.astype(np.int32, copy=False)
-        if symmetric:
-            off_diag = rows != cols
-            if bool(np.any(off_diag)):
-                rows = np.concatenate((rows, cols[off_diag]))
-                cols = np.concatenate((cols, self.query_indices.astype(np.int32, copy=False)[off_diag]))
-                vals = np.concatenate((vals, vals[off_diag]))
-        return CSRMatrix.from_coo(nq, nt, rows, cols, vals, dup_op="max")
+        if values is None:
+            match metric:
+                case "score":
+                    eff_vals: np.ndarray[Any, Any] | Sequence[float] = self.scores
+                case "edge_score":
+                    eff_vals = self.edge_scores
+                case "node_score":
+                    eff_vals = self.node_scores
+                case _:
+                    raise ValueError(f"metric must be 'score', 'edge_score', or 'node_score'; got {metric!r}.")
+        else:
+            eff_vals = values
+        return super().to_csr(n_queries, n_targets, values=eff_vals, symmetric=symmetric, dup_op=dup_op)
 
 
 class SparseFAQ(Tool[Graphs | tuple[Graphs, Graphs], GraphMatchings]):

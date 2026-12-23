@@ -63,7 +63,7 @@ from baclib._native.seq import NativeSeq
 from baclib.bitfield import BitField, BitPacked
 from baclib.coloring import ColoredBase, ColorSets
 from baclib.hashing import BloomFilter, FNV1a64, HasherBase, SplitMix64, Wang64
-from baclib.interval import Interval, Intervals
+from baclib.interval import Interval, Intervals, LocusBase
 from baclib.math.sparse import CSRMatrix, DeconvolutionResult
 from baclib.pipeline import Pipeline
 from baclib.seq.align.base import AlignedBase, MappedBase
@@ -565,8 +565,12 @@ class Breakpoint(View["Breakpoints"]):
         )
 
 
-class Breakpoints(Batch[Breakpoint]):
+class Breakpoints(Batch[Breakpoint], LocusBase):
     r"""Structure-of-Arrays batch of clustered soft-clip and split-read structural breakpoints."""
+
+    _input_index_fields: ClassVar[tuple[str, ...]] = ("target_indices",)
+    _seq_index_field: ClassVar[str | None] = "target_indices"
+    _score_field: ClassVar[str | None] = "weighted_supports"
 
     target_indices: Types.UInt32Array
     positions: Types.Int32Array
@@ -576,6 +580,11 @@ class Breakpoints(Batch[Breakpoint]):
     local_depths: Types.Float32Array
     weighted_supports: Types.Float32Array
     clip_fractions: Types.Float32Array
+
+    @property
+    def intervals(self) -> Intervals:
+        r"""Synthesized unstranded 1-bp target [`Intervals`][baclib.interval.Intervals] (`[pos, pos + 1)`)."""
+        return Intervals.unstranded(self.positions, self.positions + 1)
 
 
 # Read Mapping Batch & Cursor ------------------------------------------------------------------------------------------
@@ -651,8 +660,6 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
     overlap-deduplicated `pileup`). Accepted directly by [`PafWriter`][baclib.io.paf.PafWriter] and
     [`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments].
     """
-
-    _input_index_fields: ClassVar[tuple[str, ...]] = ("query_indices", "target_indices")
 
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array

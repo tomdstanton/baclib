@@ -51,6 +51,7 @@ from typing import Any, ClassVar, Literal, Self
 import numpy as np
 
 from baclib.client.base import Client
+from baclib.hashing import KeyedBase
 from baclib.io.fasta import FastaReader
 from baclib.seq.models import Seq, Seqs
 from baclib.struct import Batch, Column, View
@@ -129,7 +130,7 @@ class UniProtEntry(View["UniProtEntries"]):
         return self._batch.sequences[self._index].seq
 
 
-class UniProtEntries(Batch[UniProtEntry]):
+class UniProtEntries(Batch[UniProtEntry], KeyedBase):
     """Contiguous Structure-of-Arrays (SoA) batch of UniProt metadata with embedded sequences.
 
     Attributes:
@@ -145,6 +146,7 @@ class UniProtEntries(Batch[UniProtEntry]):
         sequences: Embedded [`Seqs`][baclib.seq.models.Seqs] batch aligned 1-to-1 by row index.
     """
 
+    _key_field: ClassVar[str] = "accessions"
     accessions: Types.BytesArray
     ids: Types.BytesArray
     protein_names: Types.BytesArray

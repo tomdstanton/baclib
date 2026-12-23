@@ -493,6 +493,69 @@ class BytesIndex(Struct):
         return idx
 
 
+class KeyedBase:
+    r"""Zero-slot (`__slots__ = ()`) mixin equipping `Batch`, `RaggedBatch`, and `Graphs` containers with $O(1)$ byte-key lookup.
+
+    Subclasses expose a 1D fixed-width `Types.BytesArray` primary-key column named by `_key_field`
+    (default `"ids"`, overridable to `"names"`, `"accessions"`, `"codes"`, `"uuids"`, `"org_codes"`,
+    or `"entry_ids"`). On first lookup, [`key_index`][baclib.hashing.KeyedBase.key_index] compiles
+    a Rust [`BytesIndex`][baclib.hashing.BytesIndex] and caches it in the metaclass-synthesized
+    `_key_index_cache` slot, unlocking `batch[b"key"]`, `batch[[b"k1", b"k2"]]`, `b"key" in batch`,
+    and `batch.index(...)` with zero per-subclass boilerplate and automatic `.bacz`
+    [`BatchStore`][baclib.io.store.BatchStore] out-of-core key detection.
+    """
+
+    __slots__ = ()
+    _IS_KEYED: ClassVar[bool] = True
+    _mixin_cache_slots: ClassVar[tuple[str, ...]] = ("_key_index_cache",)
+    _key_field: ClassVar[str] = "ids"
+    _key_strip_whitespace: ClassVar[bool] = False
+    _key_skip_empty: ClassVar[bool] = False
+
+    def key_index(self) -> BytesIndex:
+        r"""Return the lazily compiled $O(1)$ [`BytesIndex`][baclib.hashing.BytesIndex] over `_key_field`."""
+        if (cache := getattr(self, "_key_index_cache", None)) is None:
+            keys: Types.BytesArray = getattr(self, self._key_field)
+            cache = BytesIndex.build(
+                keys,
+                strip_whitespace=self._key_strip_whitespace,
+                skip_empty=self._key_skip_empty,
+            )
+            object.__setattr__(self, "_key_index_cache", cache)
+        return cache
+
+    @overload
+    def index(self, key_or_keys: bytes | np.bytes_) -> int: ...
+
+    @overload
+    def index(self, key_or_keys: Types.BytesArray | Iterable[bytes]) -> Types.Int32Array: ...
+
+    def index(
+        self,
+        key_or_keys: bytes | np.bytes_ | Types.BytesArray | Iterable[bytes],
+    ) -> int | Types.Int32Array:
+        r"""Resolve byte identifier(s) to 0-based row indices in $O(1)$ amortized time.
+
+        Args:
+            key_or_keys: Single byte identifier (`bytes` / `np.bytes_`), `BytesArray`, or iterable
+                of byte identifiers.
+
+        Returns:
+            Scalar `int` index for a single identifier, or 1D `int32` array of indices for batch queries.
+
+        Raises:
+            KeyError: If any requested identifier is absent from `_key_field`.
+        """
+        resolved = self.key_index().resolve_batch(key_or_keys, label=f"{type(self).__name__} key")
+        if isinstance(key_or_keys, (bytes, np.bytes_)):
+            return int(resolved[0])
+        return resolved
+
+    def __contains__(self, key: object) -> bool:
+        r"""Return `True` if `key` is a `bytes`/`np.bytes_` identifier present in `key_index()`."""
+        return isinstance(key, (bytes, np.bytes_)) and (key in self.key_index())
+
+
 class UInt64Index(Struct):
     r"""Immutable open-addressed `uint64 -> uint32` hash table backed by Rust `SplitMix64` probing.
 

@@ -181,7 +181,7 @@ class TestHmmer34AlignerAndSequenceClustering:
             bad_cut: Any = bad
             with pytest.raises(ValueError):
                 HmmAligner(cutoff=bad_cut)
-        assert synth.to_domains(2, use_envelopes=True)[0].t_starts.tolist() == [8]
+        assert synth.to_domains(2, use_envelopes=True)[0].target_intervals.starts.tolist() == [8]
         assert HmmHits.from_arrow(synth) == synth
 
         cigs = Cigars.parse([b"5=1X4=2I1D4=", b"3M2M", b"*"])

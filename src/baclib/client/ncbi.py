@@ -73,6 +73,7 @@ import numpy as np
 
 from baclib.client.base import Client
 from baclib.client.progress import ProgressReporter
+from baclib.hashing import KeyedBase
 from baclib.interval import Strand
 from baclib.io.fasta import FastaReader
 from baclib.io.genbank import GenBankReader
@@ -203,7 +204,7 @@ class AssemblyReport(View["AssemblyReports"]):
         )
 
 
-class AssemblyReports(Batch[AssemblyReport]):
+class AssemblyReports(Batch[AssemblyReport], KeyedBase):
     """Contiguous Structure-of-Arrays (SoA) batch of NCBI Datasets v2 genome assembly reports.
 
     Attributes:
@@ -244,6 +245,7 @@ class AssemblyReports(Batch[AssemblyReport]):
         }
     )
 
+    _key_field: ClassVar[str] = "accessions"
     accessions: Types.BytesArray
     paired_accessions: Types.BytesArray
     taxon_names: Types.BytesArray

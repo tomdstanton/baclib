@@ -79,6 +79,8 @@ from baclib._native.loader import Native
 from baclib.bitfield import BitField
 from baclib.coloring import ColoredBase, ColorSets
 from baclib.graph.models import Edge, Graph, Graphs, Node
+from baclib.hashing import KeyedBase
+from baclib.interval import LocusBase
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.genome import AnnotatedSeqs, Genomes
 from baclib.seq.models import FeatureKey, Features, Seqs
@@ -279,7 +281,7 @@ class ContigPath(View["ContigPaths"]):
         return int(self._batch.lengths[self._index])
 
 
-class ContigPaths(RaggedBatch[ContigPath]):
+class ContigPaths(RaggedBatch[ContigPath], KeyedBase):
     r"""Ragged Structure-of-Arrays (SoA) batch of oriented GFA `P` scaffold paths and `W` haplotype walks.
 
     Stores variable-length walks over contig vertex indices in flat contiguous arrays so
@@ -851,7 +853,7 @@ class Assemblies(Graphs[Assembly], ColoredBase):
 
     def to_genomes(
         self,
-        features: Features | Orfs | AnnotatedSeqs,
+        features: LocusBase | AnnotatedSeqs,
         contig_indices: Sequence[int] | np.ndarray[Any, Any] | None = None,
         *,
         key: FeatureKey | int | None = None,
@@ -954,18 +956,7 @@ class Assemblies(Graphs[Assembly], ColoredBase):
 
         raw_seqs: Seqs | None = None
         raw_feats: Features | None = None
-        if isinstance(features, Orfs):
-            raw_ivs = features.intervals
-            raw_seqs = features.seqs if len(features.seqs) > 0 else None
-            eff_cidx = (
-                features.contig_indices
-                if contig_indices is None
-                else np.ascontiguousarray(contig_indices, dtype=np.uint32).ravel()
-            )
-            eff_part: Sequence[bool] | np.ndarray[Any, Any] | None = (
-                features.is_partial if is_partial is None else is_partial
-            )
-        elif isinstance(features, AnnotatedSeqs):
+        if isinstance(features, AnnotatedSeqs):
             raw_feats, ann_cidx, _, _ = features._select_features(key, include_pseudo)
             key = None
             raw_ivs = raw_feats.intervals
@@ -973,20 +964,27 @@ class Assemblies(Graphs[Assembly], ColoredBase):
             eff_cidx = (
                 ann_cidx if contig_indices is None else np.ascontiguousarray(contig_indices, dtype=np.uint32).ravel()
             )
-            eff_part = is_partial
+            eff_part: Sequence[bool] | np.ndarray[Any, Any] | None = is_partial
         else:
-            if contig_indices is None:
-                if n_contigs == 1:
-                    eff_cidx = np.zeros(len(features), dtype=np.uint32)
-                else:
-                    raise ValueError(
-                        "contig_indices is required when projecting Features onto a multi-contig Assemblies batch."
-                    )
-            else:
-                eff_cidx = np.ascontiguousarray(contig_indices, dtype=np.uint32).ravel()
-            raw_feats = features
             raw_ivs = features.intervals
-            eff_part = is_partial
+            if isinstance(features, Orfs):
+                raw_seqs = features.seqs if len(features.seqs) > 0 else None
+                eff_part = features.is_partial if is_partial is None else is_partial
+            else:
+                if isinstance(features, Features):
+                    raw_feats = features
+                eff_part = is_partial
+            auto_cidx = features.locus_seq_indices
+            if contig_indices is not None:
+                eff_cidx = np.ascontiguousarray(contig_indices, dtype=np.uint32).ravel()
+            elif auto_cidx is not None:
+                eff_cidx = auto_cidx
+            elif n_contigs == 1:
+                eff_cidx = np.zeros(len(raw_ivs), dtype=np.uint32)
+            else:
+                raise ValueError(
+                    f"contig_indices is required when projecting {type(features).__name__} onto a multi-contig Assemblies batch."
+                )
 
         if len(eff_cidx) != len(raw_ivs):
             raise ValueError(f"contig_indices length ({len(eff_cidx)}) must match features length ({len(raw_ivs)}).")

@@ -84,6 +84,7 @@ from typing import Any, ClassVar, Self
 import numpy as np
 
 from baclib._native.align import NativeAlign
+from baclib.hashing import KeyedBase
 from baclib.seq.align.base import AlignedBase
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
@@ -165,7 +166,7 @@ class Motif[B: Motifs[Any] = Any](View[B]):
         return int(self._batch.lengths[self._index])
 
 
-class Motifs[T: Motif[Any] = Motif](RaggedBatch[T]):
+class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
     r"""Ragged Structure-of-Arrays (SoA) batch of ungapped position-weight motifs (PPM / PSSM).
 
     Concatenates $M$ variable-length motifs over a shared $K$-symbol alphabet into contiguous

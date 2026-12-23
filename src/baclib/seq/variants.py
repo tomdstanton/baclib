@@ -73,6 +73,7 @@ import numpy as np
 
 from baclib._native.loader import Native
 from baclib._native.variants import NativeVariants
+from baclib.interval import Intervals, LocusBase
 from baclib.seq.align.base import AlignedBase
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.genome import AnnotatedSeqs
@@ -355,7 +356,7 @@ class Variant(View["Variants"]):
         )
 
 
-class Variants(Batch[Variant]):
+class Variants(Batch[Variant], LocusBase):
     r"""Structure-of-Arrays (SoA) batch of genomic SNPs, MNVs, and left-normalized indels.
 
     Stores 0-based reference coordinates (`seq_indices`, `positions`), symmetrical variable-length
@@ -397,6 +398,10 @@ class Variants(Batch[Variant]):
     type Mode = Literal["haploid", "continuous"]
     type Phasing = Literal["none", "micro", "alignment"]
 
+    _input_index_fields: ClassVar[tuple[str, ...]] = ("seq_indices",)
+    _seq_index_field: ClassVar[str | None] = "seq_indices"
+    _score_field: ClassVar[str | None] = "qualities"
+
     seq_indices: Types.UInt32Array
     positions: Types.Int32Array
     refs: Alleles
@@ -409,6 +414,11 @@ class Variants(Batch[Variant]):
 
     _MODE_CODES: ClassVar[dict[str, int]] = {"haploid": 0, "continuous": 1}
     _PHASING_CODES: ClassVar[dict[str, int]] = {"none": 0, "micro": 1, "alignment": 2}
+
+    @property
+    def intervals(self) -> Intervals:
+        r"""Synthesized unstranded 0-based reference [`Intervals`][baclib.interval.Intervals] spanning each reference allele."""
+        return Intervals.unstranded(self.positions, self.positions + np.maximum(self.refs.lengths, 1))
 
     @property
     def is_snp(self) -> Types.BoolArray:

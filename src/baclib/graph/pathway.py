@@ -70,7 +70,7 @@ from baclib._native.graph import NativeGraph
 from baclib.arrow import Arrow
 from baclib.bitfield import BitField
 from baclib.graph.models import Edge, Graph, Graphs, Node
-from baclib.hashing import BytesIndex
+from baclib.hashing import BytesIndex, KeyedBase
 from baclib.struct import Column, Struct
 from baclib.types import Types
 
@@ -754,7 +754,7 @@ class Pathway(Graph["Pathways"]):
         return self._batch.reactions
 
 
-class Pathways(Graphs[Pathway]):
+class Pathways(Graphs[Pathway], KeyedBase):
     r"""CSR-native Structure-of-Arrays (SoA) batch container for metabolic and biosynthetic [`Pathway`][baclib.graph.pathway.Pathway] graphs.
 
     Combines block-diagonal CSR pathway topologies (`MetaboliteNode` vertices and
@@ -834,6 +834,8 @@ class Pathways(Graphs[Pathway]):
     _record_fields: ClassVar[tuple[str, ...]] = ("codes", "names")
     _shared_fields: ClassVar[tuple[str, ...]] = ("compound_codes", "reactions")
     _empty_field_shapes: ClassVar[dict[str, tuple[int, ...]]] = {"coords_2d": (0, 2)}
+    _key_field: ClassVar[str] = "codes"
+    _key_skip_empty: ClassVar[bool] = True
 
     coords_2d: Types.Float32Array[int, int] = field(default_factory=lambda: Types.EMPTY_COORDS_2D)
     codes: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)

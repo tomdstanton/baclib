@@ -72,6 +72,7 @@ from baclib._native.loader import Native
 from baclib.bitfield import BitField
 from baclib.client.base import Client
 from baclib.graph.models import Edge, Graph, Graphs, Node
+from baclib.hashing import KeyedBase
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.motifs import Motifs
 from baclib.struct import Batch, Column, View
@@ -157,7 +158,7 @@ class ProdoricEntry(View["ProdoricCatalog"]):
         )
 
 
-class ProdoricCatalog(Batch[ProdoricEntry]):
+class ProdoricCatalog(Batch[ProdoricEntry], KeyedBase):
     """Contiguous Structure-of-Arrays (SoA) batch of PRODORIC binding-matrix catalog entries.
 
     Attributes:
@@ -168,6 +169,7 @@ class ProdoricCatalog(Batch[ProdoricEntry]):
         taxids: 1D `int32` array of NCBI Taxonomy IDs.
     """
 
+    _key_field: ClassVar[str] = "accessions"
     accessions: Types.BytesArray
     names: Types.BytesArray
     regulators: Types.BytesArray

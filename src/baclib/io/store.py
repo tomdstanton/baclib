@@ -67,8 +67,7 @@ import numpy as np
 
 from baclib._native.loader import Native
 from baclib._native.zstd import NativeZstd, ZstdReaderHandle
-from baclib.catalog import RecordIndex, Records
-from baclib.hashing import BytesIndex
+from baclib.hashing import BytesIndex, KeyedBase
 from baclib.io.bacz import BaczCodec
 from baclib.io.zstd import SeekableZstdFile
 from baclib.struct import Batch, RaggedBatch, Struct
@@ -424,27 +423,34 @@ class BatchStore[B: Batch[Any]](Struct):
     _shared_vals: dict[str, Any] = field(repr=False, compare=False, hash=False)
     _extra_vals: dict[str, Any] = field(repr=False, compare=False, hash=False)
     _key_col: str | None = field(repr=False, compare=False, hash=False)
-    _key_is_records: bool = field(repr=False, compare=False, hash=False)
+    _key_strip_ws: bool = field(repr=False, compare=False, hash=False)
+    _key_skip_empty: bool = field(repr=False, compare=False, hash=False)
     _key_index: BytesIndex | None = field(default=None, init=False, repr=False, compare=False, hash=False)
     _is_closed: bool = field(default=False, init=False, repr=False, compare=False, hash=False)
 
     @staticmethod
-    def _detect_key_column(cls: type[Batch[Any]]) -> tuple[str | None, bool]:
+    def _detect_key_column(cls: type[Batch[Any]]) -> tuple[str | None, bool, bool]:
+        if issubclass(cls, KeyedBase):
+            kf = cls._key_field
+            if getattr(cls, "_IS_GRAPH_BATCH", False):
+                rec_fields: tuple[str, ...] = getattr(cls, "_record_fields", ())
+                if kf in rec_fields and cls._field_dtypes[kf].kind == "S":
+                    return kf, bool(cls._key_strip_whitespace), bool(cls._key_skip_empty)
+            elif kf in cls._field_dtypes and cls._field_dtypes[kf].kind == "S":
+                return kf, bool(cls._key_strip_whitespace), bool(cls._key_skip_empty)
         if getattr(cls, "_IS_GRAPH_BATCH", False):
-            rec_fields: tuple[str, ...] = getattr(cls, "_record_fields", ())
+            rec_fields = getattr(cls, "_record_fields", ())
             for cand in ("ids", "codes", "names", "network_ids"):
                 if cand in rec_fields and cls._field_dtypes[cand].kind == "S":
-                    return cand, False
-            return None, False
-        if issubclass(cls, Records) and "names" in cls._field_dtypes and cls._field_dtypes["names"].kind == "S":
-            return "names", True
+                    return cand, False, False
+            return None, False, False
         if "ids" in cls._field_dtypes and cls._field_dtypes["ids"].kind == "S":
-            return "ids", False
+            return "ids", False, False
         if "seqs" in cls._nested_fields:
             seq_cls = cls._nested_fields["seqs"]
             if "ids" in seq_cls._field_dtypes and seq_cls._field_dtypes["ids"].kind == "S":
-                return "seqs.ids", False
-        return None, False
+                return "seqs.ids", False, False
+        return None, False, False
 
     @classmethod
     def from_batch(
@@ -549,7 +555,7 @@ class BatchStore[B: Batch[Any]](Struct):
             )
 
         stream_idx = {name: i for i, (name, _, _) in enumerate(schema)}
-        key_col, key_is_rec = cls._detect_key_column(resolved_cls)
+        key_col, key_strip_ws, key_skip_empty = cls._detect_key_column(resolved_cls)
         return cls(
             path=path,
             batch_type=resolved_cls,
@@ -566,7 +572,8 @@ class BatchStore[B: Batch[Any]](Struct):
             _shared_vals=shared_vals,
             _extra_vals=extra_vals,
             _key_col=key_col,
-            _key_is_records=key_is_rec,
+            _key_strip_ws=key_strip_ws,
+            _key_skip_empty=key_skip_empty,
         )
 
     @classmethod
@@ -1232,7 +1239,7 @@ class BatchStore[B: Batch[Any]](Struct):
             raise TypeError(f"{self.batch_type.__name__} does not declare an 'ids' or 'names' byte-key column.")
         if self._key_index is None:
             keys_arr = Types.EMPTY_BYTES if self.n_rows == 0 else self.read_column(self._key_col)
-            idx = BytesIndex.build(keys_arr, strip_whitespace=self._key_is_records, skip_empty=self._key_is_records)
+            idx = BytesIndex.build(keys_arr, strip_whitespace=self._key_strip_ws, skip_empty=self._key_skip_empty)
             object.__setattr__(self, "_key_index", idx)
         assert self._key_index is not None
         return self._key_index
@@ -1264,13 +1271,10 @@ class BatchStore[B: Batch[Any]](Struct):
         return resolved
 
     def __contains__(self, key: object) -> bool:
-        """Return `True` if a byte key exists in `key_index()` or a typed `RecordIndex` is in bounds."""
+        """Return `True` if a byte key exists in `key_index()`."""
         self._check_open()
         if isinstance(key, (bytes, np.bytes_)):
             return False if self._key_col is None else (key in self.key_index())
-        if isinstance(key, RecordIndex):
-            idx_cls = getattr(self.batch_type, "Index", None)
-            return isinstance(idx_cls, type) and isinstance(key, idx_cls) and 0 <= int(key) < self.n_rows
         return False
 
     def to_batch(self) -> B:

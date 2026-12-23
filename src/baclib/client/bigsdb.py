@@ -60,7 +60,8 @@ from typing import Any, ClassVar, Self
 import numpy as np
 
 from baclib.client.base import Client
-from baclib.interval import Interval, Intervals, Strand
+from baclib.hashing import KeyedBase
+from baclib.interval import Interval, Intervals, LocusBase, Strand
 from baclib.io.fasta import FastaReader, FastaWriter
 from baclib.seq.models import Seq, Seqs
 from baclib.struct import Batch, Column, View
@@ -89,7 +90,7 @@ class BigsdbDatabase(View["BigsdbDatabases"]):
         self._bind_row(names=bytes(name), descriptions=bytes(description), db_types=bytes(db_type), hrefs=bytes(href))
 
 
-class BigsdbDatabases(Batch[BigsdbDatabase]):
+class BigsdbDatabases(Batch[BigsdbDatabase], KeyedBase):
     """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb database configurations.
 
     Attributes:
@@ -99,6 +100,7 @@ class BigsdbDatabases(Batch[BigsdbDatabase]):
         hrefs: 1D fixed-width byte array of REST endpoint URIs.
     """
 
+    _key_field: ClassVar[str] = "names"
     names: Types.BytesArray
     descriptions: Types.BytesArray
     db_types: Types.BytesArray
@@ -359,7 +361,7 @@ class BigsdbLocus(View["BigsdbLoci"]):
         )
 
 
-class BigsdbLoci(Batch[BigsdbLocus]):
+class BigsdbLoci(Batch[BigsdbLocus], KeyedBase):
     """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb locus metadata records.
 
     Attributes:
@@ -850,7 +852,7 @@ class AlleleHit(View["AlleleHits"]):
         return self._batch.intervals[self._index]
 
 
-class AlleleHits(Batch[AlleleHit]):
+class AlleleHits(Batch[AlleleHit], LocusBase):
     """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb allele sequence-match calls.
 
     Attributes:
@@ -863,6 +865,7 @@ class AlleleHits(Batch[AlleleHit]):
             sequence.
     """
 
+    _score_field: ClassVar[str | None] = "identities"
     loci: Types.BytesArray
     allele_ids: Types.BytesArray
     identities: Types.Float32Array

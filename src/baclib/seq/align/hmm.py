@@ -88,6 +88,7 @@ from typing import Any, ClassVar, Literal, Self
 import numpy as np
 
 from baclib._native.hmm import HmmerBankHandle, NativeHmm
+from baclib.hashing import KeyedBase
 from baclib.interval import Interval, Intervals
 from baclib.pipeline import Tool
 from baclib.seq.align.anchors import Anchors
@@ -222,7 +223,7 @@ class HmmProfile(View["HmmProfiles"]):
         return int(self._batch.lengths[self._index])
 
 
-class HmmProfiles(RaggedBatch[HmmProfile]):
+class HmmProfiles(RaggedBatch[HmmProfile], KeyedBase):
     r"""Ragged Structure-of-Arrays (SoA) batch of Plan-7 Profile-HMMs (HMMER 3.4 compatible).
 
     Packs match emissions (`(L, 20)`), insert emissions (`(L, 20)`), and 7-way Plan-7 state
@@ -793,8 +794,6 @@ class HmmHits(Batch[HmmHit], AlignedBase):
         ```
     """
 
-    _input_index_fields: ClassVar[tuple[str, ...]] = ("query_indices", "target_indices")
-
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array
     bit_scores: Types.Float32Array
@@ -973,7 +972,7 @@ class HmmHits(Batch[HmmHit], AlignedBase):
                 with `target_index >= n_targets` are ignored.
             max_overlap: Maximum permitted amino-acid overlap between adjacent domains.
             use_envelopes: If `True`, use `envelope_intervals` rather than `target_intervals` for
-                overlap resolution and output `t_starts`/`t_ends`.
+                overlap resolution and output `target_intervals`.
 
         Returns:
             [`Domains`][baclib.seq.align.hmm.Domains] batch of length `n_targets`.
@@ -1005,15 +1004,13 @@ class HmmHits(Batch[HmmHit], AlignedBase):
             return Domains.empty()
         valid = self if len(self) == 0 else self[self.target_indices < np.uint32(nt)]
         if len(valid) == 0:
-            zi, z0 = np.empty(0, dtype=np.int32), np.zeros(nt, dtype=np.int32)
+            z0 = np.zeros(nt, dtype=np.int32)
             return Domains(
                 np.empty(0, dtype=np.uint32),
                 np.empty(0, dtype=np.float32),
                 np.empty(0, dtype=np.float64),
-                zi,
-                zi.copy(),
-                zi.copy(),
-                zi.copy(),
+                Intervals.empty(),
+                Intervals.empty(),
                 z0,
                 z0.copy(),
             )
@@ -1028,10 +1025,8 @@ class HmmHits(Batch[HmmHit], AlignedBase):
             query_indices=s.query_indices.copy(),
             bit_scores=s.bit_scores.copy(),
             evalues=s.evalues.copy(),
-            q_starts=s.query_intervals.starts.copy(),
-            q_ends=s.query_intervals.ends.copy(),
-            t_starts=s_ivals.starts.copy(),
-            t_ends=s_ivals.ends.copy(),
+            query_intervals=s.query_intervals,
+            target_intervals=s_ivals,
             offsets=offsets,
             lengths=lengths,
         )
@@ -1041,7 +1036,8 @@ class Domain(View["Domains"]):
     r"""Immutable zero-copy cursor over a single target protein's N-to-C ordered domain architecture.
 
     Backed by a parent [`Domains`][baclib.seq.align.hmm.Domains] batch, exposing zero-copy 1D
-    views of each domain's profile index, bit score, $E$-value, and model/target coordinate spans.
+    views of each domain's profile index, bit score, $E$-value, and model/target coordinate
+    [`Intervals`][baclib.interval.Intervals].
     """
 
     __slots__ = ()
@@ -1052,24 +1048,23 @@ class Domain(View["Domains"]):
         query_indices: Types.UInt32Array | Sequence[int],
         bit_scores: Types.Float32Array | Sequence[float],
         evalues: Types.Float64Array | Sequence[float],
-        q_starts: Types.Int32Array | Sequence[int],
-        q_ends: Types.Int32Array | Sequence[int],
-        t_starts: Types.Int32Array | Sequence[int],
-        t_ends: Types.Int32Array | Sequence[int],
+        query_intervals: Intervals,
+        target_intervals: Intervals,
     ) -> None:
         qi = np.ascontiguousarray(query_indices, dtype=np.uint32).ravel()
         bs = np.ascontiguousarray(bit_scores, dtype=np.float32).ravel()
         ev = np.ascontiguousarray(evalues, dtype=np.float64).ravel()
-        qs, qe = (
-            np.ascontiguousarray(q_starts, dtype=np.int32).ravel(),
-            np.ascontiguousarray(q_ends, dtype=np.int32).ravel(),
-        )
-        ts, te = (
-            np.ascontiguousarray(t_starts, dtype=np.int32).ravel(),
-            np.ascontiguousarray(t_ends, dtype=np.int32).ravel(),
-        )
         self._bind_batch(
-            Domains(qi, bs, ev, qs, qe, ts, te, np.array([0], dtype=np.int32), np.array([len(qi)], dtype=np.int32)), 0
+            Domains(
+                qi,
+                bs,
+                ev,
+                query_intervals,
+                target_intervals,
+                np.array([0], dtype=np.int32),
+                np.array([len(qi)], dtype=np.int32),
+            ),
+            0,
         )
 
     @property
@@ -1091,28 +1086,16 @@ class Domain(View["Domains"]):
         return self._batch.evalues[off : off + int(self._batch.lengths[self._index])]
 
     @property
-    def q_starts(self) -> Types.Int32Array:
-        r"""Zero-copy 1D `int32` array of 0-based profile start coordinates."""
+    def query_intervals(self) -> Intervals:
+        r"""Zero-copy [`Intervals`][baclib.interval.Intervals] slice of 0-based profile alignment spans."""
         off = int(self._batch.offsets[self._index])
-        return self._batch.q_starts[off : off + int(self._batch.lengths[self._index])]
+        return self._batch.query_intervals[off : off + int(self._batch.lengths[self._index])]
 
     @property
-    def q_ends(self) -> Types.Int32Array:
-        r"""Zero-copy 1D `int32` array of 0-based exclusive profile end coordinates."""
+    def target_intervals(self) -> Intervals:
+        r"""Zero-copy [`Intervals`][baclib.interval.Intervals] slice of 0-based target domain spans."""
         off = int(self._batch.offsets[self._index])
-        return self._batch.q_ends[off : off + int(self._batch.lengths[self._index])]
-
-    @property
-    def t_starts(self) -> Types.Int32Array:
-        r"""Zero-copy 1D `int32` array of 0-based target start coordinates."""
-        off = int(self._batch.offsets[self._index])
-        return self._batch.t_starts[off : off + int(self._batch.lengths[self._index])]
-
-    @property
-    def t_ends(self) -> Types.Int32Array:
-        r"""Zero-copy 1D `int32` array of 0-based exclusive target end coordinates."""
-        off = int(self._batch.offsets[self._index])
-        return self._batch.t_ends[off : off + int(self._batch.lengths[self._index])]
+        return self._batch.target_intervals[off : off + int(self._batch.lengths[self._index])]
 
     def __len__(self) -> int:
         r"""Number of non-overlapping domains assigned to this target protein."""
@@ -1123,17 +1106,18 @@ class Domains(RaggedBatch[Domain]):
     r"""Ragged Structure-of-Arrays (SoA) batch of N-to-C non-overlapping protein domain architectures.
 
     Stores one variable-length sequence of resolved domains per target protein in contiguous flat
-    arrays indexed by `offsets` and `lengths`, enabling fast vectorized architecture comparison
-    and operon/gene-neighborhood profiling across microbial proteomes.
+    arrays and nested [`Intervals`][baclib.interval.Intervals] indexed by `offsets` and `lengths`,
+    enabling fast vectorized architecture comparison and operon/gene-neighborhood profiling across
+    microbial proteomes.
 
     Attributes:
         query_indices: Flat 1D `uint32` profile indices across all target proteins.
         bit_scores: Flat 1D `float32` per-domain Forward bit scores.
         evalues: Flat 1D `float64` per-domain independent $E$-values.
-        q_starts: Flat 1D `int32` 0-based inclusive profile alignment start coordinates.
-        q_ends: Flat 1D `int32` 0-based exclusive profile alignment end coordinates.
-        t_starts: Flat 1D `int32` 0-based inclusive target domain start coordinates.
-        t_ends: Flat 1D `int32` 0-based exclusive target domain end coordinates.
+        query_intervals: Flat 0-based half-open [`Intervals`][baclib.interval.Intervals] of profile
+            alignment spans across all target proteins.
+        target_intervals: Flat 0-based half-open [`Intervals`][baclib.interval.Intervals] of target
+            domain spans across all target proteins.
         offsets: 1D `int32` starting element offset for each target protein.
         lengths: 1D `int32` domain count per target protein (`0` for unannotated proteins).
 
@@ -1141,12 +1125,20 @@ class Domains(RaggedBatch[Domain]):
         Construct a `Domains` batch from a single `Domain` cursor and inspect its slice:
 
         ```python
+        from baclib.interval import Intervals
         from baclib.seq.align.hmm import Domain
 
-        arch = Domain([0, 2], [45.0, 62.5], [1e-11, 1e-16], [0, 0], [50, 80], [10, 90], [60, 170])
+        arch = Domain(
+            [0, 2],
+            [45.0, 62.5],
+            [1e-11, 1e-16],
+            Intervals.unstranded([0, 0], [50, 80]),
+            Intervals.unstranded([10, 90], [60, 170]),
+        )
         batch = arch.to_batch()
         assert len(batch) == 1 and len(batch[0]) == 2
         assert batch[0].query_indices.tolist() == [0, 2]
+        assert batch[0].target_intervals.starts.tolist() == [10, 90]
         ```
     """
 
@@ -1154,19 +1146,15 @@ class Domains(RaggedBatch[Domain]):
         "query_indices",
         "bit_scores",
         "evalues",
-        "q_starts",
-        "q_ends",
-        "t_starts",
-        "t_ends",
+        "query_intervals",
+        "target_intervals",
     )
 
     query_indices: Types.UInt32Array
     bit_scores: Types.Float32Array
     evalues: Types.Float64Array
-    q_starts: Types.Int32Array
-    q_ends: Types.Int32Array
-    t_starts: Types.Int32Array
-    t_ends: Types.Int32Array
+    query_intervals: Intervals
+    target_intervals: Intervals
     offsets: Types.Int32Array
     lengths: Types.Int32Array
 

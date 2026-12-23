@@ -54,7 +54,7 @@ Examples:
 
 from collections.abc import Sequence
 from enum import IntEnum
-from typing import Self, overload
+from typing import Any, ClassVar, Self, overload
 
 import numpy as np
 
@@ -183,6 +183,17 @@ class Intervals(Batch[Interval]):
     starts: Types.Int32Array
     ends: Types.Int32Array
     strands: Types.Int8Array
+
+    @classmethod
+    def unstranded(
+        cls,
+        starts: Types.Int32Array | Sequence[int],
+        ends: Types.Int32Array | Sequence[int],
+    ) -> Self:
+        r"""Construct an unstranded (`Strand.UNSTRANDED == 0`) `Intervals` batch from `(starts, ends)`."""
+        s = np.ascontiguousarray(starts, dtype=np.int32).ravel()
+        e = np.ascontiguousarray(ends, dtype=np.int32).ravel()
+        return cls(starts=s, ends=e, strands=np.zeros(len(s), dtype=np.int8))
 
     @property
     def lengths(self) -> Types.Int32Array:
@@ -422,3 +433,228 @@ class Intervals(Batch[Interval]):
             if len(c_arr) != len(self):
                 raise ValueError(f"seq_ids length ({len(c_arr)}) must match len(self) ({len(self)}).")
         return Native.intervals_select_non_overlapping(self, c_arr, sc_arr, int(max_overlap), bool(strand_aware))
+
+
+class LocusBase:
+    r"""Zero-slot (`__slots__ = ()`) mixin equipping single-locus genomic batches with spatial and extraction operations.
+
+    Subclasses expose a 1-to-1 [`Intervals`][baclib.interval.Intervals] batch (either as a stored
+    field or a synthesized `@property`, such as on [`Variants`][baclib.seq.variants.Variants],
+    [`Indels`][baclib.seq.align.pileup.Indels], and [`Breakpoints`][baclib.seq.align.mapper.Breakpoints])
+    and optionally name their 0-based `uint32` parent-sequence index column via `_seq_index_field`
+    (`"contig_indices"`, `"seq_indices"`, `"target_indices"`, or `None`). Provides zero-copy
+    `starts`/`ends`/`strands` shortcuts, contig-aware interval intersection (`overlaps`,
+    `overlapping`), exact $O(N \log N)$ weighted non-overlapping scheduling (`select_non_overlapping`),
+    and oriented sub-sequence gathering (`extract_sequences`).
+    """
+
+    __slots__ = ()
+    _seq_index_field: ClassVar[str | None] = None
+    _score_field: ClassVar[str | None] = None
+    _score_shift_positive: ClassVar[bool] = False
+
+    def __len__(self) -> int:
+        r"""Number of loci in this batch."""
+        raise NotImplementedError
+
+    def __getitem__(self, item: Any) -> Any:
+        r"""Index or slice loci from this batch."""
+        raise NotImplementedError
+
+    @property
+    def intervals(self) -> Intervals:
+        r"""1-to-1 0-based half-open [`Intervals`][baclib.interval.Intervals] for every locus in this batch."""
+        raise NotImplementedError
+
+    @property
+    def locus_seq_indices(self) -> Types.UInt32Array | None:
+        r"""Optional 1D `uint32` parent sequence/contig index array referenced by `_seq_index_field`."""
+        return None if (f := self._seq_index_field) is None else getattr(self, f)
+
+    @property
+    def starts(self) -> Types.Int32Array:
+        r"""1D `int32` 0-based inclusive start coordinates (`self.intervals.starts`)."""
+        return self.intervals.starts
+
+    @property
+    def ends(self) -> Types.Int32Array:
+        r"""1D `int32` 0-based exclusive end coordinates (`self.intervals.ends`)."""
+        return self.intervals.ends
+
+    @property
+    def strands(self) -> Types.Int8Array:
+        r"""1D `int8` [`Strand`][baclib.interval.Strand] orientations (`self.intervals.strands`)."""
+        return self.intervals.strands
+
+    def overlaps(
+        self,
+        other: LocusBase | Intervals,
+        *,
+        strand_aware: bool = False,
+        seq_ids_self: Types.Int32Array | Types.UInt32Array | None = None,
+        seq_ids_other: Types.Int32Array | Types.UInt32Array | None = None,
+    ) -> tuple[Types.Int32Array, Types.Int32Array]:
+        r"""Find all overlapping `(idx_self, idx_other)` locus pairs via Rust implicit interval trees.
+
+        Automatically wires `self.locus_seq_indices` and `other.locus_seq_indices` into
+        [`Intervals.overlaps`][baclib.interval.Intervals.overlaps] so loci on distinct contigs
+        never collide.
+
+        Args:
+            other: Target [`LocusBase`][baclib.interval.LocusBase] batch or raw
+                [`Intervals`][baclib.interval.Intervals] batch.
+            strand_aware: If `True`, require compatible strands (`s_a == s_b`, or either locus is
+                `Strand.UNSTRANDED`).
+            seq_ids_self: Optional override for 0-based contig/sequence IDs of `self`.
+            seq_ids_other: Optional override for 0-based contig/sequence IDs of `other`.
+
+        Returns:
+            Pair of 1D `int32` arrays `(idx_self, idx_other)` listing every intersecting pair.
+
+        Raises:
+            ValueError: If an unindexed locus batch is intersected against a multi-contig batch
+                without explicit `seq_ids_self` / `seq_ids_other`.
+        """
+        other_iv = other if isinstance(other, Intervals) else other.intervals
+        eff_a = self.locus_seq_indices if seq_ids_self is None else seq_ids_self
+        eff_b = (
+            (other.locus_seq_indices if isinstance(other, LocusBase) else None)
+            if seq_ids_other is None
+            else seq_ids_other
+        )
+        if (eff_a is None) != (eff_b is None):
+            present = eff_a if eff_a is not None else eff_b
+            if present is not None and len(present) > 0 and int(np.max(present)) > 0:
+                raise ValueError(
+                    "Explicit seq_ids_self/seq_ids_other required when intersecting unindexed loci against multi-contig loci."
+                )
+        return self.intervals.overlaps(other_iv, strand_aware=strand_aware, seq_ids_self=eff_a, seq_ids_other=eff_b)
+
+    def overlapping(
+        self,
+        other: LocusBase | Intervals,
+        *,
+        strand_aware: bool = False,
+        invert: bool = False,
+        seq_ids_self: Types.Int32Array | Types.UInt32Array | None = None,
+        seq_ids_other: Types.Int32Array | Types.UInt32Array | None = None,
+    ) -> Self:
+        r"""Filter `self` to loci overlapping `other` (or non-overlapping loci when `invert=True`).
+
+        Preserves original row order in $O((N + M) \log M + K)$ time. For example,
+        `variants.overlapping(genes)` retains genic calls while
+        `variants.overlapping(genes, invert=True)` retains strictly intergenic calls.
+
+        Args:
+            other: Target [`LocusBase`][baclib.interval.LocusBase] or
+                [`Intervals`][baclib.interval.Intervals] batch.
+            strand_aware: If `True`, require compatible strands.
+            invert: If `True`, retain loci that do *not* overlap any interval in `other`.
+            seq_ids_self: Optional override for 0-based contig/sequence IDs of `self`.
+            seq_ids_other: Optional override for 0-based contig/sequence IDs of `other`.
+
+        Returns:
+            Filtered sub-batch of the same type as `self`.
+        """
+        n = len(self)
+        if n == 0:
+            return self
+        idx_a, _ = self.overlaps(
+            other,
+            strand_aware=strand_aware,
+            seq_ids_self=seq_ids_self,
+            seq_ids_other=seq_ids_other,
+        )
+        mask = np.zeros(n, dtype=np.bool_)
+        if len(idx_a) > 0:
+            mask[idx_a] = True
+        return self[~mask] if invert else self[mask]
+
+    def select_non_overlapping(
+        self,
+        scores: Types.Float32Array | Types.Float64Array | Sequence[float] | None = None,
+        *,
+        max_overlap: int = 0,
+        strand_aware: bool = False,
+        seq_ids: Types.Int32Array | Types.UInt32Array | Sequence[int] | None = None,
+    ) -> Self:
+        r"""Select an exact maximum-weight subset of loci per sequence overlapping by at most `max_overlap` bp.
+
+        Delegates to [`Intervals.select_non_overlapping`][baclib.interval.Intervals.select_non_overlapping]
+        in $O(N \log N)$ time per contig. When `scores` is omitted, uses the batch's configured
+        `_score_field` (shifting non-positive finite scores strictly above zero when
+        `_score_shift_positive` is `True`) or defaults to interval base-pair lengths.
+
+        Args:
+            scores: Optional per-locus scalar weights (defaults to `_score_field` or interval lengths).
+            max_overlap: Maximum permitted base-pair overlap between two retained loci.
+            strand_aware: If `True`, schedule forward and reverse strands independently.
+            seq_ids: Optional override for per-locus contig/sequence IDs (defaults to `locus_seq_indices`).
+
+        Returns:
+            Filtered sub-batch containing the maximum-weight compatible loci.
+        """
+        if len(self) == 0:
+            return self
+        if scores is not None:
+            w = np.ascontiguousarray(scores, dtype=np.float64).ravel()
+        elif (sf := self._score_field) is not None:
+            w = np.ascontiguousarray(getattr(self, sf), dtype=np.float64).ravel()
+            if self._score_shift_positive and len(w) > 0:
+                finite = np.isfinite(w)
+                if bool(np.any(finite)) and (min_sc := float(np.min(w[finite]))) <= 0.0:
+                    w = w + (abs(min_sc) + 1.0)
+        else:
+            w = self.intervals.lengths.astype(np.float64)
+        eff_seq = self.locus_seq_indices if seq_ids is None else np.ascontiguousarray(seq_ids, dtype=np.int32).ravel()
+        kept = self.intervals.select_non_overlapping(
+            w,
+            max_overlap=int(max_overlap),
+            seq_ids=eff_seq,
+            strand_aware=bool(strand_aware),
+        )
+        return self[kept]
+
+    def extract_sequences(
+        self,
+        seqs: Any,
+        new_ids: tuple[bytes, ...] | Types.BytesArray | list[bytes] | None = None,
+        *,
+        alphabet: Any = None,
+        seq_indices: Types.Int32Array | Types.UInt32Array | Sequence[int] | None = None,
+    ) -> Any:
+        r"""Extract oriented sub-sequences for every locus in `self` from `seqs` (or `Reads`).
+
+        Delegates to `seqs.extract(...)`, handling reverse complementation on `Strand.REVERSE`,
+        circular origin wrap-around when `end > len(parent)`, and Phred quality extraction when
+        `seqs` is a [`Reads`][baclib.seq.reads.Reads] batch.
+
+        Args:
+            seqs: Parent [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads] batch.
+            new_ids: Optional byte identifiers for the extracted sub-sequences.
+            alphabet: Optional complement-capable [`Alphabet`][baclib.seq.alphabet.Alphabet] override
+                (defaults to `seqs.extract`'s default `Alphabet.DNA`).
+            seq_indices: Optional 0-based parent sequence indices (defaults to `locus_seq_indices`,
+                or all `0` when `len(seqs) <= 1`).
+
+        Returns:
+            Extracted [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads] batch
+            aligned 1-to-1 with `self`.
+
+        Raises:
+            ValueError: If `self` has no `_seq_index_field` and `seq_indices` is omitted for a
+                multi-sequence `seqs` batch.
+        """
+        raw_idx = self.locus_seq_indices if seq_indices is None else seq_indices
+        if raw_idx is None:
+            if len(self) > 0 and len(seqs) > 1:
+                raise ValueError(
+                    f"{type(self).__name__} has no sequence index column; pass seq_indices= when extracting from multi-sequence batches."
+                )
+            idx_i32 = np.zeros(len(self), dtype=np.int32)
+        else:
+            idx_i32 = np.ascontiguousarray(raw_idx, dtype=np.int32).ravel()
+        iv = self.intervals
+        if alphabet is None:
+            return seqs.extract(idx_i32, iv.starts, iv.ends, iv.strands, new_ids=new_ids)
+        return seqs.extract(idx_i32, iv.starts, iv.ends, iv.strands, new_ids=new_ids, alphabet=alphabet)
