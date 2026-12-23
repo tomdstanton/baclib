@@ -9,6 +9,33 @@ from baclib._native.loader import BlAllelesResult, BlBuf, BlIntervalsView, BlRag
 from baclib.types import Types
 
 
+class BlAlnInputView(ctypes.Structure):
+    r"""C-ABI borrowed alignment, sequence, quality, alphabet, and filter input block."""
+
+    _fields_ = (
+        ("queries", BlSeqsView),
+        ("quals_ptr", ctypes.c_void_p),
+        ("quals_len", ctypes.c_size_t),
+        ("targets", BlSeqsView),
+        ("cigars", BlRaggedView),
+        ("q_idx_ptr", ctypes.c_void_p),
+        ("t_idx_ptr", ctypes.c_void_p),
+        ("q_intervals", BlIntervalsView),
+        ("t_intervals", BlIntervalsView),
+        ("pair_ids_ptr", ctypes.c_void_p),
+        ("mapq_ptr", ctypes.c_void_p),
+        ("weights_ptr", ctypes.c_void_p),
+        ("kmer_lut_ptr", ctypes.c_void_p),
+        ("comp_lut_ptr", ctypes.c_void_p),
+        ("n_syms", ctypes.c_size_t),
+        ("min_pident", ctypes.c_double),
+        ("edge_trim", ctypes.c_size_t),
+        ("min_mapq", ctypes.c_uint8),
+        ("min_baseq", ctypes.c_uint8),
+        ("default_qual", ctypes.c_uint8),
+    )
+
+
 class BlPileupsResult(ctypes.Structure):
     r"""C-ABI output struct for `bl_pileup_build`."""
 
@@ -42,15 +69,10 @@ class BlVariantCallCfg(ctypes.Structure):
 
     _fields_ = (
         ("prior", ctypes.c_double),
-        ("min_pident", ctypes.c_double),
         ("min_qual", ctypes.c_double),
         ("min_alt_count", ctypes.c_double),
         ("min_af", ctypes.c_double),
-        ("edge_trim", ctypes.c_size_t),
         ("phase_window", ctypes.c_int32),
-        ("min_mapq", ctypes.c_uint8),
-        ("min_baseq", ctypes.c_uint8),
-        ("default_qual", ctypes.c_uint8),
         ("mode", ctypes.c_uint8),
         ("phasing", ctypes.c_uint8),
     )
@@ -115,38 +137,11 @@ class NativeVariants:
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
-        vp, sz, u8, f64 = (
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_uint8,
-            ctypes.c_double,
-        )
+        vp, sz, u8 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8
         return (
             (
                 "bl_pileup_build",
-                [
-                    BlSeqsView,
-                    vp,
-                    sz,
-                    BlSeqsView,
-                    BlRaggedView,
-                    vp,
-                    vp,
-                    BlIntervalsView,
-                    BlIntervalsView,
-                    vp,
-                    vp,
-                    vp,
-                    vp,
-                    vp,
-                    sz,
-                    u8,
-                    u8,
-                    f64,
-                    sz,
-                    u8,
-                    ctypes.POINTER(BlPileupsResult),
-                ],
+                [ctypes.POINTER(BlAlnInputView), ctypes.POINTER(BlPileupsResult)],
                 None,
             ),
             (
@@ -162,21 +157,7 @@ class NativeVariants:
             (
                 "bl_variants_from_alignments",
                 [
-                    BlSeqsView,
-                    vp,
-                    sz,
-                    BlSeqsView,
-                    BlRaggedView,
-                    vp,
-                    vp,
-                    BlIntervalsView,
-                    BlIntervalsView,
-                    vp,
-                    vp,
-                    vp,
-                    vp,
-                    vp,
-                    sz,
+                    ctypes.POINTER(BlAlnInputView),
                     ctypes.POINTER(BlVariantCallCfg),
                     ctypes.POINTER(BlVariantsResult),
                 ],
@@ -215,6 +196,102 @@ class NativeVariants:
         lib = Native.lib()
         return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
+    @staticmethod
+    def _prepare_aln_input(
+        queries: Any,
+        quals: Types.UInt8Array | None,
+        targets: Any,
+        cigars: Any,
+        q_idx: Types.UInt32Array,
+        t_idx: Types.UInt32Array,
+        q_intervals: Any,
+        t_intervals: Any,
+        pair_ids: Any,
+        mapq: Any,
+        weights: Any,
+        alphabet: Any,
+        min_mapq: int,
+        min_baseq: int,
+        min_pident: float,
+        edge_trim: int,
+        default_qual: int,
+        *,
+        op_name: str,
+        len_label: str,
+    ) -> tuple[BlAlnInputView, tuple[Any, ...]]:
+        n_aln = len(cigars)
+        if n_aln > 0 and np.any(q_intervals.strands < 0) and not alphabet.supports_canonical:
+            raise ValueError(f"Reverse-strand {op_name} requires a complement-capable alphabet, got {alphabet}.")
+
+        has_q = quals is not None and len(quals) > 0
+        q_arr = np.ascontiguousarray(quals, dtype=np.uint8) if has_q else Types.EMPTY_U8
+
+        p_arr = Types.EMPTY_I32
+        has_p = False
+        if pair_ids is not None:
+            p_arr = np.ascontiguousarray(pair_ids, dtype=np.int32).ravel()
+            if len(p_arr) != n_aln:
+                raise ValueError(f"pair_ids length must match {len_label}.")
+            has_p = len(p_arr) > 0
+
+        m_arr = Types.EMPTY_U8
+        has_m = False
+        if mapq is not None:
+            m_arr = np.ascontiguousarray(mapq, dtype=np.uint8).ravel()
+            if len(m_arr) != n_aln:
+                raise ValueError(f"mapq length must match {len_label}.")
+            has_m = len(m_arr) > 0
+
+        w_arr = Types.EMPTY_F32
+        has_w = False
+        if weights is not None:
+            w_arr = np.ascontiguousarray(weights, dtype=np.float32).ravel()
+            if len(w_arr) != n_aln:
+                raise ValueError(f"weights length must match {len_label}.")
+            if n_aln > 0 and (not bool(np.all(np.isfinite(w_arr))) or bool(np.any(w_arr < 0.0))):
+                raise ValueError("weights must be finite and non-negative.")
+            has_w = len(w_arr) > 0
+
+        comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Types.IDENT_U8
+        view = BlAlnInputView(
+            queries=Native.seqs_view(queries),
+            quals_ptr=Native.ptr(q_arr) if has_q else 0,
+            quals_len=len(q_arr),
+            targets=Native.seqs_view(targets),
+            cigars=Native.ragged_view(cigars),
+            q_idx_ptr=Native.ptr(q_idx),
+            t_idx_ptr=Native.ptr(t_idx),
+            q_intervals=Native.intervals_view(q_intervals),
+            t_intervals=Native.intervals_view(t_intervals),
+            pair_ids_ptr=Native.ptr(p_arr) if has_p else 0,
+            mapq_ptr=Native.ptr(m_arr) if has_m else 0,
+            weights_ptr=Native.ptr(w_arr) if has_w else 0,
+            kmer_lut_ptr=Native.ptr(alphabet.kmer_lut),
+            comp_lut_ptr=Native.ptr(comp_lut),
+            n_syms=len(alphabet.symbols),
+            min_pident=float(min_pident),
+            edge_trim=max(0, int(edge_trim)),
+            min_mapq=max(0, min(int(min_mapq), 60)),
+            min_baseq=max(0, min(int(min_baseq), 60)),
+            default_qual=max(1, min(int(default_qual), 60)),
+        )
+        keepalive = (
+            queries,
+            targets,
+            cigars,
+            q_idx,
+            t_idx,
+            q_intervals,
+            t_intervals,
+            q_arr,
+            p_arr,
+            m_arr,
+            w_arr,
+            comp_lut,
+            alphabet.kmer_lut,
+        )
+        return view, keepalive
+
     @classmethod
     def pileup_build(
         cls,
@@ -226,9 +303,9 @@ class NativeVariants:
         t_idx: Types.UInt32Array,
         q_intervals: Any,
         t_intervals: Any,
-        pair_ids: Types.Int32Array | None,
-        mapq: Types.UInt8Array | None,
-        weights: Types.Float32Array | None,
+        pair_ids: Any,
+        mapq: Any,
+        weights: Any,
         alphabet: Any,
         min_mapq: int,
         min_baseq: int,
@@ -238,38 +315,29 @@ class NativeVariants:
         pileups_cls: type[Any],
         indels_cls: type[Any],
     ) -> Any:
-        has_q = quals is not None and len(quals) > 0
-        q_arr = np.ascontiguousarray(quals, dtype=np.uint8) if has_q else Types.EMPTY_U8
-        p_arr = np.ascontiguousarray(pair_ids, dtype=np.int32) if pair_ids is not None else Types.EMPTY_I32
-        has_m = mapq is not None and len(mapq) > 0
-        m_arr = np.ascontiguousarray(mapq, dtype=np.uint8) if has_m else Types.EMPTY_U8
-        has_w = weights is not None and len(weights) > 0
-        w_arr = np.ascontiguousarray(weights, dtype=np.float32) if has_w else Types.EMPTY_F32
-        comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Types.IDENT_U8
-        res = BlPileupsResult()
-        cls._lib().bl_pileup_build(
-            Native.seqs_view(queries),
-            Native.ptr(q_arr) if has_q else 0,
-            len(q_arr),
-            Native.seqs_view(targets),
-            Native.ragged_view(cigars),
-            Native.ptr(q_idx),
-            Native.ptr(t_idx),
-            Native.intervals_view(q_intervals),
-            Native.intervals_view(t_intervals),
-            Native.ptr(p_arr) if pair_ids is not None else 0,
-            Native.ptr(m_arr) if has_m else 0,
-            Native.ptr(w_arr) if has_w else 0,
-            Native.ptr(alphabet.kmer_lut),
-            Native.ptr(comp_lut),
-            len(alphabet.symbols),
-            max(0, min(int(min_mapq), 60)),
-            max(0, min(int(min_baseq), 60)),
-            float(min_pident),
-            max(0, int(edge_trim)),
-            max(1, min(int(default_qual), 60)),
-            ctypes.byref(res),
+        aln_view, _keep = cls._prepare_aln_input(
+            queries,
+            quals,
+            targets,
+            cigars,
+            q_idx,
+            t_idx,
+            q_intervals,
+            t_intervals,
+            pair_ids,
+            mapq,
+            weights,
+            alphabet,
+            min_mapq,
+            min_baseq,
+            min_pident,
+            edge_trim,
+            default_qual,
+            op_name="pileup",
+            len_label="len(cigars)",
         )
+        res = BlPileupsResult()
+        cls._lib().bl_pileup_build(ctypes.byref(aln_view), ctypes.byref(res))
         t = Native.take_array
         k = max(int(res.n_syms), 1)
         tot = int(res.total_pos)
@@ -412,9 +480,9 @@ class NativeVariants:
         quals: Types.UInt8Array | None,
         targets: Any,
         alignments: Any,
-        pair_ids: Types.Int32Array | None,
-        mapq: Types.UInt8Array | None,
-        weights: Types.Float32Array | None,
+        pair_ids: Any,
+        mapq: Any,
+        weights: Any,
         alphabet: Any,
         min_mapq: int,
         min_baseq: int,
@@ -430,49 +498,38 @@ class NativeVariants:
         phase_window: int,
         out_cls: type[Any],
     ) -> Any:
-        has_q = quals is not None and len(quals) > 0
-        q_arr = np.ascontiguousarray(quals, dtype=np.uint8) if has_q else Types.EMPTY_U8
-        has_p = pair_ids is not None and len(pair_ids) > 0
-        p_arr = np.ascontiguousarray(pair_ids, dtype=np.int32) if has_p else Types.EMPTY_I32
-        has_m = mapq is not None and len(mapq) > 0
-        m_arr = np.ascontiguousarray(mapq, dtype=np.uint8) if has_m else Types.EMPTY_U8
-        has_w = weights is not None and len(weights) > 0
-        w_arr = np.ascontiguousarray(weights, dtype=np.float32) if has_w else Types.EMPTY_F32
-        comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Types.IDENT_U8
+        aln_view, _keep = cls._prepare_aln_input(
+            queries,
+            quals,
+            targets,
+            alignments.cigars,
+            alignments.query_indices,
+            alignments.target_indices,
+            alignments.query_intervals,
+            alignments.target_intervals,
+            pair_ids,
+            mapq,
+            weights,
+            alphabet,
+            min_mapq,
+            min_baseq,
+            min_pident,
+            edge_trim,
+            default_qual,
+            op_name="variant extraction",
+            len_label="len(alignments)",
+        )
         cfg = BlVariantCallCfg(
             prior=float(prior),
-            min_pident=float(min_pident),
             min_qual=float(min_qual),
             min_alt_count=float(min_alt_count),
             min_af=float(min_af),
-            edge_trim=max(0, int(edge_trim)),
             phase_window=max(1, int(phase_window)),
-            min_mapq=max(0, min(int(min_mapq), 60)),
-            min_baseq=max(0, min(int(min_baseq), 60)),
-            default_qual=max(1, min(int(default_qual), 60)),
             mode=int(mode_code),
             phasing=int(phasing_code),
         )
         res = BlVariantsResult()
-        cls._lib().bl_variants_from_alignments(
-            Native.seqs_view(queries),
-            Native.ptr(q_arr) if has_q else 0,
-            len(q_arr),
-            Native.seqs_view(targets),
-            Native.ragged_view(alignments.cigars),
-            Native.ptr(alignments.query_indices),
-            Native.ptr(alignments.target_indices),
-            Native.intervals_view(alignments.query_intervals),
-            Native.intervals_view(alignments.target_intervals),
-            Native.ptr(p_arr) if has_p else 0,
-            Native.ptr(m_arr) if has_m else 0,
-            Native.ptr(w_arr) if has_w else 0,
-            Native.ptr(alphabet.kmer_lut),
-            Native.ptr(comp_lut),
-            len(alphabet.symbols),
-            ctypes.byref(cfg),
-            ctypes.byref(res),
-        )
+        cls._lib().bl_variants_from_alignments(ctypes.byref(aln_view), ctypes.byref(cfg), ctypes.byref(res))
         return Native.take_struct(res, out_cls)
 
     @classmethod

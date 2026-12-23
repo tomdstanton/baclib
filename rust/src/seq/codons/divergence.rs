@@ -4,13 +4,14 @@
 use std::collections::HashMap;
 
 use super::{
-    CODON_INVALID, ESC_INSERT_BEFORE, ESC_RAW_CODON, NeiGojoboriTable, ParsedDelta,
-    align_aa_global, decode_one_into, encode_folded_codon, folded_base_bits, read_col_le,
-    read_u32_le, valid_word_mask,
+    DeltaEsc, NeiGojoboriTable, ParsedDelta, align_aa_global, decode_one_into, valid_word_mask,
 };
 use crate::seq::align::cigar::{OP_D, OP_EQ, OP_I, OP_M, OP_X};
 use crate::seq::align::pairwise::{AlignScratch, build_aa_matrix};
-use crate::seq::models::{build_codon64, translate_codons_simd};
+use crate::seq::models::{
+    CODON_INVALID, build_char_map5, build_codon64, pack_codon6, translate_codons_into,
+    unpack_dna_codon6,
+};
 use crate::soa::buf::{BlBuf, BlRaggedView, BlSeqsView, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for_init, parallel_map};
 use crate::soa::simd::ExactMatchLut;
@@ -54,14 +55,14 @@ struct KeyframeCache {
 }
 
 impl KeyframeCache {
-    fn build(kf_bytes: &[u8], ng: &NeiGojoboriTable) -> Self {
+    fn build(kf_bytes: &[u8], char_map5: &[u8; 256], ng: &NeiGojoboriTable) -> Self {
         let n_cod = kf_bytes.len() / 3;
         let mut codons = Vec::with_capacity(n_cod);
         let mut total_sense = 0u32;
         let mut total_syn = 0.0f64;
         let mut total_nonsyn = 0.0f64;
         for c in 0..n_cod {
-            let code = encode_folded_codon(&kf_bytes[c * 3..c * 3 + 3]);
+            let code = pack_codon6(&kf_bytes[c * 3..c * 3 + 3], char_map5).unwrap_or(CODON_INVALID);
             codons.push(code);
             if code < 64 && ng.is_sense[code as usize] {
                 total_sense += 1;
@@ -115,11 +116,11 @@ fn finalize_rate(diffs: f32, sites: f32, aligned_codons: u32, jukes_cantor: bool
 }
 
 #[inline(always)]
-fn count_unambig_nt_diffs(a: &[u8], b: &[u8]) -> u32 {
+fn count_unambig_nt_diffs(a: &[u8], b: &[u8], char_map5: &[u8; 256]) -> u32 {
     let mut diffs = 0u32;
     for (&ba, &bb) in a.iter().zip(b.iter()) {
-        let fa = folded_base_bits(ba);
-        let fb = folded_base_bits(bb);
+        let fa = char_map5[ba as usize];
+        let fb = char_map5[bb as usize];
         if fa < 4 && fb < 4 && fa != fb {
             diffs += 1;
         }
@@ -130,54 +131,36 @@ fn count_unambig_nt_diffs(a: &[u8], b: &[u8]) -> u32 {
 /// Extract sorted `(col, folded_codon_u8, raw_bytes_opt)` overrides and `(col, byte_len)` insertions.
 fn extract_overrides_and_ins<'a>(
     pd: &ParsedDelta<'a>,
+    char_map5: &[u8; 256],
     mods: &mut Vec<(usize, u8, Option<&'a [u8]>)>,
     ins: &mut Vec<(usize, u32)>,
 ) {
     mods.clear();
     ins.clear();
-    let esc = pd.esc_bytes;
-    let mut esc_off = 0usize;
+    let mut esc = pd.escapes();
     let mut sub_i = 0usize;
 
-    let peek_esc = |off: usize| -> Option<(u8, usize)> {
-        if off + 1 + pd.col_bytes <= esc.len() {
-            Some((esc[off], read_col_le(esc, off + 1, pd.long_cols)))
-        } else {
-            None
-        }
-    };
-
-    while sub_i < pd.n_subs || esc_off + 1 + pd.col_bytes <= esc.len() {
+    loop {
         let sub_c = if sub_i < pd.n_subs {
             pd.sub_col(sub_i)
         } else {
             usize::MAX
         };
-        let esc_peek = peek_esc(esc_off);
-        if let Some((kind, ecol)) = esc_peek
-            && ecol <= sub_c
+        if let Some((ev, next_off)) = esc.peek()
+            && ev.col() <= sub_c
         {
-            if kind == ESC_INSERT_BEFORE {
-                let len_off = esc_off + 1 + pd.col_bytes;
-                let blen = read_u32_le(esc, len_off);
-                ins.push((ecol, blen));
-                esc_off = (len_off + 4 + blen as usize).min(esc.len());
-            } else if kind == ESC_RAW_CODON {
-                let ds = esc_off + 1 + pd.col_bytes;
-                let de = (ds + 3).min(esc.len());
-                let raw = &esc[ds..de];
-                let code = if raw.len() == 3 {
-                    encode_folded_codon(raw)
-                } else {
-                    CODON_INVALID
-                };
-                mods.push((ecol, code, Some(raw)));
-                esc_off = de;
-                if ecol == sub_c {
-                    sub_i += 1;
+            esc.advance(next_off);
+            match ev {
+                DeltaEsc::InsertBefore { col, bytes } => {
+                    ins.push((col, bytes.len() as u32));
                 }
-            } else {
-                break;
+                DeltaEsc::RawCodon { col, bytes } => {
+                    let code = pack_codon6(bytes, char_map5).unwrap_or(CODON_INVALID);
+                    mods.push((col, code, Some(bytes)));
+                    if col == sub_c {
+                        sub_i += 1;
+                    }
+                }
             }
         } else if sub_i < pd.n_subs {
             mods.push((sub_c, pd.sub_codons[sub_i], None));
@@ -235,18 +218,20 @@ impl ThreadScratch<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_self_pair<'a>(
     kf: &'a [u8],
     kfc: &KeyframeCache,
     flags: u8,
     n_subs: usize,
     payload: &'a [u8],
+    char_map5: &[u8; 256],
     ng: &NeiGojoboriTable,
     jc: bool,
     ts: &mut ThreadScratch<'a>,
 ) -> DivOut {
     let pd = ParsedDelta::parse(kf.len(), flags, n_subs, payload);
-    extract_overrides_and_ins(&pd, &mut ts.mods_a, &mut ts.ins_a);
+    extract_overrides_and_ins(&pd, char_map5, &mut ts.mods_a, &mut ts.ins_a);
     let (aligned, syn_s, non_s) = if !ts.ins_a.is_empty() {
         decode_one_into(kf, flags, n_subs, payload, &mut ts.seq_a);
         let n_cod = ts.seq_a.len() / 3;
@@ -254,7 +239,7 @@ fn eval_self_pair<'a>(
         let mut ss = 0.0f64;
         let mut ns = 0.0f64;
         for c in 0..n_cod {
-            let code = encode_folded_codon(&ts.seq_a[c * 3..c * 3 + 3]);
+            let code = pack_codon6(&ts.seq_a[c * 3..c * 3 + 3], char_map5).unwrap_or(CODON_INVALID);
             if code < 64 && ng.is_sense[code as usize] {
                 aln += 1;
                 ss += f64::from(ng.syn_sites[code as usize]);
@@ -320,6 +305,7 @@ fn eval_same_keyframe_fast<'a>(
     kfc: &KeyframeCache,
     pd_a: &ParsedDelta<'a>,
     pd_b: &ParsedDelta<'a>,
+    char_map5: &[u8; 256],
     ng: &NeiGojoboriTable,
     jc: bool,
     ts: &ThreadScratch<'a>,
@@ -419,7 +405,7 @@ fn eval_same_keyframe_fast<'a>(
             let ba_sl = if let Some(r) = raw_a {
                 r
             } else if code_a < 64 {
-                ba_buf = super::decode_strict_codon(code_a);
+                ba_buf = unpack_dna_codon6(code_a);
                 &ba_buf[..]
             } else {
                 &kf[col * 3..col * 3 + 3]
@@ -428,12 +414,12 @@ fn eval_same_keyframe_fast<'a>(
             let bb_sl = if let Some(r) = raw_b {
                 r
             } else if code_b < 64 {
-                bb_buf = super::decode_strict_codon(code_b);
+                bb_buf = unpack_dna_codon6(code_b);
                 &bb_buf[..]
             } else {
                 &kf[col * 3..col * 3 + 3]
             };
-            nt_diffs += count_unambig_nt_diffs(ba_sl, bb_sl);
+            nt_diffs += count_unambig_nt_diffs(ba_sl, bb_sl, char_map5);
         }
     }
 
@@ -490,6 +476,7 @@ fn eval_fallback_align(
         nt_diffs += count_unambig_nt_diffs(
             &ts.seq_a[ca * 3..ca * 3 + ov],
             &ts.seq_b[cb * 3..cb * 3 + ov],
+            char_map,
         );
     }
 
@@ -508,30 +495,8 @@ fn eval_fallback_align(
         };
     }
 
-    ts.aa_a.resize(ca, 0);
-    ts.aa_b.resize(cb, 0);
-    unsafe {
-        translate_codons_simd(
-            &ts.seq_a,
-            ca,
-            char_map,
-            codon_map,
-            codon64,
-            b'*',
-            false,
-            ts.aa_a.as_mut_ptr(),
-        );
-        translate_codons_simd(
-            &ts.seq_b,
-            cb,
-            char_map,
-            codon_map,
-            codon64,
-            b'*',
-            false,
-            ts.aa_b.as_mut_ptr(),
-        );
-    }
+    translate_codons_into(&ts.seq_a, char_map, codon_map, codon64, &mut ts.aa_a);
+    translate_codons_into(&ts.seq_b, char_map, codon_map, codon64, &mut ts.aa_b);
 
     ts.cigar.clear();
     align_aa_global(
@@ -559,8 +524,8 @@ fn eval_fallback_align(
                 for _ in 0..run {
                     let ta = &ts.seq_a[qi * 3..qi * 3 + 3];
                     let tb = &ts.seq_b[ti * 3..ti * 3 + 3];
-                    let code_a = encode_folded_codon(ta);
-                    let code_b = encode_folded_codon(tb);
+                    let code_a = pack_codon6(ta, char_map).unwrap_or(CODON_INVALID);
+                    let code_b = pack_codon6(tb, char_map).unwrap_or(CODON_INVALID);
                     if code_a < 64
                         && code_b < 64
                         && ng.is_sense[code_a as usize]
@@ -578,7 +543,7 @@ fn eval_fallback_align(
                         nd += f64::from(pdiff.nonsyn_diff);
                         nt_diffs += u32::from(pdiff.nt_diff);
                     } else {
-                        nt_diffs += count_unambig_nt_diffs(ta, tb);
+                        nt_diffs += count_unambig_nt_diffs(ta, tb, char_map);
                     }
                     qi += 1;
                     ti += 1;
@@ -655,7 +620,8 @@ pub unsafe extern "C" fn bl_codon_deltas_divergence(
     let flags_arr = unsafe { slice_or_empty(flags_ptr, n_rec) };
     let q_idx = unsafe { slice_or_empty(q_indices_ptr, n_pairs) };
     let t_idx = unsafe { slice_or_empty(t_indices_ptr, n_pairs) };
-    let char_map: &[u8; 256] = unsafe { &*(kmer_lut_ptr as *const [u8; 256]) };
+    let raw_char_map: &[u8; 256] = unsafe { &*(kmer_lut_ptr as *const [u8; 256]) };
+    let char_map5 = build_char_map5(raw_char_map);
     let codon_map = unsafe { slice_or_empty(codon_map_ptr, 125) };
     let codon64 = build_codon64(codon_map);
     let blosum_lut: &[i8; 65536] = unsafe { &*(blosum_lut_ptr as *const [i8; 65536]) };
@@ -681,7 +647,7 @@ pub unsafe extern "C" fn bl_codon_deltas_divergence(
     }
     let kf_caches: Vec<KeyframeCache> = parallel_map(ref_kfs.len(), |slot| {
         let kid = ref_kfs[slot] as usize;
-        KeyframeCache::build(unsafe { keyframes.seq_slice(kid) }, &ng)
+        KeyframeCache::build(unsafe { keyframes.seq_slice(kid) }, &char_map5, &ng)
     });
 
     let mut out_aligned = vec![0u32; n_pairs];
@@ -725,6 +691,7 @@ pub unsafe extern "C" fn bl_codon_deltas_divergence(
                     flags_arr[a],
                     n_subs_arr[a] as usize,
                     pl,
+                    &char_map5,
                     &ng,
                     jc,
                     ts,
@@ -737,8 +704,8 @@ pub unsafe extern "C" fn bl_codon_deltas_divergence(
                 let pl_b = unsafe { payloads.record_slice::<u8>(b) };
                 let pd_a = ParsedDelta::parse(kf.len(), flags_arr[a], n_subs_arr[a] as usize, pl_a);
                 let pd_b = ParsedDelta::parse(kf.len(), flags_arr[b], n_subs_arr[b] as usize, pl_b);
-                extract_overrides_and_ins(&pd_a, &mut ts.mods_a, &mut ts.ins_a);
-                extract_overrides_and_ins(&pd_b, &mut ts.mods_b, &mut ts.ins_b);
+                extract_overrides_and_ins(&pd_a, &char_map5, &mut ts.mods_a, &mut ts.ins_a);
+                extract_overrides_and_ins(&pd_b, &char_map5, &mut ts.mods_b, &mut ts.ins_b);
                 if has_colliding_insertion(&ts.ins_a, &ts.ins_b) {
                     eval_fallback_align(
                         kf,
@@ -749,7 +716,7 @@ pub unsafe extern "C" fn bl_codon_deltas_divergence(
                         flags_arr[b],
                         n_subs_arr[b] as usize,
                         pl_b,
-                        char_map,
+                        &char_map5,
                         codon_map,
                         &codon64,
                         &aa_mat,
@@ -760,7 +727,7 @@ pub unsafe extern "C" fn bl_codon_deltas_divergence(
                         ts,
                     )
                 } else {
-                    eval_same_keyframe_fast(kf, kfc, &pd_a, &pd_b, &ng, jc, ts)
+                    eval_same_keyframe_fast(kf, kfc, &pd_a, &pd_b, &char_map5, &ng, jc, ts)
                 }
             } else {
                 let kf_a = unsafe { keyframes.seq_slice(kf_ids[a] as usize) };
@@ -776,7 +743,7 @@ pub unsafe extern "C" fn bl_codon_deltas_divergence(
                     flags_arr[b],
                     n_subs_arr[b] as usize,
                     pl_b,
-                    char_map,
+                    &char_map5,
                     codon_map,
                     &codon64,
                     &aa_mat,

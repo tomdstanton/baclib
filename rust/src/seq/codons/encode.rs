@@ -6,10 +6,11 @@ use super::{
     ESC_INSERT_BEFORE, ESC_RAW_CODON, FLAG_ALL_PRESENT, FLAG_HAS_ESCAPES, FLAG_LONG_COLS,
     align_aa_global, encode_strict_codon, push_col_le,
 };
+use crate::hash::index::fnv1a64_span;
 use crate::math::prng::splitmix64;
 use crate::seq::align::cigar::{OP_D, OP_EQ, OP_I, OP_M, OP_X};
 use crate::seq::align::pairwise::{AlignScratch, build_aa_matrix};
-use crate::seq::models::{build_codon64, translate_codons_simd};
+use crate::seq::models::{build_char_map5, build_codon64, translate_codons_into};
 use crate::soa::buf::{BlBuf, BlSeqsView, slice_or_empty};
 use crate::soa::pool::parallel_map_init;
 use crate::soa::simd::ExactMatchLut;
@@ -39,40 +40,6 @@ impl BlCodonDeltasEncodeResult {
             payload: BlBuf::empty::<u8>(),
             offsets: BlBuf::empty::<i32>(),
             lengths: BlBuf::empty::<i32>(),
-        }
-    }
-}
-
-fn hash_bytes_u64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    splitmix64(h ^ (bytes.len() as u64))
-}
-
-fn translate_one_into(
-    nt: &[u8],
-    char_map: &[u8; 256],
-    codon_map: &[u8],
-    codon64: &[u8; 64],
-    out: &mut Vec<u8>,
-) {
-    let n_cod = nt.len() / 3;
-    out.resize(n_cod, 0);
-    if n_cod > 0 {
-        unsafe {
-            translate_codons_simd(
-                nt,
-                n_cod,
-                char_map,
-                codon_map,
-                codon64,
-                b'*',
-                false,
-                out.as_mut_ptr(),
-            );
         }
     }
 }
@@ -395,7 +362,8 @@ pub unsafe extern "C" fn bl_codon_deltas_encode(
 
     let k_old = old_keyframes.n_seqs;
     let old_kf_ids = unsafe { slice_or_empty(old_keyframe_ids_ptr, n_old_alleles) };
-    let char_map: &[u8; 256] = unsafe { &*(kmer_lut_ptr as *const [u8; 256]) };
+    let raw_char_map: &[u8; 256] = unsafe { &*(kmer_lut_ptr as *const [u8; 256]) };
+    let char_map5 = build_char_map5(raw_char_map);
     let codon_map = unsafe { slice_or_empty(codon_map_ptr, 125) };
     let codon64 = build_codon64(codon_map);
     let blosum_lut: &[i8; 65536] = unsafe { &*(blosum_lut_ptr as *const [i8; 65536]) };
@@ -407,9 +375,9 @@ pub unsafe extern "C" fn bl_codon_deltas_encode(
         || (),
         |_, k| {
             let mut v = Vec::new();
-            translate_one_into(
+            translate_codons_into(
                 unsafe { old_keyframes.seq_slice(k) },
-                char_map,
+                &char_map5,
                 codon_map,
                 &codon64,
                 &mut v,
@@ -422,9 +390,9 @@ pub unsafe extern "C" fn bl_codon_deltas_encode(
         || (),
         |_, i| {
             let mut v = Vec::new();
-            translate_one_into(
+            translate_codons_into(
                 unsafe { new_seqs.seq_slice(i) },
-                char_map,
+                &char_map5,
                 codon_map,
                 &codon64,
                 &mut v,
@@ -492,7 +460,7 @@ pub unsafe extern "C" fn bl_codon_deltas_encode(
         for (k, aa) in old_aa.iter().enumerate() {
             let kid = k as u32;
             exact_aa_map
-                .entry(hash_bytes_u64(aa))
+                .entry(splitmix64(fnv1a64_span(aa)))
                 .or_default()
                 .push(kid);
             if aa.len() < 5 {
@@ -526,7 +494,7 @@ pub unsafe extern "C" fn bl_codon_deltas_encode(
 
         for &i in &order {
             let aa_i = &new_aa[i];
-            let h = hash_bytes_u64(aa_i);
+            let h = splitmix64(fnv1a64_span(aa_i));
             let mut matched: Option<u32> = None;
             if let Some(bucket) = exact_aa_map.get(&h) {
                 for &kid in bucket {

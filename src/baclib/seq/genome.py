@@ -1224,35 +1224,11 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
     @classmethod
     def _from_unpacked(cls, unpacked: tuple[Any, ...]) -> Self:
         r"""Construct an `AnnotatedSeqs` batch from a `NativeIO` 23-tuple unpacked annotation buffer."""
-        (
-            _,
-            n_seqs,
-            max_seq_id,
-            seq_ids,
-            seq_u8,
-            seq_offsets,
-            seq_lengths,
-            circular,
-            rec_feat_offsets,
-            rec_feat_lengths,
-            *_,
-        ) = unpacked
+        _, n_seqs, max_id, seq_ids, seq_u8, seq_offs, seq_lens, circ, f_offs, f_lens, *_ = unpacked
         if n_seqs == 0:
             return cls.empty()
-        seqs = Seqs(
-            ids=seq_ids.view(f"|S{max_seq_id}"),
-            seqs=seq_u8,
-            offsets=seq_offsets,
-            lengths=seq_lengths,
-        )
-        feats = Features._from_unpacked(unpacked)
-        return cls(
-            seqs=seqs,
-            circular=circular,
-            features=feats,
-            offsets=rec_feat_offsets,
-            lengths=rec_feat_lengths,
-        )
+        seqs = Seqs(ids=seq_ids.view(f"|S{max_id}"), seqs=seq_u8, offsets=seq_offs, lengths=seq_lens)
+        return cls(seqs=seqs, circular=circ, features=Features._from_unpacked(unpacked), offsets=f_offs, lengths=f_lens)
 
     @classmethod
     def from_parts(
@@ -1296,15 +1272,48 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         lens = np.fromiter((len(f) for f in features_list), dtype=np.int32, count=n)
         return cls(seqs, circ_arr, Features.concat(features_list), cls.lengths_to_offsets(lens), lens)
 
+    def _active_features(self) -> tuple[Features, Types.UInt32Array]:
+        s, e = self.active_bounds
+        if len(self) == 0 or s >= e:
+            return Features.empty(), Types.EMPTY_U32
+        feats = self.features if (s == 0 and e == len(self.features)) else self.features[s:e]
+        return feats, self.segment_ids
+
+    @classmethod
+    def _codon_start_shifts(cls, feats: Features) -> Types.UInt8Array:
+        shifts = np.zeros(len(feats), dtype=np.uint8)
+        if len(feats) == 0:
+            return shifts
+        cs_q = cls._first_qualifier_indices(feats, (b"codon_start",))
+        if len(cs_locs := np.flatnonzero(cs_q >= 0)) > 0:
+            parsed = cls._parse_uint_qualifiers(feats.qualifiers, cs_q[cs_locs])
+            if np.any(valid := (parsed == 2) | (parsed == 3)):
+                shifts[cs_locs[valid]] = (parsed[valid] - np.int32(1)).astype(np.uint8)
+        return shifts
+
+    def _csq_tables(self, *, emit_prot_ids: bool = False) -> tuple[Any, ...]:
+        circ_u8 = np.ascontiguousarray(self.circular, dtype=np.uint8)
+        feats, rec_idx = self._active_features()
+        if len(feats) == 0:
+            return self.seqs, circ_u8, Types.EMPTY_I32, Types.EMPTY_U8, None, Types.EMPTY_U8, Types.EMPTY_BYTES
+        pids = self._resolve_feature_ids(feats, rec_idx, self.PROT_ID_PRIORITY) if emit_prot_ids else Types.EMPTY_BYTES
+        return (
+            self.seqs,
+            circ_u8,
+            rec_idx.astype(np.int32),
+            feats.keys,
+            feats.intervals,
+            self._codon_start_shifts(feats),
+            pids,
+        )
+
     def _select_features(
         self, key: FeatureKey | int | None, include_pseudo: bool
     ) -> tuple[Features, Types.UInt32Array, Types.BoolArray, Types.Int64Array]:
         n_recs = len(self)
-        s, e = self.active_bounds
-        if n_recs == 0 or s >= e:
+        active_feats, rec_idx = self._active_features()
+        if len(active_feats) == 0:
             return Features.empty(), Types.EMPTY_U32, Types.EMPTY_BOOL, np.zeros(n_recs + 1, dtype=np.int64)
-        active_feats = self.features if (s == 0 and e == len(self.features)) else self.features[s:e]
-        rec_idx = self.expand_offsets_u32(self.offsets, self.lengths)
         pseudo_all = Genomes._is_pseudo_mask(active_feats)
         mask = np.ones(len(active_feats), dtype=np.bool_)
         if key is not None:
@@ -1493,21 +1502,17 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
             fb_arr = np.flatnonzero(fb_mask).astype(np.int32)
             ivs = feats.intervals
             starts_fb, ends_fb, strands_fb = ivs.starts[fb_arr].copy(), ivs.ends[fb_arr].copy(), ivs.strands[fb_arr]
-            cs_q = self._first_qualifier_indices(feats, (b"codon_start",))[fb_arr]
-            cs_locs = np.flatnonzero(cs_q >= 0)
-            if len(cs_locs) > 0:
-                parsed_cs = self._parse_uint_qualifiers(quals, cs_q[cs_locs])
-                valid_sh = (parsed_cs >= 2) & (parsed_cs <= 3)
-                if np.any(valid_sh):
-                    sh_locs = cs_locs[valid_sh]
-                    sh = parsed_cs[valid_sh] - np.int32(1)
-                    rev = strands_fb[sh_locs] < 0
-                    ends_fb[sh_locs] = np.where(
-                        rev, np.maximum(starts_fb[sh_locs], ends_fb[sh_locs] - sh), ends_fb[sh_locs]
-                    )
-                    starts_fb[sh_locs] = np.where(
-                        rev, starts_fb[sh_locs], np.minimum(ends_fb[sh_locs], starts_fb[sh_locs] + sh)
-                    )
+            shifts_fb = self._codon_start_shifts(feats)[fb_arr]
+            sh_locs = np.flatnonzero(shifts_fb > 0)
+            if len(sh_locs) > 0:
+                sh = shifts_fb[sh_locs].astype(np.int32)
+                rev = strands_fb[sh_locs] < 0
+                ends_fb[sh_locs] = np.where(
+                    rev, np.maximum(starts_fb[sh_locs], ends_fb[sh_locs] - sh), ends_fb[sh_locs]
+                )
+                starts_fb[sh_locs] = np.where(
+                    rev, starts_fb[sh_locs], np.minimum(ends_fb[sh_locs], starts_fb[sh_locs] + sh)
+                )
 
             rec_fb = rec_idx[fb_arr].astype(np.int32)
             nt_seqs = self.seqs.extract(
@@ -1545,14 +1550,8 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         if len(feats) == 0 or len(self.seqs.seqs) == 0:
             return None
         ivs = feats.intervals
-        return self.seqs.extract(
-            rec_idx.astype(np.int32),
-            ivs.starts,
-            ivs.ends,
-            ivs.strands,
-            new_ids=self._resolve_feature_ids(feats, rec_idx, self.ID_QUALIFIER_PRIORITY),
-            alphabet=Alphabet.DNA,
-        )
+        ids = self._resolve_feature_ids(feats, rec_idx, self.ID_QUALIFIER_PRIORITY)
+        return self.seqs.extract(rec_idx.astype(np.int32), ivs.starts, ivs.ends, ivs.strands, new_ids=ids)
 
     def to_genomes(
         self,

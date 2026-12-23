@@ -265,6 +265,7 @@ fn resolve_micro_window(
     t_seq: &[u8],
     allele_tape: &[u8],
     cfg: &BlVariantCallCfg,
+    default_qual: u8,
     next_hap_id: &mut i32,
     batch: &mut TargetVarsBatch,
 ) {
@@ -452,7 +453,7 @@ fn resolve_micro_window(
                 is_sub,
                 cfg.mode,
                 cfg.prior,
-                cfg.default_qual,
+                default_qual,
             );
             let af = (alt_w / c.w_tot.max(alt_w).max(1e-12)).clamp(0.0, 1.0) as f32;
             if f64::from(q_val) + 1e-9 >= cfg.min_qual {
@@ -480,6 +481,7 @@ pub(crate) fn emit_phased_target_variants(
     t_seq: &[u8],
     allele_tape: &[u8],
     cfg: &BlVariantCallCfg,
+    default_qual: u8,
 ) -> TargetVarsBatch {
     let mut batch = TargetVarsBatch::default();
     if cands.is_empty() {
@@ -541,6 +543,7 @@ pub(crate) fn emit_phased_target_variants(
                     t_seq,
                     allele_tape,
                     cfg,
+                    default_qual,
                     &mut next_hap,
                     &mut batch,
                 );

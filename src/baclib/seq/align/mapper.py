@@ -19,7 +19,7 @@ bacterial references (`MapIndex`), combining:
    split-read supplementary detection, optional `WFA2`/`block-aligner` base-level extension, and
    multi-mapper softmax posterior weights in one fused Rust kernel (`bl_map_reads`).
 3. **Structural completeness & anomaly primitives**:
-   - [`ReadMappings.deconvolve_em`][baclib.seq.align.mapper.ReadMappings.deconvolve_em] and
+   - [`ReadMappings.deconvolve`][baclib.seq.align.mapper.ReadMappings.deconvolve] and
      [`reweight`][baclib.seq.align.mapper.ReadMappings.reweight]: EM abundance deconvolution over
      multi-mapping templates so conserved genes (`rmlA`, `galF`) retain full posterior coverage on
      active loci (`KL1`, `KL2`, `OCL1`).
@@ -64,7 +64,8 @@ from baclib.bitfield import BitField, BitPacked
 from baclib.coloring import ColoredBase, ColorSets
 from baclib.hashing import BloomFilter, FNV1a64, HasherBase, SplitMix64, Wang64
 from baclib.interval import Interval, Intervals, LocusBase
-from baclib.math.sparse import CSRMatrix, DeconvolutionResult
+from baclib.math.decomposition import DeconvolutionResult, DirichletModel
+from baclib.math.sparse import CSRMatrix
 from baclib.pipeline import Pipeline
 from baclib.seq.align.base import AlignedBase, MappedBase
 from baclib.seq.align.chaining import Chainer
@@ -839,42 +840,56 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
             new_w[supp_idx] = np.divide(supp_raw, supp_den, out=np.zeros_like(supp_raw), where=supp_den > 0.0)
         return self.replace(weights=new_w.astype(np.float32))
 
-    def deconvolve_em(
+    def deconvolve(
         self,
         n_targets: int,
         *,
         target_lengths: Types.Int32Array | Sequence[int] | None = None,
+        prior: float = 1.0,
+        solver: DirichletModel.Solver = "em",
         max_iter: int = 200,
         tol: float = 1e-7,
+        min_weight: float = 0.0,
         min_llr: float = 0.0,
         bic_prune: bool = False,
     ) -> tuple[Self, DeconvolutionResult]:
-        r"""Estimate target abundances via EM over multi-mapping templates and re-weight `self`.
+        r"""Estimate exposure-normalized target abundances over multi-mapping templates and re-weight `self`.
 
         Constructs the sparse `(n_templates, n_targets)` likelihood matrix from non-supplementary
-        mappings (collapsing concordant mate pairs into a single template row), invokes
-        [`CSRMatrix.em_deconvolve`][baclib.math.sparse.CSRMatrix.em_deconvolve], and returns both
-        the posterior-reweighted `ReadMappings` and the full
-        [`DeconvolutionResult`][baclib.math.sparse.DeconvolutionResult].
+        mappings (collapsing concordant mate pairs into a single template row), fits a fixed-reference
+        [`DirichletModel`][baclib.math.decomposition.DirichletModel] with `exposures=target_lengths`,
+        and re-weights alignments using the deconvolved exposure-normalized rates `res.rates`.
 
         Args:
             n_targets: Total number of reference targets $T$.
-            target_lengths: Optional 1D target effective lengths for length-normalized EM.
-            max_iter: Maximum EM iterations (default `200`).
+            target_lengths: Optional 1D target effective lengths for exposure-normalized inference.
+            prior: Symmetric Dirichlet concentration parameter $\alpha > 0$ (default `1.0`).
+            solver: Inference method, `"em"` (SQUAREM EM, default) or `"vb"` (sparse Variational Bayes).
+            max_iter: Maximum solver iterations (default `200`).
             tol: Relative abundance convergence tolerance (default `1e-7`).
-            min_llr: Optional minimum log-likelihood ratio for backward mosaic pruning.
-            bic_prune: If `True`, prune weakly supported targets by BIC penalty.
+            min_weight: Post-convergence block-local floor zeroing negligible non-essential targets.
+            min_llr: Optional minimum log-likelihood (or ELBO) drop for backward mosaic pruning.
+            bic_prune: If `True`, prune weakly supported targets by block-local $\Delta\text{BIC}$.
 
         Returns:
             Two-tuple `(reweighted_mappings, deconvolution_result)`.
         """
+        eff_lens = None if target_lengths is None else np.ascontiguousarray(target_lengths, dtype=np.float64).ravel()
         if len(self) == 0 or n_targets <= 0:
-            empty_csr = CSRMatrix.empty(0, max(0, int(n_targets)))
-            return self, empty_csr.em_deconvolve(Types.EMPTY_F64, max_iter=max_iter, tol=tol)
+            empty_model = DirichletModel.from_reference(
+                CSRMatrix.empty(0, max(0, int(n_targets))),
+                exposures=eff_lens if n_targets > 0 else None,
+                doc_topic_prior=prior,
+            )
+            return self, empty_model.deconvolve(Types.EMPTY_F64, solver=solver, max_iter=max_iter, tol=tol)
         ns_idx = np.flatnonzero(~self.is_supplementary & (self.weights > 0.0))
         if len(ns_idx) == 0:
-            empty_csr = CSRMatrix.empty(0, int(n_targets))
-            return self, empty_csr.em_deconvolve(Types.EMPTY_F64, max_iter=max_iter, tol=tol)
+            empty_model = DirichletModel.from_reference(
+                CSRMatrix.empty(0, int(n_targets)),
+                exposures=eff_lens,
+                doc_topic_prior=prior,
+            )
+            return self, empty_model.deconvolve(Types.EMPTY_F64, solver=solver, max_iter=max_iter, tol=tol)
         t_keys = self._template_keys()[ns_idx]
         t_ids = self.target_indices[ns_idx].astype(np.int32, copy=False)
         w_vals = self.weights[ns_idx].astype(np.float64, copy=False)
@@ -889,10 +904,10 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
         u_weights = np.maximum.reduceat(sw, starts)
         _, row_ids = np.unique(u_keys, return_inverse=True)
         n_rows = int(row_ids[-1]) + 1 if len(row_ids) > 0 else 0
-        counts = np.bincount(row_ids, minlength=n_rows)
+        row_counts = np.bincount(row_ids, minlength=n_rows)
         indptr = np.empty(n_rows + 1, dtype=np.int32)
         indptr[0] = 0
-        np.cumsum(counts, out=indptr[1:])
+        np.cumsum(row_counts, out=indptr[1:])
         csr = CSRMatrix(
             n_rows=n_rows,
             n_cols=int(n_targets),
@@ -900,17 +915,21 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
             indices=u_targets.astype(np.int32, copy=False),
             values=u_weights,
         )
-        eff_lens = None if target_lengths is None else np.ascontiguousarray(target_lengths, dtype=np.float64).ravel()
         counts = np.ones(n_rows, dtype=np.float64)
-        res = csr.em_deconvolve(
+        res = DirichletModel.from_reference(
+            csr,
+            exposures=eff_lens,
+            doc_topic_prior=prior,
+        ).deconvolve(
             counts,
-            col_weights=eff_lens,
+            solver=solver,
             max_iter=max_iter,
             tol=tol,
+            min_weight=min_weight,
             min_llr=min_llr,
             bic_prune=bic_prune,
         )
-        return self.reweight(res.proportions), res
+        return self.reweight(res.rates), res
 
     def junction_support(
         self,

@@ -1,9 +1,8 @@
-r"""Interned color-set tables (`ColorSets`), reusable `ColoredBase` mixin, and weighted `EquivalenceClasses`.
+r"""Interned colour-set tables (`ColorSets`), reusable `ColoredBase` mixin, and weighted `EquivalenceClasses`.
 
-Across pangenomics, colored de Bruijn assembly graphs, panplasmid synteny graphs, and
-read-level metagenomic pseudoalignment, millions of genomic items (k-mer seeds, sketches,
+Across pangenomics, millions of genomic items (k-mer seeds, sketches,
 unitigs, or gene nodes) map onto a much smaller family of $K \ll N$ distinct subsets of
-$C$ discrete reference colors (loci, replicons, plasmids, or isolates). Storing each unique
+$C$ discrete reference colours. Storing each unique
 sorted subset once in a contiguous [`RaggedBatch`][baclib.struct.RaggedBatch] table
 ([`ColorSets`][baclib.coloring.ColorSets]) and indexing items via compact `uint32`
 `color_ids` eliminates redundant membership storage and turns per-item set operations into
@@ -57,7 +56,8 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from baclib._native.hash import NativeHash
-from baclib.math.sparse import CSRMatrix, DeconvolutionResult
+from baclib.math.decomposition import DeconvolutionResult, DirichletModel
+from baclib.math.sparse import CSRMatrix
 from baclib.struct import Column, RaggedBatch, View
 from baclib.types import Types
 
@@ -566,35 +566,42 @@ class EquivalenceClasses(ColorSets[EquivalenceClass]):
         *,
         col_weights: Types.Float64Array | ArrayLike | None = None,
         prior: float = 1.0,
+        solver: DirichletModel.Solver = "em",
         max_iter: int = 200,
         tol: float = 1e-7,
         min_weight: float = 0.0,
         min_llr: float = 0.0,
         bic_prune: bool = False,
     ) -> DeconvolutionResult:
-        r"""Estimate target mixture proportions directly from equivalence-class counts via SQUAREM EM.
+        r"""Estimate target mixture proportions and exposure-normalized rates from equivalence-class counts.
 
         Builds the binary compatibility matrix via [`to_csr`][baclib.coloring.ColorSets.to_csr]
-        and invokes [`CSRMatrix.em_deconvolve`][baclib.math.sparse.CSRMatrix.em_deconvolve].
+        and invokes [`DirichletModel.from_reference`][baclib.math.decomposition.DirichletModel.from_reference]
+        followed by [`DirichletModel.deconvolve`][baclib.math.decomposition.DirichletModel.deconvolve].
 
         Args:
-            col_weights: Optional positive per-target normalization weights (e.g. effective
-                locus lengths or inverse seed counts).
+            col_weights: Optional positive per-target exposure weights (such as effective locus
+                lengths or indexed seed counts).
             prior: Symmetric Dirichlet concentration parameter $\alpha > 0$.
-            max_iter: Maximum EM/SQUAREM iterations per fit.
-            tol: $L_1$ convergence tolerance on $\pi$.
+            solver: Inference method, `"em"` (SQUAREM Poisson/Multinomial EM, default) or `"vb"`
+                (sparse Dirichlet Variational Bayes).
+            max_iter: Maximum EM/VB iterations per fit.
+            tol: Convergence tolerance on mixture weights.
             min_weight: Post-convergence sparsity floor zeroing negligible non-essential targets.
-            min_llr: Minimum log-likelihood drop required to keep a non-essential component.
-            bic_prune: When `True`, apply $\Delta\text{BIC}$ backward elimination to prune
+            min_llr: Minimum log-likelihood (or ELBO) drop required to keep a non-essential component.
+            bic_prune: When `True`, apply block-local $\Delta\text{BIC}$ backward elimination to prune
                 redundant mosaic components lacking exclusive support.
 
         Returns:
-            Immutable [`DeconvolutionResult`][baclib.math.sparse.DeconvolutionResult].
+            Immutable [`DeconvolutionResult`][baclib.math.decomposition.DeconvolutionResult].
         """
-        return self.to_csr().em_deconvolve(
+        return DirichletModel.from_reference(
+            self.to_csr(),
+            exposures=col_weights,
+            doc_topic_prior=prior,
+        ).deconvolve(
             self.counts,
-            col_weights=col_weights,
-            prior=prior,
+            solver=solver,
             max_iter=max_iter,
             tol=tol,
             min_weight=min_weight,

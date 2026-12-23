@@ -9,7 +9,9 @@ pub use encode::*;
 use std::ptr;
 
 use crate::seq::align::pairwise::{AlignScratch, PairOutcome, block_global_pair, make_gaps};
-use crate::seq::models::build_codon64;
+use crate::seq::models::{
+    CODON_INVALID, DNA_CHAR_MAP5, build_codon64, pack_codon6, unpack_dna_codon6,
+};
 use crate::soa::buf::{BlAllelesResult, BlRaggedView, BlSeqsView, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_fold_reduce, parallel_for, parallel_map};
 use crate::soa::simd::ExactMatchLut;
@@ -43,8 +45,6 @@ pub(super) const FLAG_HAS_ESCAPES: u8 = 1 << 2;
 pub(super) const ESC_INSERT_BEFORE: u8 = 0;
 pub(super) const ESC_RAW_CODON: u8 = 1;
 
-pub(super) const CODON_INVALID: u8 = 255;
-
 #[inline(always)]
 pub(super) fn strict_base_bits(b: u8) -> u8 {
     match b {
@@ -52,17 +52,6 @@ pub(super) fn strict_base_bits(b: u8) -> u8 {
         b'C' => 1,
         b'G' => 2,
         b'T' => 3,
-        _ => 4,
-    }
-}
-
-#[inline(always)]
-pub(super) fn folded_base_bits(b: u8) -> u8 {
-    match b {
-        b'A' | b'a' => 0,
-        b'C' | b'c' => 1,
-        b'G' | b'g' => 2,
-        b'T' | b't' | b'U' | b'u' => 3,
         _ => 4,
     }
 }
@@ -77,28 +66,6 @@ pub(super) fn encode_strict_codon(trip: &[u8]) -> Option<u8> {
     } else {
         None
     }
-}
-
-#[inline(always)]
-pub(super) fn encode_folded_codon(trip: &[u8]) -> u8 {
-    let b0 = folded_base_bits(trip[0]);
-    let b1 = folded_base_bits(trip[1]);
-    let b2 = folded_base_bits(trip[2]);
-    if (b0 | b1 | b2) < 4 {
-        (b0 << 4) | (b1 << 2) | b2
-    } else {
-        CODON_INVALID
-    }
-}
-
-#[inline(always)]
-pub(super) fn decode_strict_codon(code: u8) -> [u8; 3] {
-    const BASES: [u8; 4] = *b"ACGT";
-    [
-        BASES[((code >> 4) & 3) as usize],
-        BASES[((code >> 2) & 3) as usize],
-        BASES[(code & 3) as usize],
-    ]
 }
 
 #[inline(always)]
@@ -218,6 +185,104 @@ impl<'a> ParsedDelta<'a> {
     pub fn sub_col(&self, idx: usize) -> usize {
         read_col_le(self.sub_cols_bytes, idx * self.col_bytes, self.long_cols)
     }
+
+    #[inline(always)]
+    pub fn escapes(&self) -> DeltaEscCursor<'a> {
+        DeltaEscCursor {
+            esc: self.esc_bytes,
+            off: 0,
+            long_cols: self.long_cols,
+            col_bytes: self.col_bytes,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(super) enum DeltaEsc<'a> {
+    InsertBefore { col: usize, bytes: &'a [u8] },
+    RawCodon { col: usize, bytes: &'a [u8] },
+}
+
+impl<'a> DeltaEsc<'a> {
+    #[inline(always)]
+    pub fn col(self) -> usize {
+        match self {
+            Self::InsertBefore { col, .. } | Self::RawCodon { col, .. } => col,
+        }
+    }
+}
+
+pub(super) struct DeltaEscCursor<'a> {
+    esc: &'a [u8],
+    off: usize,
+    long_cols: bool,
+    col_bytes: usize,
+}
+
+impl<'a> DeltaEscCursor<'a> {
+    #[inline(always)]
+    pub fn peek(&self) -> Option<(DeltaEsc<'a>, usize)> {
+        let hdr_end = self.off + 1 + self.col_bytes;
+        if hdr_end > self.esc.len() {
+            return None;
+        }
+        let kind = self.esc[self.off];
+        let col = read_col_le(self.esc, self.off + 1, self.long_cols);
+        match kind {
+            ESC_INSERT_BEFORE if hdr_end + 4 <= self.esc.len() => {
+                let blen = read_u32_le(self.esc, hdr_end) as usize;
+                let ds = hdr_end + 4;
+                let de = (ds + blen).min(self.esc.len());
+                Some((
+                    DeltaEsc::InsertBefore {
+                        col,
+                        bytes: &self.esc[ds..de],
+                    },
+                    de,
+                ))
+            }
+            ESC_RAW_CODON => {
+                let de = (hdr_end + 3).min(self.esc.len());
+                Some((
+                    DeltaEsc::RawCodon {
+                        col,
+                        bytes: &self.esc[hdr_end..de],
+                    },
+                    de,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn advance(&mut self, next_off: usize) {
+        self.off = next_off;
+    }
+
+    #[inline(always)]
+    pub fn next_insert_at(&mut self, target_col: usize) -> Option<&'a [u8]> {
+        if let Some((DeltaEsc::InsertBefore { col, bytes }, next)) = self.peek()
+            && col == target_col
+        {
+            self.off = next;
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn next_raw_at(&mut self, target_col: usize) -> Option<&'a [u8]> {
+        if let Some((DeltaEsc::RawCodon { col, bytes }, next)) = self.peek()
+            && col == target_col
+        {
+            self.off = next;
+            Some(bytes)
+        } else {
+            None
+        }
+    }
 }
 
 #[inline(always)]
@@ -246,91 +311,34 @@ pub(super) fn decode_one_into(
     } else {
         usize::MAX
     };
-
-    let esc = pd.esc_bytes;
-    let mut esc_off = 0usize;
-
-    let peek_esc = |off: usize| -> Option<(u8, usize)> {
-        if off + 1 + pd.col_bytes <= esc.len() {
-            let kind = esc[off];
-            let col = read_col_le(esc, off + 1, pd.long_cols);
-            Some((kind, col))
-        } else {
-            None
-        }
-    };
+    let mut esc = pd.escapes();
 
     for col in 0..pd.n_codons {
-        while let Some((kind, ecol)) = peek_esc(esc_off) {
-            if ecol != col || kind != ESC_INSERT_BEFORE {
-                break;
-            }
-            let len_off = esc_off + 1 + pd.col_bytes;
-            let blen = read_u32_le(esc, len_off) as usize;
-            let data_s = len_off + 4;
-            let data_e = (data_s + blen).min(esc.len());
-            out.extend_from_slice(&esc[data_s..data_e]);
-            esc_off = data_e;
+        while let Some(ins_bytes) = esc.next_insert_at(col) {
+            out.extend_from_slice(ins_bytes);
         }
-
+        let raw = esc.next_raw_at(col);
         if pd.is_present(col) {
-            if let Some((kind, ecol)) = peek_esc(esc_off)
-                && ecol == col
-                && kind == ESC_RAW_CODON
-            {
-                let ds = esc_off + 1 + pd.col_bytes;
-                let de = (ds + 3).min(esc.len());
-                out.extend_from_slice(&esc[ds..de]);
-                esc_off = de;
-                if next_sub == col {
-                    sub_i += 1;
-                    next_sub = if sub_i < pd.n_subs {
-                        pd.sub_col(sub_i)
-                    } else {
-                        usize::MAX
-                    };
-                }
+            if let Some(raw_bytes) = raw {
+                out.extend_from_slice(raw_bytes);
             } else if next_sub == col {
-                let trip = decode_strict_codon(pd.sub_codons[sub_i]);
-                out.extend_from_slice(&trip);
-                sub_i += 1;
-                next_sub = if sub_i < pd.n_subs {
-                    pd.sub_col(sub_i)
-                } else {
-                    usize::MAX
-                };
+                out.extend_from_slice(&unpack_dna_codon6(pd.sub_codons[sub_i]));
             } else {
                 out.extend_from_slice(&kf[col * 3..col * 3 + 3]);
             }
-        } else {
-            if next_sub == col {
-                sub_i += 1;
-                next_sub = if sub_i < pd.n_subs {
-                    pd.sub_col(sub_i)
-                } else {
-                    usize::MAX
-                };
-            }
-            if let Some((kind, ecol)) = peek_esc(esc_off)
-                && ecol == col
-                && kind == ESC_RAW_CODON
-            {
-                esc_off = (esc_off + 1 + pd.col_bytes + 3).min(esc.len());
-            }
+        }
+        if next_sub == col {
+            sub_i += 1;
+            next_sub = if sub_i < pd.n_subs {
+                pd.sub_col(sub_i)
+            } else {
+                usize::MAX
+            };
         }
     }
 
-    while let Some((kind, ecol)) = peek_esc(esc_off) {
-        if kind == ESC_INSERT_BEFORE && ecol == pd.n_codons {
-            let len_off = esc_off + 1 + pd.col_bytes;
-            let blen = read_u32_le(esc, len_off) as usize;
-            let data_s = len_off + 4;
-            let data_e = (data_s + blen).min(esc.len());
-            out.extend_from_slice(&esc[data_s..data_e]);
-            esc_off = data_e;
-        } else {
-            break;
-        }
+    while let Some(ins_bytes) = esc.next_insert_at(pd.n_codons) {
+        out.extend_from_slice(ins_bytes);
     }
 }
 
@@ -631,7 +639,7 @@ pub unsafe extern "C" fn bl_codon_deltas_estimate_kappa(
         let n_cod = raw.len() / 3;
         let mut v = Vec::with_capacity(n_cod);
         for c in 0..n_cod {
-            v.push(encode_folded_codon(&raw[c * 3..c * 3 + 3]));
+            v.push(pack_codon6(&raw[c * 3..c * 3 + 3], &DNA_CHAR_MAP5).unwrap_or(CODON_INVALID));
         }
         v
     });

@@ -308,3 +308,43 @@ class TestPileupsAndVariants:
         csq_fs = v_fs.csq(ann)
         assert bool(csq_fs.is_frameshift[0]) and bool(csq_fs.is_lof[0])
         assert bool(csq_fs[0].kind & ConsequenceKind.FRAMESHIFT)
+
+    def test_paired_weighted_indels_and_circular_iupac_csq(self) -> None:
+        # 1. Paired overlapping R1/R2 deletion reconciled once per template & scaled by weights in both Pileups and Variants
+        ref = b"ACGTACGTAAAACCCCGGGGTTTTACGTACGT"
+        del_r = ref[:12] + ref[14:]  # 2-bp CC deletion at pos 12
+        targets = Seqs.from_parts([b"KL1_wzy"], [ref])
+        q35 = bytes([33 + 35]) * len(del_r)
+        reads = Reads.from_parts([f"p{i}".encode() for i in range(8)], [del_r] * 8, [q35] * 8, phred_offset=33)
+        alns = PairwiseAligner(matrix=SubstitutionMatrix.DNA, gap_open=4, gap_extend=2, mode="wfa", emit_cigar=True)(
+            reads, targets, query_indices=list(range(8)), target_indices=[0] * 8
+        )
+        pids, wts = [0, 0, 1, 1, 2, 2, 3, 3], np.full(8, 0.5, dtype=np.float32)
+        pile = Pileups.from_alignments(
+            reads,
+            targets,
+            alns.cigars,
+            alns.query_intervals,
+            alns.target_intervals,
+            query_indices=alns.query_indices,
+            target_indices=alns.target_indices,
+            pair_ids=pids,
+            weights=wts,
+        )
+        vs = Variants.from_alignments(reads, targets, alns, pair_ids=pids, weights=wts, min_alt_count=1.5)
+        assert len(pile.indels) == 1 and int(pile.indels.counts[0]) == 2
+        assert len(vs) == 1 and int(vs.alt_depths[0]) == 2 and bool(vs.is_indel[0])
+
+        # 2. Circular origin-wrapping CDS with /codon_start=2 and a 5-symbol complementable Alphabet
+        # Circular 18 bp: [11, 24) with codon_start=2 -> [12, 24) = ATG(12..15) GCT(15..18) GAA(0..3) TAA(3..6)
+        circ = b"GAATAA" + b"CCCCCC" + b"ATGGCT"
+        feat = Feature(
+            FeatureKey.CDS,
+            Interval(11, 24, Strand.FORWARD),
+            Qualifiers.from_mapping({b"protein_id": b"WP_CIRC", b"codon_start": b"2"}),
+        )
+        ann = AnnotatedSeqs.from_parts(Seqs.from_parts([b"p01"], [circ]), [Features.from_list([feat])], circular=True)
+        dna5 = Alphabet(np.frombuffer(b"ACGTN", dtype=np.uint8), np.frombuffer(b"TGCAN", dtype=np.uint8))
+        csq, prots = Variants.from_list([Variant(0, 0, b"G", b"C")]).mutated_proteins(ann, alphabet=dna5)
+        assert len(csq) == 1 and bool(csq.is_missense[0])
+        assert prots.ids.tolist() == [b"WP_CIRC"] and bytes(prots[0].seq) == b"MAQ"

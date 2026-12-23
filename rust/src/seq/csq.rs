@@ -1,6 +1,9 @@
 //! `bcftools csq`-style compound haplotype CDS splicing & SIMD protein consequence engine (`bl_variants_csq`).
 
-use crate::seq::models::{build_codon64, translate_codons_simd};
+use crate::seq::models::{
+    build_char_map5, build_codon64, build_comp_upper, extract_circular_span_simd, pack_codon6,
+    translate_codons_simd,
+};
 use crate::soa::buf::{
     BlAllelesResult, BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView, slice_or_empty,
 };
@@ -133,6 +136,7 @@ fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_oriented_transcript_into(
     contig: &[u8],
     is_circular: bool,
@@ -142,6 +146,7 @@ fn extract_oriented_transcript_into(
     codon_start_shift: usize,
     readthrough_bp: usize,
     comp_upper_lut: &[u8; 256],
+    wrap_tmp: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> usize {
     out.clear();
@@ -151,72 +156,77 @@ fn extract_oriented_transcript_into(
     }
     let s = start.max(0) as usize;
     let e = end.max(0) as usize;
-    let cds_raw_len = e.saturating_sub(s);
-    if cds_raw_len <= codon_start_shift {
+    if e.saturating_sub(s) <= codon_start_shift {
         return 0;
     }
-
     if strand >= 0 {
         let eff_s = s + codon_start_shift;
-        if e <= clen && (!is_circular || e + readthrough_bp <= clen) {
-            let rt_end = (e + readthrough_bp).min(clen);
-            out.resize(rt_end - eff_s, 0);
-            copy_uppercase_simd(&contig[eff_s..rt_end], out);
-            return e - eff_s;
+        if !is_circular {
+            let cds_e = e.min(clen);
+            if eff_s >= cds_e {
+                return 0;
+            }
+            let rt_e = (e + readthrough_bp).min(clen);
+            out.resize(rt_e - eff_s, 0);
+            extract_circular_span_simd(
+                contig,
+                false,
+                eff_s as isize,
+                rt_e as isize,
+                1,
+                comp_upper_lut,
+                wrap_tmp,
+                out,
+            );
+            return cds_e - eff_s;
         }
+        let cds_nt = e - eff_s;
+        out.resize(cds_nt + readthrough_bp, 0);
+        extract_circular_span_simd(
+            contig,
+            true,
+            eff_s as isize,
+            (e + readthrough_bp) as isize,
+            1,
+            comp_upper_lut,
+            wrap_tmp,
+            out,
+        );
+        cds_nt
     } else {
         let eff_e = e.saturating_sub(codon_start_shift);
-        if eff_e <= clen && (!is_circular || s >= readthrough_bp) {
+        if !is_circular {
+            if eff_e > clen || eff_e <= s {
+                return 0;
+            }
             let rt_lo = s.saturating_sub(readthrough_bp);
             out.resize(eff_e - rt_lo, 0);
-            reverse_complement_slice(&contig[rt_lo..eff_e], out, comp_upper_lut);
+            extract_circular_span_simd(
+                contig,
+                false,
+                rt_lo as isize,
+                eff_e as isize,
+                -1,
+                comp_upper_lut,
+                wrap_tmp,
+                out,
+            );
             return eff_e - s;
         }
-    }
-
-    let get_circ = |idx: isize| -> Option<u8> {
-        if idx >= 0 && (idx as usize) < clen {
-            Some(contig[idx as usize])
-        } else if is_circular {
-            Some(contig[(idx.rem_euclid(clen as isize)) as usize])
-        } else {
-            None
-        }
-    };
-
-    out.reserve(cds_raw_len + readthrough_bp);
-    if strand >= 0 {
-        let eff_s = s + codon_start_shift;
-        for pos in eff_s..e {
-            let Some(b) = get_circ(pos as isize) else {
-                break;
-            };
-            out.push(b.to_ascii_uppercase());
-        }
-        let cds_nt_len = out.len();
-        for r in 0..readthrough_bp {
-            let Some(b) = get_circ((e + r) as isize) else {
-                break;
-            };
-            out.push(b.to_ascii_uppercase());
-        }
-        cds_nt_len
-    } else {
-        let eff_e = e.saturating_sub(codon_start_shift);
-        for pos in (s..eff_e).rev() {
-            let Some(b) = get_circ(pos as isize) else {
-                break;
-            };
-            out.push(comp_upper_lut[b as usize]);
-        }
-        let cds_nt_len = out.len();
-        for r in 1..=readthrough_bp {
-            let Some(b) = get_circ((s as isize) - (r as isize)) else {
-                break;
-            };
-            out.push(comp_upper_lut[b as usize]);
-        }
-        cds_nt_len
+        let cds_nt = eff_e - s;
+        let rt_lo = (s as isize) - (readthrough_bp as isize);
+        out.resize(cds_nt + readthrough_bp, 0);
+        extract_circular_span_simd(
+            contig,
+            true,
+            rt_lo,
+            eff_e as isize,
+            -1,
+            comp_upper_lut,
+            wrap_tmp,
+            out,
+        );
+        cds_nt
     }
 }
 
@@ -242,8 +252,8 @@ fn translate_nt_to_stop_into(
     let b2 = char_map5[nt[2] as usize] as usize;
     let mut aa0 = codon_map_125[b0 * 25 + b1 * 5 + b2];
     if use_bacterial_initiator
-        && (b0 | b1 | b2) < 4
-        && start_mask_64[(b0 << 4) | (b1 << 2) | b2] != 0
+        && let Some(c6) = pack_codon6(&nt[..3], char_map5)
+        && start_mask_64[c6 as usize] != 0
     {
         aa0 = b'M';
     }
@@ -310,12 +320,8 @@ pub unsafe extern "C" fn bl_variants_csq(
     let start_mask = unsafe { slice_or_empty(start_mask_64_ptr, 64) };
     let circular = unsafe { slice_or_empty(circular_ptr, contigs.n_seqs) };
 
-    let mut char_map5 = [4u8; 256];
-    let mut comp_upper_lut = [0u8; 256];
-    for i in 0..256 {
-        char_map5[i] = kmer_lut[i].min(4);
-        comp_upper_lut[i] = comp_lut[i].to_ascii_uppercase();
-    }
+    let char_map5 = build_char_map5(kmer_lut);
+    let comp_upper_lut = build_comp_upper(comp_lut);
     let codon64 = build_codon64(codon_map);
 
     let f_seq = unsafe { slice_or_empty(feat_seq_idx_ptr, n_features) };
@@ -453,6 +459,7 @@ pub unsafe extern "C" fn bl_variants_csq(
     let mut mut_tx: Vec<u8> = Vec::new();
     let mut wt_aa: Vec<u8> = Vec::new();
     let mut mut_aa: Vec<u8> = Vec::new();
+    let mut wrap_tmp: Vec<u8> = Vec::new();
 
     for fi in 0..n_features {
         if feat_vars[fi].is_empty() {
@@ -502,6 +509,7 @@ pub unsafe extern "C" fn bl_variants_csq(
             c_shift,
             readthrough_bp,
             &comp_upper_lut,
+            &mut wrap_tmp,
             &mut wt_tx,
         );
         if cds_nt_len < 3 {
@@ -655,17 +663,14 @@ pub unsafe extern "C" fn bl_variants_csq(
             if touched_start_codon {
                 if mut_cds_nt < 3 {
                     start_lost = true;
-                } else {
-                    let b0 = char_map5[mut_tx[0] as usize] as usize;
-                    let b1 = char_map5[mut_tx[1] as usize] as usize;
-                    let b2 = char_map5[mut_tx[2] as usize] as usize;
-                    if (b0 | b1 | b2) < 4 && start_mask[(b0 << 4) | (b1 << 2) | b2] != 0 {
-                        if mut_tx[0..3] != wt_tx[0..3] {
-                            start_retained = true;
-                        }
-                    } else {
-                        start_lost = true;
+                } else if let Some(c6) = pack_codon6(&mut_tx[..3], &char_map5)
+                    && start_mask[c6 as usize] != 0
+                {
+                    if mut_tx[0..3] != wt_tx[0..3] {
+                        start_retained = true;
                     }
+                } else {
+                    start_lost = true;
                 }
             }
 

@@ -17,6 +17,7 @@ dependencies = [
  "kodama",
  "rayon",
  "simd-minimizers",
+ "wide",
  "zeekstd",
  "zstd-safe",
 ]

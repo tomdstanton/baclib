@@ -9,7 +9,8 @@ from baclib.coloring import ColorSet, ColorSets, EquivalenceClass, EquivalenceCl
 from baclib.interval import Interval, Strand
 from baclib.io.gfa import GfaReader, GfaWriter
 from baclib.io.store import BatchStore, BatchWriter
-from baclib.math.sparse import CSRMatrix, DeconvolutionResult
+from baclib.math.decomposition import DeconvolutionResult, DirichletModel
+from baclib.math.sparse import CSRMatrix
 from baclib.seq.align.anchors import AnchorFinder
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.assembly import Assemblies
@@ -258,5 +259,7 @@ class TestPseudoalignAndMosaicDeconvolution:
         # Empty edge cases
         empty_ec = Pseudoaligner()(Seeds.empty(), cs)
         assert len(empty_ec) == 0 and empty_ec.n_queries == 0 and empty_ec.mapping_rate == 0.0
-        empty_res = CSRMatrix.empty(0, 3).em_deconvolve(np.empty(0, dtype=np.float64), bic_prune=True)
+        empty_res = DirichletModel.from_reference(CSRMatrix.empty(0, 3)).deconvolve(
+            np.empty(0, dtype=np.float64), bic_prune=True
+        )
         assert empty_res.n_active == 0 and empty_res.iters == 0 and empty_res.log_likelihood == 0.0

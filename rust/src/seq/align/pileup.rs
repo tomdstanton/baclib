@@ -1,17 +1,17 @@
 //! Exact alignment pileup builder (`bl_pileup_build`) with paired-end overlap reconciliation,
 //! posterior alignment weighting, and indel left-normalization.
 
-use crate::soa::buf::{BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView};
+use crate::soa::buf::BlBuf;
 use crate::soa::pool::{SendMutPtr, parallel_map_init};
 
 pub mod coverage;
 pub(crate) mod extract;
 
 pub use coverage::*;
-pub use extract::{left_align_deletion, left_align_insertion};
+pub use extract::{BlAlnInputView, left_align_deletion, left_align_insertion};
 
 use coverage::add_pair_diff_spans;
-use extract::{AlnExtractCfg, AlnTargetBuckets, BaseObs, IndelObs, TemplateExtractScratch};
+use extract::{AlnTargetBuckets, BaseObs, TemplateExtractScratch};
 
 #[repr(C)]
 pub struct BlPileupsResult {
@@ -83,10 +83,29 @@ struct TargetIndelsBatch {
     alt_tape: Vec<u8>,
 }
 
+#[derive(Copy, Clone)]
+struct TplIndelObs {
+    pos: u32,
+    ref_len: u32,
+    alt_off: u32,
+    alt_len: u32,
+    qual: u8,
+    is_rev: bool,
+    weight: f32,
+}
+
+impl TplIndelObs {
+    #[inline(always)]
+    fn alt_slice<'a>(&self, tape: &'a [u8]) -> &'a [u8] {
+        let s = self.alt_off as usize;
+        &tape[s..s + (self.alt_len as usize)]
+    }
+}
+
 #[derive(Default)]
 struct PileupWorkerScratch {
     extract: TemplateExtractScratch,
-    raw_indels: Vec<IndelObs>,
+    raw_indels: Vec<TplIndelObs>,
     allele_tape: Vec<u8>,
     w_cf: Vec<f64>,
     w_cr: Vec<f64>,
@@ -101,23 +120,6 @@ fn add_weighted_span_diff(diff: &mut [f64], s: usize, e: usize, w: f64) {
     if e > s && w > 0.0 {
         diff[s] += w;
         diff[e] -= w;
-    }
-}
-
-#[inline]
-fn push_indels_from(
-    src: &[IndelObs],
-    src_tape: &[u8],
-    dst: &mut Vec<IndelObs>,
-    dst_tape: &mut Vec<u8>,
-) {
-    for &ind in src {
-        let mut copy = ind;
-        if ind.alt_len > 0 {
-            copy.alt_off = dst_tape.len() as u32;
-            dst_tape.extend_from_slice(ind.alt_slice(src_tape));
-        }
-        dst.push(copy);
     }
 }
 
@@ -213,36 +215,25 @@ pub(crate) fn reconcile_pair_bases<F>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_pileup_build(
-    queries: BlSeqsView,
-    quals_ptr: *const u8,
-    quals_len: usize,
-    targets: BlSeqsView,
-    cigars: BlRaggedView,
-    q_idx_ptr: *const u32,
-    t_idx_ptr: *const u32,
-    q_intervals: BlIntervalsView,
-    t_intervals: BlIntervalsView,
-    pair_ids_ptr: *const i32,
-    mapq_ptr: *const u8,
-    weights_ptr: *const f32,
-    kmer_lut_ptr: *const u8,
-    comp_lut_ptr: *const u8,
-    n_syms: usize,
-    min_mapq: u8,
-    min_baseq: u8,
-    min_pident: f64,
-    edge_trim: usize,
-    default_qual: u8,
+    aln_ptr: *const BlAlnInputView,
     out: *mut BlPileupsResult,
 ) {
     if out.is_null() {
         return;
     }
+    if aln_ptr.is_null() {
+        unsafe {
+            *out = BlPileupsResult::empty(0, 0);
+        }
+        return;
+    }
+    let aln = unsafe { &*aln_ptr };
+    let targets = aln.targets;
     let n_targets = targets.n_seqs;
-    if n_targets == 0 || n_syms == 0 || kmer_lut_ptr.is_null() || comp_lut_ptr.is_null() {
+    let n_syms = aln.n_syms;
+    if n_targets == 0 || n_syms == 0 || aln.kmer_lut_ptr.is_null() || aln.comp_lut_ptr.is_null() {
         unsafe {
             *out = BlPileupsResult::empty(n_targets, n_syms);
         }
@@ -265,32 +256,8 @@ pub unsafe extern "C" fn bl_pileup_build(
         return;
     }
 
-    let buckets = unsafe {
-        AlnTargetBuckets::prepare(
-            queries,
-            quals_ptr,
-            quals_len,
-            n_targets,
-            cigars,
-            q_idx_ptr,
-            t_idx_ptr,
-            q_intervals,
-            t_intervals,
-            pair_ids_ptr,
-            mapq_ptr,
-            weights_ptr,
-            kmer_lut_ptr,
-            comp_lut_ptr,
-            n_syms,
-            AlnExtractCfg {
-                min_mapq,
-                min_baseq,
-                min_pident,
-                edge_trim,
-                default_qual,
-            },
-        )
-    };
+    let min_baseq = aln.min_baseq;
+    let buckets = unsafe { AlnTargetBuckets::prepare(aln) };
 
     let cell_len = total_pos * n_syms;
     let mut counts_fwd = vec![0u32; cell_len];
@@ -353,12 +320,23 @@ pub unsafe extern "C" fn bl_pileup_build(
         let allele_tape = &mut sc.allele_tape;
 
         buckets.for_each_template(ti, t_seq, &mut sc.extract, |tpl| {
-            push_indels_from(tpl.indels1, tpl.indel_tape, raw_indels, allele_tape);
+            tpl.for_each_indel(|ind| {
+                let alt_off = allele_tape.len() as u32;
+                allele_tape.extend_from_slice(ind.alt);
+                raw_indels.push(TplIndelObs {
+                    pos: ind.pos,
+                    ref_len: ind.ref_len,
+                    alt_off,
+                    alt_len: ind.alt.len() as u32,
+                    qual: ind.qual,
+                    is_rev: ind.is_rev,
+                    weight: ind.weight,
+                });
+            });
             let i1 = tpl
                 .meta1
                 .and_then(|m| (m.te > m.ts + 1).then_some((m.ts + 1, m.te)));
-            if let Some((_, w2, meta2, bases2, indels2)) = tpl.mate {
-                push_indels_from(indels2, tpl.indel_tape, raw_indels, allele_tape);
+            if let Some((_, w2, meta2, bases2, _)) = tpl.mate {
                 let i2 = meta2.and_then(|m| (m.te > m.ts + 1).then_some((m.ts + 1, m.te)));
                 add_pair_diff_spans(i1, tpl.w1, 0.0, i2, w2, 0.0, |s, e, w, _| {
                     add_weighted_span_diff(w_span_diff, s, e, w);
@@ -394,22 +372,10 @@ pub unsafe extern "C" fn bl_pileup_build(
         }
         let tape = &sc.allele_tape[..];
         sc.raw_indels.sort_unstable_by(|a, b| {
-            let pa = if a.pair_id >= 0 {
-                (0u8, a.pair_id)
-            } else {
-                (1u8, a.aln_id as i32)
-            };
-            let pb = if b.pair_id >= 0 {
-                (0u8, b.pair_id)
-            } else {
-                (1u8, b.aln_id as i32)
-            };
             a.pos
                 .cmp(&b.pos)
                 .then_with(|| a.ref_len.cmp(&b.ref_len))
                 .then_with(|| a.alt_slice(tape).cmp(b.alt_slice(tape)))
-                .then_with(|| pa.cmp(&pb))
-                .then_with(|| a.q_idx.cmp(&b.q_idx))
         });
 
         let mut batch = TargetIndelsBatch::default();
@@ -426,42 +392,15 @@ pub unsafe extern "C" fn bl_pileup_build(
                 r_e += 1;
             }
 
-            let mut w_fwd = 0.0f64;
-            let mut w_rev = 0.0f64;
-            let mut w_qs = 0.0f64;
-            let mut m_i = r_i;
-            while m_i < r_e {
-                let cur = sc.raw_indels[m_i];
-                if cur.pair_id >= 0
-                    && m_i + 1 < r_e
-                    && sc.raw_indels[m_i + 1].pair_id == cur.pair_id
-                    && sc.raw_indels[m_i + 1].q_idx != cur.q_idx
-                {
-                    let mate = sc.raw_indels[m_i + 1];
-                    let w_m = f64::from(cur.weight.max(mate.weight));
-                    let q_m = cur.qual.saturating_add(mate.qual).min(60);
-                    let rev_m = if cur.qual >= mate.qual {
-                        cur.is_rev
-                    } else {
-                        mate.is_rev
-                    };
-                    if rev_m {
-                        w_rev += w_m;
-                    } else {
-                        w_fwd += w_m;
-                    }
-                    w_qs += w_m * f64::from(q_m);
-                    m_i += 2;
+            let (mut w_fwd, mut w_rev, mut w_qs) = (0.0f64, 0.0f64, 0.0f64);
+            for cur in &sc.raw_indels[r_i..r_e] {
+                let w_m = f64::from(cur.weight);
+                if cur.is_rev {
+                    w_rev += w_m;
                 } else {
-                    let w_m = f64::from(cur.weight);
-                    if cur.is_rev {
-                        w_rev += w_m;
-                    } else {
-                        w_fwd += w_m;
-                    }
-                    w_qs += w_m * f64::from(cur.qual);
-                    m_i += 1;
+                    w_fwd += w_m;
                 }
+                w_qs += w_m * f64::from(cur.qual);
             }
             let cnt_fwd = w_fwd.max(0.0).round() as u32;
             let cnt_rev = w_rev.max(0.0).round() as u32;

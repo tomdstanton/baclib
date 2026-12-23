@@ -9,16 +9,6 @@ from baclib._native.loader import BlBuf, BlCsrResult, BlCsrView, Native
 from baclib.types import Types
 
 
-class BlDeconvolveStats(ctypes.Structure):
-    r"""C-ABI scalar summary returned by `bl_csr_em_deconvolve`."""
-
-    _fields_ = (
-        ("iters", ctypes.c_size_t),
-        ("n_active", ctypes.c_size_t),
-        ("log_likelihood", ctypes.c_double),
-    )
-
-
 @final
 class NativeSparse:
     r"""Static namespace wrapping `baclib-core` CSR structural transforms and monomorphized `Semiring` kernels."""
@@ -54,11 +44,6 @@ class NativeSparse:
             ("bl_semiring_spmv", [i32, BlCsrView, vp, vp, u8, u8, vp], None),
             ("bl_semiring_spmm", [i32, BlCsrView, sz, vp, vp], None),
             ("bl_semiring_spgemm", [i32, BlCsrView, BlCsrView, u8, BlCsrView, u8, f64, sz, u8, p_csr], None),
-            (
-                "bl_csr_em_deconvolve",
-                [BlCsrView, vp, vp, f64, sz, f64, f64, f64, u8, vp, vp, vp, vp],
-                BlDeconvolveStats,
-            ),
             ("bl_csr_max_weight_matching", [BlCsrView, u8, p_buf, p_buf], f64),
             ("bl_csr_bmat", [sz, sz, vp, p_csr], None),
         )
@@ -367,62 +352,6 @@ class NativeSparse:
             ctypes.byref(res),
         )
         return cls._take_csr_struct(res, type(a))
-
-    @classmethod
-    def csr_em_deconvolve(
-        cls,
-        csr: Any,
-        counts: Types.Float64Array,
-        col_weights: Types.Float64Array | None,
-        prior: float,
-        max_iter: int,
-        tol: float,
-        min_weight: float,
-        min_llr: float,
-        bic_prune: bool,
-        out_cls: type[Any],
-    ) -> Any:
-        out_pi = np.zeros(csr.n_cols, dtype=np.float64)
-        out_cnt = np.zeros(csr.n_cols, dtype=np.float64)
-        out_uniq = np.zeros(csr.n_cols, dtype=np.float64)
-        out_excl = np.zeros(csr.n_cols, dtype=np.float64)
-        if csr.n_rows == 0 or csr.n_cols == 0:
-            return out_cls(
-                proportions=out_pi,
-                assigned_counts=out_cnt,
-                unique_counts=out_uniq,
-                exclusive_counts=out_excl,
-                log_likelihood=0.0,
-                n_active=0,
-                iters=0,
-            )
-        yc = np.ascontiguousarray(counts, dtype=np.float64)
-        wc = np.ascontiguousarray(col_weights, dtype=np.float64) if col_weights is not None else None
-        wc_ptr = Native.ptr(wc) if wc is not None else 0
-        st = cls._lib().bl_csr_em_deconvolve(
-            Native.csr_view(csr),
-            Native.ptr(yc),
-            wc_ptr,
-            float(prior),
-            max(1, int(max_iter)),
-            float(tol),
-            float(min_weight),
-            float(min_llr),
-            int(bool(bic_prune)),
-            Native.ptr(out_pi),
-            Native.ptr(out_cnt),
-            Native.ptr(out_uniq),
-            Native.ptr(out_excl),
-        )
-        return out_cls(
-            proportions=out_pi,
-            assigned_counts=out_cnt,
-            unique_counts=out_uniq,
-            exclusive_counts=out_excl,
-            log_likelihood=float(st.log_likelihood),
-            n_active=int(st.n_active),
-            iters=int(st.iters),
-        )
 
     @classmethod
     def csr_max_weight_matching(

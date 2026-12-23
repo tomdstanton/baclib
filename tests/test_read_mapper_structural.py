@@ -47,8 +47,9 @@ class TestReadMapperStructural:
         assert np.allclose(rmla_q0.weights, [0.5, 0.5], atol=0.05)
 
         # After EM deconvolution, KL1 abundance approaches 1.0 and conserved rmlA weight concentrates on KL1.
-        reweighted, em = raw_maps.deconvolve_em(len(refs), target_lengths=refs.lengths, bic_prune=True)
+        reweighted, em = raw_maps.deconvolve(len(refs), target_lengths=refs.lengths, bic_prune=True)
         assert float(em.proportions[0]) > 0.99 and float(em.proportions[1]) < 0.01
+        assert float(em.rates[0]) > 0.01 and float(em.rates[1]) == 0.0
 
         rmla_ivs = Intervals(
             starts=np.array([50, 50], dtype=np.int32),
@@ -58,6 +59,39 @@ class TestReadMapperStructural:
         cov = reweighted.interval_coverage(refs, rmla_ivs, target_indices=[0, 1], min_depth=1.0)
         assert float(cov.breadths[0]) > 0.95 and float(cov.mean_depths[0]) > 1.5
         assert float(cov.mean_depths[1]) < 0.05
+
+    def test_deconvolve_unequal_lengths_splits_conserved_rmla_by_depth(self) -> None:
+        # KL1 (2400 bp = 600 bp rmlA + 1800 bp core) vs KL2 (1200 bp = 600 bp rmlA + 600 bp core)
+        # sampled at equal per-base depth (1 read / 60 bp -> 10 rmlA reads each, 30 KL1 core, 10 KL2 core).
+        rng = np.random.default_rng(707)
+        conserved = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=rng)[0].seq.tobytes()
+        kl1_core = Seqs.random(Alphabet.DNA, n_seqs=1, length=1800, rng=rng)[0].seq.tobytes()
+        kl2_core = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=rng)[0].seq.tobytes()
+        refs = Seqs.from_parts([b"KL1", b"KL2"], [conserved + kl1_core, conserved + kl2_core])
+        idx = MapIndexer()(refs)
+        s0, s1 = refs[0].seq.tobytes(), refs[1].seq.tobytes()
+        r_seqs: list[bytes] = []
+        r_ids: list[bytes] = []
+        for i in range(16):
+            pos = 15 + (i % 8) * 55
+            r_seqs.append(s0[pos : pos + 130])
+            r_ids.append(f"rmla_{i}".encode())
+        for i in range(24):
+            pos = 630 + i * 65
+            r_seqs.append(s0[pos : pos + 130])
+            r_ids.append(f"k1_{i}".encode())
+        for i in range(8):
+            pos = 630 + i * 55
+            r_seqs.append(s1[pos : pos + 130])
+            r_ids.append(f"k2_{i}".encode())
+        mapper = ReadMapper(
+            chainer=Chainer(min_cnt=2, min_score=15), min_aln_score=40, max_secondary=4, secondary_ratio=0.8
+        )
+        raw_maps = mapper(Seqs.from_parts(r_ids, r_seqs), idx)
+        _, res = raw_maps.deconvolve(len(refs), target_lengths=refs.lengths, bic_prune=True)
+        assert res.n_active == 2
+        assert np.allclose(res.proportions, [0.5, 0.5], atol=0.12)
+        assert np.isclose(res.rates[0] / res.rates[1], 1.0, atol=0.35)
 
     def test_weighted_interval_coverage_deduplicates_overlapping_mates(self) -> None:
         # Pair 0 has two overlapping mates [10, 50) and [30, 70) with weight 0.8 -> overlap [30, 50) must be 0.8.

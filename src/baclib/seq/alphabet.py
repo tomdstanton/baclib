@@ -693,7 +693,7 @@ ResidueScale.WIDTH = ResidueScale(
 
 # Genetic Code Class ---------------------------------------------------------------------------------------------------
 class GeneticCode(Struct, eq=False):
-    r"""Predefined NCBI genetic code table for parallel SIMD codon translation and ORF boundary scanning.
+    r"""Predefined `NCBI genetic code table <https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/>`_ for parallel SIMD codon translation and ORF boundary scanning.
 
     Compiles a 64-codon translation mapping and start-codon set into two compact read-only lookup
     structures for branchless Rust SIMD kernels:
@@ -722,7 +722,7 @@ class GeneticCode(Struct, eq=False):
         codons: `(64, 4)` `uint8` matrix where each row `[b0, b1, b2, aa]` maps an uppercase ASCII
             nucleotide triplet to its translated ASCII amino-acid byte (`*` for stop codons).
         starts: `(N, 3)` `uint8` matrix of all valid NCBI start-codon ASCII triplets for this table.
-        table_id: NCBI translation table identifier (`1`, `4`, or `11`). Defaults to `11`.
+        table_id: `NCBI translation table identifier <https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/>`_. Defaults to `11`.
         primary_starts: `(M, 3)` `uint8` matrix of primary initiator triplets used when alternative
             rare starts are disabled (defaults to `ATG`, `GTG`, `TTG`).
         codon_map: Read-only 125-entry `uint8` $(5 \times 5 \times 5)$ codon translation LUT.
@@ -872,11 +872,10 @@ class GeneticCode(Struct, eq=False):
 
     @classmethod
     def from_table(cls, table_id: int) -> GeneticCode:
-        r"""Resolve an NCBI translation table ID (`1`, `4`, or `11`) to its canonical `GeneticCode` singleton.
+        r"""Resolve an `NCBI translation table ID <https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/>`_ to its canonical `GeneticCode` singleton.
 
         Args:
-            table_id: Integer NCBI genetic code table identifier (`1` = standard, `4` = Mycoplasma/Spiroplasma,
-                `11` = bacterial/archaeal/plant plastid).
+            table_id: Integer `NCBI genetic code table identifier <https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/>`_
 
         Returns:
             Canonical [`GeneticCode`][baclib.seq.alphabet.GeneticCode] singleton matching `table_id`.

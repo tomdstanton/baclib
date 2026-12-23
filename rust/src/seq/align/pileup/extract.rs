@@ -34,6 +34,33 @@ pub fn left_align_insertion(t_seq: &[u8], mut pos: usize, alt: &mut [u8]) -> usi
     pos
 }
 
+/// Borrowed C-ABI alignment, sequence, quality, alphabet, and filter input block shared by
+/// `bl_pileup_build` and `bl_variants_from_alignments`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BlAlnInputView {
+    pub queries: BlSeqsView,
+    pub quals_ptr: *const u8,
+    pub quals_len: usize,
+    pub targets: BlSeqsView,
+    pub cigars: BlRaggedView,
+    pub q_idx_ptr: *const u32,
+    pub t_idx_ptr: *const u32,
+    pub q_intervals: BlIntervalsView,
+    pub t_intervals: BlIntervalsView,
+    pub pair_ids_ptr: *const i32,
+    pub mapq_ptr: *const u8,
+    pub weights_ptr: *const f32,
+    pub kmer_lut_ptr: *const u8,
+    pub comp_lut_ptr: *const u8,
+    pub n_syms: usize,
+    pub min_pident: f64,
+    pub edge_trim: usize,
+    pub min_mapq: u8,
+    pub min_baseq: u8,
+    pub default_qual: u8,
+}
+
 #[derive(Copy, Clone)]
 pub(crate) struct BaseObs {
     pub t_pos: u32,
@@ -51,10 +78,16 @@ pub(crate) struct IndelObs {
     pub alt_len: u32,
     pub qual: u8,
     pub is_rev: bool,
-    pub pair_id: i32,
-    pub q_idx: u32,
-    pub aln_id: u32,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct ReconciledIndel<'a> {
+    pub pos: u32,
+    pub ref_len: u32,
+    pub alt: &'a [u8],
+    pub qual: u8,
     pub weight: f32,
+    pub is_rev: bool,
 }
 
 impl IndelObs {
@@ -86,12 +119,8 @@ pub(crate) fn extract_alignment_obs(
     qst: i8,
     ts: usize,
     te: usize,
-    pair_id: i32,
-    q_idx: u32,
-    aln_id: u32,
     aln_mapq: u8,
     has_weights: bool,
-    weight: f32,
     kmer_lut: &[u8; 256],
     comp_lut: &[u8; 256],
     n_syms: usize,
@@ -273,10 +302,6 @@ pub(crate) fn extract_alignment_obs(
                             alt_len: 0,
                             qual: q_flank.min(mq_cap),
                             is_rev,
-                            pair_id,
-                            q_idx,
-                            aln_id,
-                            weight,
                         });
                     }
                 }
@@ -309,10 +334,6 @@ pub(crate) fn extract_alignment_obs(
                             alt_len: steps as u32,
                             qual: q_mean.min(mq_cap),
                             is_rev,
-                            pair_id,
-                            q_idx,
-                            aln_id,
-                            weight,
                         });
                     }
                 }
@@ -383,6 +404,89 @@ pub(crate) struct ExtractedTemplate<'a> {
     pub indel_tape: &'a [u8],
 }
 
+impl<'a> ExtractedTemplate<'a> {
+    pub(crate) fn for_each_indel<F>(&self, mut emit: F)
+    where
+        F: FnMut(ReconciledIndel<'a>),
+    {
+        let w1 = self.w1 as f32;
+        let Some((_, w2_f64, _, _, indels2)) = self.mate else {
+            for o1 in self.indels1 {
+                emit(ReconciledIndel {
+                    pos: o1.pos,
+                    ref_len: o1.ref_len,
+                    alt: o1.alt_slice(self.indel_tape),
+                    qual: o1.qual,
+                    weight: w1,
+                    is_rev: o1.is_rev,
+                });
+            }
+            return;
+        };
+        let w2 = w2_f64 as f32;
+        let n2 = indels2.len();
+        let mut used_bits = 0u64;
+        let mut used_vec: Vec<bool> = if n2 > 64 { vec![false; n2] } else { Vec::new() };
+        for o1 in self.indels1 {
+            let a1 = o1.alt_slice(self.indel_tape);
+            let mut qual = o1.qual;
+            let mut weight = w1;
+            let mut is_rev = o1.is_rev;
+            for (j, o2) in indels2.iter().enumerate() {
+                let already = if n2 <= 64 {
+                    (used_bits & (1u64 << j)) != 0
+                } else {
+                    used_vec[j]
+                };
+                if !already
+                    && o2.pos == o1.pos
+                    && o2.ref_len == o1.ref_len
+                    && o2.alt_slice(self.indel_tape) == a1
+                {
+                    if n2 <= 64 {
+                        used_bits |= 1u64 << j;
+                    } else {
+                        used_vec[j] = true;
+                    }
+                    qual = o1.qual.saturating_add(o2.qual).min(60);
+                    weight = w1.max(w2);
+                    is_rev = if o1.qual >= o2.qual {
+                        o1.is_rev
+                    } else {
+                        o2.is_rev
+                    };
+                    break;
+                }
+            }
+            emit(ReconciledIndel {
+                pos: o1.pos,
+                ref_len: o1.ref_len,
+                alt: a1,
+                qual,
+                weight,
+                is_rev,
+            });
+        }
+        for (j, o2) in indels2.iter().enumerate() {
+            let already = if n2 <= 64 {
+                (used_bits & (1u64 << j)) != 0
+            } else {
+                used_vec[j]
+            };
+            if !already {
+                emit(ReconciledIndel {
+                    pos: o2.pos,
+                    ref_len: o2.ref_len,
+                    alt: o2.alt_slice(self.indel_tape),
+                    qual: o2.qual,
+                    weight: w2,
+                    is_rev: o2.is_rev,
+                });
+            }
+        }
+    }
+}
+
 pub(crate) struct AlnTargetBuckets<'a> {
     queries: BlSeqsView,
     quals_all: Option<&'a [u8]>,
@@ -408,45 +512,39 @@ pub(crate) struct AlnTargetBuckets<'a> {
 }
 
 impl<'a> AlnTargetBuckets<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn prepare(
-        queries: BlSeqsView,
-        quals_ptr: *const u8,
-        quals_len: usize,
-        n_targets: usize,
-        cigars: BlRaggedView,
-        q_idx_ptr: *const u32,
-        t_idx_ptr: *const u32,
-        q_intervals: BlIntervalsView,
-        t_intervals: BlIntervalsView,
-        pair_ids_ptr: *const i32,
-        mapq_ptr: *const u8,
-        weights_ptr: *const f32,
-        kmer_lut_ptr: *const u8,
-        comp_lut_ptr: *const u8,
-        n_syms: usize,
-        cfg: AlnExtractCfg,
-    ) -> Self {
+    pub(crate) unsafe fn prepare(aln: &BlAlnInputView) -> Self {
+        let queries = aln.queries;
+        let n_targets = aln.targets.n_seqs;
+        let cigars = aln.cigars;
         let n_aln = cigars.n_records;
-        let kmer_lut: &'a [u8; 256] = unsafe { &*(kmer_lut_ptr as *const [u8; 256]) };
-        let comp_lut: &'a [u8; 256] = unsafe { &*(comp_lut_ptr as *const [u8; 256]) };
-        let quals_all = (!quals_ptr.is_null() && quals_len == queries.seqs_len && quals_len > 0)
-            .then(|| unsafe { slice_or_empty(quals_ptr, quals_len) });
+        let cfg = AlnExtractCfg {
+            min_mapq: aln.min_mapq,
+            min_baseq: aln.min_baseq,
+            min_pident: aln.min_pident,
+            edge_trim: aln.edge_trim,
+            default_qual: aln.default_qual,
+        };
+        let kmer_lut: &'a [u8; 256] = unsafe { &*(aln.kmer_lut_ptr as *const [u8; 256]) };
+        let comp_lut: &'a [u8; 256] = unsafe { &*(aln.comp_lut_ptr as *const [u8; 256]) };
+        let quals_all =
+            (!aln.quals_ptr.is_null() && aln.quals_len == queries.seqs_len && aln.quals_len > 0)
+                .then(|| unsafe { slice_or_empty(aln.quals_ptr, aln.quals_len) });
         let ops = unsafe { cigars.data_slice::<u32>() };
         let c_offs = unsafe { cigars.offsets_slice() };
         let c_lens = unsafe { cigars.lengths_slice() };
-        let q_idx = unsafe { slice_or_empty(q_idx_ptr, n_aln) };
-        let t_idx = unsafe { slice_or_empty(t_idx_ptr, n_aln) };
-        let q_starts = unsafe { q_intervals.starts_slice() };
-        let q_ends = unsafe { q_intervals.ends_slice() };
-        let q_strands = unsafe { q_intervals.strands_slice() };
-        let t_starts = unsafe { t_intervals.starts_slice() };
-        let t_ends = unsafe { t_intervals.ends_slice() };
-        let pair_ids =
-            (!pair_ids_ptr.is_null()).then(|| unsafe { slice_or_empty(pair_ids_ptr, n_aln) });
-        let mapqs = (!mapq_ptr.is_null()).then(|| unsafe { slice_or_empty(mapq_ptr, n_aln) });
+        let q_idx = unsafe { slice_or_empty(aln.q_idx_ptr, n_aln) };
+        let t_idx = unsafe { slice_or_empty(aln.t_idx_ptr, n_aln) };
+        let q_starts = unsafe { aln.q_intervals.starts_slice() };
+        let q_ends = unsafe { aln.q_intervals.ends_slice() };
+        let q_strands = unsafe { aln.q_intervals.strands_slice() };
+        let t_starts = unsafe { aln.t_intervals.starts_slice() };
+        let t_ends = unsafe { aln.t_intervals.ends_slice() };
+        let pair_ids = (!aln.pair_ids_ptr.is_null())
+            .then(|| unsafe { slice_or_empty(aln.pair_ids_ptr, n_aln) });
+        let mapqs =
+            (!aln.mapq_ptr.is_null()).then(|| unsafe { slice_or_empty(aln.mapq_ptr, n_aln) });
         let weights =
-            (!weights_ptr.is_null()).then(|| unsafe { slice_or_empty(weights_ptr, n_aln) });
+            (!aln.weights_ptr.is_null()).then(|| unsafe { slice_or_empty(aln.weights_ptr, n_aln) });
         let has_weights = weights.is_some();
 
         let passes = |a: usize| -> Option<usize> {
@@ -499,7 +597,7 @@ impl<'a> AlnTargetBuckets<'a> {
             has_weights,
             kmer_lut,
             comp_lut,
-            n_syms,
+            n_syms: aln.n_syms,
             cfg,
             tgt_ptr,
             tgt_alns,
@@ -529,8 +627,6 @@ impl<'a> AlnTargetBuckets<'a> {
     fn extract_one(
         &self,
         a: usize,
-        pid: i32,
-        w_f32: f32,
         t_seq: &[u8],
         q_ori: &mut Vec<u8>,
         q_qual: &mut Vec<u8>,
@@ -550,12 +646,8 @@ impl<'a> AlnTargetBuckets<'a> {
                 self.q_strands[a],
                 self.t_starts[a].max(0) as usize,
                 self.t_ends[a].max(0) as usize,
-                pid,
-                self.q_idx[a],
-                a as u32,
                 self.mapqs.map_or(255, |m| m[a]),
                 self.has_weights,
-                w_f32,
                 self.kmer_lut,
                 self.comp_lut,
                 self.n_syms,
@@ -615,8 +707,6 @@ impl<'a> AlnTargetBuckets<'a> {
             sc.indel_tape.clear();
             let meta1 = self.extract_one(
                 a1,
-                pid1,
-                w1_f32,
                 t_seq,
                 &mut sc.q_ori,
                 &mut sc.q_qual,
@@ -633,8 +723,6 @@ impl<'a> AlnTargetBuckets<'a> {
                 sc.indels2.clear();
                 let meta2 = self.extract_one(
                     a2,
-                    pid1,
-                    w2_f32,
                     t_seq,
                     &mut sc.q_ori,
                     &mut sc.q_qual,

@@ -246,6 +246,85 @@ pub unsafe extern "C" fn bl_seqs_gc_contents(seqs: BlSeqsView, out_gc_ptr: *mut 
     });
 }
 
+/// Sentinel for invalid or ambiguous 6-bit codons (`>= 64`).
+pub(crate) const CODON_INVALID: u8 = 255;
+
+/// Canonical 5-state DNA/RNA byte lookup table (`A/a->0, C/c->1, G/g->2, T/t/U/u->3, else->4`).
+pub(crate) const DNA_CHAR_MAP5: [u8; 256] = {
+    let mut lut = [4u8; 256];
+    lut[b'A' as usize] = 0;
+    lut[b'a' as usize] = 0;
+    lut[b'C' as usize] = 1;
+    lut[b'c' as usize] = 1;
+    lut[b'G' as usize] = 2;
+    lut[b'g' as usize] = 2;
+    lut[b'T' as usize] = 3;
+    lut[b't' as usize] = 3;
+    lut[b'U' as usize] = 3;
+    lut[b'u' as usize] = 3;
+    lut
+};
+
+/// Clamp any alphabet `kmer_lut` into a 5-state (`0..=4`) translation/codon lookup table.
+#[inline]
+pub(crate) fn build_char_map5(kmer_lut: &[u8; 256]) -> [u8; 256] {
+    let mut out = [4u8; 256];
+    for i in 0..256 {
+        out[i] = kmer_lut[i].min(4);
+    }
+    out
+}
+
+/// Pack a 3-byte nucleotide slice into a 6-bit codon index `(b0 << 4) | (b1 << 2) | b2` via `char_map5`.
+#[inline(always)]
+pub(crate) fn pack_codon6(trip: &[u8], char_map5: &[u8; 256]) -> Option<u8> {
+    if trip.len() < 3 {
+        return None;
+    }
+    let b0 = char_map5[trip[0] as usize];
+    let b1 = char_map5[trip[1] as usize];
+    let b2 = char_map5[trip[2] as usize];
+    ((b0 | b1 | b2) < 4).then_some((b0 << 4) | (b1 << 2) | b2)
+}
+
+/// Decode a 6-bit codon index `(b0 << 4) | (b1 << 2) | b2` into uppercase ASCII DNA bytes.
+#[inline(always)]
+pub(crate) fn unpack_dna_codon6(code: u8) -> [u8; 3] {
+    const BASES: [u8; 4] = *b"ACGT";
+    [
+        BASES[((code >> 4) & 3) as usize],
+        BASES[((code >> 2) & 3) as usize],
+        BASES[(code & 3) as usize],
+    ]
+}
+
+/// Translate `nt` into `out` (resizing to `nt.len() / 3`) via SIMD without stopping at `*`.
+#[inline]
+pub(crate) fn translate_codons_into(
+    nt: &[u8],
+    char_map: &[u8; 256],
+    codon_map: &[u8],
+    codon64: &[u8; 64],
+    out: &mut Vec<u8>,
+) {
+    let n_cod = nt.len() / 3;
+    out.resize(n_cod, 0);
+    if n_cod > 0 {
+        unsafe {
+            translate_codons_simd(
+                nt,
+                n_cod,
+                char_map,
+                codon_map,
+                codon64,
+                b'*',
+                false,
+                out.as_mut_ptr(),
+            );
+        }
+    }
+}
+
 /// Build an uppercase 256-entry complement LUT from `comp_lut`.
 #[inline]
 pub(crate) fn build_comp_upper(comp_lut: &[u8; 256]) -> [u8; 256] {
@@ -254,6 +333,64 @@ pub(crate) fn build_comp_upper(comp_lut: &[u8; 256]) -> [u8; 256] {
         out[i] = comp_lut[i].to_ascii_uppercase();
     }
     out
+}
+
+/// Extract a 0-based half-open `[start, end)` span (wrapping modulo `contig.len()` when
+/// `is_circular`) oriented by `strand` into `dst` (whose length must equal `(end - start) as usize`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn extract_circular_span_simd(
+    contig: &[u8],
+    is_circular: bool,
+    start: isize,
+    end: isize,
+    strand: i8,
+    comp_upper: &[u8; 256],
+    wrap_tmp: &mut Vec<u8>,
+    dst: &mut [u8],
+) {
+    let p_len = contig.len();
+    let ln = dst.len();
+    if p_len == 0 || ln == 0 {
+        return;
+    }
+    if start >= 0 && (end as usize) <= p_len {
+        let s = start as usize;
+        let e = end as usize;
+        if strand >= 0 {
+            crate::soa::simd::copy_uppercase_simd(&contig[s..e], dst);
+        } else {
+            reverse_complement_slice(&contig[s..e], dst, comp_upper);
+        }
+        return;
+    }
+    if !is_circular {
+        return;
+    }
+    let mut cur = start.rem_euclid(p_len as isize) as usize;
+    if strand >= 0 {
+        let mut written = 0usize;
+        while written < ln {
+            let chunk = (p_len - cur).min(ln - written);
+            crate::soa::simd::copy_uppercase_simd(
+                &contig[cur..cur + chunk],
+                &mut dst[written..written + chunk],
+            );
+            written += chunk;
+            cur = 0;
+        }
+    } else {
+        wrap_tmp.clear();
+        wrap_tmp.reserve(ln);
+        let mut written = 0usize;
+        while written < ln {
+            let chunk = (p_len - cur).min(ln - written);
+            wrap_tmp.extend_from_slice(&contig[cur..cur + chunk]);
+            written += chunk;
+            cur = 0;
+        }
+        reverse_complement_slice(wrap_tmp, dst, comp_upper);
+    }
 }
 
 /// Slice/reverse-complement `n` `(contig_idx, start, end, strand)` CDS intervals directly into a flat uppercase `Vec<u8>`.
@@ -294,37 +431,16 @@ pub(crate) unsafe fn pack_cds_intervals(
                         continue;
                     }
                     let dst = std::slice::from_raw_parts_mut(dst_p.ptr().add(off), ln);
-                    if raw_en <= p_len {
-                        if strands[i] >= 0 {
-                            crate::soa::simd::copy_uppercase_simd(&s_raw[st..raw_en], dst);
-                        } else {
-                            reverse_complement_slice(&s_raw[st..raw_en], dst, comp_upper);
-                        }
-                    } else if strands[i] >= 0 {
-                        let mut written = 0usize;
-                        let mut cur = st;
-                        while written < ln {
-                            let chunk = (p_len - cur).min(ln - written);
-                            crate::soa::simd::copy_uppercase_simd(
-                                &s_raw[cur..cur + chunk],
-                                &mut dst[written..written + chunk],
-                            );
-                            written += chunk;
-                            cur = 0;
-                        }
-                    } else {
-                        wrap_tmp.clear();
-                        wrap_tmp.reserve(ln);
-                        let mut written = 0usize;
-                        let mut cur = st;
-                        while written < ln {
-                            let chunk = (p_len - cur).min(ln - written);
-                            wrap_tmp.extend_from_slice(&s_raw[cur..cur + chunk]);
-                            written += chunk;
-                            cur = 0;
-                        }
-                        reverse_complement_slice(&wrap_tmp, dst, comp_upper);
-                    }
+                    extract_circular_span_simd(
+                        s_raw,
+                        true,
+                        st as isize,
+                        raw_en as isize,
+                        strands[i],
+                        comp_upper,
+                        &mut wrap_tmp,
+                        dst,
+                    );
                 }
             });
         })
@@ -596,9 +712,14 @@ pub unsafe fn translate_codons_simd(
             let blk_end = c + 16;
             while c < blk_end {
                 let bp = c * 3;
-                let a0 = *char_map.get_unchecked(*nt_slice.get_unchecked(bp) as usize) as usize;
-                let a1 = *char_map.get_unchecked(*nt_slice.get_unchecked(bp + 1) as usize) as usize;
-                let a2 = *char_map.get_unchecked(*nt_slice.get_unchecked(bp + 2) as usize) as usize;
+                let a0 =
+                    (*char_map.get_unchecked(*nt_slice.get_unchecked(bp) as usize) as usize).min(4);
+                let a1 = (*char_map.get_unchecked(*nt_slice.get_unchecked(bp + 1) as usize)
+                    as usize)
+                    .min(4);
+                let a2 = (*char_map.get_unchecked(*nt_slice.get_unchecked(bp + 2) as usize)
+                    as usize)
+                    .min(4);
                 let aa = *codon_map.get_unchecked(a0 * 25 + a1 * 5 + a2);
                 if to_stop && aa == stop_byte {
                     return c;
@@ -612,9 +733,11 @@ pub unsafe fn translate_codons_simd(
     while c < n_cod {
         let p = c * 3;
         unsafe {
-            let c1 = *char_map.get_unchecked(*nt_slice.get_unchecked(p) as usize) as usize;
-            let c2 = *char_map.get_unchecked(*nt_slice.get_unchecked(p + 1) as usize) as usize;
-            let c3 = *char_map.get_unchecked(*nt_slice.get_unchecked(p + 2) as usize) as usize;
+            let c1 = (*char_map.get_unchecked(*nt_slice.get_unchecked(p) as usize) as usize).min(4);
+            let c2 =
+                (*char_map.get_unchecked(*nt_slice.get_unchecked(p + 1) as usize) as usize).min(4);
+            let c3 =
+                (*char_map.get_unchecked(*nt_slice.get_unchecked(p + 2) as usize) as usize).min(4);
             let aa = *codon_map.get_unchecked(c1 * 25 + c2 * 5 + c3);
             if to_stop && aa == stop_byte {
                 return c;

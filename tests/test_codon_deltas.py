@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from baclib.io.store import BatchStore, BatchWriter
+from baclib.math.sparse import PairHitsBase
 from baclib.seq.alphabet import GeneticCode
 from baclib.seq.codons import CodonDeltaFlags, CodonDeltas
 from baclib.seq.models import Seqs
@@ -223,6 +224,16 @@ def test_codon_divergence_fast_path_fallback_and_nei_gojobori() -> None:
     )
     assert gly_deltas.estimate_kappa() == pytest.approx(8.0, rel=1e-5)
     assert CodonDeltas.empty().estimate_kappa(default=3.25) == pytest.approx(3.25)
+
+    # PairHitsBase contract on CodonDivergence (`scores`, `top_hits`, `to_csr`)
+    assert isinstance(div_fast, PairHitsBase)
+    assert np.allclose(div_fast.scores, div_fast.omega, equal_nan=True)
+    top = div_fast.top_hits()
+    assert len(top) == 3 and np.isfinite(top.scores[0])
+    ds_csr = div_fast.to_csr(n_queries=5, n_targets=5, values=div_fast.ds)
+    assert ds_csr.shape == (5, 5)
+    assert ds_csr.to_dense()[0, 1] == pytest.approx(float(div_fast.ds[1]), rel=1e-5)
+
     with pytest.raises(ValueError):
         same_kf.pairwise_divergence([0], [1], kappa=0.0)
     with pytest.raises(ValueError):

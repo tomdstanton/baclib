@@ -549,43 +549,19 @@ class Variants(Batch[Variant], LocusBase):
         n_aln = len(alignments)
         if len(targets) == 0 or n_aln == 0 or not alignments.has_cigars:
             return cls.empty()
-        if np.any(alignments.query_intervals.strands < 0) and not alphabet.supports_canonical:
-            raise ValueError(
-                f"Reverse-strand variant extraction requires a complement-capable alphabet, got {alphabet}."
-            )
 
         eff_pair_ids = getattr(alignments, "pair_ids", None) if pair_ids is None else pair_ids
-        p_arr: Types.Int32Array | None = None
-        if eff_pair_ids is not None:
-            p_arr = np.ascontiguousarray(eff_pair_ids, dtype=np.int32).ravel()
-            if len(p_arr) != n_aln:
-                raise ValueError("pair_ids length must match len(alignments).")
-
         eff_mapq = getattr(alignments, "mapq", None)
-        m_arr: Types.UInt8Array | None = None
-        if eff_mapq is not None:
-            m_arr = np.ascontiguousarray(eff_mapq, dtype=np.uint8).ravel()
-            if len(m_arr) != n_aln:
-                raise ValueError("alignments.mapq length must match len(alignments).")
-
         eff_weights = getattr(alignments, "weights", None) if weights is None else weights
-        w_arr: Types.Float32Array | None = None
-        if eff_weights is not None:
-            w_arr = np.ascontiguousarray(eff_weights, dtype=np.float32).ravel()
-            if len(w_arr) != n_aln:
-                raise ValueError("weights length must match len(alignments).")
-            if not bool(np.all(np.isfinite(w_arr))) or bool(np.any(w_arr < 0.0)):
-                raise ValueError("weights must be finite and non-negative.")
-
         quals = queries.quals if isinstance(queries, Reads) else None
         return NativeVariants.variants_from_alignments(
             queries,
             quals,
             targets,
             alignments,
-            p_arr,
-            m_arr,
-            w_arr,
+            eff_pair_ids,
+            eff_mapq,
+            eff_weights,
             alphabet,
             int(min_mapq),
             int(min_baseq),
@@ -602,47 +578,6 @@ class Variants(Batch[Variant], LocusBase):
             cls,
         )
 
-    @staticmethod
-    def _prepare_annotation_tables(
-        annotated_seqs: AnnotatedSeqs,
-    ) -> tuple[
-        Any,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.UInt8Array,
-        Any,
-        Types.UInt8Array,
-    ]:
-        contigs = annotated_seqs.seqs
-        circ_u8 = np.ascontiguousarray(annotated_seqs.circular, dtype=np.uint8)
-        s, e = annotated_seqs.active_bounds
-        if len(annotated_seqs) == 0 or s >= e:
-            return (
-                contigs,
-                circ_u8,
-                Types.EMPTY_I32,
-                Types.EMPTY_U8,
-                None,
-                Types.EMPTY_U8,
-            )
-
-        feats = (
-            annotated_seqs.features if (s == 0 and e == len(annotated_seqs.features)) else annotated_seqs.features[s:e]
-        )
-        f_seq = RaggedBatch.expand_offsets_u32(annotated_seqs.offsets, annotated_seqs.lengths).astype(np.int32)
-        n_f = len(feats)
-        shifts = np.zeros(n_f, dtype=np.uint8)
-        qs, qe = feats.active_bounds
-        if qe > qs and len(feats.qualifiers) > 0:
-            cs_rel = np.flatnonzero(feats.qualifiers.keys[qs:qe] == b"codon_start").astype(np.int32)
-            if len(cs_rel) > 0:
-                parsed = AnnotatedSeqs._parse_uint_qualifiers(feats.qualifiers, np.int32(qs) + cs_rel)
-                valid = (parsed == 2) | (parsed == 3)
-                if np.any(valid):
-                    q_owner = RaggedBatch.expand_offsets_u32(feats.offsets, feats.lengths)
-                    shifts[q_owner[cs_rel[valid]]] = (parsed[valid] - np.int32(1)).astype(np.uint8)
-        return contigs, circ_u8, f_seq, feats.keys, feats.intervals, shifts
-
     def _eval_csq(
         self,
         annotated_seqs: AnnotatedSeqs,
@@ -650,14 +585,16 @@ class Variants(Batch[Variant], LocusBase):
         code: GeneticCode,
         readthrough_bp: int,
         emit_proteins: bool,
-    ) -> tuple[Consequences, tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array]]:
+    ) -> tuple[Consequences, tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array], Types.BytesArray]:
         if len(self) == 0:
-            return Consequences.empty(), (Types.EMPTY_U8, Types.EMPTY_I32, Types.EMPTY_I32)
+            return Consequences.empty(), (Types.EMPTY_U8, Types.EMPTY_I32, Types.EMPTY_I32), Types.EMPTY_BYTES
         if not alphabet.supports_canonical:
             raise ValueError(f"Variants.csq requires a complement-capable nucleotide alphabet, got {alphabet}.")
-        contigs, circ_u8, f_seq, f_keys, f_intervals, f_shifts = self._prepare_annotation_tables(annotated_seqs)
+        contigs, circ_u8, f_seq, f_keys, f_intervals, f_shifts, feat_ids = annotated_seqs._csq_tables(
+            emit_prot_ids=emit_proteins
+        )
         start_mask, _ = code.codon_masks_64(alphabet)
-        return NativeVariants.variants_csq(
+        csq_batch, prot_raw = NativeVariants.variants_csq(
             contigs,
             circ_u8,
             f_seq,
@@ -673,6 +610,7 @@ class Variants(Batch[Variant], LocusBase):
             emit_proteins,
             Consequences,
         )
+        return csq_batch, prot_raw, feat_ids
 
     def csq(
         self,
@@ -734,7 +672,7 @@ class Variants(Batch[Variant], LocusBase):
             assert bool(csq.is_synonymous[1])
             ```
         """
-        csq_batch, _ = self._eval_csq(annotated_seqs, alphabet, code, readthrough_bp, emit_proteins=False)
+        csq_batch, _, _ = self._eval_csq(annotated_seqs, alphabet, code, readthrough_bp, emit_proteins=False)
         return csq_batch
 
     def mutated_proteins(
@@ -773,25 +711,12 @@ class Variants(Batch[Variant], LocusBase):
         """
         if len(self) == 0:
             return Consequences.empty(), Seqs.empty()
-        csq_batch, (p_seqs, p_offs, p_lens) = self._eval_csq(
+        csq_batch, (p_seqs, p_offs, p_lens), feat_ids = self._eval_csq(
             annotated_seqs, alphabet, code, readthrough_bp, emit_proteins=True
         )
         n_rec = len(csq_batch)
         if n_rec == 0:
             return csq_batch, Seqs.empty()
-
-        s, e = annotated_seqs.active_bounds
-        feats = (
-            annotated_seqs.features if (s == 0 and e == len(annotated_seqs.features)) else annotated_seqs.features[s:e]
-        )
-        f_rec = (
-            RaggedBatch.expand_offsets_u32(annotated_seqs.offsets, annotated_seqs.lengths) if e > s else Types.EMPTY_U32
-        )
-        feat_ids = (
-            annotated_seqs._resolve_feature_ids(feats, f_rec, AnnotatedSeqs.PROT_ID_PRIORITY)
-            if len(feats) > 0
-            else Types.EMPTY_BYTES
-        )
 
         f_idx = csq_batch.feature_indices
         in_bounds = (f_idx >= 0) & (f_idx < len(feat_ids))

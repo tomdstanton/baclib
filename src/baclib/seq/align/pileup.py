@@ -706,25 +706,6 @@ class Pileups(RaggedBatch[Pileup]):
         q_idx, t_idx = SubstitutionMatrix.validate_pairs(
             query_indices, target_indices, len(queries), n_t, expected_len=n_aln
         )
-        if n_aln > 0 and np.any(query_intervals.strands < 0) and not alphabet.supports_canonical:
-            raise ValueError(f"Reverse-strand pileup requires a complement-capable alphabet, got {alphabet}.")
-        p_arr: Types.Int32Array | None = None
-        if pair_ids is not None:
-            p_arr = np.ascontiguousarray(pair_ids, dtype=np.int32).ravel()
-            if len(p_arr) != n_aln:
-                raise ValueError("pair_ids length must match len(cigars).")
-        m_arr: Types.UInt8Array | None = None
-        if mapq is not None:
-            m_arr = np.ascontiguousarray(mapq, dtype=np.uint8).ravel()
-            if len(m_arr) != n_aln:
-                raise ValueError("mapq length must match len(cigars).")
-        w_arr: Types.Float32Array | None = None
-        if weights is not None:
-            w_arr = np.ascontiguousarray(weights, dtype=np.float32).ravel()
-            if len(w_arr) != n_aln:
-                raise ValueError("weights length must match len(cigars).")
-            if n_aln > 0 and (not bool(np.all(np.isfinite(w_arr))) or bool(np.any(w_arr < 0.0))):
-                raise ValueError("weights must be finite and non-negative.")
         quals = queries.quals if isinstance(queries, Reads) else None
         return NativeVariants.pileup_build(
             queries,
@@ -735,9 +716,9 @@ class Pileups(RaggedBatch[Pileup]):
             t_idx,
             query_intervals,
             target_intervals,
-            p_arr,
-            m_arr,
-            w_arr,
+            pair_ids,
+            mapq,
+            weights,
             alphabet,
             min_mapq,
             min_baseq,

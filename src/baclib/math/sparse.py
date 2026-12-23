@@ -19,11 +19,11 @@ presence/abundance profiles:
   [`CSRMatrix.connected_components`][baclib.math.sparse.CSRMatrix.connected_components],
   and [`CSRMatrix.normalize_rows`][baclib.math.sparse.CSRMatrix.normalize_rows] supply
   fast multi-level aggregation, component labeling, and Markov transition operators.
-- **Strain deconvolution & bipartite assignment**:
-  [`CSRMatrix.em_deconvolve`][baclib.math.sparse.CSRMatrix.em_deconvolve] estimates
-  mixture proportions from observed k-mer or marker counts via SQUAREM-accelerated sparse
-  EM, while [`CSRMatrix.max_weight_matching`][baclib.math.sparse.CSRMatrix.max_weight_matching]
-  solves exact 1-to-1 gene/node assignment via Dijkstra with Johnson dual potentials.
+- **Bipartite assignment & decomposition**:
+  [`CSRMatrix.max_weight_matching`][baclib.math.sparse.CSRMatrix.max_weight_matching]
+  solves exact 1-to-1 gene/node assignment via Dijkstra with Johnson dual potentials, while
+  [`baclib.math.decomposition`][baclib.math.decomposition] builds Latent Dirichlet Allocation
+  and exposure-normalized sparse mixture deconvolution on top of `CSRMatrix`.
 - **Shortest, longest, and bottleneck paths**: Switching the semiring
   $(\oplus, \otimes, 0_\oplus, 1_\otimes)$ generalizes matrix multiplication
   $(A \otimes B)_{ij} = \bigoplus_{k} (A_{ik} \otimes B_{kj})$ from linear algebra to
@@ -62,38 +62,7 @@ from baclib.struct import Struct
 from baclib.types import Types
 
 
-# 1. Deconvolution Result & Canonical Compressed Sparse Row Matrix -----------------------------------------------------
-class DeconvolutionResult(Struct):
-    r"""Immutable mixture deconvolution output from [`CSRMatrix.em_deconvolve`][baclib.math.sparse.CSRMatrix.em_deconvolve].
-
-    Bundles estimated simplex mixture weights $\hat{\pi}$, posterior expected assigned counts,
-    database-unique and active-support exclusive observation counts, evaluated mixture
-    log-likelihood, active component count, and SQUAREM iteration count.
-
-    Attributes:
-        proportions: 1D `float64` estimated simplex proportions $\hat{\pi} \in \Delta^{N-1}$
-            of length `n_cols` (`0.0` on inactive or pruned columns).
-        assigned_counts: 1D `float64` posterior expected observation counts assigned to each
-            column (length `n_cols`).
-        unique_counts: 1D `float64` sum of observed row counts uniquely compatible with each
-            column across the entire design matrix (`row_nnz == 1`).
-        exclusive_counts: 1D `float64` sum of observed row counts compatible solely with each
-            column among the surviving active support (`proportions > 0`).
-        log_likelihood: Final evaluated unpenalized mixture log-likelihood
-            $\sum_r y_r \ln((A \operatorname{diag}(w) \hat{\pi})_r)$.
-        n_active: Number of surviving columns with strictly positive mixture proportion.
-        iters: Total EM/SQUAREM steps executed (including backward pruning refits).
-    """
-
-    proportions: Types.Float64Array
-    assigned_counts: Types.Float64Array
-    unique_counts: Types.Float64Array
-    exclusive_counts: Types.Float64Array
-    log_likelihood: float
-    n_active: int
-    iters: int
-
-
+# 1. Canonical Compressed Sparse Row Matrix ----------------------------------------------------------------------------
 class CSRMatrix(Struct):
     r"""Immutable $M \times N$ Compressed Sparse Row (CSR) matrix backed by parallel Rust kernels.
 
@@ -713,104 +682,6 @@ class CSRMatrix(Struct):
             `n_rows` and `n_components` is the count of distinct connected components.
         """
         return NativeSparse.csr_connected_components(self, float(min_weight))
-
-    def em_deconvolve(
-        self,
-        counts: Types.Float64Array | ArrayLike,
-        *,
-        col_weights: Types.Float64Array | ArrayLike | None = None,
-        prior: float = 1.0,
-        max_iter: int = 200,
-        tol: float = 1e-7,
-        min_weight: float = 0.0,
-        min_llr: float = 0.0,
-        bic_prune: bool = False,
-    ) -> DeconvolutionResult:
-        r"""Estimate simplex mixture proportions $\hat{\pi} \in \Delta^{N-1}$ from row `counts` via SQUAREM sparse EM.
-
-        Designed for metagenomic and mixed-strain abundance deconvolution where rows
-        correspond to observed equivalence classes, k-mers, or markers with counts $y_r$ and
-        columns correspond to reference loci, genomes, or plasmids with design entries $A_{rc}$.
-        Maximizes the Dirichlet-penalized Poisson/multinomial mixture log-likelihood:
-
-        $$\max_{\pi \in \Delta^{N-1}} \sum_{r=0}^{M-1} y_r \ln\!\bigl((A \operatorname{diag}(w) \pi)_r\bigr) + \sum_{c=0}^{N-1} (\alpha - 1) \ln \pi_c$$
-
-        using SQUAREM (Varadhan & Roland, 2008) fixed-point acceleration over sparse CSR
-        E- and M-steps ($O(\text{nnz})$ work per iteration), optionally followed by greedy
-        backward likelihood-ratio (`min_llr`) or $\Delta\text{BIC}$ (`bic_prune=True`)
-        elimination of non-essential mosaic components lacking exclusive row support.
-
-        Args:
-            counts: Observed non-negative row count vector $y$ of length `n_rows`.
-            col_weights: Optional positive column normalization weights $w$ of length
-                `n_cols` (e.g., effective locus or genome lengths).
-            prior: Symmetric Dirichlet concentration parameter $\alpha > 0$ (`1.0`
-                corresponds to unregularized MLE).
-            max_iter: Maximum number of EM/SQUAREM iterations per fit.
-            tol: $L_1$ convergence tolerance on $\pi$ between successive iterations.
-            min_weight: Post-convergence sparsity floor zeroing negligible non-essential
-                components before re-normalization.
-            min_llr: Minimum log-likelihood drop $\Delta \ell = \ell_{\text{cur}} - \ell_{-c}$
-                required to retain a non-essential active component during greedy backward
-                pruning (`0.0` disables manual LLR pruning).
-            bic_prune: When `True`, enforce a $\Delta\text{BIC}$ penalty floor
-                $\max(\text{min\_llr},\; \tfrac{1}{2} \ln \sum_r y_r)$ per active component
-                to eliminate redundant mosaic components whose observations are fully
-                explained by fewer loci.
-
-        Returns:
-            Immutable [`DeconvolutionResult`][baclib.math.sparse.DeconvolutionResult] carrying
-            `proportions`, `assigned_counts`, `unique_counts`, `exclusive_counts`,
-            `log_likelihood`, `n_active`, and `iters`.
-
-        Raises:
-            ValueError: If `counts` length does not match `n_rows`, `col_weights` length
-                does not match `n_cols`, or `min_llr < 0.0`.
-
-        References:
-            Varadhan, R., & Roland, C. (2008). Simple and globally convergent methods for
-            accelerating the convergence of any EM algorithm. *Scandinavian Journal of
-            Statistics*, 35(2), 335–353.
-
-        Examples:
-            ```python
-            import numpy as np
-            from baclib.math.sparse import CSRMatrix
-
-            # Two reference loci sharing one core marker and one unique marker each
-            design = CSRMatrix.from_dense([[0.5, 0.0], [0.5, 0.5], [0.0, 0.5]])
-            counts = np.array([30.0, 50.0, 20.0])
-            res = design.em_deconvolve(counts)
-            assert np.allclose(res.proportions, [0.6, 0.4], atol=1e-3)
-            assert np.isclose(res.assigned_counts.sum(), counts.sum(), atol=1e-3)
-            assert res.unique_counts.tolist() == [30.0, 20.0]
-            assert res.n_active == 2
-            ```
-        """
-        y_arr = np.ascontiguousarray(counts, dtype=np.float64).ravel()
-        if len(y_arr) != self.n_rows:
-            raise ValueError(f"em_deconvolve counts length ({len(y_arr)}) must match self.n_rows ({self.n_rows}).")
-        if min_llr < 0.0:
-            raise ValueError(f"em_deconvolve min_llr must be >= 0.0, got {min_llr}.")
-        w_arr: Types.Float64Array | None = None
-        if col_weights is not None:
-            w_arr = np.ascontiguousarray(col_weights, dtype=np.float64).ravel()
-            if len(w_arr) != self.n_cols:
-                raise ValueError(
-                    f"em_deconvolve col_weights length ({len(w_arr)}) must match self.n_cols ({self.n_cols})."
-                )
-        return NativeSparse.csr_em_deconvolve(
-            self,
-            y_arr,
-            w_arr,
-            float(prior),
-            max(1, int(max_iter)),
-            float(tol),
-            float(min_weight),
-            float(min_llr),
-            bool(bic_prune),
-            DeconvolutionResult,
-        )
 
     def max_weight_matching(self, *, max_cardinality: bool = False) -> tuple[Types.Int32Array, Types.Int32Array, float]:
         r"""Solve exact 1-to-1 maximum-weight bipartite matching via Dijkstra with Johnson dual potentials.

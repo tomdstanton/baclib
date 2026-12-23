@@ -3,10 +3,10 @@
 
 use crate::seq::align::pileup::coverage::add_pair_diff_spans;
 use crate::seq::align::pileup::extract::{
-    AlnExtractCfg, AlnTargetBuckets, BaseObs, IndelObs, TemplateExtractScratch,
+    AlnTargetBuckets, BaseObs, BlAlnInputView, TemplateExtractScratch,
 };
 use crate::seq::align::pileup::reconcile_pair_bases;
-use crate::soa::buf::{BlAllelesResult, BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView};
+use crate::soa::buf::{BlAllelesResult, BlBuf};
 use crate::soa::pool::parallel_map_init;
 
 mod phasing;
@@ -28,15 +28,10 @@ pub const VAR_PHASE_ALIGNMENT: u8 = 2;
 #[derive(Copy, Clone)]
 pub struct BlVariantCallCfg {
     pub prior: f64,
-    pub min_pident: f64,
     pub min_qual: f64,
     pub min_alt_count: f64,
     pub min_af: f64,
-    pub edge_trim: usize,
     pub phase_window: i32,
-    pub min_mapq: u8,
-    pub min_baseq: u8,
-    pub default_qual: u8,
     pub mode: u8,
     pub phasing: u8,
 }
@@ -152,129 +147,38 @@ fn emit_snp_if_mismatch(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn reconcile_pair_indels(
-    indels1: &[IndelObs],
-    w1: f32,
-    indels2: &[IndelObs],
-    w2: f32,
-    indel_tape: &[u8],
-    tpl_id: u32,
-    raw: &mut Vec<TplVarObs>,
-    allele_tape: &mut Vec<u8>,
-) {
-    let mut used2 = vec![false; indels2.len()];
-    for o1 in indels1 {
-        let a1 = o1.alt_slice(indel_tape);
-        let mut merged_q = o1.qual;
-        let mut merged_w = w1;
-        for (j, o2) in indels2.iter().enumerate() {
-            if !used2[j]
-                && o2.pos == o1.pos
-                && o2.ref_len == o1.ref_len
-                && o2.alt_slice(indel_tape) == a1
-            {
-                used2[j] = true;
-                merged_q = merged_q.saturating_add(o2.qual).min(60);
-                merged_w = merged_w.max(w2);
-                break;
-            }
-        }
-        let alt_off = allele_tape.len() as u32;
-        allele_tape.extend_from_slice(a1);
-        raw.push(TplVarObs {
-            pos: o1.pos as i32,
-            ref_len: o1.ref_len as i32,
-            alt_off,
-            alt_len: a1.len() as u32,
-            qual: merged_q,
-            weight: merged_w,
-            tpl_id,
-        });
-    }
-    for (j, o2) in indels2.iter().enumerate() {
-        if used2[j] {
-            continue;
-        }
-        let a2 = o2.alt_slice(indel_tape);
-        let alt_off = allele_tape.len() as u32;
-        allele_tape.extend_from_slice(a2);
-        raw.push(TplVarObs {
-            pos: o2.pos as i32,
-            ref_len: o2.ref_len as i32,
-            alt_off,
-            alt_len: a2.len() as u32,
-            qual: o2.qual,
-            weight: w2,
-            tpl_id,
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_variants_from_alignments(
-    queries: BlSeqsView,
-    quals_ptr: *const u8,
-    quals_len: usize,
-    targets: BlSeqsView,
-    cigars: BlRaggedView,
-    q_idx_ptr: *const u32,
-    t_idx_ptr: *const u32,
-    q_intervals: BlIntervalsView,
-    t_intervals: BlIntervalsView,
-    pair_ids_ptr: *const i32,
-    mapq_ptr: *const u8,
-    weights_ptr: *const f32,
-    kmer_lut_ptr: *const u8,
-    comp_lut_ptr: *const u8,
-    n_syms: usize,
+    aln_ptr: *const BlAlnInputView,
     cfg_ptr: *const BlVariantCallCfg,
     out: *mut BlVariantsResult,
 ) {
     if out.is_null() {
         return;
     }
+    if aln_ptr.is_null() || cfg_ptr.is_null() {
+        unsafe { *out = BlVariantsResult::empty() };
+        return;
+    }
+    let aln = unsafe { &*aln_ptr };
+    let targets = aln.targets;
     let n_targets = targets.n_seqs;
-    let n_aln = cigars.n_records;
+    let n_aln = aln.cigars.n_records;
+    let n_syms = aln.n_syms;
     if n_targets == 0
         || n_aln == 0
         || n_syms == 0
-        || kmer_lut_ptr.is_null()
-        || comp_lut_ptr.is_null()
-        || cfg_ptr.is_null()
+        || aln.kmer_lut_ptr.is_null()
+        || aln.comp_lut_ptr.is_null()
     {
         unsafe { *out = BlVariantsResult::empty() };
         return;
     }
 
     let cfg = unsafe { *cfg_ptr };
-    let buckets = unsafe {
-        AlnTargetBuckets::prepare(
-            queries,
-            quals_ptr,
-            quals_len,
-            n_targets,
-            cigars,
-            q_idx_ptr,
-            t_idx_ptr,
-            q_intervals,
-            t_intervals,
-            pair_ids_ptr,
-            mapq_ptr,
-            weights_ptr,
-            kmer_lut_ptr,
-            comp_lut_ptr,
-            n_syms,
-            AlnExtractCfg {
-                min_mapq: cfg.min_mapq,
-                min_baseq: cfg.min_baseq,
-                min_pident: cfg.min_pident,
-                edge_trim: cfg.edge_trim,
-                default_qual: cfg.default_qual,
-            },
-        )
-    };
+    let min_baseq = aln.min_baseq;
+    let default_qual = aln.default_qual;
+    let buckets = unsafe { AlnTargetBuckets::prepare(aln) };
     let kmer_lut = buckets.kmer_lut;
 
     let all_vars = parallel_map_init(n_targets, VarWorkerScratch::default, |sc, ti| {
@@ -299,11 +203,11 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
         let allele_tape = &mut sc.allele_tape;
 
         buckets.for_each_template(ti, t_seq, &mut sc.extract, |tpl| {
-            if let Some((a2, w2, meta2, bases2, indels2)) = tpl.mate {
+            let tpl_id = if let Some((a2, w2, meta2, bases2, _)) = tpl.mate {
                 if tpl.meta1.is_none() && meta2.is_none() {
                     return;
                 }
-                let tpl_id = templates.len() as u32;
+                let id = templates.len() as u32;
                 let (s1, e1, q1) = tpl.meta1.map_or((0, 0, 0.0), |m| {
                     (m.cov_ts, m.cov_te, f64::from(m.mean_qual))
                 });
@@ -326,24 +230,15 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                     q2,
                     |s, e, w, q| add_cov_interval(diff_w, diff_wq, s, e, w, q),
                 );
-                reconcile_pair_bases(tpl.bases1, tpl.w1, bases2, w2, cfg.min_baseq, |obs, w| {
-                    emit_snp_if_mismatch(obs, w, tpl_id, t_seq, kmer_lut, n_syms, raw, allele_tape);
+                reconcile_pair_bases(tpl.bases1, tpl.w1, bases2, w2, min_baseq, |obs, w| {
+                    emit_snp_if_mismatch(obs, w, id, t_seq, kmer_lut, n_syms, raw, allele_tape);
                 });
-                reconcile_pair_indels(
-                    tpl.indels1,
-                    tpl.w1 as f32,
-                    indels2,
-                    w2 as f32,
-                    tpl.indel_tape,
-                    tpl_id,
-                    raw,
-                    allele_tape,
-                );
+                id
             } else {
                 let Some(m1) = tpl.meta1 else {
                     return;
                 };
-                let tpl_id = templates.len() as u32;
+                let id = templates.len() as u32;
                 templates.push(TemplateSpan {
                     primary_aln_id: tpl.a1 as i32,
                     s1: m1.cov_ts as i32,
@@ -363,7 +258,7 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                     emit_snp_if_mismatch(
                         obs,
                         tpl.w1,
-                        tpl_id,
+                        id,
                         t_seq,
                         kmer_lut,
                         n_syms,
@@ -371,21 +266,21 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                         allele_tape,
                     );
                 }
-                for o1 in tpl.indels1 {
-                    let a1_s = o1.alt_slice(tpl.indel_tape);
-                    let alt_off = allele_tape.len() as u32;
-                    allele_tape.extend_from_slice(a1_s);
-                    raw.push(TplVarObs {
-                        pos: o1.pos as i32,
-                        ref_len: o1.ref_len as i32,
-                        alt_off,
-                        alt_len: a1_s.len() as u32,
-                        qual: o1.qual,
-                        weight: tpl.w1 as f32,
-                        tpl_id,
-                    });
-                }
-            }
+                id
+            };
+            tpl.for_each_indel(|ind| {
+                let alt_off = allele_tape.len() as u32;
+                allele_tape.extend_from_slice(ind.alt);
+                raw.push(TplVarObs {
+                    pos: ind.pos as i32,
+                    ref_len: ind.ref_len as i32,
+                    alt_off,
+                    alt_len: ind.alt.len() as u32,
+                    qual: ind.qual,
+                    weight: ind.weight,
+                    tpl_id,
+                });
+            });
         });
 
         if sc.raw.is_empty() {
@@ -444,7 +339,7 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                 is_sub,
                 cfg.mode,
                 cfg.prior,
-                cfg.default_qual,
+                default_qual,
             );
             if w_alt + 1e-9 >= cfg.min_alt_count
                 && af + 1e-12 >= cfg.min_af
@@ -467,7 +362,15 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
             i = j;
         }
 
-        emit_phased_target_variants(&cands, &sc.raw, &sc.templates, t_seq, tape, &cfg)
+        emit_phased_target_variants(
+            &cands,
+            &sc.raw,
+            &sc.templates,
+            t_seq,
+            tape,
+            &cfg,
+            default_qual,
+        )
     });
 
     let mut n_variants = 0usize;

@@ -78,6 +78,7 @@ import numpy as np
 from baclib._native.codons import NativeCodons
 from baclib.arrow import Arrow
 from baclib.hashing import KeyedBase
+from baclib.math.sparse import PairHitsBase
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.models import Seqs
@@ -124,7 +125,7 @@ class CodonDivergenceItem(View["CodonDivergence"]):
     ds: Column[float] = Column("ds", float)
 
 
-class CodonDivergence(Batch[CodonDivergenceItem]):
+class CodonDivergence(Batch[CodonDivergenceItem], PairHitsBase):
     r"""Structure-of-Arrays (SoA) batch of pairwise Modified Nei-Gojobori codon divergence statistics.
 
     Returned by [`CodonDeltas.pairwise_divergence`][baclib.seq.codons.CodonDeltas.pairwise_divergence]
@@ -159,6 +160,11 @@ class CodonDivergence(Batch[CodonDivergenceItem]):
     nonsyn_sites: Types.Float32Array
     dn: Types.Float32Array
     ds: Types.Float32Array
+
+    @property
+    def scores(self) -> Types.Float32Array:
+        r"""1D `float32` selection ratios (`self.omega`) used as default hit scores by [`PairHitsBase`][baclib.math.sparse.PairHitsBase]."""
+        return self.omega
 
     @property
     def omega(self) -> Types.Float32Array:
@@ -312,26 +318,12 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
             return super().concat(non_empty).with_genetic_code(first._genetic_code)
 
         merged_kf = first.keyframes
-        remapped_kf_ids: list[Types.UInt32Array] = [first.keyframe_ids]
+        remapped: list[Self] = [first]
         for b in non_empty[1:]:
             merged_kf, inv, _ = b.keyframes.deduplicate(base=merged_kf)
-            remapped_kf_ids.append(inv[b.keyframe_ids])
-
-        all_lengths = np.concatenate([b.lengths for b in non_empty]).astype(np.int32, copy=False)
-        spans = [b.active_bounds for b in non_empty]
-        payload_parts = [b.payload[s:e] for b, (s, e) in zip(non_empty, spans, strict=True) if e > s]
-        merged_payload = np.concatenate(payload_parts) if payload_parts else Types.EMPTY_U8
-        return cls(
-            ids=np.concatenate([b.ids for b in non_empty]),
-            keyframe_ids=np.concatenate(remapped_kf_ids),
-            seq_lengths=np.concatenate([b.seq_lengths for b in non_empty]),
-            n_subs=np.concatenate([b.n_subs for b in non_empty]),
-            flags=np.concatenate([b.flags for b in non_empty]),
-            payload=merged_payload,
-            offsets=cls.lengths_to_offsets(all_lengths),
-            lengths=all_lengths,
-            keyframes=merged_kf,
-        ).with_genetic_code(first._genetic_code)
+            remapped.append(b.replace(keyframe_ids=inv[b.keyframe_ids]))
+        remapped[0] = first.replace(keyframes=merged_kf)
+        return super().concat(remapped).with_genetic_code(first._genetic_code)
 
     def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
         cols = Arrow._ragged_to_columns(self, prefix=prefix)
@@ -496,7 +488,7 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
                 min_aa_identity=min_aa_identity,
             )
         hints_arr = self._validate_hints(keyframe_hints, len(new_seqs))
-        app_kf, kf_ids, seq_lens, n_subs, flags, new_payload, _, new_lengths = NativeCodons.encode(
+        app_kf, kf_ids, seq_lens, n_subs, flags, new_payload, new_offsets, new_lengths = NativeCodons.encode(
             self.keyframes,
             len(self),
             self.keyframe_ids,
@@ -508,38 +500,20 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
             float(min_aa_identity),
         )
         merged_kfs = Seqs.concat((self.keyframes, new_seqs[app_kf])) if len(app_kf) > 0 else self.keyframes
-        if len(self) == 0:
-            return type(self)(
-                ids=new_seqs.ids,
-                keyframe_ids=kf_ids,
-                seq_lengths=seq_lens,
-                n_subs=n_subs,
-                flags=flags,
-                payload=new_payload,
-                offsets=self.lengths_to_offsets(new_lengths),
-                lengths=new_lengths,
-                keyframes=merged_kfs,
-            ).with_genetic_code(self._genetic_code)
-
-        s, e = self.active_bounds
-        old_payload = self.payload[s:e]
-        merged_payload = (
-            np.concatenate([old_payload, new_payload])
-            if len(old_payload) > 0 and len(new_payload) > 0
-            else (old_payload if len(old_payload) > 0 else new_payload)
-        )
-        all_lengths = np.concatenate([self.lengths, new_lengths]).astype(np.int32, copy=False)
-        return type(self)(
-            ids=np.concatenate([self.ids, new_seqs.ids]),
-            keyframe_ids=np.concatenate([self.keyframe_ids, kf_ids]),
-            seq_lengths=np.concatenate([self.seq_lengths, seq_lens]),
-            n_subs=np.concatenate([self.n_subs, n_subs]),
-            flags=np.concatenate([self.flags, flags]),
-            payload=merged_payload,
-            offsets=self.lengths_to_offsets(all_lengths),
-            lengths=all_lengths,
+        new_batch = type(self)(
+            ids=new_seqs.ids,
+            keyframe_ids=kf_ids,
+            seq_lengths=seq_lens,
+            n_subs=n_subs,
+            flags=flags,
+            payload=new_payload,
+            offsets=new_offsets,
+            lengths=new_lengths,
             keyframes=merged_kfs,
         ).with_genetic_code(self._genetic_code)
+        if len(self) == 0:
+            return new_batch
+        return type(self).concat((self.replace(keyframes=merged_kfs), new_batch))
 
     def to_seqs(
         self,
