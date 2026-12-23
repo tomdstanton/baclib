@@ -84,6 +84,7 @@ from typing import Any, ClassVar, Self
 import numpy as np
 
 from baclib._native.align import NativeAlign
+from baclib.seq.align.base import AlignedBase
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs
@@ -1163,7 +1164,7 @@ class Profiles(Motifs[Profile]):
         cls,
         queries: Seqs[Any],
         targets: Seqs[Any],
-        alignments: Any,
+        alignments: AlignedBase,
         *,
         matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62,
         gap_open: int = 11,

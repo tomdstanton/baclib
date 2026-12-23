@@ -1,0 +1,900 @@
+r"""Unified sequencing read containers (`Read`, `Reads`) with bit-packed pairing, chemistry, and run provenance.
+
+Microbial isolate and metagenomic samples frequently combine multiple FASTQ runs in one analysis:
+paired-end short reads (`R1` and `R2` across multiple sequencing lanes), unpaired singleton survivors
+after quality filtering, mate-pair libraries (`RF`), and long-read runs (ONT Simplex/Duplex or PacBio
+HiFi). Rather than fragmenting downstream pipelines across separate single-end and paired-end container
+types, [`Reads`][baclib.seq.reads.Reads] subclasses [`Seqs`][baclib.seq.models.Seqs] directly and packs
+all per-read structural, platform, and run metadata into a single 32-bit unsigned
+[`ReadInfo`][baclib.seq.reads.ReadInfo] word (`infos`, 4 bytes per read, defaulting to `0`):
+
+- **Bit layout (`ReadInfo`, 32 bits)**:
+  - Bits `0..1` (`MATE`): [`ReadMate`][baclib.seq.reads.ReadMate] (`UNPAIRED = 0`, `R1 = 1`, `R2 = 2`).
+  - Bits `2..3` (`ORIENTATION`): [`PairOrientation`][baclib.seq.reads.PairOrientation]
+    (`NONE = 0`, `FR = 1`, `RF = 2`, `FF = 3`).
+  - Bits `4..7` (`CHEMISTRY`): [`ReadChemistry`][baclib.seq.reads.ReadChemistry] (`UNKNOWN`, `ILLUMINA`,
+    `BGI`, `ELEMENT`, `ION_TORRENT`, `ONT`, `ONT_DUPLEX`, `PACBIO_CLR`, `PACBIO_HIFI`, `SANGER`).
+  - Bit `8` (`IS_LONG`): explicit long-read flag (defaulting to `chemistry.is_long_default`).
+  - Bits `9..15` (`RUN_ID`): 7-bit index (`0..127`) into the shared `run_names` table (`BytesArray`),
+    automatically merged and remapped across multi-file runs by [`Reads.concat`][baclib.seq.reads.Reads.concat].
+  - Bits `16..31` (`PAIR_TAG`): `0` for unpaired or orphaned reads, or a cycling non-zero 16-bit tag
+    (`1..65535`) shared by adjacent lockstep `(R1, R2)` mates. Contiguous slices preserve `PAIR_TAG`
+    zero-copy for lossless `.bacz` row-group reunification, while non-contiguous slices and quality
+    filtering clear `PAIR_TAG` to `0` on orphaned survivors so two adjacent orphans never falsely pair.
+
+Examples:
+    Build a hybrid sample combining paired-end short reads (`FR`, `ILLUMINA`) with long reads (`ONT`),
+    filter low-quality mates without breaking pairing integrity, and inspect template counts:
+
+    ```python
+    from baclib.seq.reads import PairOrientation, ReadChemistry, ReadMate, Reads
+
+    r1 = Reads.from_parts([b"frag0/1", b"frag1/1"], [b"ATGCGCTA", b"GCTAGCTA"], [b"IIIIIIII", b"IIIIIIII"], phred_offset=33)
+    r2 = Reads.from_parts([b"frag0/2", b"frag1/2"], [b"TAGCGCAT", b"TAGCTAGC"], [b"IIIIIIII", b"########"], phred_offset=33)
+    pe = Reads.from_paired(r1, r2, orientation=PairOrientation.FR, chemistry=ReadChemistry.ILLUMINA, run_name=b"lane1")
+    ont = Reads.from_parts([b"long0"], [b"ACGT" * 20], [b"I" * 80], chemistry=ReadChemistry.ONT, run_name=b"ont_r10", phred_offset=33)
+
+    sample = Reads.concat([pe, ont])
+    assert len(sample) == 5 and sample.n_pairs == 2 and sample.n_templates == 3
+    assert sample.run_names.tolist() == [b"lane1", b"ont_r10"]
+    assert sample[0].mate is ReadMate.R1 and sample[1].mate is ReadMate.R2 and sample[4].is_long
+
+    kept = sample.filter_by_qual(min_mean_qual=30.0, keep_orphans=True)
+    assert len(kept) == 4 and kept.n_pairs == 1 and kept.n_templates == 3
+    ```
+"""
+
+from collections.abc import Iterable, Sequence
+from dataclasses import field
+from enum import IntEnum
+from typing import Any, ClassVar, Self
+
+import numpy as np
+
+from baclib._native.seq import NativeSeq
+from baclib.bitfield import BitField, BitPacked
+from baclib.interval import Strand
+from baclib.seq.alphabet import Alphabet
+from baclib.seq.models import Seq, Seqs
+from baclib.struct import Column
+from baclib.types import Types
+
+
+# Read Metadata Enums & Bit-Packed Word --------------------------------------------------------------------------------
+class ReadMate(IntEnum):
+    r"""Template segment role of a sequencing read inside [`ReadInfo`][baclib.seq.reads.ReadInfo].
+
+    Attributes:
+        UNPAIRED: Single-end short read, long read, or unlinked single-molecule record (`0`).
+        R1: Forward / first mate of a paired-end or mate-pair template (`1`).
+        R2: Reverse / second mate of a paired-end or mate-pair template (`2`).
+    """
+
+    UNPAIRED = 0
+    R1 = 1
+    R2 = 2
+
+
+class PairOrientation(IntEnum):
+    r"""Expected library mate-pair strand orientation encoded in [`ReadInfo`][baclib.seq.reads.ReadInfo].
+
+    Attributes:
+        NONE: Unpaired or single-molecule library without mate orientation constraints (`0`).
+        FR: Standard inward-facing paired-end library (`---> <---`, Illumina / BGI / Element; `1`).
+        RF: Outward-facing mate-pair / jumping library (`<--- --->`; `2`).
+        FF: Tandem same-strand paired library (`---> --->`; `3`).
+    """
+
+    NONE = 0
+    FR = 1
+    RF = 2
+    FF = 3
+
+
+class ReadChemistry(IntEnum):
+    r"""Sequencing platform and chemistry class encoded in [`ReadInfo`][baclib.seq.reads.ReadInfo].
+
+    Captures both read-length regime (short vs. long) and error-profile family (substitution-dominated
+    vs. homopolymer/indel-prone) for downstream seeders, pseudoaligners, and mappers.
+    """
+
+    UNKNOWN = 0
+    ILLUMINA = 1
+    BGI = 2
+    ELEMENT = 3
+    ION_TORRENT = 4
+    ONT = 5
+    ONT_DUPLEX = 6
+    PACBIO_CLR = 7
+    PACBIO_HIFI = 8
+    SANGER = 9
+
+    @property
+    def is_long_default(self) -> bool:
+        r"""Whether this chemistry produces long reads by default (`ONT`, `ONT_DUPLEX`, `PACBIO_CLR`, `PACBIO_HIFI`)."""
+        return self in (
+            ReadChemistry.ONT,
+            ReadChemistry.ONT_DUPLEX,
+            ReadChemistry.PACBIO_CLR,
+            ReadChemistry.PACBIO_HIFI,
+        )
+
+
+class ReadInfo(BitPacked, total_bits=32):
+    r"""32-bit bit-packed metadata word stored per read in [`Reads.infos`][baclib.seq.reads.Reads].
+
+    Layout (`uint32`, 4 bytes per read, synchronized with `rust/src/hash/colors/pseudoalign.rs`):
+        - `MATE` (bits `0..1`): [`ReadMate`][baclib.seq.reads.ReadMate] (`0..2`).
+        - `ORIENTATION` (bits `2..3`): [`PairOrientation`][baclib.seq.reads.PairOrientation] (`0..3`).
+        - `CHEMISTRY` (bits `4..7`): [`ReadChemistry`][baclib.seq.reads.ReadChemistry] (`0..15`).
+        - `IS_LONG` (bit `8`): long-read regime bit (`0` or `1`).
+        - `RUN_ID` (bits `9..15`): 7-bit source run index (`0..127`) into `Reads.run_names`.
+        - `PAIR_TAG` (bits `16..31`): 16-bit cycling non-zero template tag (`1..65535`) linking
+          adjacent `(R1, R2)` mates, or `0` for unpaired / orphaned reads.
+    """
+
+    __slots__ = ()
+    MATE = BitField(shift=0, width=2)
+    ORIENTATION = BitField(shift=2, width=2)
+    CHEMISTRY = BitField(shift=4, width=4)
+    IS_LONG = BitField(shift=8, width=1)
+    RUN_ID = BitField(shift=9, width=7)
+    PAIR_TAG = BitField(shift=16, width=16)
+
+    @classmethod
+    def encode_base(
+        cls,
+        *,
+        mate: ReadMate = ReadMate.UNPAIRED,
+        orientation: PairOrientation = PairOrientation.NONE,
+        chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
+        is_long: bool | None = None,
+        run_id: int = 0,
+        pair_tag: int = 0,
+    ) -> int:
+        r"""Encode read metadata fields into a single 32-bit `ReadInfo` unsigned integer word."""
+        chem = ReadChemistry(chemistry)
+        long_bit = int(chem.is_long_default if is_long is None else bool(is_long))
+        return (
+            cls.MATE.pack(int(ReadMate(mate)))
+            | cls.ORIENTATION.pack(int(PairOrientation(orientation)))
+            | cls.CHEMISTRY.pack(int(chem))
+            | cls.IS_LONG.pack(long_bit)
+            | cls.RUN_ID.pack(int(run_id))
+            | cls.PAIR_TAG.pack(int(pair_tag))
+        )
+
+    @classmethod
+    def make_paired_infos(
+        cls,
+        n_pairs: int,
+        *,
+        base_pair_index: int = 0,
+        orientation: PairOrientation = PairOrientation.FR,
+        chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
+        is_long: bool | None = None,
+        run_id: int = 0,
+    ) -> Types.UInt32Array:
+        r"""Build a `2 * n_pairs` interleaved `[R1_0, R2_0, ...]` `uint32` `ReadInfo` array with cycling `PAIR_TAG`s."""
+        if n_pairs <= 0:
+            return Types.EMPTY_U32
+        tags = (1 + ((np.arange(n_pairs, dtype=np.uint64) + np.uint64(base_pair_index)) % np.uint64(65535))).astype(
+            np.uint32
+        )
+        shifted_tags = cls.PAIR_TAG.pack_array(tags)
+        b1 = np.uint32(
+            cls.encode_base(
+                mate=ReadMate.R1,
+                orientation=orientation,
+                chemistry=chemistry,
+                is_long=is_long,
+                run_id=run_id,
+            )
+        )
+        b2 = np.uint32(
+            cls.encode_base(
+                mate=ReadMate.R2,
+                orientation=orientation,
+                chemistry=chemistry,
+                is_long=is_long,
+                run_id=run_id,
+            )
+        )
+        out = np.empty(n_pairs * 2, dtype=np.uint32)
+        out[0::2] = b1 | shifted_tags
+        out[1::2] = b2 | shifted_tags
+        return out
+
+    @classmethod
+    def intact_pair_starts(cls, infos: Types.UInt32Array) -> Types.BoolArray:
+        r"""Return a length `max(len(infos) - 1, 0)` mask flagging every `i` where `(i, i + 1)` is a live `(R1, R2)` pair."""
+        if len(infos) < 2:
+            return Types.EMPTY_BOOL
+        mates = cls.MATE.extract_array(infos)
+        tags = cls.PAIR_TAG.extract_array(infos)
+        return (
+            (mates[:-1] == np.uint32(ReadMate.R1))
+            & (mates[1:] == np.uint32(ReadMate.R2))
+            & (tags[:-1] != 0)
+            & (tags[:-1] == tags[1:])
+        )
+
+    @classmethod
+    def clear_orphaned_pair_tags(cls, infos: Types.UInt32Array, indices: Types.Int32Array) -> Types.UInt32Array:
+        r"""Slice `infos[indices]` and clear `PAIR_TAG` to `0` on any read whose adjacent mate was dropped or separated."""
+        if len(indices) == 0:
+            return Types.EMPTY_U32
+        sub = infos[indices]
+        if not bool(np.any(cls.PAIR_TAG.extract_array(sub))):
+            return sub
+        clear_mask = np.uint32(~cls.PAIR_TAG.mask & 0xFFFFFFFF)
+        if len(sub) == 1:
+            return sub & clear_mask
+        adj_same = (indices[:-1] + 1 == indices[1:]) & cls.intact_pair_starts(sub)
+        keep_tag = np.zeros(len(sub), dtype=np.bool_)
+        keep_tag[:-1] |= adj_same
+        keep_tag[1:] |= adj_same
+        return np.where(keep_tag, sub, sub & clear_mask)
+
+
+# Read Cursor & Unified Reads Batch ------------------------------------------------------------------------------------
+class Read(Seq["Reads"]):
+    r"""Immutable zero-copy cursor over a single quality-scored read in a [`Reads`][baclib.seq.reads.Reads] batch.
+
+    Extends [`Seq`][baclib.seq.models.Seq] with a base-aligned `qual` property and zero-copy
+    [`ReadInfo`][baclib.seq.reads.ReadInfo] metadata accessors (`info`, `mate`, `orientation`,
+    `chemistry`, `is_long`, `run_id`, `run_name`, `is_paired`).
+    """
+
+    __slots__ = ()
+    _batch: Reads
+    info: Column[ReadInfo] = Column("infos", ReadInfo)
+
+    def __init__(
+        self,
+        id: bytes,
+        seq: Types.UInt8Array | bytes,
+        qual: Types.UInt8Array | bytes,
+        *,
+        mate: ReadMate = ReadMate.UNPAIRED,
+        orientation: PairOrientation = PairOrientation.NONE,
+        chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
+        is_long: bool | None = None,
+        run_id: int = 0,
+        run_name: bytes | str | None = None,
+    ) -> None:
+        seq_arr = self._coerce_u8(seq)
+        qual_arr = self._coerce_u8(qual)
+        if len(seq_arr) != len(qual_arr):
+            raise ValueError(f"Read seq length ({len(seq_arr)}) must match qual length ({len(qual_arr)}).")
+        word = ReadInfo.encode_base(
+            mate=mate,
+            orientation=orientation,
+            chemistry=chemistry,
+            is_long=is_long,
+            run_id=run_id,
+        )
+        self._bind_batch(
+            Reads(
+                ids=self._single_id_array(id),
+                seqs=seq_arr,
+                offsets=np.array([0], dtype=np.int32),
+                lengths=np.array([len(seq_arr)], dtype=np.int32),
+                quals=qual_arr,
+                infos=np.array([word], dtype=np.uint32),
+                run_names=Reads._coerce_run_names(run_name),
+            ),
+            0,
+        )
+
+    @property
+    def qual(self) -> Types.UInt8Array:
+        r"""Zero-copy 1D `uint8` numeric Phred quality array view (`0..93`)."""
+        off = int(self._batch.offsets[self._index])
+        return self._batch.quals[off : off + int(self._batch.lengths[self._index])]
+
+    @property
+    def mate(self) -> ReadMate:
+        r"""Template mate role (`UNPAIRED`, `R1`, or `R2`)."""
+        return ReadMate(ReadInfo.MATE.extract(int(self._batch.infos[self._index])))
+
+    @property
+    def orientation(self) -> PairOrientation:
+        r"""Expected pair orientation (`NONE`, `FR`, `RF`, or `FF`)."""
+        return PairOrientation(ReadInfo.ORIENTATION.extract(int(self._batch.infos[self._index])))
+
+    @property
+    def chemistry(self) -> ReadChemistry:
+        r"""Sequencing chemistry / platform enum."""
+        return ReadChemistry(ReadInfo.CHEMISTRY.extract(int(self._batch.infos[self._index])))
+
+    @property
+    def is_long(self) -> bool:
+        r"""Whether this read belongs to a long-read regime."""
+        return bool(ReadInfo.IS_LONG.extract(int(self._batch.infos[self._index])))
+
+    @property
+    def run_id(self) -> int:
+        r"""0-based run/file provenance index (`0..127`) into `Reads.run_names`."""
+        return ReadInfo.RUN_ID.extract(int(self._batch.infos[self._index]))
+
+    @property
+    def run_name(self) -> bytes:
+        r"""Provenance name from `Reads.run_names[self.run_id]`, or `b""` if unnamed."""
+        rn = self._batch.run_names
+        rid = self.run_id
+        return bytes(rn[rid]) if 0 <= rid < len(rn) else b""
+
+    @property
+    def is_paired(self) -> bool:
+        r"""Whether this read currently has an intact adjacent mate in its parent `Reads` batch."""
+        infos = self._batch.infos
+        idx = self._index
+        w = int(infos[idx])
+        tag = ReadInfo.PAIR_TAG.extract(w)
+        if tag == 0:
+            return False
+        m = ReadInfo.MATE.extract(w)
+        if m == ReadMate.R1 and idx + 1 < len(infos):
+            w2 = int(infos[idx + 1])
+            return ReadInfo.MATE.extract(w2) == ReadMate.R2 and ReadInfo.PAIR_TAG.extract(w2) == tag
+        if m == ReadMate.R2 and idx > 0:
+            w1 = int(infos[idx - 1])
+            return ReadInfo.MATE.extract(w1) == ReadMate.R1 and ReadInfo.PAIR_TAG.extract(w1) == tag
+        return False
+
+
+class Reads(Seqs[Read]):
+    r"""Ragged Structure-of-Arrays (SoA) batch of sequencing reads for a single sample or hybrid run set.
+
+    Subclasses [`Seqs`][baclib.seq.models.Seqs] with a base-aligned flat `quals` tape storing numeric
+    Phred scores $Q_j \in [0, 93]$ ($Q_j = -10 \log_{10} P_{\mathrm{err}, j}$), a per-read 32-bit
+    [`ReadInfo`][baclib.seq.reads.ReadInfo] column (`infos`) encoding mate role, pair orientation,
+    sequencing chemistry, long/short regime, run ID, and adjacent mate linkage, and a shared
+    `run_names` table for multi-file provenance.
+
+    Because `Reads` subclasses `Seqs`, single-end, lockstep paired-end (`[R1_0, R2_0, ...]`),
+    orphan-filtered, and hybrid short+long sample batches pass transparently through every
+    `Tool[Seqs, ...]` in `baclib` (seeders, sketchers, aligners, pileup/variant callers,
+    [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner], and `.bacz`
+    [`BatchStore`][baclib.io.store.BatchStore]).
+
+    Attributes:
+        quals: Flat contiguous 1D `uint8` array of numeric Phred quality scores (`0..93`) aligned
+            byte-for-byte with inherited `seqs` (`len(quals) == len(seqs)`).
+        infos: Per-read 1D `uint32` array of bit-packed [`ReadInfo`][baclib.seq.reads.ReadInfo]
+            words (`len(infos) == len(offsets)`).
+        run_names: Shared fixed-width `BytesArray` naming source runs `0..K-1` referenced by
+            `ReadInfo.RUN_ID`.
+
+    References:
+        - Ewing, B., & Green, P. (1998). Base-calling of automated sequencer traces using Phred.
+          II. Error probabilities. *Genome Research*, 8(3), 186-194.
+        - Edgar, R. C., & Flyvbjerg, H. (2015). Error filtering, pair assembly and error correction
+          for next-generation sequencing reads. *Bioinformatics*, 31(21), 3476-3482.
+
+    Examples:
+        Construct reads from FASTQ Phred+33 ASCII qualities, reverse-complement sequences and
+        qualities jointly, and filter by expected error count:
+
+        ```python
+        import numpy as np
+        from baclib.seq.reads import Reads
+
+        reads = Reads.from_parts(
+            [b"read_hq", b"read_lq"],
+            [b"ATGCGCTA", b"ATGCGCTA"],
+            [b"IIIIIHHH", b"!!######"],
+            phred_offset=33,
+        )
+        rc = reads.reverse_complement()
+        assert bytes(rc[0].seq) == b"TAGCGCAT"
+        assert np.array_equal(rc[0].qual, reads[0].qual[::-1])
+        clean = reads.filter_by_qual(min_mean_qual=30.0, max_expected_errors=0.05)
+        assert len(clean) == 1 and bytes(clean[0].id) == b"read_hq"
+        ```
+    """
+
+    _ragged_fields: ClassVar[tuple[str, ...]] = ("seqs", "quals")
+    _shared_fields: ClassVar[tuple[str, ...]] = ("run_names",)
+    _view_type: ClassVar[type[Any] | None] = Read
+    PHRED_ERR_LUT: ClassVar[Types.Float64Array] = Types._locked(10.0 ** (-np.arange(256, dtype=np.float64) / 10.0))
+
+    quals: Types.UInt8Array = field(default_factory=lambda: Types.EMPTY_U8)
+    infos: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
+    run_names: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)
+
+    def __post_init__(self) -> None:
+        r"""Validate `quals` and `infos` alignment, defaulting empty `infos` to all-zero `uint32`."""
+        if len(self.quals) != len(self.seqs):
+            raise ValueError(f"Reads.quals length ({len(self.quals)}) must match seqs length ({len(self.seqs)}).")
+        n = len(self.offsets)
+        if len(self.infos) == 0 and n > 0:
+            object.__setattr__(self, "infos", np.zeros(n, dtype=np.uint32))
+        elif len(self.infos) != n:
+            raise ValueError(f"Reads.infos length ({len(self.infos)}) must match offsets length ({n}).")
+
+    @staticmethod
+    def _coerce_run_names(
+        run_name: bytes | str | Sequence[bytes | str] | Types.BytesArray | None,
+    ) -> Types.BytesArray:
+        if run_name is None:
+            return Types.EMPTY_BYTES
+        if isinstance(run_name, (bytes, bytearray, memoryview)):
+            raw = bytes(run_name)
+            return np.array([raw], dtype=f"|S{max(len(raw), 1)}")
+        if isinstance(run_name, str):
+            raw = run_name.encode("utf-8")
+            return np.array([raw], dtype=f"|S{max(len(raw), 1)}")
+        if isinstance(run_name, np.ndarray) and run_name.dtype.kind == "S":
+            arr = np.ascontiguousarray(run_name).ravel()
+            return arr.astype("|S1") if arr.dtype.itemsize == 0 else arr
+        items = [r.encode("utf-8") if isinstance(r, str) else bytes(r) for r in run_name]
+        if not items:
+            return Types.EMPTY_BYTES
+        arr = np.array(items, dtype="S")
+        return arr.astype("|S1") if arr.dtype.itemsize == 0 else arr
+
+    @staticmethod
+    def strip_mate_suffix(raw_id: bytes) -> bytes:
+        r"""Strip a trailing `/1` or `/2` mate suffix when present (leaving stems of length `>= 1`)."""
+        if len(raw_id) >= 3 and raw_id[-2] == 47 and raw_id[-1] in (49, 50):
+            return raw_id[:-2]
+        return raw_id
+
+    @staticmethod
+    def mates_match_bytes(id1: bytes, id2: bytes) -> bool:
+        r"""Return `True` if two truncated read IDs match directly or up to `/1`/`/2` or `.1`/`.2` suffixes."""
+        if id1 == id2:
+            return True
+        if id1.endswith(b"/1") and id2.endswith(b"/2") and len(id1) > 2 and id1[:-2] == id2[:-2]:
+            return True
+        return bool(id1.endswith(b".1") and id2.endswith(b".2") and len(id1) > 2 and id1[:-2] == id2[:-2])
+
+    @classmethod
+    def from_seqs(
+        cls,
+        seqs: Seqs[Any],
+        *,
+        default_qual: int = 40,
+        chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
+        is_long: bool | None = None,
+        run_name: bytes | str | None = None,
+    ) -> Self:
+        r"""Promote a [`Seqs`][baclib.seq.models.Seqs] batch into `Reads` with uniform Phred quality and metadata."""
+        rn = cls._coerce_run_names(run_name)
+        base_word = ReadInfo.encode_base(chemistry=chemistry, is_long=is_long)
+        if isinstance(seqs, cls):
+            if base_word == 0 and len(rn) == 0:
+                return seqs
+            infos = np.full(len(seqs), np.uint32(base_word), dtype=np.uint32) if base_word != 0 else seqs.infos
+            return seqs.replace(infos=infos, run_names=rn if len(rn) > 0 else seqs.run_names)
+        q_val = np.uint8(min(max(int(default_qual), 0), 93))
+        infos = np.full(len(seqs), np.uint32(base_word), dtype=np.uint32)
+        s, e = seqs.active_bounds
+        if s == 0 and e == len(seqs.seqs):
+            return cls(
+                ids=seqs.ids,
+                seqs=seqs.seqs,
+                offsets=seqs.offsets,
+                lengths=seqs.lengths,
+                quals=np.full(len(seqs.seqs), q_val, dtype=np.uint8),
+                infos=infos,
+                run_names=rn,
+            )
+        re_offs = cls.lengths_to_offsets(seqs.lengths)
+        return cls(
+            ids=seqs.ids,
+            seqs=seqs.seqs[s:e],
+            offsets=re_offs,
+            lengths=seqs.lengths,
+            quals=np.full(e - s, q_val, dtype=np.uint8),
+            infos=infos,
+            run_names=rn,
+        )
+
+    @classmethod
+    def from_parts(
+        cls,
+        ids: Sequence[bytes] | Types.BytesArray,
+        seq_parts: Sequence[bytes],
+        qual_parts: Sequence[bytes | Types.UInt8Array] | None = None,
+        *,
+        infos: Types.UInt32Array | None = None,
+        chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
+        is_long: bool | None = None,
+        run_name: bytes | str | None = None,
+        normalize: bool = False,
+        uppercase: bool = True,
+        phred_offset: int = 0,
+        default_qual: int = 40,
+    ) -> Self:
+        r"""Pack aligned `ids`, `seq_parts`, `qual_parts`, and optional `ReadInfo` metadata into a `Reads` batch."""
+        base = Seqs.from_parts(ids, seq_parts, normalize=normalize, uppercase=uppercase)
+        rn = cls._coerce_run_names(run_name)
+        if qual_parts is None:
+            out = cls.from_seqs(
+                base, default_qual=default_qual, chemistry=chemistry, is_long=is_long, run_name=run_name
+            )
+            return out if infos is None else out.replace(infos=infos)
+        if len(qual_parts) != len(seq_parts):
+            raise ValueError(f"qual_parts length ({len(qual_parts)}) must match seq_parts length ({len(seq_parts)}).")
+        if len(base) == 0:
+            return cls.empty().replace(run_names=rn)
+        q_chunks = [
+            (
+                Seqs.normalize_seq_bytes(bytes(q), uppercase=False)
+                if (normalize and isinstance(q, (bytes, bytearray)))
+                else (q if isinstance(q, (bytes, bytearray, memoryview)) else np.asarray(q, dtype=np.uint8).tobytes())
+            )
+            for q in qual_parts
+        ]
+        raw_q = np.frombuffer(bytearray().join(q_chunks), dtype=np.uint8)
+        if len(raw_q) != len(base.seqs):
+            raise ValueError(f"Concatenated qual length ({len(raw_q)}) must match seq length ({len(base.seqs)}).")
+        quals = (
+            np.clip(raw_q.astype(np.int16) - np.int16(phred_offset), 0, 93).astype(np.uint8)
+            if phred_offset != 0
+            else raw_q.copy()
+        )
+        if infos is None:
+            word = np.uint32(ReadInfo.encode_base(chemistry=chemistry, is_long=is_long))
+            info_arr = np.full(len(base), word, dtype=np.uint32)
+        else:
+            info_arr = infos
+        return cls(
+            ids=base.ids,
+            seqs=base.seqs,
+            offsets=base.offsets,
+            lengths=base.lengths,
+            quals=quals,
+            infos=info_arr,
+            run_names=rn,
+        )
+
+    @classmethod
+    def from_paired(
+        cls,
+        r1: Seqs[Any],
+        r2: Seqs[Any],
+        *,
+        default_qual: int = 40,
+        orientation: PairOrientation = PairOrientation.FR,
+        chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
+        is_long: bool | None = None,
+        run_name: bytes | str | None = None,
+        validate_mates: bool = True,
+    ) -> Self:
+        r"""Interleave equal-length `r1` and `r2` batches into lockstep paired `Reads` with shared `PAIR_TAG`s.
+
+        Validates mate-ID synchronization (allowing identical IDs, `/1`/`/2`, or `.1`/`.2` pairs) and
+        strips trailing `/1` and `/2` suffixes so both mates share one canonical template identifier.
+
+        Args:
+            r1: Forward (`R1`) read or sequence batch.
+            r2: Reverse (`R2`) read or sequence batch of equal length.
+            default_qual: Uniform Phred score used when promoting plain `Seqs` without qualities.
+            orientation: Expected library mate orientation (defaults to `PairOrientation.FR`).
+            chemistry: Sequencing platform / chemistry enum (defaults to `ReadChemistry.UNKNOWN`).
+            is_long: Optional explicit long-read flag (defaults to `chemistry.is_long_default`).
+            run_name: Optional run/lane provenance label stored in `Reads.run_names`.
+            validate_mates: When `True` (default), verify that `r1[i].id` and `r2[i].id` match.
+
+        Returns:
+            Interleaved `Reads` batch of length `2 * len(r1)` (`[R1_0, R2_0, ...]`).
+
+        Raises:
+            ValueError: If `len(r1) != len(r2)` or any pair fails mate-ID validation.
+        """
+        b1 = cls.from_seqs(r1, default_qual=default_qual)
+        b2 = cls.from_seqs(r2, default_qual=default_qual)
+        n = len(b1)
+        if len(b2) != n:
+            raise ValueError(f"Paired R1 ({n}) and R2 ({len(b2)}) batches must have equal length.")
+        rn = cls._coerce_run_names(run_name)
+        if n == 0:
+            return cls.empty().replace(run_names=rn)
+        id_out: list[bytes] = []
+        for i in range(n):
+            k1, k2 = bytes(b1.ids[i]), bytes(b2.ids[i])
+            if validate_mates and not cls.mates_match_bytes(k1, k2):
+                raise ValueError(f"Paired mate ID mismatch at pair {i}: {k1!r} vs {k2!r}.")
+            id_out.append(cls.strip_mate_suffix(k1))
+            id_out.append(cls.strip_mate_suffix(k2))
+        stacked = super().concat((b1, b2))
+        order = np.empty(2 * n, dtype=np.int32)
+        order[0::2] = np.arange(n, dtype=np.int32)
+        order[1::2] = np.arange(n, 2 * n, dtype=np.int32)
+        inter = super(Reads, stacked)._get_slice(order)
+        id_arr = np.array(id_out, dtype="S")
+        if id_arr.dtype.itemsize == 0:
+            id_arr = id_arr.astype("|S1")
+        pair_infos = ReadInfo.make_paired_infos(
+            n,
+            orientation=orientation,
+            chemistry=chemistry,
+            is_long=is_long,
+        )
+        return cls(
+            ids=id_arr,
+            seqs=inter.seqs,
+            offsets=inter.offsets,
+            lengths=inter.lengths,
+            quals=inter.quals,
+            infos=pair_infos,
+            run_names=rn,
+        )
+
+    # Bit-Packed Metadata Properties & Selectors -----------------------------------------------------------------------
+    @property
+    def mates(self) -> Types.UInt8Array:
+        r"""Per-read [`ReadMate`][baclib.seq.reads.ReadMate] codes (`uint8`: `0=UNPAIRED`, `1=R1`, `2=R2`)."""
+        return ReadInfo.MATE.extract_array(self.infos).astype(np.uint8)
+
+    @property
+    def orientations(self) -> Types.UInt8Array:
+        r"""Per-read [`PairOrientation`][baclib.seq.reads.PairOrientation] codes (`uint8`)."""
+        return ReadInfo.ORIENTATION.extract_array(self.infos).astype(np.uint8)
+
+    @property
+    def chemistries(self) -> Types.UInt8Array:
+        r"""Per-read [`ReadChemistry`][baclib.seq.reads.ReadChemistry] codes (`uint8`)."""
+        return ReadInfo.CHEMISTRY.extract_array(self.infos).astype(np.uint8)
+
+    @property
+    def run_ids(self) -> Types.UInt8Array:
+        r"""Per-read 7-bit run provenance indices (`uint8`, `0..127`) into `self.run_names`."""
+        return ReadInfo.RUN_ID.extract_array(self.infos).astype(np.uint8)
+
+    @property
+    def is_long_mask(self) -> Types.BoolArray:
+        r"""Per-read boolean mask flagging long-read records (`ReadInfo.IS_LONG == 1`)."""
+        return ReadInfo.IS_LONG.extract_array(self.infos) != 0
+
+    @property
+    def pair_mask(self) -> Types.BoolArray:
+        r"""Per-read boolean mask flagging reads participating in an intact adjacent `(R1, R2)` pair."""
+        n = len(self)
+        if n < 2:
+            return np.zeros(n, dtype=np.bool_)
+        starts = ReadInfo.intact_pair_starts(self.infos)
+        mask = np.zeros(n, dtype=np.bool_)
+        mask[:-1] |= starts
+        mask[1:] |= starts
+        return mask
+
+    @property
+    def n_pairs(self) -> int:
+        r"""Number of intact adjacent `(R1, R2)` template pairs in this batch."""
+        return int(np.count_nonzero(ReadInfo.intact_pair_starts(self.infos)))
+
+    @property
+    def n_templates(self) -> int:
+        r"""Total number of physical DNA templates (intact pairs counted once plus unpaired/orphan reads)."""
+        return len(self) - self.n_pairs
+
+    @property
+    def r1(self) -> Self:
+        r"""Sub-batch of forward (`R1`) mates from intact pairs, ordered 1-to-1 with `self.r2`."""
+        if len(self) < 2:
+            return self._empty_preserving_shared()
+        starts = np.flatnonzero(ReadInfo.intact_pair_starts(self.infos)).astype(np.int32)
+        return self._get_slice(starts)
+
+    @property
+    def r2(self) -> Self:
+        r"""Sub-batch of reverse (`R2`) mates from intact pairs, ordered 1-to-1 with `self.r1`."""
+        if len(self) < 2:
+            return self._empty_preserving_shared()
+        starts = np.flatnonzero(ReadInfo.intact_pair_starts(self.infos)).astype(np.int32)
+        return self._get_slice(starts + np.int32(1))
+
+    @property
+    def paired(self) -> Self:
+        r"""Sub-batch retaining only intact adjacent `(R1, R2)` paired templates."""
+        mask = self.pair_mask
+        return self if bool(np.all(mask)) else self._get_slice(mask)
+
+    @property
+    def unpaired(self) -> Self:
+        r"""Sub-batch retaining only single-end, long-read, and orphaned singleton reads."""
+        mask = ~self.pair_mask
+        return self if bool(np.all(mask)) else self._get_slice(mask)
+
+    # Slicing, Multi-Run Concatenation, & Quality Operations -----------------------------------------------------------
+    def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
+        if isinstance(item, slice) and item.step in (None, 1):
+            return super()._get_slice(item)
+        indices = self._normalize_indices(item)
+        sub = super()._get_slice(indices)
+        if len(sub) == 0:
+            return sub
+        cleaned = ReadInfo.clear_orphaned_pair_tags(self.infos, indices)
+        return sub if np.array_equal(cleaned, sub.infos) else sub.replace(infos=cleaned)
+
+    @classmethod
+    def concat(cls, batches: Iterable[Self]) -> Self:
+        r"""Concatenate `Reads` batches, auto-merging distinct `run_names` and remapping 7-bit `RUN_ID`s."""
+        all_b = list(batches)
+        if not (batches_list := [b for b in all_b if len(b) > 0]):
+            return all_b[0]._empty_preserving_shared() if all_b else cls.empty()
+        if len(batches_list) == 1:
+            return batches_list[0]
+
+        first_rn = batches_list[0].run_names
+        same_rn = all(np.array_equal(b.run_names, first_rn) for b in batches_list[1:])
+        if same_rn:
+            merged_rn = first_rn
+            remapped_infos: list[Types.UInt32Array] = [b.infos for b in batches_list]
+        else:
+            name_to_id: dict[bytes, int] = {}
+            merged_list: list[bytes] = []
+            remapped_infos = []
+            clear_run = np.uint32(~ReadInfo.RUN_ID.mask & 0xFFFFFFFF)
+            for b in batches_list:
+                rids = ReadInfo.RUN_ID.extract_array(b.infos)
+                lut = np.zeros(128, dtype=np.uint32)
+                if len(b.run_names) > 0:
+                    for old_id, raw_n in enumerate(b.run_names):
+                        key = bytes(raw_n)
+                        if key not in name_to_id:
+                            if len(merged_list) >= 128:
+                                raise ValueError("Reads.concat supports at most 128 distinct run_names per sample.")
+                            name_to_id[key] = len(merged_list)
+                            merged_list.append(key)
+                        lut[old_id] = np.uint32(ReadInfo.RUN_ID.pack(name_to_id[key]))
+                else:
+                    if b"" not in name_to_id:
+                        if len(merged_list) >= 128:
+                            raise ValueError("Reads.concat supports at most 128 distinct run_names per sample.")
+                        name_to_id[b""] = len(merged_list)
+                        merged_list.append(b"")
+                    lut[:] = np.uint32(ReadInfo.RUN_ID.pack(name_to_id[b""]))
+                remapped_infos.append((b.infos & clear_run) | lut[rids])
+            merged_rn = cls._coerce_run_names(merged_list)
+
+        out = super().concat(batches_list)
+        infos_cat = np.concatenate(remapped_infos) if not same_rn else out.infos.copy()
+        clear_tag = np.uint32(~ReadInfo.PAIR_TAG.mask & 0xFFFFFFFF)
+        boundary_fixed = False
+        pos = 0
+        for idx in range(len(batches_list) - 1):
+            b_prev, b_next = batches_list[idx], batches_list[idx + 1]
+            pos += len(b_prev)
+            w_prev, w_next = int(infos_cat[pos - 1]), int(infos_cat[pos])
+            tag_prev = ReadInfo.PAIR_TAG.extract(w_prev)
+            if (
+                tag_prev != 0
+                and ReadInfo.MATE.extract(w_prev) == ReadMate.R1
+                and ReadInfo.MATE.extract(w_next) == ReadMate.R2
+                and ReadInfo.PAIR_TAG.extract(w_next) == tag_prev
+                and not cls.mates_match_bytes(bytes(b_prev.ids[-1]), bytes(b_next.ids[0]))
+            ):
+                if not infos_cat.flags.writeable:
+                    infos_cat = infos_cat.copy()
+                infos_cat[pos - 1] &= clear_tag
+                infos_cat[pos] &= clear_tag
+                boundary_fixed = True
+
+        if same_rn and not boundary_fixed:
+            return out
+        return out.replace(infos=infos_cat, run_names=merged_rn)
+
+    def extract(
+        self,
+        indices: Types.Int32Array,
+        starts: Types.Int32Array,
+        ends: Types.Int32Array,
+        strands: Types.Int8Array,
+        new_ids: tuple[bytes, ...] | Types.BytesArray | list[bytes] | None = None,
+        *,
+        alphabet: Alphabet = Alphabet.DNA,
+    ) -> Reads:
+        r"""Extract oriented read sub-sequences together with strand-aligned Phred qualities and metadata."""
+        base = super().extract(indices, starts, ends, strands, new_ids=new_ids, alphabet=alphabet)
+        if len(base) == 0:
+            return self._empty_preserving_shared()
+        out_q = NativeSeq.reads_extract_quals(
+            self.quals, self.offsets, self.lengths, indices, starts, ends, strands, base.offsets, base.lengths
+        )
+        idx_i32 = np.ascontiguousarray(indices, dtype=np.int32)
+        out_infos = ReadInfo.clear_orphaned_pair_tags(self.infos, idx_i32)
+        return Reads(
+            ids=base.ids,
+            seqs=base.seqs,
+            offsets=base.offsets,
+            lengths=base.lengths,
+            quals=out_q,
+            infos=out_infos,
+            run_names=self.run_names,
+        )
+
+    def reverse_complement(self, alphabet: Alphabet = Alphabet.DNA) -> Reads:
+        r"""Return a new `Reads` batch with sequences reverse-complemented and quality arrays reversed."""
+        if (n := len(self)) == 0:
+            return self._empty_preserving_shared()
+        base = super().reverse_complement(alphabet=alphabet)
+        out_q = NativeSeq.reads_extract_quals(
+            self.quals,
+            self.offsets,
+            self.lengths,
+            np.arange(n, dtype=np.int32),
+            np.zeros(n, dtype=np.int32),
+            self.lengths,
+            np.full(n, Strand.REVERSE, dtype=np.int8),
+            base.offsets,
+            base.lengths,
+        )
+        return Reads(
+            ids=base.ids,
+            seqs=base.seqs,
+            offsets=base.offsets,
+            lengths=base.lengths,
+            quals=out_q,
+            infos=self.infos,
+            run_names=self.run_names,
+        )
+
+    @property
+    def mean_quals(self) -> Types.Float32Array:
+        r"""Per-read arithmetic mean Phred quality score $\frac{1}{L_i}\sum_{j=0}^{L_i-1} Q_{i,j}$ (`float32`)."""
+        return NativeSeq.reads_qc_stats(
+            self.quals, self.offsets, self.lengths, self.PHRED_ERR_LUT, want_means=True, want_ees=False
+        )[0]
+
+    @property
+    def expected_errors(self) -> Types.Float32Array:
+        r"""Per-read expected base-call error count $E_i = \sum_{j=0}^{L_i-1} 10^{-Q_{i,j} / 10}$ (`float32`)."""
+        return NativeSeq.reads_qc_stats(
+            self.quals, self.offsets, self.lengths, self.PHRED_ERR_LUT, want_means=False, want_ees=True
+        )[1]
+
+    def filter_by_qual(
+        self,
+        *,
+        min_mean_qual: float = 0.0,
+        max_expected_errors: float | None = None,
+        min_length: int = 1,
+        keep_orphans: bool = True,
+    ) -> Self:
+        r"""Filter reads by minimum length, mean Phred quality, and/or maximum expected error count.
+
+        Evaluates only the requested quality statistics in a single parallel Rust SIMD pass over
+        `self.quals` in $O(\sum_i L_i / P)$ time. When `keep_orphans=True` (default), a passing mate
+        whose partner fails QC survives as an unpaired singleton (with `PAIR_TAG` cleared to `0`);
+        when `keep_orphans=False`, both mates of any intact pair must pass QC to be retained.
+
+        Args:
+            min_mean_qual: Minimum arithmetic mean Phred quality score required to retain a read.
+            max_expected_errors: Optional upper bound on per-read expected errors.
+            min_length: Minimum read length in nucleotides. Defaults to `1`.
+            keep_orphans: Whether passing mates of failed partners survive as unpaired singletons.
+
+        Returns:
+            Filtered [`Reads`][baclib.seq.reads.Reads] batch containing only passing reads.
+        """
+        if len(self) == 0:
+            return self
+        keep = self.lengths >= int(min_length)
+        if min_mean_qual > 0.0 or max_expected_errors is not None:
+            means, ees = NativeSeq.reads_qc_stats(
+                self.quals,
+                self.offsets,
+                self.lengths,
+                self.PHRED_ERR_LUT,
+                want_means=(min_mean_qual > 0.0),
+                want_ees=(max_expected_errors is not None),
+            )
+            if min_mean_qual > 0.0:
+                keep &= means >= np.float32(min_mean_qual)
+            if max_expected_errors is not None:
+                keep &= ees <= np.float32(max_expected_errors)
+        if not keep_orphans and len(self) >= 2:
+            starts = ReadInfo.intact_pair_starts(self.infos)
+            if bool(np.any(starts)):
+                both_ok = keep[:-1] & keep[1:]
+                drop_p = starts & ~both_ok
+                keep = keep.copy()
+                keep[:-1] &= ~drop_p
+                keep[1:] &= ~drop_p
+        return self if bool(np.all(keep)) else self._get_slice(keep)

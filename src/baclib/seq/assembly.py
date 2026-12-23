@@ -77,8 +77,8 @@ import numpy as np
 
 from baclib._native.loader import Native
 from baclib.bitfield import BitField
+from baclib.coloring import ColoredBase, ColorSets
 from baclib.graph.models import Edge, Graph, Graphs, Node
-from baclib.math.sparse import CSRMatrix
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.genome import AnnotatedSeqs, Genomes
 from baclib.seq.models import FeatureKey, Features, Seqs
@@ -355,7 +355,7 @@ class Assembly(Graph["Assemblies"]):
 
     @property
     def color_ids(self) -> Types.UInt32Array:
-        r"""Zero-copy 1D `uint32` view of row indices into [`Assemblies.color_sets`][baclib.seq.assembly.Assemblies.color_sets]."""
+        r"""Zero-copy 1D `uint32` view of row indices into `Assemblies.color_sets` ([`ColorSets`][baclib.coloring.ColorSets])."""
         return self._node_slice(self._batch.color_ids)
 
     @property
@@ -372,7 +372,7 @@ class Assembly(Graph["Assemblies"]):
         return b.paths[int(b.path_offsets[self._index]) : int(b.path_offsets[self._index + 1])]
 
 
-class Assemblies(Graphs[Assembly]):
+class Assemblies(Graphs[Assembly], ColoredBase):
     r"""CSR-native Structure-of-Arrays (SoA) batch of compacted bidirected contig assembly graphs.
 
     Stores one or more microbial assembly graphs (or colored compacted de Bruijn pangenome
@@ -403,10 +403,8 @@ class Assemblies(Graphs[Assembly]):
             paths and `W` haplotype walks across all assemblies.
         path_offsets: 1D `uint32` CSR pointer array of length `len(self) + 1` partitioning
             `paths` across individual assemblies.
-        color_meta: 2-element `int32` array `(n_color_sets, n_colors)` describing the shape of
-            the shared color-set matrix.
-        cs_indptr: 1D `int32` CSR row pointers for the shared binary color-set matrix.
-        cs_indices: 1D `int32` CSR column indices (sample/genome color IDs) for `color_sets`.
+        color_sets: Shared [`ColorSets`][baclib.coloring.ColorSets] table of unique sorted
+            unitig sample/genome color subsets.
 
     Examples:
         Wrap a circular plasmid sequence and inspect its topology and GC fraction:
@@ -424,13 +422,10 @@ class Assemblies(Graphs[Assembly]):
         ```
     """
 
-    EMPTY_COLOR_CSR: ClassVar[CSRMatrix] = CSRMatrix.empty(0, 0)
-
     _node_fields: ClassVar[tuple[str, ...]] = ("contigs", "contig_lengths", "kmer_counts", "depths", "color_ids")
     _edge_fields: ClassVar[tuple[str, ...]] = ("edge_cigars",)
     _aux_indptr_fields: ClassVar[tuple[tuple[str, str], ...]] = (("path_offsets", "paths"),)
     _record_fields: ClassVar[tuple[str, ...]] = ()
-    _shared_fields: ClassVar[tuple[str, ...]] = ("color_meta", "cs_indptr", "cs_indices")
     _view_type: ClassVar[type[Any] | None] = Assembly
 
     contigs: Seqs[Any] = field(default_factory=Seqs.empty)
@@ -441,10 +436,7 @@ class Assemblies(Graphs[Assembly]):
     edge_cigars: Cigars = field(default_factory=Cigars.empty)
     paths: ContigPaths = field(default_factory=ContigPaths.empty)
     path_offsets: Types.UInt32Array = field(default_factory=lambda: Types.ZERO_INDPTR_U32.copy())
-    color_meta: Types.Int32Array = field(default_factory=lambda: np.zeros(2, dtype=np.int32))
-    cs_indptr: Types.Int32Array = field(default_factory=lambda: Types.ZERO_INDPTR_I32.copy())
-    cs_indices: Types.Int32Array = field(default_factory=lambda: Types.EMPTY_I32)
-    _color_sets_cache: CSRMatrix | None = field(default=None, init=False, repr=False, compare=False, hash=False)
+    color_sets: ColorSets = field(default_factory=ColorSets.empty)
 
     def __post_init__(self) -> None:
         nv, ne, ng = len(self.node_types), len(self.edge_targets), max(len(self.node_offsets) - 1, 0)
@@ -465,10 +457,6 @@ class Assemblies(Graphs[Assembly]):
             object.__setattr__(self, "edge_cigars", Cigars.from_exact_matches(np.full(ne, -1, dtype=np.int32)))
         if len(self.path_offsets) != ng + 1:
             object.__setattr__(self, "path_offsets", np.zeros(ng + 1, dtype=np.uint32))
-        if len(self.color_meta) == 0:
-            object.__setattr__(self, "color_meta", np.zeros(2, dtype=np.int32))
-        if len(self.cs_indptr) == 0:
-            object.__setattr__(self, "cs_indptr", Types.ZERO_INDPTR_I32.copy())
         super().__post_init__()
 
     @property
@@ -489,33 +477,9 @@ class Assemblies(Graphs[Assembly]):
         r"""Boolean mask indicating which contig vertices carry a circular self-loop (`ContigNode.IS_CYCLE`)."""
         return ContigNode.IS_CYCLE.extract_array(self.node_types) != np.uint32(0)
 
-    @property
-    def color_sets(self) -> CSRMatrix:
-        r"""Lazily materialized binary [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of `(n_color_sets, n_colors)` unitig colors."""
-        if (cached := self._color_sets_cache) is not None:
-            return cached
-        nr, nc = int(self.color_meta[0]), int(self.color_meta[1])
-        ones = np.ones(len(self.cs_indices), dtype=np.float64)
-        cs = CSRMatrix(nr, nc, self.cs_indptr, self.cs_indices, ones) if (nr > 0 and nc > 0) else self.EMPTY_COLOR_CSR
-        object.__setattr__(self, "_color_sets_cache", cs)
-        return cs
-
-    @property
-    def is_colored(self) -> bool:
-        r"""Whether this assembly batch carries a non-empty colored de Bruijn graph color-set matrix."""
-        return int(self.color_meta[0]) > 0 and int(self.color_meta[1]) > 0
-
-    @property
-    def num_colors(self) -> int:
-        r"""Number of distinct sample or genome colors indexed by `color_sets`."""
-        return int(self.color_meta[1])
-
     @classmethod
-    def _make(cls, base: Any, nodes: Any, extras: Any, colors: Any, cache: CSRMatrix | None = None) -> Self:
-        inst = cls(*base, *nodes, *extras, *colors)
-        if cache is not None:
-            object.__setattr__(inst, "_color_sets_cache", cache)
-        return inst
+    def _make(cls, base: Any, nodes: Any, extras: Any, color_sets: ColorSets) -> Self:
+        return cls(*base, *nodes, *extras, color_sets)
 
     @staticmethod
     def _encode_node_types(
@@ -571,7 +535,7 @@ class Assemblies(Graphs[Assembly]):
         cigars: Cigars | None = None,
         paths: ContigPaths | None = None,
         color_ids: Types.UInt32Array | None = None,
-        color_sets: CSRMatrix | None = None,
+        color_sets: ColorSets | None = None,
         node_offsets: Types.UInt32Array | Sequence[int] | None = None,
         expand_twins: bool = True,
     ) -> Self:
@@ -604,8 +568,8 @@ class Assemblies(Graphs[Assembly]):
             paths: Optional [`ContigPaths`][baclib.seq.assembly.ContigPaths] scaffold paths
                 attached to the last assembly record in `node_offsets`.
             color_ids: Optional per-contig color-set row indices (`uint32`); defaults to zeros.
-            color_sets: Optional shared binary [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of
-                shape `(n_color_sets, n_colors)`.
+            color_sets: Optional shared [`ColorSets`][baclib.coloring.ColorSets] table of unique
+                sorted sample/genome color subsets.
             node_offsets: Optional monotonic `uint32` offsets partitioning `contigs` across
                 multiple assemblies; defaults to `[0, len(contigs)]` (one assembly).
             expand_twins: If `True`, synthesize reverse-complement twin arcs for every
@@ -635,7 +599,7 @@ class Assemblies(Graphs[Assembly]):
         """
         n_v = len(contigs)
         eff_paths = ContigPaths.empty() if paths is None else paths
-        cs = cls.EMPTY_COLOR_CSR if color_sets is None else color_sets
+        cs = ColorSets.empty() if color_sets is None else color_sets
         eff_no = (
             np.array([0, n_v], dtype=np.uint32)
             if node_offsets is None
@@ -645,14 +609,12 @@ class Assemblies(Graphs[Assembly]):
         p_offs = np.zeros(n_g + 1, dtype=np.uint32)
         if n_g > 0:
             p_offs[-1] = np.uint32(len(eff_paths))
-        c_meta = np.array([cs.n_rows, cs.n_cols], dtype=np.int32)
         if n_v == 0:
             e = Types.EMPTY_U32
             return cls._make(
                 (e, eff_no if n_g > 0 else np.zeros(2, dtype=np.uint32), Types.ZERO_INDPTR_U32.copy(), e, e),
                 (Seqs.empty(), Types.EMPTY_I32, e, Types.EMPTY_F32, e),
                 (Cigars.empty(), eff_paths, p_offs if n_g > 0 else np.zeros(2, dtype=np.uint32)),
-                (c_meta, cs.indptr, cs.indices),
                 cs,
             )
 
@@ -720,7 +682,6 @@ class Assemblies(Graphs[Assembly]):
             (nt, eff_no, ip, tg, et),
             (contigs, ctg_lens, kc, dp, cids),
             (out_cig, eff_paths, p_offs),
-            (c_meta, cs.indptr, cs.indices),
             cs,
         )
 
@@ -885,8 +846,7 @@ class Assemblies(Graphs[Assembly]):
             (new_nt, new_no, new_ip, new_tg, new_et),
             (ctgs, cl, kc, dp, cids),
             (new_cigs, pths, p_offs),
-            (self.color_meta, self.cs_indptr, self.cs_indices),
-            self._color_sets_cache,
+            self.color_sets,
         )
 
     def to_genomes(
@@ -1076,6 +1036,8 @@ class Assemblies(Graphs[Assembly]):
         c_lens = self.contig_lengths[s0:s1].astype(np.int64)
         circ = self.is_circular_nodes[s0:s1]
         asm_names = self.contigs.ids[s0:s1] if len(self.contigs) >= s1 else None
+        feat_cids = self.color_ids[s0:s1][eff_cidx] if (self.is_colored and len(eff_cidx) > 0) else None
+        feat_cs = self.color_sets if self.is_colored else None
 
         return Genomes._build_projected_batch(
             raw_ivs,
@@ -1085,6 +1047,8 @@ class Assemblies(Graphs[Assembly]):
             seqs=raw_seqs,
             names=asm_names,
             ids=ids,
+            color_ids=feat_cids,
+            color_sets=feat_cs,
             contig_lengths=c_lens,
             circular=circ,
             c_edge_indptr=c_ip,
@@ -1131,8 +1095,7 @@ class Assemblies(Graphs[Assembly]):
                     self.color_ids[n_s:n_e],
                 ),
                 (cigs, pths, p_offs),
-                (self.color_meta, self.cs_indptr, self.cs_indices),
-                self._color_sets_cache,
+                self.color_sets,
             )
 
         indices = self._normalize_indices(item)
@@ -1173,8 +1136,7 @@ class Assemblies(Graphs[Assembly]):
                 self.color_ids[n_idx],
             ),
             (cigs, pths, p_cnts),
-            (self.color_meta, self.cs_indptr, self.cs_indices),
-            self._color_sets_cache,
+            self.color_sets,
         )
 
     @classmethod
@@ -1219,6 +1181,5 @@ class Assemblies(Graphs[Assembly]):
             (nt, no, ip, tg, et),
             (ctgs, cl, kc, dp, cids),
             (cigs, pths, p_offs),
-            (b0.color_meta, b0.cs_indptr, b0.cs_indices),
-            b0._color_sets_cache,
+            b0.color_sets,
         )

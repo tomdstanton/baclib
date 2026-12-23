@@ -11,7 +11,7 @@ from baclib.types import Types
 
 
 class BlFastqParseResult(ctypes.Structure):
-    r"""C-ABI output struct for `bl_fastq_parse_4line`."""
+    r"""C-ABI output struct for `bl_fastq_read_*`."""
 
     _fields_ = (
         ("ok", ctypes.c_uint8),
@@ -22,6 +22,24 @@ class BlFastqParseResult(ctypes.Structure):
         ("quals", BlBuf),
         ("offsets", BlBuf),
         ("lengths", BlBuf),
+    )
+
+
+class BlFastqReadCfg(ctypes.Structure):
+    r"""C-ABI configuration struct for `bl_fastq_read_*` with optional Bloom sieving."""
+
+    _fields_ = (
+        ("flags", ctypes.c_uint8),
+        ("phred_offset", ctypes.c_int32),
+        ("max_records", ctypes.c_size_t),
+        ("max_bases", ctypes.c_size_t),
+        ("k", ctypes.c_size_t),
+        ("n_blocks", ctypes.c_size_t),
+        ("num_hashes", ctypes.c_size_t),
+        ("min_hits", ctypes.c_size_t),
+        ("seed_lut_ptr", ctypes.c_void_p),
+        ("comp_seed_lut_ptr", ctypes.c_void_p),
+        ("bloom_words_ptr", ctypes.c_void_p),
     )
 
 
@@ -102,7 +120,8 @@ class BlGfaParseResult(ctypes.Structure):
         ("n_color_classes", ctypes.c_size_t),
         ("num_colors", ctypes.c_size_t),
         ("color_ids", BlBuf),
-        ("cs_indptr", BlBuf),
+        ("cs_offsets", BlBuf),
+        ("cs_lengths", BlBuf),
         ("cs_indices", BlBuf),
     )
 
@@ -146,33 +165,38 @@ class NativeIO:
     r"""Static namespace wrapping `baclib-core` sequence & graph I/O codecs."""
 
     _bound_lib: ClassVar[ctypes.CDLL | None] = None
+    FASTQ_FALLBACK: ClassVar[int] = 0
+    FASTQ_OK: ClassVar[int] = 1
+    FASTQ_ERR_MATE: ClassVar[int] = 2
+    FQ_TRUNC_ID: ClassVar[int] = 1
+    FQ_UPPER: ClassVar[int] = 2
+    FQ_INTERLEAVED: ClassVar[int] = 4
+    FQ_VALIDATE_MATES: ClassVar[int] = 8
+    FQ_REQUIRE_BOTH: ClassVar[int] = 16
+    FQ_CANONICAL: ClassVar[int] = 32
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Never:
         raise TypeError("NativeIO is a static namespace class and cannot be instantiated.")
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
-        vp, sz, u8, i32, f32 = (
+        vp, sz, u8, f32 = (
             ctypes.c_void_p,
             ctypes.c_size_t,
             ctypes.c_uint8,
-            ctypes.c_int32,
             ctypes.c_float,
         )
         p_ann = ctypes.POINTER(BlAnnotatedParseResult)
         p_fq = ctypes.POINTER(BlFastqParseResult)
+        p_rcfg = ctypes.POINTER(BlFastqReadCfg)
         p_mot = ctypes.POINTER(BlMotifsParseResult)
         p_sz = ctypes.POINTER(sz)
         return (
-            ("bl_fastq_parse_4line", [vp, sz, u8, u8, i32, sz, p_fq], None),
-            ("bl_fastq_parse_4line_chunk", [vp, sz, u8, u8, i32, sz, sz, u8, p_sz, p_fq], None),
+            ("bl_fastq_read_chunk", [vp, sz, u8, p_rcfg, p_sz, p_fq], None),
+            ("bl_fastq_read_file", [vp, sz, p_rcfg, p_fq], None),
+            ("bl_fastq_read_paired_chunk", [vp, sz, u8, vp, sz, u8, p_rcfg, p_sz, p_sz, p_fq], None),
+            ("bl_fastq_read_paired_files", [vp, sz, vp, sz, p_rcfg, p_fq], None),
             ("bl_fastq_format_batch", [vp, sz, sz, vp, sz, vp, sz, vp, vp, u8, sz, u8, u8, u8], BlBuf),
-            (
-                "bl_fastq_sieve_chunk",
-                [vp, sz, u8, u8, u8, i32, sz, vp, vp, sz, u8, vp, sz, sz, sz, p_sz, p_fq],
-                None,
-            ),
-            ("bl_fastq_sieve_file", [vp, sz, u8, u8, i32, sz, vp, vp, sz, u8, vp, sz, sz, sz, p_fq], None),
             ("bl_fasta_parse", [vp, sz, u8, u8, sz, ctypes.POINTER(BlFastaParseResult)], None),
             ("bl_fasta_format_batch", [vp, sz, sz, vp, sz, vp, vp, u8, sz], BlBuf),
             ("bl_genbank_parse", [vp, sz, u8, sz, p_ann], None),
@@ -264,73 +288,118 @@ class NativeIO:
     @staticmethod
     def _unpack_fastq_result(
         res: BlFastqParseResult,
-    ) -> tuple[
-        bool, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array
-    ]:
+    ) -> tuple[int, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
         t = Native.take_array
         ids = t(res.ids, np.uint8)
         seqs = t(res.seqs, np.uint8)
         quals = t(res.quals, np.uint8)
         offs = t(res.offsets, np.int32)
         lens = t(res.lengths, np.int32)
-        ok, n_recs = bool(res.ok), int(res.n_records)
-        if not ok or n_recs == 0:
+        status, n_recs = int(res.ok), int(res.n_records)
+        if status != NativeIO.FASTQ_OK or n_recs == 0:
             e_u8, e_i32 = Types.EMPTY_U8, Types.EMPTY_I32
-            return ok, n_recs, int(res.max_id), e_u8, e_u8, e_u8, e_i32, e_i32
-        return True, n_recs, int(res.max_id), ids, seqs, quals, offs, lens
+            return status, n_recs, int(res.max_id), e_u8, e_u8, e_u8, e_i32, e_i32
+        return status, n_recs, int(res.max_id), ids, seqs, quals, offs, lens
 
-    @classmethod
-    def fastq_parse_4line(
-        cls,
-        u8_buf: Types.UInt8Array,
-        truncate_id: bool,
-        uppercase: bool,
+    @staticmethod
+    def make_read_cfg(
+        flags: int,
         phred_offset: int,
-        max_records: int,
-    ) -> tuple[
-        bool, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array
-    ]:
-        res = BlFastqParseResult()
-        cls._lib().bl_fastq_parse_4line(
-            Native.ptr(u8_buf),
-            len(u8_buf),
-            int(bool(truncate_id)),
-            int(bool(uppercase)),
-            int(phred_offset),
-            int(max_records),
-            ctypes.byref(res),
+        max_records: int = 0,
+        max_bases: int = 0,
+        *,
+        seed_lut: Types.UInt64Array | None = None,
+        comp_seed_lut: Types.UInt64Array | None = None,
+        k: int = 0,
+        bloom_words: Types.UInt64Array | None = None,
+        n_blocks: int = 0,
+        num_hashes: int = 0,
+        min_hits: int = 0,
+    ) -> BlFastqReadCfg:
+        use_bloom = bloom_words is not None and seed_lut is not None and min_hits > 0
+        return BlFastqReadCfg(
+            flags=int(flags),
+            phred_offset=int(phred_offset),
+            max_records=max(0, int(max_records)),
+            max_bases=max(0, int(max_bases)),
+            k=int(k) if use_bloom else 0,
+            n_blocks=int(n_blocks) if use_bloom else 0,
+            num_hashes=int(num_hashes) if use_bloom else 0,
+            min_hits=int(min_hits) if use_bloom else 0,
+            seed_lut_ptr=Native.ptr(seed_lut) if use_bloom and seed_lut is not None else 0,
+            comp_seed_lut_ptr=(
+                Native.ptr(comp_seed_lut)
+                if use_bloom and (flags & NativeIO.FQ_CANONICAL) and comp_seed_lut is not None
+                else 0
+            ),
+            bloom_words_ptr=Native.ptr(bloom_words) if use_bloom and bloom_words is not None else 0,
         )
-        return cls._unpack_fastq_result(res)
 
     @classmethod
-    def fastq_parse_4line_chunk(
-        cls,
-        u8_buf: Types.UInt8Array,
-        truncate_id: bool,
-        uppercase: bool,
-        phred_offset: int,
-        max_records: int,
-        max_bases: int,
-        eof: bool,
+    def fastq_read_chunk(
+        cls, u8_buf: Types.UInt8Array, eof: bool, cfg: BlFastqReadCfg
     ) -> tuple[
-        tuple[bool, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array],
+        tuple[int, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array],
         int,
     ]:
-        res = BlFastqParseResult()
-        consumed = ctypes.c_size_t(0)
-        cls._lib().bl_fastq_parse_4line_chunk(
+        res, consumed = BlFastqParseResult(), ctypes.c_size_t(0)
+        cls._lib().bl_fastq_read_chunk(
             Native.ptr(u8_buf),
             len(u8_buf),
-            int(bool(truncate_id)),
-            int(bool(uppercase)),
-            int(phred_offset),
-            max(0, int(max_records)),
-            max(0, int(max_bases)),
             int(bool(eof)),
+            ctypes.byref(cfg),
             ctypes.byref(consumed),
             ctypes.byref(res),
         )
         return cls._unpack_fastq_result(res), int(consumed.value)
+
+    @classmethod
+    def fastq_read_file(
+        cls, path_bytes: bytes, cfg: BlFastqReadCfg
+    ) -> tuple[int, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
+        pb = np.frombuffer(path_bytes, dtype=np.uint8)
+        res = BlFastqParseResult()
+        cls._lib().bl_fastq_read_file(Native.ptr(pb), len(pb), ctypes.byref(cfg), ctypes.byref(res))
+        return cls._unpack_fastq_result(res)
+
+    @classmethod
+    def fastq_read_paired_chunk(
+        cls,
+        u8_buf1: Types.UInt8Array,
+        eof1: bool,
+        u8_buf2: Types.UInt8Array,
+        eof2: bool,
+        cfg: BlFastqReadCfg,
+    ) -> tuple[
+        tuple[int, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array],
+        int,
+        int,
+    ]:
+        res, c1, c2 = BlFastqParseResult(), ctypes.c_size_t(0), ctypes.c_size_t(0)
+        cls._lib().bl_fastq_read_paired_chunk(
+            Native.ptr(u8_buf1),
+            len(u8_buf1),
+            int(bool(eof1)),
+            Native.ptr(u8_buf2),
+            len(u8_buf2),
+            int(bool(eof2)),
+            ctypes.byref(cfg),
+            ctypes.byref(c1),
+            ctypes.byref(c2),
+            ctypes.byref(res),
+        )
+        return cls._unpack_fastq_result(res), int(c1.value), int(c2.value)
+
+    @classmethod
+    def fastq_read_paired_files(
+        cls, path1_bytes: bytes, path2_bytes: bytes, cfg: BlFastqReadCfg
+    ) -> tuple[int, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
+        pb1, pb2 = np.frombuffer(path1_bytes, dtype=np.uint8), np.frombuffer(path2_bytes, dtype=np.uint8)
+        res = BlFastqParseResult()
+        cls._lib().bl_fastq_read_paired_files(
+            Native.ptr(pb1), len(pb1), Native.ptr(pb2), len(pb2), ctypes.byref(cfg), ctypes.byref(res)
+        )
+        return cls._unpack_fastq_result(res)
 
     @classmethod
     def fastq_format_batch(
@@ -665,7 +734,8 @@ class NativeIO:
             int(res.n_color_classes),
             int(res.num_colors),
             t(res.color_ids, np.uint32),
-            t(res.cs_indptr, np.int32),
+            t(res.cs_offsets, np.int32),
+            t(res.cs_lengths, np.int32),
             t(res.cs_indices, np.int32),
         )
 
@@ -705,9 +775,9 @@ class NativeIO:
         colored = bool(g._batch.is_colored)
         if colored:
             cids = np.ascontiguousarray(g.color_ids, dtype=np.uint32)
-            csr = g._batch.color_sets
-            cs_ip = np.ascontiguousarray(csr.indptr, dtype=np.int32)
-            cs_idx = np.ascontiguousarray(csr.indices, dtype=np.int32)
+            cs = g._batch.color_sets
+            cs_ip = np.ascontiguousarray(cs.indptr, dtype=np.int32)
+            cs_idx = np.ascontiguousarray(cs.active_colors, dtype=np.int32)
         else:
             cids = Types.EMPTY_U32
             cs_ip = Types.EMPTY_I32
@@ -774,90 +844,6 @@ class NativeIO:
             Native.ptr(p_lens),
         )
         return Native.take_buffer(buf) if as_buffer else Native.take_bytes(buf)
-
-    @classmethod
-    def fastq_sieve_chunk(
-        cls,
-        u8_buf: Types.UInt8Array,
-        eof: bool,
-        truncate_id: bool,
-        uppercase: bool,
-        phred_offset: int,
-        max_records: int,
-        seed_lut: Types.UInt64Array,
-        comp_seed_lut: Types.UInt64Array,
-        k: int,
-        canonical: bool,
-        bloom_words: Types.UInt64Array,
-        n_blocks: int,
-        num_hashes: int,
-        min_hits: int,
-    ) -> tuple[
-        tuple[bool, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array],
-        int,
-    ]:
-        res = BlFastqParseResult()
-        consumed = ctypes.c_size_t(0)
-        cls._lib().bl_fastq_sieve_chunk(
-            Native.ptr(u8_buf),
-            len(u8_buf),
-            int(bool(eof)),
-            int(bool(truncate_id)),
-            int(bool(uppercase)),
-            int(phred_offset),
-            int(max_records),
-            Native.ptr(seed_lut),
-            Native.ptr(comp_seed_lut) if canonical else 0,
-            int(k),
-            int(bool(canonical)),
-            Native.ptr(bloom_words),
-            int(n_blocks),
-            int(num_hashes),
-            int(min_hits),
-            ctypes.byref(consumed),
-            ctypes.byref(res),
-        )
-        return cls._unpack_fastq_result(res), int(consumed.value)
-
-    @classmethod
-    def fastq_sieve_file(
-        cls,
-        path_bytes: bytes,
-        truncate_id: bool,
-        uppercase: bool,
-        phred_offset: int,
-        max_records: int,
-        seed_lut: Types.UInt64Array,
-        comp_seed_lut: Types.UInt64Array,
-        k: int,
-        canonical: bool,
-        bloom_words: Types.UInt64Array,
-        n_blocks: int,
-        num_hashes: int,
-        min_hits: int,
-    ) -> tuple[
-        bool, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array
-    ]:
-        pb = np.frombuffer(path_bytes, dtype=np.uint8)
-        res = BlFastqParseResult()
-        cls._lib().bl_fastq_sieve_file(
-            Native.ptr(pb),
-            len(pb),
-            int(bool(truncate_id)),
-            int(bool(uppercase)),
-            int(phred_offset),
-            int(max_records),
-            Native.ptr(seed_lut),
-            Native.ptr(comp_seed_lut) if canonical else 0,
-            int(k),
-            int(bool(canonical)),
-            Native.ptr(bloom_words),
-            int(n_blocks),
-            int(num_hashes),
-            int(min_hits),
-            ctypes.byref(res),
-        )
-        return cls._unpack_fastq_result(res)
 
     # MEME & TRANSFAC Motif Codecs -------------------------------------------------------------------------------------
     @staticmethod

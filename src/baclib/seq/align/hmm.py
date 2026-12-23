@@ -91,6 +91,7 @@ from baclib._native.hmm import HmmerBankHandle, NativeHmm
 from baclib.interval import Interval, Intervals
 from baclib.pipeline import Tool
 from baclib.seq.align.anchors import Anchors
+from baclib.seq.align.base import AlignedBase
 from baclib.seq.align.cigar import Cigar, Cigars
 from baclib.seq.align.pairwise import PairwiseAlignments
 from baclib.seq.align.score import SubstitutionMatrix
@@ -732,7 +733,7 @@ class HmmHit(View["HmmHits"]):
         )
 
 
-class HmmHits(Batch[HmmHit]):
+class HmmHits(Batch[HmmHit], AlignedBase):
     r"""Relational Structure-of-Arrays (SoA) batch of HMMER 3.4 Plan-7 Profile-HMM domain hits.
 
     Stores one row per resolved protein domain occurrence alongside whole-sequence statistics,

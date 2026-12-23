@@ -3,7 +3,8 @@
 
 pub mod bloom;
 pub mod cbf;
+pub mod colors;
 pub mod index;
 pub mod sets;
 
-pub use {bloom::*, cbf::*, index::*, sets::*};
+pub use {bloom::*, cbf::*, colors::*, index::*, sets::*};

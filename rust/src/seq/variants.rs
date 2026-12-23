@@ -1,18 +1,45 @@
-//! Deterministic CIGAR variant extraction (`bl_variants_from_alignments`).
+//! Prokaryotic weighted, overlap-deduplicated variant caller (`bl_variants_from_alignments`)
+//! with `breseq` / Li (2011) Phred error-likelihood scoring and read-backed micro-haplotype phasing.
 
-use crate::seq::align::cigar::{
-    OP_D, OP_EQ, OP_I, OP_M, OP_N, OP_S, OP_X, cigar_span, step_len_usize, step_op,
+use crate::seq::align::pileup::coverage::add_pair_diff_spans;
+use crate::seq::align::pileup::extract::{
+    AlnExtractCfg, AlnTargetBuckets, BaseObs, IndelObs, TemplateExtractScratch,
 };
-use crate::seq::align::pileup::{left_align_deletion, left_align_insertion};
-use crate::soa::buf::{
-    BlAllelesResult, BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView, slice_or_empty,
-};
+use crate::seq::align::pileup::reconcile_pair_bases;
+use crate::soa::buf::{BlAllelesResult, BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView};
 use crate::soa::pool::parallel_map_init;
-use crate::soa::simd::{reverse_bytes_simd, reverse_complement_slice};
+
+mod phasing;
 
 pub use crate::seq::csq::*;
 
-// Deterministic CIGAR Variant Extraction (`Variants.from_alignments`) ------------------------------------------------
+use phasing::{
+    CandAllele, TemplateSpan, TplVarObs, emit_phased_target_variants, score_prokaryotic_qual,
+};
+
+pub const VAR_MODE_HAPLOID: u8 = 0;
+pub const VAR_MODE_CONTINUOUS: u8 = 1;
+
+pub const VAR_PHASE_NONE: u8 = 0;
+pub const VAR_PHASE_MICRO: u8 = 1;
+pub const VAR_PHASE_ALIGNMENT: u8 = 2;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BlVariantCallCfg {
+    pub prior: f64,
+    pub min_pident: f64,
+    pub min_qual: f64,
+    pub min_alt_count: f64,
+    pub min_af: f64,
+    pub edge_trim: usize,
+    pub phase_window: i32,
+    pub min_mapq: u8,
+    pub min_baseq: u8,
+    pub default_qual: u8,
+    pub mode: u8,
+    pub phasing: u8,
+}
 
 #[repr(C)]
 pub struct BlVariantsResult {
@@ -46,55 +73,145 @@ impl BlVariantsResult {
 }
 
 #[derive(Copy, Clone)]
-struct RawVarObs {
-    pos: i32,
-    ref_len: i32,
-    alt_off: u32,
-    alt_len: u32,
-    qual: u8,
-    aln_id: i32,
-}
-
-impl RawVarObs {
-    #[inline(always)]
-    fn alt_slice<'a>(&self, tape: &'a [u8]) -> &'a [u8] {
-        let s = self.alt_off as usize;
-        let e = s + (self.alt_len as usize);
-        &tape[s..e]
-    }
-}
-
-#[derive(Copy, Clone)]
-struct TargetVarMeta {
-    pos: i32,
-    ref_off: u32,
-    ref_len: u32,
-    alt_off: u32,
-    alt_len: u32,
-    qual: f32,
-    freq: f32,
-    depth: u32,
-    alt_depth: u32,
-    hap_id: i32,
+pub(crate) struct TargetVarMeta {
+    pub pos: i32,
+    pub ref_off: u32,
+    pub ref_len: u32,
+    pub alt_off: u32,
+    pub alt_len: u32,
+    pub qual: f32,
+    pub freq: f32,
+    pub depth: u32,
+    pub alt_depth: u32,
+    pub hap_id: i32,
 }
 
 #[derive(Default)]
-struct TargetVarsBatch {
-    vars: Vec<TargetVarMeta>,
-    ref_tape: Vec<u8>,
-    alt_tape: Vec<u8>,
+pub(crate) struct TargetVarsBatch {
+    pub vars: Vec<TargetVarMeta>,
+    pub ref_tape: Vec<u8>,
+    pub alt_tape: Vec<u8>,
+    pub n_haps: i32,
 }
 
 #[derive(Default)]
 struct VarWorkerScratch {
-    q_ori: Vec<u8>,
-    q_qual: Vec<u8>,
-    span_diff: Vec<i32>,
-    cov_arr: Vec<u32>,
-    raw: Vec<RawVarObs>,
+    extract: TemplateExtractScratch,
+    diff_w: Vec<f64>,
+    diff_wq: Vec<f64>,
+    cov_w: Vec<f64>,
+    cov_wq: Vec<f64>,
+    templates: Vec<TemplateSpan>,
+    raw: Vec<TplVarObs>,
     allele_tape: Vec<u8>,
 }
 
+#[inline]
+fn add_cov_interval(diff_w: &mut [f64], diff_wq: &mut [f64], s: usize, e: usize, w: f64, q: f64) {
+    if e > s && w > 0.0 {
+        diff_w[s] += w;
+        diff_w[e] -= w;
+        let wq = w * q;
+        diff_wq[s] += wq;
+        diff_wq[e] -= wq;
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn emit_snp_if_mismatch(
+    obs: BaseObs,
+    w: f64,
+    tpl_id: u32,
+    t_seq: &[u8],
+    kmer_lut: &[u8; 256],
+    n_syms: usize,
+    raw: &mut Vec<TplVarObs>,
+    allele_tape: &mut Vec<u8>,
+) {
+    if obs.sym == 255 || (obs.sym as usize) >= n_syms {
+        return;
+    }
+    let tp = obs.t_pos as usize;
+    if tp >= t_seq.len() {
+        return;
+    }
+    let ts_s = kmer_lut[t_seq[tp] as usize];
+    if (ts_s as usize) < n_syms && obs.sym != ts_s {
+        let alt_off = allele_tape.len() as u32;
+        allele_tape.push(obs.raw_base);
+        raw.push(TplVarObs {
+            pos: tp as i32,
+            ref_len: 1,
+            alt_off,
+            alt_len: 1,
+            qual: obs.qual,
+            weight: w as f32,
+            tpl_id,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_pair_indels(
+    indels1: &[IndelObs],
+    w1: f32,
+    indels2: &[IndelObs],
+    w2: f32,
+    indel_tape: &[u8],
+    tpl_id: u32,
+    raw: &mut Vec<TplVarObs>,
+    allele_tape: &mut Vec<u8>,
+) {
+    let mut used2 = vec![false; indels2.len()];
+    for o1 in indels1 {
+        let a1 = o1.alt_slice(indel_tape);
+        let mut merged_q = o1.qual;
+        let mut merged_w = w1;
+        for (j, o2) in indels2.iter().enumerate() {
+            if !used2[j]
+                && o2.pos == o1.pos
+                && o2.ref_len == o1.ref_len
+                && o2.alt_slice(indel_tape) == a1
+            {
+                used2[j] = true;
+                merged_q = merged_q.saturating_add(o2.qual).min(60);
+                merged_w = merged_w.max(w2);
+                break;
+            }
+        }
+        let alt_off = allele_tape.len() as u32;
+        allele_tape.extend_from_slice(a1);
+        raw.push(TplVarObs {
+            pos: o1.pos as i32,
+            ref_len: o1.ref_len as i32,
+            alt_off,
+            alt_len: a1.len() as u32,
+            qual: merged_q,
+            weight: merged_w,
+            tpl_id,
+        });
+    }
+    for (j, o2) in indels2.iter().enumerate() {
+        if used2[j] {
+            continue;
+        }
+        let a2 = o2.alt_slice(indel_tape);
+        let alt_off = allele_tape.len() as u32;
+        allele_tape.extend_from_slice(a2);
+        raw.push(TplVarObs {
+            pos: o2.pos as i32,
+            ref_len: o2.ref_len as i32,
+            alt_off,
+            alt_len: a2.len() as u32,
+            qual: o2.qual,
+            weight: w2,
+            tpl_id,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_variants_from_alignments(
     queries: BlSeqsView,
@@ -106,14 +223,13 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
     t_idx_ptr: *const u32,
     q_intervals: BlIntervalsView,
     t_intervals: BlIntervalsView,
+    pair_ids_ptr: *const i32,
+    mapq_ptr: *const u8,
+    weights_ptr: *const f32,
     kmer_lut_ptr: *const u8,
     comp_lut_ptr: *const u8,
     n_syms: usize,
-    min_baseq: u8,
-    default_qual: u8,
-    min_alt_count: u32,
-    min_af: f64,
-    assign_haplotypes: u8,
+    cfg_ptr: *const BlVariantCallCfg,
     out: *mut BlVariantsResult,
 ) {
     if out.is_null() {
@@ -126,236 +242,166 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
         || n_syms == 0
         || kmer_lut_ptr.is_null()
         || comp_lut_ptr.is_null()
+        || cfg_ptr.is_null()
     {
         unsafe { *out = BlVariantsResult::empty() };
         return;
     }
 
-    let kmer_lut: &[u8; 256] = unsafe { &*(kmer_lut_ptr as *const [u8; 256]) };
-    let comp_lut: &[u8; 256] = unsafe { &*(comp_lut_ptr as *const [u8; 256]) };
-    let quals_all = if !quals_ptr.is_null() && quals_len == queries.seqs_len && quals_len > 0 {
-        Some(unsafe { slice_or_empty(quals_ptr, quals_len) })
-    } else {
-        None
+    let cfg = unsafe { *cfg_ptr };
+    let buckets = unsafe {
+        AlnTargetBuckets::prepare(
+            queries,
+            quals_ptr,
+            quals_len,
+            n_targets,
+            cigars,
+            q_idx_ptr,
+            t_idx_ptr,
+            q_intervals,
+            t_intervals,
+            pair_ids_ptr,
+            mapq_ptr,
+            weights_ptr,
+            kmer_lut_ptr,
+            comp_lut_ptr,
+            n_syms,
+            AlnExtractCfg {
+                min_mapq: cfg.min_mapq,
+                min_baseq: cfg.min_baseq,
+                min_pident: cfg.min_pident,
+                edge_trim: cfg.edge_trim,
+                default_qual: cfg.default_qual,
+            },
+        )
     };
-
-    let ops = unsafe { cigars.data_slice::<u32>() };
-    let c_offs = unsafe { cigars.offsets_slice() };
-    let c_lens = unsafe { cigars.lengths_slice() };
-    let q_idx = unsafe { slice_or_empty(q_idx_ptr, n_aln) };
-    let t_idx = unsafe { slice_or_empty(t_idx_ptr, n_aln) };
-    let q_starts = unsafe { q_intervals.starts_slice() };
-    let q_ends = unsafe { q_intervals.ends_slice() };
-    let q_strands = unsafe { q_intervals.strands_slice() };
-    let t_starts = unsafe { t_intervals.starts_slice() };
-    let t_ends = unsafe { t_intervals.ends_slice() };
-
-    let mut tgt_deg = vec![0usize; n_targets];
-    for a in 0..n_aln {
-        let ti = t_idx[a] as usize;
-        if ti < n_targets && c_lens[a] > 0 {
-            tgt_deg[ti] += 1;
-        }
-    }
-    let mut tgt_ptr = vec![0usize; n_targets + 1];
-    for t in 0..n_targets {
-        tgt_ptr[t + 1] = tgt_ptr[t] + tgt_deg[t];
-    }
-    let mut tgt_alns = vec![0u32; tgt_ptr[n_targets]];
-    let mut heads = tgt_ptr[..n_targets].to_vec();
-    for a in 0..n_aln {
-        let ti = t_idx[a] as usize;
-        if ti < n_targets && c_lens[a] > 0 {
-            let p = heads[ti];
-            tgt_alns[p] = a as u32;
-            heads[ti] = p + 1;
-        }
-    }
-
-    let def_q = default_qual.clamp(1, 60);
-    let min_ac = min_alt_count.max(1);
-    let assign_haps = assign_haplotypes != 0;
+    let kmer_lut = buckets.kmer_lut;
 
     let all_vars = parallel_map_init(n_targets, VarWorkerScratch::default, |sc, ti| {
         let t_seq = unsafe { targets.seq_slice_checked(ti) }.unwrap_or(&[]);
         let t_len = t_seq.len();
-        let aln_slice = &tgt_alns[tgt_ptr[ti]..tgt_ptr[ti + 1]];
-        if t_len == 0 || aln_slice.is_empty() {
+        if t_len == 0 || !buckets.target_has_alns(ti) {
             return TargetVarsBatch::default();
         }
-        sc.span_diff.clear();
-        sc.span_diff.resize(t_len + 1, 0i32);
+
+        sc.diff_w.clear();
+        sc.diff_w.resize(t_len + 1, 0.0);
+        sc.diff_wq.clear();
+        sc.diff_wq.resize(t_len + 1, 0.0);
+        sc.templates.clear();
         sc.raw.clear();
         sc.allele_tape.clear();
 
-        for &a_u32 in aln_slice {
-            let a = a_u32 as usize;
-            let Some(aln_ops) = cigar_span(ops, c_offs, c_lens, a) else {
-                continue;
-            };
-            if aln_ops.is_empty() {
-                continue;
-            }
-            let qi = q_idx[a] as usize;
-            let Some(q_seq) = (unsafe { queries.seq_slice_checked(qi) }) else {
-                continue;
-            };
-            let qs = q_starts[a].max(0) as usize;
-            let qe = (q_ends[a].max(0) as usize).min(q_seq.len());
-            let qst = q_strands[a];
-            let ts = t_starts[a].max(0) as usize;
-            let te = (t_ends[a].max(0) as usize).min(t_len);
-            if qe <= qs || te <= ts {
-                continue;
-            }
-            let q_span = qe - qs;
-            let is_rev = qst < 0;
+        let diff_w = &mut sc.diff_w;
+        let diff_wq = &mut sc.diff_wq;
+        let templates = &mut sc.templates;
+        let raw = &mut sc.raw;
+        let allele_tape = &mut sc.allele_tape;
 
-            sc.q_ori.resize(q_span, 0);
-            if is_rev {
-                reverse_complement_slice(&q_seq[qs..qe], &mut sc.q_ori[..q_span], comp_lut);
+        buckets.for_each_template(ti, t_seq, &mut sc.extract, |tpl| {
+            if let Some((a2, w2, meta2, bases2, indels2)) = tpl.mate {
+                if tpl.meta1.is_none() && meta2.is_none() {
+                    return;
+                }
+                let tpl_id = templates.len() as u32;
+                let (s1, e1, q1) = tpl.meta1.map_or((0, 0, 0.0), |m| {
+                    (m.cov_ts, m.cov_te, f64::from(m.mean_qual))
+                });
+                let (s2, e2, q2) = meta2.map_or((0, 0, 0.0), |m| {
+                    (m.cov_ts, m.cov_te, f64::from(m.mean_qual))
+                });
+                templates.push(TemplateSpan {
+                    primary_aln_id: tpl.a1.min(a2) as i32,
+                    s1: s1 as i32,
+                    e1: e1 as i32,
+                    s2: s2 as i32,
+                    e2: e2 as i32,
+                });
+                add_pair_diff_spans(
+                    (e1 > s1).then_some((s1, e1)),
+                    tpl.w1,
+                    q1,
+                    (e2 > s2).then_some((s2, e2)),
+                    w2,
+                    q2,
+                    |s, e, w, q| add_cov_interval(diff_w, diff_wq, s, e, w, q),
+                );
+                reconcile_pair_bases(tpl.bases1, tpl.w1, bases2, w2, cfg.min_baseq, |obs, w| {
+                    emit_snp_if_mismatch(obs, w, tpl_id, t_seq, kmer_lut, n_syms, raw, allele_tape);
+                });
+                reconcile_pair_indels(
+                    tpl.indels1,
+                    tpl.w1 as f32,
+                    indels2,
+                    w2 as f32,
+                    tpl.indel_tape,
+                    tpl_id,
+                    raw,
+                    allele_tape,
+                );
             } else {
-                sc.q_ori[..q_span].copy_from_slice(&q_seq[qs..qe]);
-            }
-
-            if let Some(qa) = quals_all {
-                let off = unsafe { *queries.offsets.add(qi) }.max(0) as usize;
-                let ln = unsafe { *queries.lengths.add(qi) }.max(0) as usize;
-                if off.saturating_add(qe) <= qa.len() && qe <= ln {
-                    sc.q_qual.resize(q_span, 0);
-                    if is_rev {
-                        reverse_bytes_simd(&qa[off + qs..off + qe], &mut sc.q_qual[..q_span]);
-                    } else {
-                        sc.q_qual[..q_span].copy_from_slice(&qa[off + qs..off + qe]);
-                    }
-                    for q in &mut sc.q_qual[..q_span] {
-                        *q = (*q).min(60);
-                    }
-                } else {
-                    sc.q_qual.clear();
-                    sc.q_qual.resize(q_span, def_q);
+                let Some(m1) = tpl.meta1 else {
+                    return;
+                };
+                let tpl_id = templates.len() as u32;
+                templates.push(TemplateSpan {
+                    primary_aln_id: tpl.a1 as i32,
+                    s1: m1.cov_ts as i32,
+                    e1: m1.cov_te as i32,
+                    s2: 0,
+                    e2: 0,
+                });
+                add_cov_interval(
+                    diff_w,
+                    diff_wq,
+                    m1.cov_ts,
+                    m1.cov_te,
+                    tpl.w1,
+                    f64::from(m1.mean_qual),
+                );
+                for &obs in tpl.bases1 {
+                    emit_snp_if_mismatch(
+                        obs,
+                        tpl.w1,
+                        tpl_id,
+                        t_seq,
+                        kmer_lut,
+                        n_syms,
+                        raw,
+                        allele_tape,
+                    );
                 }
-            } else {
-                sc.q_qual.clear();
-                sc.q_qual.resize(q_span, def_q);
-            }
-
-            sc.span_diff[ts] += 1;
-            sc.span_diff[te] -= 1;
-
-            let mut q_cur = 0usize;
-            let mut t_cur = ts;
-
-            for &w in aln_ops {
-                let ln = step_len_usize(w);
-                let op_c = step_op(w);
-                if ln == 0 {
-                    continue;
-                }
-                match op_c {
-                    OP_M | OP_EQ | OP_X => {
-                        let steps = ln
-                            .min(q_span.saturating_sub(q_cur))
-                            .min(te.saturating_sub(t_cur));
-                        if op_c != OP_EQ {
-                            for r in 0..steps {
-                                let qp = q_cur + r;
-                                let tp = t_cur + r;
-                                let q_b = sc.q_ori[qp];
-                                let t_b = t_seq[tp];
-                                let qs_s = kmer_lut[q_b as usize];
-                                let ts_s = kmer_lut[t_b as usize];
-                                if (qs_s as usize) < n_syms
-                                    && (ts_s as usize) < n_syms
-                                    && qs_s != ts_s
-                                    && sc.q_qual[qp] >= min_baseq
-                                {
-                                    let alt_off = sc.allele_tape.len() as u32;
-                                    sc.allele_tape.push(q_b.to_ascii_uppercase());
-                                    sc.raw.push(RawVarObs {
-                                        pos: tp as i32,
-                                        ref_len: 1,
-                                        alt_off,
-                                        alt_len: 1,
-                                        qual: sc.q_qual[qp],
-                                        aln_id: a as i32,
-                                    });
-                                }
-                            }
-                        }
-                        q_cur += ln;
-                        t_cur += ln;
-                    }
-                    OP_D => {
-                        let steps = ln.min(te.saturating_sub(t_cur));
-                        if steps > 0 && t_cur > ts && (t_cur + steps) < te {
-                            let q_flank = if q_cur > 0 && q_cur < q_span {
-                                sc.q_qual[q_cur - 1].min(sc.q_qual[q_cur])
-                            } else {
-                                def_q
-                            };
-                            if q_flank >= min_baseq {
-                                let norm_pos = left_align_deletion(t_seq, t_cur, steps);
-                                sc.raw.push(RawVarObs {
-                                    pos: norm_pos as i32,
-                                    ref_len: steps as i32,
-                                    alt_off: 0,
-                                    alt_len: 0,
-                                    qual: q_flank,
-                                    aln_id: a as i32,
-                                });
-                            }
-                        }
-                        t_cur += ln;
-                    }
-                    OP_I => {
-                        let steps = ln.min(q_span.saturating_sub(q_cur));
-                        if steps > 0 && t_cur > ts && t_cur < te {
-                            let mut q_sum = 0u32;
-                            for r in 0..steps {
-                                q_sum += u32::from(sc.q_qual[q_cur + r]);
-                            }
-                            let q_mean = (q_sum / (steps as u32)) as u8;
-                            if q_mean >= min_baseq {
-                                let alt_off = sc.allele_tape.len();
-                                sc.allele_tape.reserve(steps);
-                                for r in 0..steps {
-                                    sc.allele_tape
-                                        .push(sc.q_ori[q_cur + r].to_ascii_uppercase());
-                                }
-                                let norm_pos = left_align_insertion(
-                                    t_seq,
-                                    t_cur,
-                                    &mut sc.allele_tape[alt_off..alt_off + steps],
-                                );
-                                sc.raw.push(RawVarObs {
-                                    pos: norm_pos as i32,
-                                    ref_len: 0,
-                                    alt_off: alt_off as u32,
-                                    alt_len: steps as u32,
-                                    qual: q_mean,
-                                    aln_id: a as i32,
-                                });
-                            }
-                        }
-                        q_cur += ln;
-                    }
-                    OP_S => q_cur += ln,
-                    OP_N => t_cur += ln,
-                    _ => {}
+                for o1 in tpl.indels1 {
+                    let a1_s = o1.alt_slice(tpl.indel_tape);
+                    let alt_off = allele_tape.len() as u32;
+                    allele_tape.extend_from_slice(a1_s);
+                    raw.push(TplVarObs {
+                        pos: o1.pos as i32,
+                        ref_len: o1.ref_len as i32,
+                        alt_off,
+                        alt_len: a1_s.len() as u32,
+                        qual: o1.qual,
+                        weight: tpl.w1 as f32,
+                        tpl_id,
+                    });
                 }
             }
-        }
+        });
 
         if sc.raw.is_empty() {
             return TargetVarsBatch::default();
         }
-        sc.cov_arr.clear();
-        sc.cov_arr.resize(t_len, 0u32);
-        let mut running = 0i32;
+        sc.cov_w.clear();
+        sc.cov_w.resize(t_len, 0.0);
+        sc.cov_wq.clear();
+        sc.cov_wq.resize(t_len, 0.0);
+        let mut run_w = 0.0f64;
+        let mut run_wq = 0.0f64;
         for p in 0..t_len {
-            running += sc.span_diff[p];
-            sc.cov_arr[p] = running.max(0) as u32;
+            run_w += sc.diff_w[p];
+            run_wq += sc.diff_wq[p];
+            sc.cov_w[p] = run_w.max(0.0);
+            sc.cov_wq[p] = run_wq.max(0.0);
         }
 
         let tape = &sc.allele_tape[..];
@@ -364,71 +410,64 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                 .cmp(&b.pos)
                 .then_with(|| a.ref_len.cmp(&b.ref_len))
                 .then_with(|| a.alt_slice(tape).cmp(b.alt_slice(tape)))
-                .then_with(|| a.aln_id.cmp(&b.aln_id))
+                .then_with(|| a.tpl_id.cmp(&b.tpl_id))
         });
 
-        let mut batch = TargetVarsBatch::default();
+        let mut cands: Vec<CandAllele> = Vec::new();
         let mut i = 0usize;
         while i < sc.raw.len() {
             let first = sc.raw[i];
             let first_alt = first.alt_slice(tape);
             let mut j = i + 1;
-            let mut q_sum = u32::from(first.qual);
-            let mut same_aln = true;
-            let mut distinct_alns = 1u32;
-            let mut prev_aln = first.aln_id;
+            let mut w_by_q = [0.0f64; 61];
+            let mut w_alt = f64::from(first.weight);
+            w_by_q[usize::from(first.qual.min(60))] += f64::from(first.weight);
             while j < sc.raw.len()
                 && sc.raw[j].pos == first.pos
                 && sc.raw[j].ref_len == first.ref_len
                 && sc.raw[j].alt_slice(tape) == first_alt
             {
-                if sc.raw[j].aln_id != prev_aln {
-                    distinct_alns += 1;
-                    prev_aln = sc.raw[j].aln_id;
-                    same_aln = false;
-                }
-                q_sum += u32::from(sc.raw[j].qual);
+                let w = f64::from(sc.raw[j].weight);
+                w_alt += w;
+                w_by_q[usize::from(sc.raw[j].qual.min(60))] += w;
                 j += 1;
             }
-
-            let alt_d = distinct_alns;
             let pos_u = (first.pos.max(0) as usize).min(t_len.saturating_sub(1));
-            let dp = sc.cov_arr[pos_u].max(alt_d).max(1);
-            let af = (alt_d as f64) / (dp as f64);
-            if alt_d >= min_ac && af >= min_af {
-                let rl = first.ref_len.max(0) as usize;
-                let ref_off = batch.ref_tape.len() as u32;
-                let ref_len = if rl > 0 && pos_u + rl <= t_len {
-                    batch
-                        .ref_tape
-                        .extend(t_seq[pos_u..pos_u + rl].iter().map(u8::to_ascii_uppercase));
-                    rl as u32
-                } else {
-                    0
-                };
-                let alt_off = batch.alt_tape.len() as u32;
-                batch.alt_tape.extend_from_slice(first_alt);
-                let hap_id = if assign_haps && same_aln {
-                    first.aln_id
-                } else {
-                    -1
-                };
-                batch.vars.push(TargetVarMeta {
+            let w_tot = sc.cov_w[pos_u].max(w_alt).max(1e-12);
+            let wq_tot = sc.cov_wq[pos_u];
+            let af = (w_alt / w_tot).clamp(0.0, 1.0);
+            let is_sub = first.ref_len == 1 && first.alt_len == 1;
+            let qual = score_prokaryotic_qual(
+                &w_by_q,
+                w_tot,
+                wq_tot,
+                is_sub,
+                cfg.mode,
+                cfg.prior,
+                cfg.default_qual,
+            );
+            if w_alt + 1e-9 >= cfg.min_alt_count
+                && af + 1e-12 >= cfg.min_af
+                && f64::from(qual) + 1e-9 >= cfg.min_qual
+            {
+                cands.push(CandAllele {
                     pos: first.pos,
-                    ref_off,
-                    ref_len,
-                    alt_off,
-                    alt_len: first_alt.len() as u32,
-                    qual: (q_sum.min(999) as f32),
-                    freq: af as f32,
-                    depth: dp,
-                    alt_depth: alt_d,
-                    hap_id,
+                    ref_len: first.ref_len,
+                    alt_off: first.alt_off,
+                    alt_len: first.alt_len,
+                    w_alt,
+                    w_tot,
+                    wq_tot,
+                    qual,
+                    af: af as f32,
+                    obs_start: i,
+                    obs_end: j,
                 });
             }
             i = j;
         }
-        batch
+
+        emit_phased_target_variants(&cands, &sc.raw, &sc.templates, t_seq, tape, &cfg)
     });
 
     let mut n_variants = 0usize;
@@ -458,6 +497,8 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
     let mut alt_depths = Vec::with_capacity(n_variants);
     let mut haplotype_ids = Vec::with_capacity(n_variants);
 
+    let shift_haps = cfg.phasing == VAR_PHASE_MICRO;
+    let mut global_hap_off = 0i32;
     for (ti, b) in all_vars.into_iter().enumerate() {
         let r_base = ref_bytes.len() as i32;
         ref_bytes.extend_from_slice(&b.ref_tape);
@@ -474,7 +515,15 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
             frequencies.push(it.freq);
             depths.push(it.depth);
             alt_depths.push(it.alt_depth);
-            haplotype_ids.push(it.hap_id);
+            let hid = if shift_haps && it.hap_id >= 0 {
+                it.hap_id + global_hap_off
+            } else {
+                it.hap_id
+            };
+            haplotype_ids.push(hid);
+        }
+        if shift_haps {
+            global_hap_off += b.n_haps;
         }
     }
 

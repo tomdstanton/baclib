@@ -5,8 +5,9 @@ import numpy as np
 from baclib.interval import Interval, Strand
 from baclib.seq.alphabet import Alphabet, GeneticCode, ResidueScale
 from baclib.seq.genome import AnnotatedSeq, AnnotatedSeqs, IntergenicOrientation
-from baclib.seq.models import Feature, FeatureKey, Features, Qualifier, Qualifiers, Reads, Seqs
+from baclib.seq.models import Feature, FeatureKey, Features, Qualifier, Qualifiers, Seqs
 from baclib.seq.orf import OrfFinder, Orfs
+from baclib.seq.reads import Reads
 
 
 class TestSeqsReadsAndTranslation:

@@ -37,6 +37,25 @@ class BlPileupsResult(ctypes.Structure):
     )
 
 
+class BlVariantCallCfg(ctypes.Structure):
+    r"""C-ABI configuration struct for `bl_variants_from_alignments`."""
+
+    _fields_ = (
+        ("prior", ctypes.c_double),
+        ("min_pident", ctypes.c_double),
+        ("min_qual", ctypes.c_double),
+        ("min_alt_count", ctypes.c_double),
+        ("min_af", ctypes.c_double),
+        ("edge_trim", ctypes.c_size_t),
+        ("phase_window", ctypes.c_int32),
+        ("min_mapq", ctypes.c_uint8),
+        ("min_baseq", ctypes.c_uint8),
+        ("default_qual", ctypes.c_uint8),
+        ("mode", ctypes.c_uint8),
+        ("phasing", ctypes.c_uint8),
+    )
+
+
 class BlVariantsResult(ctypes.Structure):
     r"""C-ABI output struct for `bl_variants_from_alignments`."""
 
@@ -96,11 +115,10 @@ class NativeVariants:
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
-        vp, sz, u8, u32, f64 = (
+        vp, sz, u8, f64 = (
             ctypes.c_void_p,
             ctypes.c_size_t,
             ctypes.c_uint8,
-            ctypes.c_uint32,
             ctypes.c_double,
         )
         return (
@@ -120,6 +138,7 @@ class NativeVariants:
                     vp,
                     vp,
                     vp,
+                    vp,
                     sz,
                     u8,
                     u8,
@@ -131,8 +150,13 @@ class NativeVariants:
                 None,
             ),
             (
-                "bl_pileup_interval_stats",
-                [vp, vp, vp, vp, sz, sz, vp, vp, sz, vp, vp, vp, sz, u32, u8, vp, vp, vp],
+                "bl_pileup_interval_coverage",
+                [vp, vp, vp, vp, sz, sz, vp, vp, sz, vp, vp, vp, sz, ctypes.c_float, u8, vp, vp, vp],
+                None,
+            ),
+            (
+                "bl_mappings_interval_coverage",
+                [sz, vp, sz, *[vp] * 6, sz, *[vp] * 3, ctypes.c_float, u8, u8, vp, vp, vp],
                 None,
             ),
             (
@@ -149,12 +173,11 @@ class NativeVariants:
                     BlIntervalsView,
                     vp,
                     vp,
+                    vp,
+                    vp,
+                    vp,
                     sz,
-                    u8,
-                    u8,
-                    u32,
-                    f64,
-                    u8,
+                    ctypes.POINTER(BlVariantCallCfg),
                     ctypes.POINTER(BlVariantsResult),
                 ],
                 None,
@@ -205,6 +228,7 @@ class NativeVariants:
         t_intervals: Any,
         pair_ids: Types.Int32Array | None,
         mapq: Types.UInt8Array | None,
+        weights: Types.Float32Array | None,
         alphabet: Any,
         min_mapq: int,
         min_baseq: int,
@@ -219,6 +243,8 @@ class NativeVariants:
         p_arr = np.ascontiguousarray(pair_ids, dtype=np.int32) if pair_ids is not None else Types.EMPTY_I32
         has_m = mapq is not None and len(mapq) > 0
         m_arr = np.ascontiguousarray(mapq, dtype=np.uint8) if has_m else Types.EMPTY_U8
+        has_w = weights is not None and len(weights) > 0
+        w_arr = np.ascontiguousarray(weights, dtype=np.float32) if has_w else Types.EMPTY_F32
         comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Types.IDENT_U8
         res = BlPileupsResult()
         cls._lib().bl_pileup_build(
@@ -233,6 +259,7 @@ class NativeVariants:
             Native.intervals_view(t_intervals),
             Native.ptr(p_arr) if pair_ids is not None else 0,
             Native.ptr(m_arr) if has_m else 0,
+            Native.ptr(w_arr) if has_w else 0,
             Native.ptr(alphabet.kmer_lut),
             Native.ptr(comp_lut),
             len(alphabet.symbols),
@@ -276,7 +303,7 @@ class NativeVariants:
         )
 
     @classmethod
-    def pileup_interval_stats(
+    def pileup_interval_coverage(
         cls,
         counts_fwd: Types.UInt32Array[int, int],
         counts_rev: Types.UInt32Array[int, int],
@@ -284,40 +311,99 @@ class NativeVariants:
         del_rev: Types.UInt32Array,
         tgt_offsets: Types.Int32Array,
         tgt_lengths: Types.Int32Array,
-        seq_indices: Types.Int32Array,
-        starts: Types.Int32Array,
-        ends: Types.Int32Array,
-        min_depth: int,
+        iv_targets: Types.UInt32Array,
+        intervals: Any,
+        min_depth: float,
         include_deletions: bool,
-    ) -> tuple[Types.Float64Array, Types.Float64Array, Types.UInt32Array]:
-        m = len(starts)
-        if m == 0:
-            return Types.EMPTY_F64, Types.EMPTY_F64, Types.EMPTY_U32
-        mean_d = np.zeros(m, dtype=np.float64)
-        breadth = np.zeros(m, dtype=np.float64)
-        min_d = np.zeros(m, dtype=np.uint32)
-        total_pos, n_syms = counts_fwd.shape
-        cls._lib().bl_pileup_interval_stats(
-            Native.ptr(counts_fwd),
-            Native.ptr(counts_rev),
-            Native.ptr(del_fwd),
-            Native.ptr(del_rev),
-            total_pos,
-            n_syms,
-            Native.ptr(tgt_offsets),
-            Native.ptr(tgt_lengths),
-            len(tgt_offsets),
-            Native.ptr(seq_indices),
-            Native.ptr(starts),
-            Native.ptr(ends),
-            m,
-            max(1, int(min_depth)),
-            int(bool(include_deletions)),
-            Native.ptr(mean_d),
-            Native.ptr(breadth),
-            Native.ptr(min_d),
+        out_cls: type[Any],
+    ) -> Any:
+        m = len(intervals)
+        mean_d = np.zeros(m, dtype=np.float32)
+        breadth = np.zeros(m, dtype=np.float32)
+        min_d = np.zeros(m, dtype=np.float32)
+        if m > 0:
+            total_pos, n_syms = counts_fwd.shape
+            cls._lib().bl_pileup_interval_coverage(
+                Native.ptr(counts_fwd),
+                Native.ptr(counts_rev),
+                Native.ptr(del_fwd),
+                Native.ptr(del_rev),
+                total_pos,
+                n_syms,
+                Native.ptr(tgt_offsets),
+                Native.ptr(tgt_lengths),
+                len(tgt_offsets),
+                Native.ptr(iv_targets),
+                Native.ptr(intervals.starts),
+                Native.ptr(intervals.ends),
+                m,
+                float(min_depth),
+                int(bool(include_deletions)),
+                Native.ptr(mean_d),
+                Native.ptr(breadth),
+                Native.ptr(min_d),
+            )
+        return out_cls(
+            target_indices=iv_targets,
+            intervals=intervals,
+            mean_depths=mean_d,
+            breadths=breadth,
+            min_depths=min_d,
         )
-        return mean_d, breadth, min_d
+
+    @classmethod
+    def mappings_interval_coverage(
+        cls,
+        target_lengths: Types.Int32Array,
+        target_indices: Types.UInt32Array,
+        target_intervals: Any,
+        pair_ids: Types.Int32Array | None,
+        mapq: Types.UInt8Array | None,
+        weights: Types.Float32Array | None,
+        iv_targets: Types.UInt32Array,
+        intervals: Any,
+        min_depth: float,
+        min_mapq: int,
+        use_weights: bool,
+        out_cls: type[Any],
+    ) -> Any:
+        m = len(intervals)
+        mean_d = np.zeros(m, dtype=np.float32)
+        breadth = np.zeros(m, dtype=np.float32)
+        min_d = np.zeros(m, dtype=np.float32)
+        if m > 0 and len(target_lengths) > 0:
+            p = Native.ptr
+            has_p = pair_ids is not None and len(pair_ids) == len(target_indices)
+            has_m = mapq is not None and len(mapq) == len(target_indices)
+            has_w = use_weights and weights is not None and len(weights) == len(target_indices)
+            cls._lib().bl_mappings_interval_coverage(
+                len(target_lengths),
+                p(target_lengths),
+                len(target_indices),
+                p(target_indices),
+                p(target_intervals.starts),
+                p(target_intervals.ends),
+                p(pair_ids) if has_p and pair_ids is not None else 0,
+                p(mapq) if has_m and mapq is not None else 0,
+                p(weights) if has_w and weights is not None else 0,
+                m,
+                p(iv_targets),
+                p(intervals.starts),
+                p(intervals.ends),
+                float(min_depth),
+                max(0, min(int(min_mapq), 60)),
+                int(has_w),
+                p(mean_d),
+                p(breadth),
+                p(min_d),
+            )
+        return out_cls(
+            target_indices=iv_targets,
+            intervals=intervals,
+            mean_depths=mean_d,
+            breadths=breadth,
+            min_depths=min_d,
+        )
 
     @classmethod
     def variants_from_alignments(
@@ -326,17 +412,47 @@ class NativeVariants:
         quals: Types.UInt8Array | None,
         targets: Any,
         alignments: Any,
+        pair_ids: Types.Int32Array | None,
+        mapq: Types.UInt8Array | None,
+        weights: Types.Float32Array | None,
         alphabet: Any,
+        min_mapq: int,
         min_baseq: int,
+        min_pident: float,
+        edge_trim: int,
         default_qual: int,
-        min_alt_count: int,
+        mode_code: int,
+        prior: float,
+        min_qual: float,
+        min_alt_count: float,
         min_af: float,
-        assign_haplotypes: bool,
+        phasing_code: int,
+        phase_window: int,
         out_cls: type[Any],
     ) -> Any:
         has_q = quals is not None and len(quals) > 0
         q_arr = np.ascontiguousarray(quals, dtype=np.uint8) if has_q else Types.EMPTY_U8
+        has_p = pair_ids is not None and len(pair_ids) > 0
+        p_arr = np.ascontiguousarray(pair_ids, dtype=np.int32) if has_p else Types.EMPTY_I32
+        has_m = mapq is not None and len(mapq) > 0
+        m_arr = np.ascontiguousarray(mapq, dtype=np.uint8) if has_m else Types.EMPTY_U8
+        has_w = weights is not None and len(weights) > 0
+        w_arr = np.ascontiguousarray(weights, dtype=np.float32) if has_w else Types.EMPTY_F32
         comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Types.IDENT_U8
+        cfg = BlVariantCallCfg(
+            prior=float(prior),
+            min_pident=float(min_pident),
+            min_qual=float(min_qual),
+            min_alt_count=float(min_alt_count),
+            min_af=float(min_af),
+            edge_trim=max(0, int(edge_trim)),
+            phase_window=max(1, int(phase_window)),
+            min_mapq=max(0, min(int(min_mapq), 60)),
+            min_baseq=max(0, min(int(min_baseq), 60)),
+            default_qual=max(1, min(int(default_qual), 60)),
+            mode=int(mode_code),
+            phasing=int(phasing_code),
+        )
         res = BlVariantsResult()
         cls._lib().bl_variants_from_alignments(
             Native.seqs_view(queries),
@@ -348,14 +464,13 @@ class NativeVariants:
             Native.ptr(alignments.target_indices),
             Native.intervals_view(alignments.query_intervals),
             Native.intervals_view(alignments.target_intervals),
+            Native.ptr(p_arr) if has_p else 0,
+            Native.ptr(m_arr) if has_m else 0,
+            Native.ptr(w_arr) if has_w else 0,
             Native.ptr(alphabet.kmer_lut),
             Native.ptr(comp_lut),
             len(alphabet.symbols),
-            max(0, min(int(min_baseq), 60)),
-            max(1, min(int(default_qual), 60)),
-            max(1, int(min_alt_count)),
-            float(min_af),
-            int(bool(assign_haplotypes)),
+            ctypes.byref(cfg),
             ctypes.byref(res),
         )
         return Native.take_struct(res, out_cls)

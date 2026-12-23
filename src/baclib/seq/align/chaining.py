@@ -82,6 +82,7 @@ from baclib._native.align import NativeAlign
 from baclib.interval import Interval, Intervals
 from baclib.pipeline import Tool
 from baclib.seq.align.anchors import Anchors
+from baclib.seq.align.base import MappedBase
 from baclib.seq.models import Seqs
 from baclib.struct import Column, RaggedBatch, View
 from baclib.types import Types
@@ -166,7 +167,7 @@ class Chain(View["Chains"]):
         return int(self._batch.lengths[self._index])
 
 
-class Chains(RaggedBatch[Chain]):
+class Chains(RaggedBatch[Chain], MappedBase):
     r"""Ragged Structure-of-Arrays (SoA) batch container for collinear anchor chains.
 
     Packs variable-length ordered anchor backbones (`anchor_q_pos`, `anchor_t_pos`, `anchor_spans`)
@@ -238,33 +239,6 @@ class Chains(RaggedBatch[Chain]):
     anchor_t_pos: Types.Int32Array
     anchor_spans: Types.UInt16Array
 
-    @property
-    def strands(self) -> Types.Int8Array:
-        r"""1D `int8` array of query strand orientations (`+1`, `-1`, or `0`) per chain."""
-        return self.query_intervals.strands
-
-    def primary(self) -> Chains:
-        r"""Filter the batch down to primary chains only (`self[self.is_primary]`).
-
-        Returns:
-            [`Chains`][baclib.seq.align.chaining.Chains] slice containing only chains marked
-            `is_primary == True`.
-        """
-        return self[self.is_primary]
-
-    def top_chains(self) -> Chains:
-        r"""Select the single highest-scoring chain for each unique query sequence.
-
-        Runs in $O(n \log n)$ via lexicographic sorting on `(query_indices, -scores)`.
-
-        Returns:
-            [`Chains`][baclib.seq.align.chaining.Chains] subset with at most one winning chain per
-            unique `query_index`.
-        """
-        if len(self) == 0:
-            return self
-        return self[Anchors._select_top_per_query(self.query_indices, self.scores)]
-
     def to_anchors(self) -> Anchors:
         r"""Convert chains into pair-level consensus [`Anchors`][baclib.seq.align.anchors.Anchors].
 
@@ -292,20 +266,6 @@ class Chains(RaggedBatch[Chain]):
             spans=spans,
             strands=self.query_intervals.strands,
         )
-
-    def extract_sequences(self, queries: Seqs, targets: Seqs) -> tuple[Seqs, Seqs]:
-        r"""Gather parallel `(query, target)` sequence batches aligned with this `Chains` batch.
-
-        Args:
-            queries: Source query [`Seqs`][baclib.seq.models.Seqs] batch indexed by
-                `self.query_indices`.
-            targets: Source target [`Seqs`][baclib.seq.models.Seqs] batch indexed by
-                `self.target_indices`.
-
-        Returns:
-            Two-tuple `(matched_queries, matched_targets)` aligned row-for-row with `self`.
-        """
-        return queries[self.query_indices], targets[self.target_indices]
 
 
 class Chainer(Tool[Anchors, Chains]):

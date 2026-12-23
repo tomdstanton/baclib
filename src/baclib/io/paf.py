@@ -61,9 +61,11 @@ import numpy as np
 from baclib.interval import Intervals, Strand
 from baclib.io.base import BaseReader, BioFormat
 from baclib.io.tsv import TsvWriter
+from baclib.seq.align.base import AlignedBase, MappedBase, PairMatchBase
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.pairwise import PairwiseAlignment, PairwiseAlignments
 from baclib.seq.models import Seqs
+from baclib.struct import Batch
 from baclib.types import Types
 
 
@@ -472,15 +474,18 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         return super().load(limit=limit)
 
 
-class PafWriter(_BasePaf, TsvWriter[PairwiseAlignment, PairwiseAlignments]):
-    r"""Rust-accelerated `PAF` writer subclassing `TsvWriter` for `PairwiseAlignments`.
+class PafWriter(_BasePaf, TsvWriter[Any, Batch[Any]]):
+    r"""Rust-accelerated `PAF` writer subclassing `TsvWriter` for `PairMatchBase` mappings and alignments.
 
-    Emits 0-based half-open query and target intervals directly through the Rayon-parallel
-    `bl_tsv_format_batch` kernel, computes relative strand as `-` when query and target strand
-    signs differ (`+` otherwise), and resolves sequence names and lengths from
+    Accepts [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments],
+    [`ReadMappings`][baclib.seq.align.mapper.ReadMappings],
+    [`Chains`][baclib.seq.align.chaining.Chains], and
+    [`HmmHits`][baclib.seq.align.hmm.HmmHits] batches directly. Emits 0-based half-open query and
+    target intervals through `bl_tsv_format_batch`, computes relative strand as `-` when query and
+    target strand signs differ (`+` otherwise), and resolves sequence names and lengths from
     `queries`/`targets` or explicit `query_ids`/`target_ids` arrays (falling back to `q{i}`/`t{i}`
-    and alignment end coordinates when omitted). Optional trailing `cg:Z:` tags omit both
-    separator and payload on records without a CIGAR string.
+    and alignment end coordinates when omitted). Optional trailing `cg:Z:` tags omit both separator
+    and payload on coordinate-only mappings or records without a CIGAR string.
 
     Attributes:
         CORE_COLUMNS: Canonical 12-column PAF core schema (`qname` through `mapq`).
@@ -625,13 +630,16 @@ class PafWriter(_BasePaf, TsvWriter[PairwiseAlignment, PairwiseAlignments]):
             dtype=np.int32,
         )
 
-    def _extract_columns(self, batch: PairwiseAlignments, names: tuple[str, ...]) -> dict[str, Any]:
+    def _extract_columns(self, batch: Any, names: tuple[str, ...]) -> dict[str, Any]:
+        if not isinstance(batch, PairMatchBase):
+            raise TypeError(f"PafWriter expects a PairMatchBase batch, got {type(batch).__name__}.")
         n = len(batch)
         needed = set(names)
         q_ivs = batch.query_intervals
         t_ivs = batch.target_intervals
         qi = batch.query_indices
         ti = batch.target_indices
+        is_aligned = isinstance(batch, AlignedBase)
         out: dict[str, Any] = {}
 
         if "qname" in needed:
@@ -653,20 +661,29 @@ class PafWriter(_BasePaf, TsvWriter[PairwiseAlignment, PairwiseAlignments]):
         if "tend" in needed:
             out["tend"] = t_ivs.ends
         if "nmatch" in needed:
-            out["nmatch"] = batch.matches
+            out["nmatch"] = batch.matches if is_aligned else np.maximum(0, batch.scores)
         if "alen" in needed:
-            out["alen"] = np.maximum(
-                np.maximum(batch.matches.astype(np.int64) + batch.mismatches + batch.gaps, q_ivs.ends - q_ivs.starts),
-                t_ivs.ends - t_ivs.starts,
+            span_max = np.maximum(q_ivs.ends - q_ivs.starts, t_ivs.ends - t_ivs.starts)
+            out["alen"] = (
+                np.maximum(batch.matches.astype(np.int64) + batch.mismatches + batch.gaps, span_max)
+                if is_aligned
+                else span_max
             )
         if "mapq" in needed:
-            out["mapq"] = batch.mapq
+            out["mapq"] = (
+                batch.mapq
+                if isinstance(batch, MappedBase) or hasattr(batch, "mapq")
+                else np.full(n, 255, dtype=np.uint8)
+            )
         if "NM" in needed:
-            out["NM"] = [b"NM:i:%d" % x for x in (batch.mismatches.astype(np.int64) + batch.gaps).tolist()]
+            if is_aligned:
+                out["NM"] = [b"NM:i:%d" % x for x in batch.edit_distances.astype(np.int64).tolist()]
+            else:
+                out["NM"] = self.const_column(b"", n, omit_if_empty=True)
         if "AS" in needed:
             out["AS"] = [b"AS:i:%d" % x for x in batch.scores.tolist()]
         if "cg" in needed:
-            if batch.has_cigars:
+            if is_aligned and batch.has_cigars:
                 cig_strs = batch.cigars.to_bytes_list()
                 out["cg"] = self.optional_trailing([(b"cg:Z:%s" % c) if (c and c != b"*") else b"" for c in cig_strs])
             else:

@@ -777,16 +777,20 @@ class Pipeline[In = Any, Out: Batch[Any] = Batch[Any]](Tool[In, Out], ABC):
             return cast(Out, cur), cur_off
         return super()._run_chunk_with_offset(chunk, rec_offset, state)
 
-    def __call__(self, batch: In, /) -> Out:
-        r"""Execute sequential child tools in declaration order (overridden by branching pipelines).
+    def __call__(self, *args: Any, **kwargs: Any) -> Out:
+        r"""Execute sequential child tools in declaration order (overridden by branching or binary pipelines).
 
         Args:
-            batch: Input `Batch` matching the first stage's unary input type.
+            *args: Single positional input `Batch` for auto-sequential unary pipelines, or
+                subclass-defined `(queries, targets)` arguments on binary `Pipeline` subclasses.
+            **kwargs: Optional pipeline-specific keyword arguments defined by concrete subclasses.
 
         Returns:
-            Output `Batch` produced by the final stage.
+            Output `Batch` produced by the pipeline.
         """
-        cur: Any = batch
+        if len(args) != 1 or kwargs:
+            raise TypeError(f"{type(self).__name__}.__call__ expects a single positional Batch argument.")
+        cur: Any = args[0]
         for step in self.tools:
             cur = step(cur)
         return cast(Out, cur)

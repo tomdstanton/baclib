@@ -967,7 +967,7 @@ class AlignerClusterer(SeqClusterer):
             if len(anchors) == 0:
                 return PairwiseAlignments.empty()
             if self.chainer is not None:
-                if len(chains := self.chainer(anchors, queries=queries, primary_only=True).top_chains()) == 0:
+                if len(chains := self.chainer(anchors, queries=queries, primary_only=True).top_hits()) == 0:
                     return PairwiseAlignments.empty()
                 return self.aligner.align_chains(queries, eff_targets, chains, emit_cigar=False)
             return self.aligner(queries, eff_targets, guide=anchors, emit_cigar=False)

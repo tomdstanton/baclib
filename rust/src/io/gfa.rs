@@ -2,6 +2,7 @@
 
 use std::io::Write as _;
 
+use crate::hash::colors::ColorSetInterner;
 use crate::hash::fnv1a64_span;
 use crate::io::annot::trim_ascii_ws;
 use crate::math::prng::splitmix64;
@@ -43,7 +44,8 @@ pub struct BlGfaParseResult {
     pub n_color_classes: usize,
     pub num_colors: usize,
     pub color_ids: BlBuf,
-    pub cs_indptr: BlBuf,
+    pub cs_offsets: BlBuf,
+    pub cs_lengths: BlBuf,
     pub cs_indices: BlBuf,
 }
 
@@ -80,7 +82,8 @@ impl BlGfaParseResult {
             n_color_classes: 0,
             num_colors: 0,
             color_ids: BlBuf::empty::<u32>(),
-            cs_indptr: BlBuf::empty::<i32>(),
+            cs_offsets: BlBuf::empty::<i32>(),
+            cs_lengths: BlBuf::empty::<i32>(),
             cs_indices: BlBuf::empty::<i32>(),
         }
     }
@@ -154,27 +157,21 @@ impl<'a> SpanIndex<'a> {
     }
 }
 
-fn build_color_csr(cl_spans: &[Option<&[u8]>]) -> (u8, usize, usize, Vec<u32>, Vec<i32>, Vec<i32>) {
+fn build_color_sets(
+    cl_spans: &[Option<&[u8]>],
+) -> (u8, usize, usize, Vec<u32>, Vec<i32>, Vec<i32>, Vec<i32>) {
     let n_v = cl_spans.len();
     if n_v == 0 || cl_spans.iter().all(Option::is_none) {
-        return (0, 0, 0, vec![0u32; n_v], vec![0i32], Vec::new());
+        return (0, 0, 0, vec![0u32; n_v], Vec::new(), Vec::new(), Vec::new());
     }
 
-    let mut classes: Vec<Vec<i32>> = Vec::new();
-    let mut class_slots: Vec<i32> = vec![-1; 16];
+    let mut interner = ColorSetInterner::with_capacity(n_v.clamp(16, 1024));
     let mut color_ids = vec![0u32; n_v];
+    let mut cols: Vec<i32> = Vec::new();
     let mut max_col: i32 = -1;
 
-    let hash_ivec = |v: &[i32]| -> u64 {
-        let mut h = 0xCBF2_9CE4_8422_2325u64;
-        for &x in v {
-            h = splitmix64(h ^ (x as u32 as u64));
-        }
-        h
-    };
-
     for (u, &opt_cl) in cl_spans.iter().enumerate() {
-        let mut cols: Vec<i32> = Vec::new();
+        cols.clear();
         if let Some(raw) = opt_cl {
             for tok in raw.split(|&b| b == b',') {
                 let tr = trim_ascii_ws(tok);
@@ -191,65 +188,22 @@ fn build_color_csr(cl_spans: &[Option<&[u8]>]) -> (u8, usize, usize, Vec<u32>, V
             cols.sort_unstable();
             cols.dedup();
         }
-
-        let hv = hash_ivec(&cols);
-        let mut mask = class_slots.len() - 1;
-        let mut slot = (hv as usize) & mask;
-        let cid = loop {
-            let cand = class_slots[slot];
-            if cand < 0 {
-                if (classes.len() + 1) * 2 >= class_slots.len() {
-                    let new_cap = class_slots.len() * 2;
-                    let nmask = new_cap - 1;
-                    let mut nslots = vec![-1i32; new_cap];
-                    for (ci, existing) in classes.iter().enumerate() {
-                        let mut s = (hash_ivec(existing) as usize) & nmask;
-                        while nslots[s] >= 0 {
-                            s = (s + 1) & nmask;
-                        }
-                        nslots[s] = ci as i32;
-                    }
-                    class_slots = nslots;
-                    mask = nmask;
-                    slot = (hv as usize) & mask;
-                    while class_slots[slot] >= 0 {
-                        slot = (slot + 1) & mask;
-                    }
-                }
-                let idx = classes.len() as u32;
-                class_slots[slot] = idx as i32;
-                classes.push(cols);
-                break idx;
-            }
-            if classes[cand as usize] == cols {
-                break cand as u32;
-            }
-            slot = (slot + 1) & mask;
-        };
-        color_ids[u] = cid;
+        color_ids[u] = interner.intern_sorted(&cols);
     }
 
     if max_col < 0 {
-        return (0, 0, 0, vec![0u32; n_v], vec![0i32], Vec::new());
+        return (0, 0, 0, vec![0u32; n_v], Vec::new(), Vec::new(), Vec::new());
     }
-    let n_classes = classes.len();
-    let tot_nnz: usize = classes.iter().map(Vec::len).sum();
-    let mut indptr = Vec::with_capacity(n_classes + 1);
-    let mut indices = Vec::with_capacity(tot_nnz);
-    let mut acc = 0i32;
-    indptr.push(0);
-    for cls_row in classes {
-        acc += cls_row.len() as i32;
-        indptr.push(acc);
-        indices.extend_from_slice(&cls_row);
-    }
+    let n_classes = interner.len();
+    let (cs_colors, cs_offsets, cs_lengths) = interner.into_parts();
     (
         1,
         n_classes,
         (max_col + 1) as usize,
         color_ids,
-        indptr,
-        indices,
+        cs_offsets,
+        cs_lengths,
+        cs_colors,
     )
 }
 
@@ -561,8 +515,8 @@ pub unsafe extern "C" fn bl_gfa_parse_block(
         path_ids[pi * max_pid..pi * max_pid + pid.len()].copy_from_slice(pid);
     }
 
-    let (has_colors, n_color_classes, num_colors, color_ids, cs_indptr, cs_indices) =
-        build_color_csr(&s_cl);
+    let (has_colors, n_color_classes, num_colors, color_ids, cs_offsets, cs_lengths, cs_indices) =
+        build_color_sets(&s_cl);
 
     unsafe {
         *out = BlGfaParseResult {
@@ -596,7 +550,8 @@ pub unsafe extern "C" fn bl_gfa_parse_block(
             n_color_classes,
             num_colors,
             color_ids: BlBuf::from_vec(color_ids),
-            cs_indptr: BlBuf::from_vec(cs_indptr),
+            cs_offsets: BlBuf::from_vec(cs_offsets),
+            cs_lengths: BlBuf::from_vec(cs_lengths),
             cs_indices: BlBuf::from_vec(cs_indices),
         };
     }

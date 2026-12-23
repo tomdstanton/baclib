@@ -71,6 +71,7 @@ from baclib._native.align import NativeAlign
 from baclib._native.loader import Native
 from baclib.interval import Strand
 from baclib.pipeline import Tool
+from baclib.seq.align.base import PairMatchBase
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.kmers.seeds import MinimizerSeeder, Seeds
@@ -183,22 +184,6 @@ class Anchors(Batch[Anchor]):
         if n > 0 and len(self.strands) == 0:
             object.__setattr__(self, "strands", np.ones(n, dtype=np.int8))
 
-    @staticmethod
-    def _select_top_per_query(
-        query_indices: Types.UInt32Array,
-        scores: np.ndarray[Any, Any],
-    ) -> Types.Int64Array:
-        r"""Return sorted batch indices selecting the highest-scoring entry per unique `query_index`."""
-        neg_scores = ~scores if scores.dtype == np.uint32 else -scores.astype(np.int64, copy=False)
-        order = np.lexsort((neg_scores, query_indices))
-        sorted_q = query_indices[order]
-        unique_mask = np.empty(len(sorted_q), dtype=np.bool_)
-        unique_mask[0] = True
-        unique_mask[1:] = sorted_q[1:] != sorted_q[:-1]
-        best_idx = order[unique_mask].astype(np.int64, copy=False)
-        best_idx.sort()
-        return best_idx
-
     def top_hits(self, min_score: int = 1) -> Anchors:
         r"""Reduce the batch to the single highest-scoring anchor per unique query sequence.
 
@@ -214,7 +199,7 @@ class Anchors(Batch[Anchor]):
         """
         if len(self) == 0:
             return self
-        best_batch = self[self._select_top_per_query(self.query_indices, self.scores)]
+        best_batch = self[PairMatchBase._select_top_per_query(self.query_indices, self.scores)]
         if min_score > 0:
             return best_batch.filter(best_batch.scores >= min_score)
         return best_batch

@@ -77,8 +77,9 @@ from baclib.seq.align.hmm import HmmProfile, HmmProfiles
 from baclib.seq.align.pairwise import PairwiseAlignment, PairwiseAlignments
 from baclib.seq.assembly import Assemblies, Assembly
 from baclib.seq.genome import AnnotatedSeq, AnnotatedSeqs
-from baclib.seq.models import Feature, Features, Read, Reads, Seq, Seqs
+from baclib.seq.models import Feature, Features, Seq, Seqs
 from baclib.seq.motifs import Motif, Motifs
+from baclib.seq.reads import Read, Reads
 from baclib.seq.variants import Variant, Variants
 from baclib.struct import Batch, View
 from baclib.types import Types
@@ -818,7 +819,7 @@ class BioIO:
                 parsing.
 
         Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] (or [`Reads`][baclib.seq.models.Reads]
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] (or [`Reads`][baclib.seq.reads.Reads]
             when reading FASTQ) batch.
 
         Raises:

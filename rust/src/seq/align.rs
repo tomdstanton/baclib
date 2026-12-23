@@ -6,6 +6,7 @@ pub mod chain_align;
 pub mod chaining;
 pub mod cigar;
 pub mod hmm;
+pub mod mapper;
 pub mod motif;
 pub mod pairwise;
 pub mod pileup;
@@ -17,6 +18,6 @@ pub mod sw_simd;
 pub mod wfa;
 
 pub use {
-    anchors::*, chain_align::*, chaining::*, cigar::*, hmm::*, motif::*, pairwise::*, pileup::*,
-    profile::*, profile_build::*, profile_seeds::*, score::*, sw_simd::*, wfa::*,
+    anchors::*, chain_align::*, chaining::*, cigar::*, hmm::*, mapper::*, motif::*, pairwise::*,
+    pileup::*, profile::*, profile_build::*, profile_seeds::*, score::*, sw_simd::*, wfa::*,
 };

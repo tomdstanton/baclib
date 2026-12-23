@@ -95,7 +95,7 @@ Examples:
 import math
 from collections.abc import Sequence
 from dataclasses import field
-from typing import Any, ClassVar, Literal, Self, overload
+from typing import Any, ClassVar, Literal, overload
 
 import numpy as np
 
@@ -103,9 +103,9 @@ from baclib._native.align import NativeAlign
 from baclib.interval import Interval, Intervals, Strand
 from baclib.pipeline import Tool
 from baclib.seq.align.anchors import Anchors
+from baclib.seq.align.base import AlignedBase
 from baclib.seq.align.chaining import Chains
 from baclib.seq.align.cigar import Cigar, Cigars
-from baclib.seq.align.pileup import Pileups
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs
@@ -164,7 +164,7 @@ class PairwiseAlignment(View["PairwiseAlignments"]):
         )
 
 
-class PairwiseAlignments(Batch[PairwiseAlignment]):
+class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
     r"""Relational Structure-of-Arrays (SoA) batch of pairwise sequence alignments.
 
     Stores alignment scores, exact edit counts (`matches`, `mismatches`, `gaps`), mapping quality
@@ -220,17 +220,6 @@ class PairwiseAlignments(Batch[PairwiseAlignment]):
         n = len(self.scores)
         if n > 0 and len(self.cigars) == 0:
             object.__setattr__(self, "cigars", Cigars.unannotated(n))
-
-    @property
-    def has_cigars(self) -> bool:
-        r"""Whether at least one record in `self.cigars` stores non-empty CIGAR operations."""
-        return self.cigars.total_elements > 0
-
-    @property
-    def pidents(self) -> Types.Float32Array:
-        r"""Vectorized BLAST-style percent identity $100 \cdot n_{=} / (n_{=} + n_{\mathrm{X}} + n_{\mathrm{gaps}})$ as `float32`."""
-        total = self.matches + self.mismatches + self.gaps
-        return np.divide(self.matches * 100.0, total, out=np.zeros(len(self), dtype=np.float32), where=total > 0)
 
     def bitscores(self, matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62) -> Types.Float32Array:
         r"""Compute Karlin-Altschul bitscores $(\lambda S - \ln K) / \ln 2$ for all alignments.
@@ -327,115 +316,6 @@ class PairwiseAlignments(Batch[PairwiseAlignment]):
             bool(both_strands),
             int(n_shuffles),
             int(seed),
-        )
-
-    def left_normalize(
-        self,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        *,
-        alphabet: Alphabet = Alphabet.DNA,
-    ) -> Self:
-        r"""Return a copy of `self` with all non-empty CIGARs left-normalized in $O(L)$.
-
-        Delegates to [`Cigars.left_normalize`][baclib.seq.align.cigar.Cigars.left_normalize] using
-        this batch's `query_intervals`, `target_intervals`, `query_indices`, and `target_indices`.
-
-        Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
-            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] providing complement
-                mapping for reverse-strand alignments.
-
-        Returns:
-            New [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch with
-            canonically $5'$ left-aligned CIGARs (or `self` unchanged if empty / without CIGARs).
-        """
-        if len(self) == 0 or not self.has_cigars:
-            return self
-        return self.replace(
-            cigars=self.cigars.left_normalize(
-                queries,
-                targets,
-                query_intervals=self.query_intervals,
-                target_intervals=self.target_intervals,
-                query_indices=self.query_indices,
-                target_indices=self.target_indices,
-                alphabet=alphabet,
-            )
-        )
-
-    def pileup(
-        self,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        *,
-        pair_ids: Types.Int32Array | Sequence[int] | None = None,
-        alphabet: Alphabet = Alphabet.DNA,
-        min_mapq: int = 0,
-        min_baseq: int = 13,
-        min_pident: float = 0.0,
-        edge_trim: int = 0,
-        default_qual: int = 30,
-    ) -> Pileups:
-        r"""Accumulate base-resolution [`Pileups`][baclib.seq.align.pileup.Pileups] across `targets` from `self`.
-
-        Convenience wrapper forwarding this batch's `cigars`, intervals, pair indices, and `mapq`
-        to [`Pileups.from_alignments`][baclib.seq.align.pileup.Pileups.from_alignments]. Requires
-        `self.has_cigars == True` to populate non-zero base counts.
-
-        Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.models.Reads]
-                batch.
-            targets: Reference target [`Seqs`][baclib.seq.models.Seqs] batch.
-            pair_ids: Optional 1D `int32` fragment identifiers for paired-end overlap
-                deduplication.
-            alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] defining pileup column
-                symbols.
-            min_mapq: Minimum alignment `mapq` required to contribute to the pileup.
-            min_baseq: Minimum Phred base quality required to count a base observation.
-            min_pident: Minimum alignment identity fraction in `[0.0, 1.0]` required per alignment.
-            edge_trim: Number of bases to mask at both ends of each aligned query read.
-            default_qual: Default Phred quality assigned when `queries` has no quality scores.
-
-        Returns:
-            [`Pileups`][baclib.seq.align.pileup.Pileups] batch covering every target sequence in
-            `targets`.
-
-        Examples:
-            Build a base pileup directly from CIGAR-annotated pairwise DNA alignments:
-
-            ```python
-            from baclib.seq.align.pairwise import PairwiseAligner
-            from baclib.seq.align.score import SubstitutionMatrix
-            from baclib.seq.models import Seqs
-
-            ref = Seqs.from_parts([b"ref"], [b"ACGTACGTACGTACGT"])
-            reads = Seqs.from_parts([b"r1", b"r2"], [b"ACGTACGTACGTACGT", b"ACGTATGTACGTACGT"])
-            alns = PairwiseAligner(matrix=SubstitutionMatrix.DNA, emit_cigar=True)(
-                reads, ref, query_indices=[0, 1], target_indices=[0, 0]
-            )
-            pile = alns.pileup(reads, ref)
-            assert len(pile) == 1
-            assert int(pile.depths[5]) == 2
-            ```
-        """
-        return Pileups.from_alignments(
-            queries,
-            targets,
-            self.cigars,
-            self.query_intervals,
-            self.target_intervals,
-            query_indices=self.query_indices,
-            target_indices=self.target_indices,
-            pair_ids=pair_ids,
-            mapq=self.mapq,
-            alphabet=alphabet,
-            min_mapq=min_mapq,
-            min_baseq=min_baseq,
-            min_pident=min_pident,
-            edge_trim=edge_trim,
-            default_qual=default_qual,
         )
 
 

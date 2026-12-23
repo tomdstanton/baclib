@@ -303,7 +303,7 @@
     },
     {
       "struct_name": "Reads",
-      "module_name": "baclib.seq.models",
+      "module_name": "baclib.seq.reads",
       "tier": "SoA Batch / Matrix",
       "role": "Ragged SoA sequencing reads pairing base tape with Phred qualities",
       "size_bytes": 80,

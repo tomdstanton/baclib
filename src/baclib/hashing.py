@@ -52,7 +52,7 @@ Examples:
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any, ClassVar, Self, overload
 
 import numpy as np
@@ -793,6 +793,66 @@ class BloomFilter(Struct):
         if self.n_blocks == 0:
             return np.zeros(len(arr), dtype=np.bool_)
         return NativeHash.bloom_contains_batch(self.words, arr, self.n_blocks, self.k_hashes)
+
+    @classmethod
+    def from_hash_arrays(
+        cls,
+        arrays: Sequence[Types.UInt64Array],
+        *,
+        fpr: float = 0.01,
+        expected_items: int | None = None,
+    ) -> Self:
+        r"""Build one combined `BloomFilter` from multiple `uint64` hash arrays without concatenating them.
+
+        Sizes the bit array once from the total element count across `arrays` (or `expected_items`)
+        and inserts each slice directly into the shared cache-line blocked `words` buffer in Rust,
+        enabling single-pass multi-database FASTQ sieving (e.g. `KL` + `OCL` + plasmid panels).
+
+        Args:
+            arrays: Sequence of 1D `Types.UInt64Array` hash slices to insert.
+            fpr: Target false-positive probability in `(0.0, 1.0)` (defaults to `0.01`).
+            expected_items: Optional capacity hint; defaults to `sum(len(a) for a in arrays)`.
+
+        Returns:
+            Combined immutable [`BloomFilter`][baclib.hashing.BloomFilter].
+        """
+        norm = [cls._as_u64_array(a) for a in arrays]
+        total = sum(len(a) for a in norm)
+        cap = total if expected_items is None else int(expected_items)
+        n_blocks, k = cls._optimal_params(cap, fpr, cls.SLOTS_PER_BLOCK)
+        words = np.zeros(n_blocks * 8, dtype=np.uint64)
+        for arr in norm:
+            if len(arr) > 0:
+                NativeHash.bloom_insert_row(words, arr, n_blocks, k)
+        return cls(words=words, k_hashes=k)
+
+    def __or__(self, other: BloomFilter) -> BloomFilter:
+        r"""Return the bitwise union of two identically sized (`n_blocks`, `k_hashes`) `BloomFilter`s."""
+        if not isinstance(other, BloomFilter):
+            return NotImplemented
+        if self.n_blocks != other.n_blocks or self.k_hashes != other.k_hashes:
+            raise ValueError(
+                f"Cannot bitwise-OR BloomFilters with mismatched shape: "
+                f"({self.n_blocks}, k={self.k_hashes}) vs ({other.n_blocks}, k={other.k_hashes}). "
+                "Use matching expected_items/fpr or BloomFilter.from_hash_arrays(...)."
+            )
+        return BloomFilter(words=np.bitwise_or(self.words, other.words), k_hashes=self.k_hashes)
+
+    @classmethod
+    def union(cls, filters: Iterable[BloomFilter]) -> Self:
+        r"""Compute the bitwise union of one or more identically sized `BloomFilter`s."""
+        items = list(filters)
+        if not items:
+            raise ValueError("BloomFilter.union requires at least one BloomFilter.")
+        first = items[0]
+        for bf in items[1:]:
+            if bf.n_blocks != first.n_blocks or bf.k_hashes != first.k_hashes:
+                raise ValueError(
+                    f"BloomFilter.union shape mismatch: ({first.n_blocks}, k={first.k_hashes}) "
+                    f"vs ({bf.n_blocks}, k={bf.k_hashes})."
+                )
+        words = first.words if len(items) == 1 else np.bitwise_or.reduce([bf.words for bf in items])
+        return cls(words=words, k_hashes=first.k_hashes)
 
     def __contains__(self, key: object) -> bool:
         r"""Return `True` if integer `key` tests positive in this Bloom filter."""

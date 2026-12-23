@@ -70,11 +70,15 @@ Examples:
 
 import math
 from abc import ABC, abstractmethod
-from typing import ClassVar, Literal, overload
+from collections.abc import Sequence
+from dataclasses import field
+from typing import Any, ClassVar, Literal, Self, overload
 
 import numpy as np
 
+from baclib._native.hash import NativeHash
 from baclib._native.seq import NativeSeq
+from baclib.coloring import ColoredBase, ColorSets, EquivalenceClasses
 from baclib.hashing import HasherBase, SplitMix64
 from baclib.phylo.models import DistanceMatrices
 from baclib.pipeline import Tool
@@ -87,11 +91,11 @@ from baclib.types import Types
 
 
 # Sketch Containers ----------------------------------------------------------------------------------------------------
-class Sketch(View["Sketches"]):
+class Sketch[B: Sketches[Any] = Any](View[B]):
     r"""Zero-copy scalar cursor over one sorted, deduplicated 64-bit hash sketch in [`Sketches`][baclib.seq.kmers.sketches.Sketches]."""
 
     __slots__ = ()
-    _batch: Sketches
+    _batch: B
 
     def __init__(self, hashes: Types.UInt64Array) -> None:
         h_arr = np.asarray(hashes, dtype=np.uint64)
@@ -115,7 +119,7 @@ class Sketch(View["Sketches"]):
         return int(self._batch.lengths[self._index])
 
 
-class Sketches(RaggedBatch[Sketch]):
+class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
     r"""Ragged Structure-of-Arrays (SoA) batch of sorted, deduplicated 64-bit k-mer hash sketches.
 
     Stores strictly ascending unique `uint64` hash sets in a single contiguous buffer so
@@ -162,6 +166,7 @@ class Sketches(RaggedBatch[Sketch]):
     }
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("hashes",)
+    _view_type: ClassVar[type[Any] | None] = Sketch
 
     hashes: Types.UInt64Array
     offsets: Types.Int32Array
@@ -691,3 +696,217 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
         dists = np.maximum(0.0, 1.0 - sims)
         keep = dists <= cap + 1e-12
         return DistanceMatrices.from_upper_coo(n, u_idx[keep], v_idx[keep], dists[keep])
+
+
+# Colored Sketches & Containment Indexing ------------------------------------------------------------------------------
+class ColoredSketch(Sketch["ColoredSketches"]):
+    r"""Zero-copy scalar cursor over one target's sorted sketch hashes and `color_ids` in [`ColoredSketches`][baclib.seq.kmers.sketches.ColoredSketches]."""
+
+    __slots__ = ()
+    _batch: ColoredSketches
+
+    def __init__(
+        self,
+        hashes: Types.UInt64Array,
+        color_ids: Types.UInt32Array | Sequence[int] | None = None,
+        color_sets: ColorSets | None = None,
+    ) -> None:
+        h_arr = np.asarray(hashes, dtype=np.uint64)
+        c_arr = np.zeros(len(h_arr), dtype=np.uint32) if color_ids is None else np.asarray(color_ids, dtype=np.uint32)
+        self._bind_batch(
+            ColoredSketches(
+                hashes=h_arr,
+                offsets=np.array([0], dtype=np.int32),
+                lengths=np.array([len(h_arr)], dtype=np.int32),
+                color_ids=c_arr,
+                color_sets=ColorSets.empty() if color_sets is None else color_sets,
+            ),
+            0,
+        )
+
+    @property
+    def color_ids(self) -> Types.UInt32Array:
+        r"""Zero-copy 1D `uint32` view of per-hash row indices into `ColoredSketches.color_sets`."""
+        off = int(self._batch.offsets[self._index])
+        return self._batch.color_ids[off : off + int(self._batch.lengths[self._index])]
+
+
+class ColoredSketches(Sketches[ColoredSketch], ColoredBase):
+    r"""Colored [`Sketches`][baclib.seq.kmers.sketches.Sketches] inverted index backed by deduplicated [`ColorSets`][baclib.coloring.ColorSets].
+
+    Pre-indexes `FracMinHash` or `MinHash` target sketches once into a `.bacz`-savable colored
+    index (`isinstance(cs, Sketches) == True`) with lazily cached `(unique_hashes, unique_color_ids)`
+    for rapid containment screening via [`pseudoalign`][baclib.seq.kmers.sketches.ColoredSketches.pseudoalign].
+
+    Attributes:
+        color_ids: Flat 1D `uint32` array aligned 1-to-1 with `hashes`, indexing rows of `color_sets`.
+        color_sets: Shared [`ColorSets`][baclib.coloring.ColorSets] mapping each color class to its
+            sorted target sketch indices (`0 .. len(self) - 1`).
+    """
+
+    _ragged_fields: ClassVar[tuple[str, ...]] = ("hashes", "color_ids")
+    _view_type: ClassVar[type[Any] | None] = ColoredSketch
+
+    color_ids: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
+    color_sets: ColorSets = field(default_factory=ColorSets.empty)
+    _color_lookup_cache: tuple[Types.UInt64Array, Types.UInt32Array] | None = field(
+        default=None, init=False, repr=False, compare=False, hash=False
+    )
+
+    def __post_init__(self) -> None:
+        if len(self.hashes) > 0 and len(self.color_ids) == 0:
+            object.__setattr__(self, "color_ids", np.zeros(len(self.hashes), dtype=np.uint32))
+        super().__post_init__()
+
+    @classmethod
+    def from_sketches(
+        cls,
+        sketches: Sketches,
+        *,
+        names: Sequence[bytes | str] | Types.BytesArray | None = None,
+    ) -> Self:
+        r"""Compile a [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch into a `ColoredSketches` index in $O(M)$ time.
+
+        Args:
+            sketches: Target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch where record
+                index `i` defines target color `i`.
+            names: Optional target identifiers stored on `color_sets.names`.
+
+        Returns:
+            A [`ColoredSketches`][baclib.seq.kmers.sketches.ColoredSketches] batch with eagerly
+            populated `(unique_hashes, unique_color_ids)` lookup cache.
+        """
+        n_targets = len(sketches)
+        arr_names, eff_nc = ColorSets._coerce_names(names, n_targets)
+        if n_targets == 0:
+            return cls(
+                hashes=Types.EMPTY_U64,
+                offsets=Types.EMPTY_I32,
+                lengths=Types.EMPTY_I32,
+                color_ids=Types.EMPTY_U32,
+                color_sets=ColorSets(meta=np.array([eff_nc], dtype=np.int32), names=arr_names),
+            )
+        s, e = sketches.active_bounds
+        h_act = sketches.hashes[s:e]
+        offs_norm = (sketches.offsets - np.int32(s)).astype(np.int32, copy=False) if s != 0 else sketches.offsets
+        nc, item_cids, uniq_h, uniq_c, cs_cols, cs_offs, cs_lens = NativeHash.color_u64_ragged(
+            h_act, offs_norm, sketches.lengths
+        )
+        cs = ColorSets(
+            colors=cs_cols,
+            offsets=cs_offs,
+            lengths=cs_lens,
+            meta=np.array([max(nc, eff_nc)], dtype=np.int32),
+            names=arr_names if len(arr_names) == max(nc, eff_nc) else Types.EMPTY_BYTES,
+        )
+        out = cls(
+            hashes=h_act,
+            offsets=offs_norm,
+            lengths=sketches.lengths,
+            color_ids=item_cids,
+            color_sets=cs,
+        )
+        object.__setattr__(out, "_color_lookup_cache", (uniq_h, uniq_c))
+        return out
+
+    def color_lookup(self) -> tuple[Types.UInt64Array, Types.UInt32Array]:
+        r"""Return (and lazily build) the sorted unique-hash `(unique_hashes, unique_color_ids)` lookup table."""
+        if (cached := self._color_lookup_cache) is not None:
+            return cached
+        s, e = self.active_bounds
+        if s >= e:
+            pair = (Types.EMPTY_U64, Types.EMPTY_U32)
+        else:
+            pair = NativeHash.dedup_u64_u32(self.hashes[s:e], self.color_ids[s:e])
+        object.__setattr__(self, "_color_lookup_cache", pair)
+        return pair
+
+    def pseudoalign(
+        self,
+        queries: Sketches,
+        *,
+        min_fraction: float = 0.0,
+        min_hits: int = 1,
+        max_targets_per_seed: int = 0,
+    ) -> EquivalenceClasses:
+        r"""Query `queries` against this colored sketch index to produce weighted [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses].
+
+        Args:
+            queries: Query [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch.
+            min_fraction: Quorum fraction in `[0.0, 1.0]` (`0.0` collects any target with at least
+                one matching hash on queries passing `min_hits`).
+            min_hits: Minimum matching sketch hashes required per query (defaults to `1`).
+            max_targets_per_seed: Optional high-frequency hash cap (`0` disables capping).
+
+        Returns:
+            Weighted [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses] across `queries`.
+        """
+        mf = float(min_fraction)
+        if not (0.0 <= mf <= 1.0):
+            raise ValueError(f"min_fraction must be in [0.0, 1.0], got {min_fraction}.")
+        if min_hits < 1:
+            raise ValueError(f"min_hits must be >= 1, got {min_hits}.")
+        if max_targets_per_seed < 0:
+            raise ValueError(f"max_targets_per_seed must be >= 0, got {max_targets_per_seed}.")
+        n_q = len(queries)
+        if n_q == 0 or len(self) == 0 or not self.is_colored:
+            return EquivalenceClasses(
+                meta=self.color_sets.meta,
+                names=self.color_sets.names,
+                query_meta=np.array([n_q, 0], dtype=np.uint64),
+            )
+        uniq_h, uniq_c = self.color_lookup()
+        nc, _n_q, n_mapped, cols, offs, lens, cnts = NativeHash.pseudoalign_quorum(
+            queries,
+            uniq_h,
+            uniq_c,
+            self.color_sets,
+            mf,
+            int(min_hits),
+            int(max_targets_per_seed),
+            False,
+        )
+        return EquivalenceClasses(
+            colors=cols,
+            offsets=offs,
+            lengths=lens,
+            counts=cnts,
+            meta=np.array([nc], dtype=np.int32),
+            names=self.color_sets.names if len(self.color_sets.names) == nc else Types.EMPTY_BYTES,
+            query_meta=np.array([n_q, n_mapped], dtype=np.uint64),
+        )
+
+
+class SketchColorer(Tool[Sketches, ColoredSketches]):
+    r"""Pipeline [`Tool`][baclib.pipeline.Tool] compiling [`Sketches`][baclib.seq.kmers.sketches.Sketches] into [`ColoredSketches`][baclib.seq.kmers.sketches.ColoredSketches].
+
+    Attributes:
+        names: Optional fixed-width `BytesArray` naming target colors `0 .. len(sketches) - 1`.
+    """
+
+    streamable: ClassVar[bool] = False
+
+    names: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)
+
+    def __call__(self, sketches: Sketches, /) -> ColoredSketches:
+        r"""Assign deduplicated target color classes to every hash in `sketches`.
+
+        Args:
+            sketches: Target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch.
+
+        Returns:
+            A [`ColoredSketches`][baclib.seq.kmers.sketches.ColoredSketches] batch with cached
+            unique-hash lookup table.
+
+        Examples:
+            ```python
+            from baclib.seq.alphabet import Alphabet
+            from baclib.seq.kmers.sketches import FracMinHashSketcher, SketchColorer
+            from baclib.seq.models import Seqs
+
+            seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=1000, rng=4)
+            colored = (FracMinHashSketcher(k=15, scaled=4) | SketchColorer(names=seqs.ids))(seqs)
+            assert colored.is_colored and colored.num_colors == 2
+            ```
+        """
+        return ColoredSketches.from_sketches(sketches, names=self.names if len(self.names) > 0 else None)

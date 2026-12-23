@@ -76,6 +76,7 @@ from baclib._native.loader import Native
 from baclib._native.seq import NativeSeq
 from baclib.arrow import Arrow
 from baclib.bitfield import BitField
+from baclib.coloring import ColoredBase, ColorSets
 from baclib.graph.models import Edge, Graph, Graphs, Node
 from baclib.interval import Intervals, Strand
 from baclib.seq.alphabet import Alphabet, GeneticCode
@@ -409,8 +410,13 @@ class Genome[B: Genomes = Any](Graph[B]):
         r"""Zero-copy [`Features`][baclib.seq.models.Features] slice of rich feature annotations."""
         return self._node_batch_slice(self._batch.features)
 
+    @property
+    def color_ids(self) -> Types.UInt32Array:
+        r"""Zero-copy 1D `uint32` view of row indices into `Genomes.color_sets` ([`ColorSets`][baclib.coloring.ColorSets])."""
+        return self._node_slice(self._batch.color_ids)
 
-class Genomes[T: Genome = Genome](Graphs[T]):
+
+class Genomes[T: Genome = Genome](Graphs[T], ColoredBase):
     r"""CSR-native Structure-of-Arrays (SoA) batch of bidirected gene and feature synteny graphs.
 
     Represents one or more bacterial chromosomes, plasmids, or multi-contig draft genomes as
@@ -457,23 +463,27 @@ class Genomes[T: Genome = Genome](Graphs[T]):
         ```
     """
 
-    _node_fields: ClassVar[tuple[str, ...]] = ("contig_indices", "intervals", "seqs", "features")
+    _node_fields: ClassVar[tuple[str, ...]] = ("contig_indices", "color_ids", "intervals", "seqs", "features")
     _record_fields: ClassVar[tuple[str, ...]] = ("names", "lengths_bp", "circular")
     _view_type: ClassVar[type[Any] | None] = Genome
     _type_mask: ClassVar[int] = int(GeneNode.ID.mask)
 
     contig_indices: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
+    color_ids: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
     features: Features = field(default_factory=Features.empty)
     intervals: Intervals = field(default_factory=Intervals.empty)
     seqs: Seqs = field(default_factory=Seqs.empty)
     names: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)
     lengths_bp: Types.Int64Array = field(default_factory=lambda: Types.EMPTY_I64)
     circular: Types.BoolArray = field(default_factory=lambda: Types.EMPTY_BOOL)
+    color_sets: ColorSets = field(default_factory=ColorSets.empty)
 
     def __post_init__(self) -> None:
         if (nv := len(self.node_types)) > 0:
             if len(self.contig_indices) == 0:
                 object.__setattr__(self, "contig_indices", np.zeros(nv, dtype=np.uint32))
+            if len(self.color_ids) == 0:
+                object.__setattr__(self, "color_ids", np.zeros(nv, dtype=np.uint32))
             if len(self.intervals) == 0 and len(self.features) == nv:
                 object.__setattr__(self, "intervals", self.features.intervals)
         for fname, child in (("intervals", self.intervals), ("seqs", self.seqs), ("features", self.features)):
@@ -828,6 +838,8 @@ class Genomes[T: Genome = Genome](Graphs[T]):
         lengths_bp: Sequence[int] | Types.Int64Array | None = None,
         record_circular: Sequence[bool] | Types.BoolArray | None = None,
         ids: Any | None = None,
+        color_ids: Types.UInt32Array | Sequence[int] | None = None,
+        color_sets: ColorSets | None = None,
         is_partial: Any = None,
         is_frameshifted: Any = None,
         is_split: Any = None,
@@ -845,18 +857,11 @@ class Genomes[T: Genome = Genome](Graphs[T]):
             proj_kwargs.get("contig_lengths"),
             proj_kwargs.get("circular"),
         )
+        eff_cs = ColorSets.empty() if color_sets is None else color_sets
         if (n := len(intervals)) == 0:
-            e = Types.EMPTY_U32
-            no = np.zeros(n_asm + 1, dtype=np.uint32)
+            e, no, (nm, lb, rc) = Types.EMPTY_U32, np.zeros(n_asm + 1, dtype=np.uint32), rec_meta
             return cls(
-                e,
-                no,
-                Types.ZERO_INDPTR_U32.copy(),
-                e,
-                e,
-                names=rec_meta[0],
-                lengths_bp=rec_meta[1],
-                circular=rec_meta[2],
+                e, no, Types.ZERO_INDPTR_U32.copy(), e, e, names=nm, lengths_bp=lb, circular=rc, color_sets=eff_cs
             )
         if len(contig_indices) != n:
             raise ValueError(f"contig_indices length ({len(contig_indices)}) must match intervals ({n}).")
@@ -878,10 +883,16 @@ class Genomes[T: Genome = Genome](Graphs[T]):
         )
         o_i32, has_o = order.astype(np.int32), len(order) > 0
         s_cidx = contig_indices[order] if has_o else Types.EMPTY_U32
+        s_cids = np.zeros(len(order), dtype=np.uint32) if has_o else Types.EMPTY_U32
+        if color_ids is not None:
+            c_arr = np.ascontiguousarray(color_ids, dtype=np.uint32).ravel()
+            if len(c_arr) != n:
+                raise ValueError(f"color_ids length ({len(c_arr)}) must match intervals ({n}).")
+            s_cids = c_arr[order] if has_o else Types.EMPTY_U32
         s_ivs = intervals[o_i32] if has_o else Intervals.empty()
         s_seqs = seqs[o_i32] if (seqs is not None and len(seqs) > 0 and has_o) else Seqs.empty()
         s_feats = features[o_i32] if (features is not None and len(features) > 0 and has_o) else Features.empty()
-        return cls(nt, g_offs, ip, tg, et, s_cidx, s_feats, s_ivs, s_seqs, *rec_meta)
+        return cls(nt, g_offs, ip, tg, et, s_cidx, s_cids, s_feats, s_ivs, s_seqs, *rec_meta, color_sets=eff_cs)
 
     @staticmethod
     def _resolve_offsets_to_contigs(

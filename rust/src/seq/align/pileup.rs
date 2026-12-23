@@ -1,15 +1,17 @@
-//! Exact alignment pileup builder (`bl_pileup_build`) with paired-end overlap reconciliation and indel left-normalization.
+//! Exact alignment pileup builder (`bl_pileup_build`) with paired-end overlap reconciliation,
+//! posterior alignment weighting, and indel left-normalization.
 
-use crate::seq::align::cigar::{
-    OP_D, OP_EQ, OP_I, OP_M, OP_N, OP_S, OP_X, cigar_span, step_len_usize, step_op,
-};
-use crate::soa::buf::{BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView};
 use crate::soa::pool::{SendMutPtr, parallel_map_init};
-use crate::soa::simd::{reverse_bytes_simd, reverse_complement_slice};
 
-pub mod consensus;
+pub mod coverage;
+pub(crate) mod extract;
 
-pub use consensus::*;
+pub use coverage::*;
+pub use extract::{left_align_deletion, left_align_insertion};
+
+use coverage::add_pair_diff_spans;
+use extract::{AlnExtractCfg, AlnTargetBuckets, BaseObs, IndelObs, TemplateExtractScratch};
 
 #[repr(C)]
 pub struct BlPileupsResult {
@@ -64,285 +66,6 @@ impl BlPileupsResult {
     }
 }
 
-/// Canonical left-alignment (`vt normalize` / Tan et al., 2015) for a 0-based deletion.
-#[inline]
-pub fn left_align_deletion(t_seq: &[u8], mut pos: usize, del_len: usize) -> usize {
-    if del_len == 0 || pos + del_len > t_seq.len() {
-        return pos;
-    }
-    while pos > 0 && t_seq[pos - 1].eq_ignore_ascii_case(&t_seq[pos + del_len - 1]) {
-        pos -= 1;
-    }
-    pos
-}
-
-/// Canonical left-alignment for a 0-based insertion `""` -> `alt` before `t_seq[pos]`.
-#[inline]
-pub fn left_align_insertion(t_seq: &[u8], mut pos: usize, alt: &mut [u8]) -> usize {
-    let m = alt.len();
-    if m == 0 || pos > t_seq.len() {
-        return pos;
-    }
-    while pos > 0 && t_seq[pos - 1].eq_ignore_ascii_case(&alt[m - 1]) {
-        let up = t_seq[pos - 1].to_ascii_uppercase();
-        alt.copy_within(0..m - 1, 1);
-        alt[0] = up;
-        pos -= 1;
-    }
-    pos
-}
-
-#[derive(Copy, Clone)]
-struct BaseObs {
-    t_pos: u32,
-    sym: u8,
-    qual: u8,
-    is_rev: bool,
-}
-
-#[derive(Copy, Clone)]
-struct IndelObs {
-    pos: u32,
-    ref_len: u32,
-    alt_off: u32,
-    alt_len: u32,
-    qual: u8,
-    is_rev: bool,
-    pair_id: i32,
-}
-
-impl IndelObs {
-    #[inline(always)]
-    fn alt_slice<'a>(&self, tape: &'a [u8]) -> &'a [u8] {
-        let s = self.alt_off as usize;
-        let e = s + (self.alt_len as usize);
-        &tape[s..e]
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_alignment_obs(
-    q_seq: &[u8],
-    q_quals: Option<&[u8]>,
-    t_seq: &[u8],
-    ops: &[u32],
-    qs: usize,
-    qe: usize,
-    qst: i8,
-    ts: usize,
-    te: usize,
-    pair_id: i32,
-    aln_mapq: u8,
-    kmer_lut: &[u8; 256],
-    comp_lut: &[u8; 256],
-    n_syms: usize,
-    min_baseq: u8,
-    min_pident: f64,
-    edge_trim: usize,
-    default_qual: u8,
-    q_ori_buf: &mut Vec<u8>,
-    q_qual_buf: &mut Vec<u8>,
-    out_bases: &mut Vec<BaseObs>,
-    out_indels: &mut Vec<IndelObs>,
-    allele_tape: &mut Vec<u8>,
-) -> Option<(usize, usize)> {
-    let t_len = t_seq.len();
-    if qe <= qs || te <= ts || qe > q_seq.len() || te > t_len {
-        return None;
-    }
-    let q_span = qe - qs;
-    let is_rev = qst < 0;
-
-    q_ori_buf.resize(q_span, 0);
-    if is_rev {
-        reverse_complement_slice(&q_seq[qs..qe], &mut q_ori_buf[..q_span], comp_lut);
-    } else {
-        q_ori_buf[..q_span].copy_from_slice(&q_seq[qs..qe]);
-    }
-
-    let def_q = default_qual.min(60);
-    if let Some(qq) = q_quals
-        && qe <= qq.len()
-    {
-        q_qual_buf.resize(q_span, 0);
-        if is_rev {
-            reverse_bytes_simd(&qq[qs..qe], &mut q_qual_buf[..q_span]);
-        } else {
-            q_qual_buf[..q_span].copy_from_slice(&qq[qs..qe]);
-        }
-        for q in &mut q_qual_buf[..q_span] {
-            *q = (*q).min(60);
-        }
-    } else {
-        q_qual_buf.clear();
-        q_qual_buf.resize(q_span, def_q);
-    }
-
-    let mut q_cur = 0usize;
-    let mut t_cur = ts;
-    let mut matches = 0usize;
-    let mut mismatches = 0usize;
-    let mut indel_bases = 0usize;
-
-    for &w in ops {
-        let ln = step_len_usize(w);
-        let op_c = step_op(w);
-        if ln == 0 {
-            continue;
-        }
-        match op_c {
-            OP_M | OP_EQ | OP_X => {
-                let steps = ln
-                    .min(q_span.saturating_sub(q_cur))
-                    .min(te.saturating_sub(t_cur));
-                for r in 0..steps {
-                    let qs_s = kmer_lut[q_ori_buf[q_cur + r] as usize];
-                    let ts_s = kmer_lut[t_seq[t_cur + r] as usize];
-                    if (qs_s as usize) < n_syms && qs_s == ts_s {
-                        matches += 1;
-                    } else {
-                        mismatches += 1;
-                    }
-                }
-                q_cur += ln;
-                t_cur += ln;
-            }
-            OP_D => {
-                indel_bases += ln.min(te.saturating_sub(t_cur));
-                t_cur += ln;
-            }
-            OP_I => {
-                indel_bases += ln.min(q_span.saturating_sub(q_cur));
-                q_cur += ln;
-            }
-            OP_S => q_cur += ln,
-            OP_N => t_cur += ln,
-            _ => {}
-        }
-    }
-
-    let total_cols = matches + mismatches + indel_bases;
-    if total_cols == 0 {
-        return None;
-    }
-    let pident_pct = (matches as f64) * 100.0 / (total_cols as f64);
-    if pident_pct < min_pident {
-        return None;
-    }
-
-    let mq_cap = if aln_mapq < 255 { aln_mapq } else { 60 };
-    q_cur = 0;
-    t_cur = ts;
-    for &w in ops {
-        let ln = step_len_usize(w);
-        let op_c = step_op(w);
-        if ln == 0 {
-            continue;
-        }
-        match op_c {
-            OP_M | OP_EQ | OP_X => {
-                let steps = ln
-                    .min(q_span.saturating_sub(q_cur))
-                    .min(te.saturating_sub(t_cur));
-                for r in 0..steps {
-                    let qp = q_cur + r;
-                    let tp = t_cur + r;
-                    let ed = qp.min(q_span - 1 - qp);
-                    if ed < edge_trim {
-                        continue;
-                    }
-                    let q_eff = q_qual_buf[qp];
-                    if q_eff < min_baseq {
-                        continue;
-                    }
-                    let sym = kmer_lut[q_ori_buf[qp] as usize];
-                    if (sym as usize) >= n_syms {
-                        continue;
-                    }
-                    out_bases.push(BaseObs {
-                        t_pos: tp as u32,
-                        sym,
-                        qual: q_eff.min(mq_cap),
-                        is_rev,
-                    });
-                }
-                q_cur += ln;
-                t_cur += ln;
-            }
-            OP_D => {
-                let steps = ln.min(te.saturating_sub(t_cur));
-                let ed = q_cur.min(q_span.saturating_sub(q_cur));
-                for r in 0..steps {
-                    out_bases.push(BaseObs {
-                        t_pos: (t_cur + r) as u32,
-                        sym: 255,
-                        qual: default_qual.min(mq_cap),
-                        is_rev,
-                    });
-                }
-                if steps > 0 && t_cur > ts && (t_cur + steps) < te && ed >= edge_trim {
-                    let q_flank = if q_cur > 0 && q_cur < q_span {
-                        q_qual_buf[q_cur - 1].min(q_qual_buf[q_cur])
-                    } else {
-                        default_qual
-                    };
-                    if q_flank >= min_baseq {
-                        let norm_pos = left_align_deletion(t_seq, t_cur, steps);
-                        out_indels.push(IndelObs {
-                            pos: norm_pos as u32,
-                            ref_len: steps as u32,
-                            alt_off: 0,
-                            alt_len: 0,
-                            qual: q_flank.min(mq_cap),
-                            is_rev,
-                            pair_id,
-                        });
-                    }
-                }
-                t_cur += ln;
-            }
-            OP_I => {
-                let steps = ln.min(q_span.saturating_sub(q_cur));
-                let ed = q_cur.min(q_span.saturating_sub(q_cur + steps));
-                if steps > 0 && t_cur > ts && t_cur < te && ed >= edge_trim {
-                    let mut q_sum = 0u32;
-                    for r in 0..steps {
-                        q_sum += u32::from(q_qual_buf[q_cur + r]);
-                    }
-                    let q_mean = (q_sum / (steps as u32)) as u8;
-                    if q_mean >= min_baseq {
-                        let alt_off = allele_tape.len();
-                        allele_tape.reserve(steps);
-                        for r in 0..steps {
-                            allele_tape.push(q_ori_buf[q_cur + r].to_ascii_uppercase());
-                        }
-                        let norm_pos = left_align_insertion(
-                            t_seq,
-                            t_cur,
-                            &mut allele_tape[alt_off..alt_off + steps],
-                        );
-                        out_indels.push(IndelObs {
-                            pos: norm_pos as u32,
-                            ref_len: 0,
-                            alt_off: alt_off as u32,
-                            alt_len: steps as u32,
-                            qual: q_mean.min(mq_cap),
-                            is_rev,
-                            pair_id,
-                        });
-                    }
-                }
-                q_cur += ln;
-            }
-            OP_S => q_cur += ln,
-            OP_N => t_cur += ln,
-            _ => {}
-        }
-    }
-
-    Some((ts, te))
-}
-
 #[derive(Copy, Clone, Default)]
 struct TargetIndelMeta {
     pos: i32,
@@ -362,16 +85,135 @@ struct TargetIndelsBatch {
 
 #[derive(Default)]
 struct PileupWorkerScratch {
-    q_ori_buf: Vec<u8>,
-    q_qual_buf: Vec<u8>,
-    bases1: Vec<BaseObs>,
-    bases2: Vec<BaseObs>,
+    extract: TemplateExtractScratch,
     raw_indels: Vec<IndelObs>,
     allele_tape: Vec<u8>,
-    span_diff: Vec<i32>,
-    aln_order: Vec<u32>,
+    w_cf: Vec<f64>,
+    w_cr: Vec<f64>,
+    w_qs: Vec<f64>,
+    w_df: Vec<f64>,
+    w_dr: Vec<f64>,
+    w_span_diff: Vec<f64>,
 }
 
+#[inline]
+fn add_weighted_span_diff(diff: &mut [f64], s: usize, e: usize, w: f64) {
+    if e > s && w > 0.0 {
+        diff[s] += w;
+        diff[e] -= w;
+    }
+}
+
+#[inline]
+fn push_indels_from(
+    src: &[IndelObs],
+    src_tape: &[u8],
+    dst: &mut Vec<IndelObs>,
+    dst_tape: &mut Vec<u8>,
+) {
+    for &ind in src {
+        let mut copy = ind;
+        if ind.alt_len > 0 {
+            copy.alt_off = dst_tape.len() as u32;
+            dst_tape.extend_from_slice(ind.alt_slice(src_tape));
+        }
+        dst.push(copy);
+    }
+}
+
+#[inline]
+fn accumulate_base_f64(
+    obs: BaseObs,
+    w: f64,
+    n_syms: usize,
+    cf: &mut [f64],
+    cr: &mut [f64],
+    qs: &mut [f64],
+    df: &mut [f64],
+    dr: &mut [f64],
+) {
+    let tp = obs.t_pos as usize;
+    if obs.sym == 255 {
+        if obs.is_rev {
+            dr[tp] += w;
+        } else {
+            df[tp] += w;
+        }
+    } else {
+        let cell = tp * n_syms + (obs.sym as usize);
+        if obs.is_rev {
+            cr[cell] += w;
+        } else {
+            cf[cell] += w;
+        }
+        qs[cell] += w * f64::from(obs.qual);
+    }
+}
+
+#[inline]
+pub(crate) fn reconcile_pair_bases<F>(
+    bases1: &[BaseObs],
+    w1: f64,
+    bases2: &[BaseObs],
+    w2: f64,
+    min_baseq: u8,
+    mut emit: F,
+) where
+    F: FnMut(BaseObs, f64),
+{
+    let mut i1 = 0usize;
+    let mut i2 = 0usize;
+    let w_ov = w1.max(w2);
+    while i1 < bases1.len() && i2 < bases2.len() {
+        let o1 = bases1[i1];
+        let o2 = bases2[i2];
+        if o1.t_pos < o2.t_pos {
+            emit(o1, w1);
+            i1 += 1;
+        } else if o2.t_pos < o1.t_pos {
+            emit(o2, w2);
+            i2 += 1;
+        } else {
+            i1 += 1;
+            i2 += 1;
+            if o1.sym == o2.sym {
+                let merged = BaseObs {
+                    t_pos: o1.t_pos,
+                    sym: o1.sym,
+                    qual: o1.qual.saturating_add(o2.qual).min(60),
+                    raw_base: if o1.qual >= o2.qual {
+                        o1.raw_base
+                    } else {
+                        o2.raw_base
+                    },
+                    is_rev: if o1.qual >= o2.qual {
+                        o1.is_rev
+                    } else {
+                        o2.is_rev
+                    },
+                };
+                emit(merged, w_ov);
+            } else {
+                let q_diff = o1.qual.abs_diff(o2.qual);
+                let mut win = if o1.qual >= o2.qual { o1 } else { o2 };
+                if win.sym == 255 || q_diff >= min_baseq {
+                    win.qual = q_diff;
+                    emit(win, w_ov);
+                }
+            }
+        }
+    }
+    while i1 < bases1.len() {
+        emit(bases1[i1], w1);
+        i1 += 1;
+    }
+    while i2 < bases2.len() {
+        emit(bases2[i2], w2);
+        i2 += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_pileup_build(
     queries: BlSeqsView,
@@ -385,6 +227,7 @@ pub unsafe extern "C" fn bl_pileup_build(
     t_intervals: BlIntervalsView,
     pair_ids_ptr: *const i32,
     mapq_ptr: *const u8,
+    weights_ptr: *const f32,
     kmer_lut_ptr: *const u8,
     comp_lut_ptr: *const u8,
     n_syms: usize,
@@ -399,7 +242,6 @@ pub unsafe extern "C" fn bl_pileup_build(
         return;
     }
     let n_targets = targets.n_seqs;
-    let n_aln = cigars.n_records;
     if n_targets == 0 || n_syms == 0 || kmer_lut_ptr.is_null() || comp_lut_ptr.is_null() {
         unsafe {
             *out = BlPileupsResult::empty(n_targets, n_syms);
@@ -423,64 +265,32 @@ pub unsafe extern "C" fn bl_pileup_build(
         return;
     }
 
-    let kmer_lut: &[u8; 256] = unsafe { &*(kmer_lut_ptr as *const [u8; 256]) };
-    let comp_lut: &[u8; 256] = unsafe { &*(comp_lut_ptr as *const [u8; 256]) };
-    let quals_all = if !quals_ptr.is_null() && quals_len == queries.seqs_len && quals_len > 0 {
-        Some(unsafe { slice_or_empty(quals_ptr, quals_len) })
-    } else {
-        None
+    let buckets = unsafe {
+        AlnTargetBuckets::prepare(
+            queries,
+            quals_ptr,
+            quals_len,
+            n_targets,
+            cigars,
+            q_idx_ptr,
+            t_idx_ptr,
+            q_intervals,
+            t_intervals,
+            pair_ids_ptr,
+            mapq_ptr,
+            weights_ptr,
+            kmer_lut_ptr,
+            comp_lut_ptr,
+            n_syms,
+            AlnExtractCfg {
+                min_mapq,
+                min_baseq,
+                min_pident,
+                edge_trim,
+                default_qual,
+            },
+        )
     };
-
-    let ops = unsafe { cigars.data_slice::<u32>() };
-    let c_offs = unsafe { cigars.offsets_slice() };
-    let c_lens = unsafe { cigars.lengths_slice() };
-    let q_idx = unsafe { slice_or_empty(q_idx_ptr, n_aln) };
-    let t_idx = unsafe { slice_or_empty(t_idx_ptr, n_aln) };
-    let q_starts = unsafe { q_intervals.starts_slice() };
-    let q_ends = unsafe { q_intervals.ends_slice() };
-    let q_strands = unsafe { q_intervals.strands_slice() };
-    let t_starts = unsafe { t_intervals.starts_slice() };
-    let t_ends = unsafe { t_intervals.ends_slice() };
-    let pair_ids = if !pair_ids_ptr.is_null() {
-        Some(unsafe { slice_or_empty(pair_ids_ptr, n_aln) })
-    } else {
-        None
-    };
-    let mapqs = if !mapq_ptr.is_null() {
-        Some(unsafe { slice_or_empty(mapq_ptr, n_aln) })
-    } else {
-        None
-    };
-
-    let mut tgt_deg = vec![0usize; n_targets];
-    for a in 0..n_aln {
-        let mq = mapqs.map_or(255, |m| m[a]);
-        if mq != 255 && mq < min_mapq {
-            continue;
-        }
-        let ti = t_idx[a] as usize;
-        if ti < n_targets && c_lens[a] > 0 {
-            tgt_deg[ti] += 1;
-        }
-    }
-    let mut tgt_ptr = vec![0usize; n_targets + 1];
-    for t in 0..n_targets {
-        tgt_ptr[t + 1] = tgt_ptr[t] + tgt_deg[t];
-    }
-    let mut tgt_alns = vec![0u32; tgt_ptr[n_targets]];
-    let mut heads = tgt_ptr[..n_targets].to_vec();
-    for a in 0..n_aln {
-        let mq = mapqs.map_or(255, |m| m[a]);
-        if mq != 255 && mq < min_mapq {
-            continue;
-        }
-        let ti = t_idx[a] as usize;
-        if ti < n_targets && c_lens[a] > 0 {
-            let p = heads[ti];
-            tgt_alns[p] = a as u32;
-            heads[ti] = p + 1;
-        }
-    }
 
     let cell_len = total_pos * n_syms;
     let mut counts_fwd = vec![0u32; cell_len];
@@ -500,8 +310,7 @@ pub unsafe extern "C" fn bl_pileup_build(
     let all_indels = parallel_map_init(n_targets, PileupWorkerScratch::default, |sc, ti| {
         let t_seq = unsafe { targets.seq_slice_checked(ti) }.unwrap_or(&[]);
         let t_len = t_seq.len();
-        let aln_slice = &tgt_alns[tgt_ptr[ti]..tgt_ptr[ti + 1]];
-        if t_len == 0 || aln_slice.is_empty() {
+        if t_len == 0 || !buckets.target_has_alns(ti) {
             return TargetIndelsBatch::default();
         }
         let base_pos = tgt_offsets[ti] as usize;
@@ -520,233 +329,64 @@ pub unsafe extern "C" fn bl_pileup_build(
 
         sc.raw_indels.clear();
         sc.allele_tape.clear();
-        sc.span_diff.clear();
-        sc.span_diff.resize(t_len + 1, 0i32);
+        let t_cells = t_len * n_syms;
+        sc.w_cf.clear();
+        sc.w_cf.resize(t_cells, 0.0);
+        sc.w_cr.clear();
+        sc.w_cr.resize(t_cells, 0.0);
+        sc.w_qs.clear();
+        sc.w_qs.resize(t_cells, 0.0);
+        sc.w_df.clear();
+        sc.w_df.resize(t_len, 0.0);
+        sc.w_dr.clear();
+        sc.w_dr.resize(t_len, 0.0);
+        sc.w_span_diff.clear();
+        sc.w_span_diff.resize(t_len + 1, 0.0);
 
-        sc.aln_order.clear();
-        sc.aln_order.extend_from_slice(aln_slice);
-        if let Some(pids) = pair_ids {
-            sc.aln_order.sort_unstable_by_key(|&au| {
-                let pid = pids[au as usize];
-                if pid >= 0 {
-                    (0u8, pid)
-                } else {
-                    (1u8, au as i32)
-                }
-            });
-        }
+        let w_cf = &mut sc.w_cf;
+        let w_cr = &mut sc.w_cr;
+        let w_qs = &mut sc.w_qs;
+        let w_df = &mut sc.w_df;
+        let w_dr = &mut sc.w_dr;
+        let w_span_diff = &mut sc.w_span_diff;
+        let raw_indels = &mut sc.raw_indels;
+        let allele_tape = &mut sc.allele_tape;
 
-        let accumulate_base = |obs: BaseObs,
-                               cf: &mut [u32],
-                               cr: &mut [u32],
-                               qs: &mut [u32],
-                               df: &mut [u32],
-                               dr: &mut [u32]| {
-            let tp = obs.t_pos as usize;
-            if obs.sym == 255 {
-                if obs.is_rev {
-                    dr[tp] += 1;
-                } else {
-                    df[tp] += 1;
-                }
-            } else {
-                let cell = tp * n_syms + (obs.sym as usize);
-                if obs.is_rev {
-                    cr[cell] += 1;
-                } else {
-                    cf[cell] += 1;
-                }
-                qs[cell] += u32::from(obs.qual);
-            }
-        };
-
-        let get_q_slice = |qi: usize| -> (&[u8], Option<&[u8]>) {
-            let Some(s) = (unsafe { queries.seq_slice_checked(qi) }) else {
-                return (&[], None);
-            };
-            let q = quals_all.map(|qa| {
-                let off = unsafe { *queries.offsets.add(qi) }.max(0) as usize;
-                let ln = unsafe { *queries.lengths.add(qi) }.max(0) as usize;
-                let end = off.saturating_add(ln).min(qa.len());
-                if off < end { &qa[off..end] } else { &[][..] }
-            });
-            (s, q)
-        };
-
-        let mut idx_k = 0usize;
-        while idx_k < sc.aln_order.len() {
-            let a1 = sc.aln_order[idx_k] as usize;
-            let pid1 = pair_ids.map_or(-1, |p| p[a1]);
-            let paired_mate = if pid1 >= 0 && idx_k + 1 < sc.aln_order.len() {
-                let a2 = sc.aln_order[idx_k + 1] as usize;
-                if pair_ids.map_or(-1, |p| p[a2]) == pid1 {
-                    Some(a2)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            sc.bases1.clear();
-            let (qs1, qq1) = get_q_slice(q_idx[a1] as usize);
-            let span1 = cigar_span(ops, c_offs, c_lens, a1).and_then(|c_ops1| {
-                extract_alignment_obs(
-                    qs1,
-                    qq1,
-                    t_seq,
-                    c_ops1,
-                    q_starts[a1].max(0) as usize,
-                    q_ends[a1].max(0) as usize,
-                    q_strands[a1],
-                    t_starts[a1].max(0) as usize,
-                    t_ends[a1].max(0) as usize,
-                    pid1,
-                    mapqs.map_or(255, |m| m[a1]),
-                    kmer_lut,
-                    comp_lut,
-                    n_syms,
-                    min_baseq,
-                    min_pident,
-                    edge_trim,
-                    default_qual,
-                    &mut sc.q_ori_buf,
-                    &mut sc.q_qual_buf,
-                    &mut sc.bases1,
-                    &mut sc.raw_indels,
-                    &mut sc.allele_tape,
-                )
-            });
-
-            if let Some(a2) = paired_mate {
-                idx_k += 2;
-                sc.bases2.clear();
-                let (qs2, qq2) = get_q_slice(q_idx[a2] as usize);
-                let span2 = cigar_span(ops, c_offs, c_lens, a2).and_then(|c_ops2| {
-                    extract_alignment_obs(
-                        qs2,
-                        qq2,
-                        t_seq,
-                        c_ops2,
-                        q_starts[a2].max(0) as usize,
-                        q_ends[a2].max(0) as usize,
-                        q_strands[a2],
-                        t_starts[a2].max(0) as usize,
-                        t_ends[a2].max(0) as usize,
-                        pid1,
-                        mapqs.map_or(255, |m| m[a2]),
-                        kmer_lut,
-                        comp_lut,
-                        n_syms,
-                        min_baseq,
-                        min_pident,
-                        edge_trim,
-                        default_qual,
-                        &mut sc.q_ori_buf,
-                        &mut sc.q_qual_buf,
-                        &mut sc.bases2,
-                        &mut sc.raw_indels,
-                        &mut sc.allele_tape,
-                    )
+        buckets.for_each_template(ti, t_seq, &mut sc.extract, |tpl| {
+            push_indels_from(tpl.indels1, tpl.indel_tape, raw_indels, allele_tape);
+            let i1 = tpl
+                .meta1
+                .and_then(|m| (m.te > m.ts + 1).then_some((m.ts + 1, m.te)));
+            if let Some((_, w2, meta2, bases2, indels2)) = tpl.mate {
+                push_indels_from(indels2, tpl.indel_tape, raw_indels, allele_tape);
+                let i2 = meta2.and_then(|m| (m.te > m.ts + 1).then_some((m.ts + 1, m.te)));
+                add_pair_diff_spans(i1, tpl.w1, 0.0, i2, w2, 0.0, |s, e, w, _| {
+                    add_weighted_span_diff(w_span_diff, s, e, w);
                 });
-
-                match (span1, span2) {
-                    (Some((s1, e1)), Some((s2, e2))) => {
-                        if e1 <= s2 || e2 <= s1 {
-                            if e1 > s1 + 1 {
-                                sc.span_diff[s1 + 1] += 1;
-                                sc.span_diff[e1] -= 1;
-                            }
-                            if e2 > s2 + 1 {
-                                sc.span_diff[s2 + 1] += 1;
-                                sc.span_diff[e2] -= 1;
-                            }
-                        } else {
-                            let u_s = s1.min(s2);
-                            let u_e = e1.max(e2);
-                            if u_e > u_s + 1 {
-                                sc.span_diff[u_s + 1] += 1;
-                                sc.span_diff[u_e] -= 1;
-                            }
-                        }
-                    }
-                    (Some((s1, e1)), None) => {
-                        if e1 > s1 + 1 {
-                            sc.span_diff[s1 + 1] += 1;
-                            sc.span_diff[e1] -= 1;
-                        }
-                    }
-                    (None, Some((s2, e2))) => {
-                        if e2 > s2 + 1 {
-                            sc.span_diff[s2 + 1] += 1;
-                            sc.span_diff[e2] -= 1;
-                        }
-                    }
-                    (None, None) => {}
-                }
-
-                let mut i1 = 0usize;
-                let mut i2 = 0usize;
-                while i1 < sc.bases1.len() && i2 < sc.bases2.len() {
-                    let o1 = sc.bases1[i1];
-                    let o2 = sc.bases2[i2];
-                    if o1.t_pos < o2.t_pos {
-                        accumulate_base(o1, cf_t, cr_t, qs_t, df_t, dr_t);
-                        i1 += 1;
-                    } else if o2.t_pos < o1.t_pos {
-                        accumulate_base(o2, cf_t, cr_t, qs_t, df_t, dr_t);
-                        i2 += 1;
-                    } else {
-                        i1 += 1;
-                        i2 += 1;
-                        if o1.sym == o2.sym {
-                            let merged = BaseObs {
-                                t_pos: o1.t_pos,
-                                sym: o1.sym,
-                                qual: o1.qual.saturating_add(o2.qual).min(60),
-                                is_rev: if o1.qual >= o2.qual {
-                                    o1.is_rev
-                                } else {
-                                    o2.is_rev
-                                },
-                            };
-                            accumulate_base(merged, cf_t, cr_t, qs_t, df_t, dr_t);
-                        } else {
-                            let q_diff = o1.qual.abs_diff(o2.qual);
-                            if q_diff >= min_baseq {
-                                let mut win = if o1.qual >= o2.qual { o1 } else { o2 };
-                                win.qual = q_diff;
-                                accumulate_base(win, cf_t, cr_t, qs_t, df_t, dr_t);
-                            }
-                        }
-                    }
-                }
-                while i1 < sc.bases1.len() {
-                    accumulate_base(sc.bases1[i1], cf_t, cr_t, qs_t, df_t, dr_t);
-                    i1 += 1;
-                }
-                while i2 < sc.bases2.len() {
-                    accumulate_base(sc.bases2[i2], cf_t, cr_t, qs_t, df_t, dr_t);
-                    i2 += 1;
-                }
+                reconcile_pair_bases(tpl.bases1, tpl.w1, bases2, w2, min_baseq, |obs, w| {
+                    accumulate_base_f64(obs, w, n_syms, w_cf, w_cr, w_qs, w_df, w_dr);
+                });
             } else {
-                idx_k += 1;
-                if let Some((s1, e1)) = span1
-                    && e1 > s1 + 1
-                {
-                    sc.span_diff[s1 + 1] += 1;
-                    sc.span_diff[e1] -= 1;
+                if let Some((s, e)) = i1 {
+                    add_weighted_span_diff(w_span_diff, s, e, tpl.w1);
                 }
-                for &obs in &sc.bases1 {
-                    accumulate_base(obs, cf_t, cr_t, qs_t, df_t, dr_t);
+                for &obs in tpl.bases1 {
+                    accumulate_base_f64(obs, tpl.w1, n_syms, w_cf, w_cr, w_qs, w_df, w_dr);
                 }
             }
-        }
+        });
 
-        let mut cov = 0i32;
+        for k in 0..t_cells {
+            cf_t[k] = sc.w_cf[k].max(0.0).round() as u32;
+            cr_t[k] = sc.w_cr[k].max(0.0).round() as u32;
+            qs_t[k] = sc.w_qs[k].max(0.0).round() as u32;
+        }
+        let mut cov = 0.0f64;
         for p in 0..t_len {
-            cov += sc.span_diff[p];
-            sd_t[p] = cov.max(0) as u32;
+            df_t[p] = sc.w_df[p].max(0.0).round() as u32;
+            dr_t[p] = sc.w_dr[p].max(0.0).round() as u32;
+            cov += sc.w_span_diff[p];
+            sd_t[p] = cov.max(0.0).round() as u32;
         }
 
         if sc.raw_indels.is_empty() {
@@ -754,11 +394,22 @@ pub unsafe extern "C" fn bl_pileup_build(
         }
         let tape = &sc.allele_tape[..];
         sc.raw_indels.sort_unstable_by(|a, b| {
+            let pa = if a.pair_id >= 0 {
+                (0u8, a.pair_id)
+            } else {
+                (1u8, a.aln_id as i32)
+            };
+            let pb = if b.pair_id >= 0 {
+                (0u8, b.pair_id)
+            } else {
+                (1u8, b.aln_id as i32)
+            };
             a.pos
                 .cmp(&b.pos)
                 .then_with(|| a.ref_len.cmp(&b.ref_len))
                 .then_with(|| a.alt_slice(tape).cmp(b.alt_slice(tape)))
-                .then_with(|| a.pair_id.cmp(&b.pair_id))
+                .then_with(|| pa.cmp(&pb))
+                .then_with(|| a.q_idx.cmp(&b.q_idx))
         });
 
         let mut batch = TargetIndelsBatch::default();
@@ -766,15 +417,6 @@ pub unsafe extern "C" fn bl_pileup_build(
         while r_i < sc.raw_indels.len() {
             let first = sc.raw_indels[r_i];
             let first_alt = first.alt_slice(tape);
-            let alt_off = batch.alt_tape.len() as u32;
-            batch.alt_tape.extend_from_slice(first_alt);
-            let mut agg = TargetIndelMeta {
-                pos: first.pos as i32,
-                ref_len: first.ref_len as i32,
-                alt_off,
-                alt_len: first_alt.len() as u32,
-                ..TargetIndelMeta::default()
-            };
             let mut r_e = r_i + 1;
             while r_e < sc.raw_indels.len()
                 && sc.raw_indels[r_e].pos == first.pos
@@ -784,14 +426,19 @@ pub unsafe extern "C" fn bl_pileup_build(
                 r_e += 1;
             }
 
+            let mut w_fwd = 0.0f64;
+            let mut w_rev = 0.0f64;
+            let mut w_qs = 0.0f64;
             let mut m_i = r_i;
             while m_i < r_e {
                 let cur = sc.raw_indels[m_i];
                 if cur.pair_id >= 0
                     && m_i + 1 < r_e
                     && sc.raw_indels[m_i + 1].pair_id == cur.pair_id
+                    && sc.raw_indels[m_i + 1].q_idx != cur.q_idx
                 {
                     let mate = sc.raw_indels[m_i + 1];
+                    let w_m = f64::from(cur.weight.max(mate.weight));
                     let q_m = cur.qual.saturating_add(mate.qual).min(60);
                     let rev_m = if cur.qual >= mate.qual {
                         cur.is_rev
@@ -799,23 +446,38 @@ pub unsafe extern "C" fn bl_pileup_build(
                         mate.is_rev
                     };
                     if rev_m {
-                        agg.cnt_rev += 1;
+                        w_rev += w_m;
                     } else {
-                        agg.cnt_fwd += 1;
+                        w_fwd += w_m;
                     }
-                    agg.qual_sum += u32::from(q_m);
+                    w_qs += w_m * f64::from(q_m);
                     m_i += 2;
                 } else {
+                    let w_m = f64::from(cur.weight);
                     if cur.is_rev {
-                        agg.cnt_rev += 1;
+                        w_rev += w_m;
                     } else {
-                        agg.cnt_fwd += 1;
+                        w_fwd += w_m;
                     }
-                    agg.qual_sum += u32::from(cur.qual);
+                    w_qs += w_m * f64::from(cur.qual);
                     m_i += 1;
                 }
             }
-            batch.items.push(agg);
+            let cnt_fwd = w_fwd.max(0.0).round() as u32;
+            let cnt_rev = w_rev.max(0.0).round() as u32;
+            if cnt_fwd + cnt_rev > 0 {
+                let alt_off = batch.alt_tape.len() as u32;
+                batch.alt_tape.extend_from_slice(first_alt);
+                batch.items.push(TargetIndelMeta {
+                    pos: first.pos as i32,
+                    ref_len: first.ref_len as i32,
+                    alt_off,
+                    alt_len: first_alt.len() as u32,
+                    cnt_fwd,
+                    cnt_rev,
+                    qual_sum: w_qs.max(0.0).round() as u32,
+                });
+            }
             r_i = r_e;
         }
         batch

@@ -26,8 +26,9 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.genome import AnnotatedSeq
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder
-from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Reads, Seqs
+from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
 from baclib.seq.motifs import Motifs
+from baclib.seq.reads import Reads
 from baclib.seq.variants import Variant, Variants
 
 
@@ -51,9 +52,8 @@ class TestSequenceAndAnnotationIO:
 
         seeds = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=7, w=1, canonical=True)(seqs[:1])
         bf = BloomFilter.from_hashes(seeds.hashes, fpr=0.001)
-        kept = Reads.concat(
-            list(FastqReader.iter_filtered(fq_gz, bf, hasher=NtHash2.DNA, k=7, canonical=True, min_hits=1))
-        )
+        with FastqReader.from_file(fq_gz, bloom=bf, hasher=NtHash2.DNA, k=7, canonical=True, min_hits=1) as reader:
+            kept = Reads.concat(list(reader.iter_batches(batch_size=1)))
         assert len(kept) == 1 and kept[0].id == b"r1"
 
         gb_raw = (

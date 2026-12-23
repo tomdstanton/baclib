@@ -835,7 +835,7 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
 
         shared_acc: list[str] = []
         for mro_cls in reversed(cls.__mro__):
-            if issubclass(mro_cls, Batch):
+            if mro_cls is not object:
                 for sf in mro_cls.__dict__.get("_shared_fields", ()):
                     if sf not in shared_acc:
                         shared_acc.append(sf)

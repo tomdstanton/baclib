@@ -10,6 +10,38 @@ use crate::soa::buf::{BlBuf, alloc_vec_with, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 use crate::soa::simd::reverse_bytes_simd;
 
+pub(crate) const READ_MATE_MASK: u32 = 0x3;
+pub(crate) const READ_MATE_R1: u32 = 1;
+pub(crate) const READ_MATE_R2: u32 = 2;
+pub(crate) const READ_ORIENT_SHIFT: u32 = 2;
+pub(crate) const READ_ORIENT_MASK: u32 = 0x3;
+pub(crate) const READ_ORIENT_FR: u32 = 1;
+pub(crate) const READ_ORIENT_RF: u32 = 2;
+pub(crate) const READ_ORIENT_FF: u32 = 3;
+pub(crate) const READ_PAIR_TAG_SHIFT: u32 = 16;
+
+/// If `(infos[idx], infos[idx + 1])` is an intact `(R1, R2)` mate pair sharing a non-zero
+/// `pair_tag`, return its orientation code (defaulting `0` to `READ_ORIENT_FR`).
+#[inline]
+pub(crate) fn intact_pair_orient(infos: &[u32], idx: usize) -> Option<u32> {
+    if idx + 1 >= infos.len() {
+        return None;
+    }
+    let a = unsafe { *infos.get_unchecked(idx) };
+    let b = unsafe { *infos.get_unchecked(idx + 1) };
+    let tag_a = a >> READ_PAIR_TAG_SHIFT;
+    if tag_a != 0
+        && (a & READ_MATE_MASK) == READ_MATE_R1
+        && (b & READ_MATE_MASK) == READ_MATE_R2
+        && tag_a == (b >> READ_PAIR_TAG_SHIFT)
+    {
+        let orient = (a >> READ_ORIENT_SHIFT) & READ_ORIENT_MASK;
+        Some(if orient == 0 { READ_ORIENT_FR } else { orient })
+    } else {
+        None
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_reads_extract_quals(
     quals_ptr: *const u8,

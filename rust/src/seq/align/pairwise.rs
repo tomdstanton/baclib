@@ -339,7 +339,7 @@ fn decode_ba_cigar_reversed_ext(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn block_local_pair(
+pub(crate) fn block_local_pair(
     seq1: &[u8],
     seq2: &[u8],
     mat: &AAMatrix,

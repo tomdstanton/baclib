@@ -52,8 +52,8 @@ from typing import IO, ClassVar
 import numpy as np
 
 from baclib._native.io import NativeIO
+from baclib.coloring import ColorSets
 from baclib.io.base import BaseReader, BaseWriter, BioFormat
-from baclib.math.sparse import CSRMatrix
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.assembly import Assemblies, Assembly, ContigPaths
 from baclib.seq.models import Seqs
@@ -173,10 +173,11 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
             p_offs,
             p_lens,
             has_colors,
-            n_color_classes,
+            _n_color_classes,
             num_colors,
             cids,
-            cs_indptr,
+            cs_offsets,
+            cs_lengths,
             cs_indices,
         ) = NativeIO.gfa_parse_block(u8, bool(uppercase))
 
@@ -202,16 +203,15 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
             if n_pw > 0
             else ContigPaths.empty()
         )
-        color_csr = (
-            CSRMatrix(
-                n_rows=n_color_classes,
-                n_cols=num_colors,
-                indptr=cs_indptr,
-                indices=cs_indices,
-                values=np.ones(len(cs_indices), dtype=np.float64),
+        color_sets = (
+            ColorSets(
+                colors=cs_indices,
+                offsets=cs_offsets,
+                lengths=cs_lengths,
+                meta=np.array([num_colors], dtype=np.int32),
             )
             if has_colors
-            else Assemblies.EMPTY_COLOR_CSR
+            else ColorSets.empty()
         )
 
         return Assemblies.from_parts(
@@ -227,7 +227,7 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
             cigars=cigars,
             paths=paths,
             color_ids=cids,
-            color_sets=color_csr,
+            color_sets=color_sets,
             expand_twins=expand_twins,
         )
 

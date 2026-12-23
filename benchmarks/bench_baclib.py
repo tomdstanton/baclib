@@ -33,8 +33,9 @@ from baclib.seq.clustering import AlignerClusterer
 from baclib.seq.gene import GeneFinder
 from baclib.seq.kmers.seeds import MinimizerSeeder
 from baclib.seq.kmers.sketches import FracMinHashSketcher
-from baclib.seq.models import Feature, FeatureKey, Features, Reads, Seqs
+from baclib.seq.models import Feature, FeatureKey, Features, Seqs
 from baclib.seq.motifs import Motifs
+from baclib.seq.reads import Reads
 from baclib.struct import Struct
 
 BENCHMARK_SUMMARY_PATH = Path(__file__).resolve().parents[1] / "docs" / "assets" / "benchmarks" / "summary.json"

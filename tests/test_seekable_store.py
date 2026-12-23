@@ -21,8 +21,9 @@ from baclib.seq.gene import Genes
 from baclib.seq.genome import AnnotatedSeqs
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder
-from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Reads, Seqs
+from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
 from baclib.seq.motifs import Motifs
+from baclib.seq.reads import Reads
 from baclib.struct import Struct
 from baclib.types import Types
 
@@ -131,9 +132,12 @@ def test_bioio_zstd_and_fastq_sieve_parity(tmp_path: Path) -> None:
     seeds = seeder(Seqs.from_parts([b"t"], [target_kmer]))
     bloom = BloomFilter.from_hashes(seeds.hashes, fpr=1e-3)
 
-    kept_plain = Reads.concat(FastqReader.iter_filtered(fq_plain, bloom, k=31))
-    kept_gz = Reads.concat(FastqReader.iter_filtered(fq_gz, bloom, k=31))
-    kept_zst = Reads.concat(FastqReader.iter_filtered(fq_zst, bloom, k=31))
+    with FastqReader.from_file(fq_plain, bloom=bloom, k=31) as r_p:
+        kept_plain = r_p.load()
+    with FastqReader.from_file(fq_gz, bloom=bloom, k=31) as r_g:
+        kept_gz = r_g.load()
+    with FastqReader.from_file(fq_zst, bloom=bloom, k=31) as r_z:
+        kept_zst = r_z.load()
     assert kept_plain == kept_gz
     assert kept_plain == kept_zst
     assert list(kept_zst.ids) == [b"r_hit1", b"r_hit2"]

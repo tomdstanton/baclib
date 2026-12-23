@@ -23,8 +23,9 @@ from baclib.seq.align.cigar import Cigars
 from baclib.seq.assembly import Assemblies, ContigPaths
 from baclib.seq.gene import GeneFinder
 from baclib.seq.genome import Genomes
-from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Reads, Seqs
+from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
 from baclib.seq.orf import Orfs
+from baclib.seq.reads import Reads
 from baclib.types import Types
 
 

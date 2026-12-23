@@ -1,14 +1,17 @@
-r"""Genomic variant containers, deterministic CIGAR variant extraction, and haplotype-aware consequences.
+r"""Genomic variant containers, prokaryotic Phred-likelihood CIGAR variant calling, and haplotype-aware consequences.
 
 This module pairs Structure-of-Arrays (SoA) genomic variant containers
 ([`Alleles`][baclib.seq.variants.Alleles], [`Variants`][baclib.seq.variants.Variants],
 [`Consequences`][baclib.seq.variants.Consequences]) with two parallel Rust SIMD kernels:
 
-1. **Deterministic CIGAR variant extraction** ([`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments]):
-   scans CIGAR alignment strings in parallel across Rayon workers, collapses SNPs/MNVs and applies
-   parsimonious VCF-style left-normalization to indels (Tan, Abecasis & Kang, 2015), aggregates
-   per-site allele depth $D_{\mathrm{alt}}$, total depth $D$, and allele frequency
-   $\mathrm{AF} = D_{\mathrm{alt}} / D$, and optionally propagates per-alignment `haplotype_ids`.
+1. **Prokaryotic weighted CIGAR variant calling** ([`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments]):
+   scans CIGAR alignment strings in parallel across Rayon workers, reconciles overlapping paired-end
+   mates sharing `pair_ids`, accumulates posterior alignment `weights` in `float64`, applies
+   parsimonious VCF-style left-normalization to indels (Tan, Abecasis & Kang, 2015), computes
+   Phred-scaled posterior variant quality under a per-base sequencing error likelihood (Li, 2011;
+   Deatherage & Barrick, 2014) for clonal haploid (`mode="haploid"`, $f \in \{0, 1\}$) or continuous
+   polymorphism (`mode="continuous"`, $f \in [0, 1]$) calling, and performs read/pair-backed
+   micro-haplotype phasing (`phasing="micro"`).
 2. **Compound haplotype functional consequence calling** ([`Variants.csq`][baclib.seq.variants.Variants.csq]
    and [`Variants.mutated_proteins`][baclib.seq.variants.Variants.mutated_proteins]): implements
    `bcftools csq`-style compound CDS splicing (Danecek & McCarthy, 2017). In bacterial genomics,
@@ -21,10 +24,16 @@ This module pairs Structure-of-Arrays (SoA) genomic variant containers
    16-byte word comparisons.
 
 References:
+    - Li, H. (2011). A statistical framework for SNP calling, mutation discovery, association
+      mapping and population genetical parameter estimation from sequencing data. *Bioinformatics*,
+      27(21), 2987-2993.
+    - Deatherage, D. E., & Barrick, J. E. (2014). Identification of mutations in laboratory-evolved
+      microbes from next-generation sequencing data using `breseq`. *Methods in Molecular Biology*,
+      1151, 165-188.
     - Tan, A., Abecasis, G. R., & Kang, H. M. (2015). Unified representation of genetic variants.
-      *Bioinformatics*, 31(13), 2202–2204.
+      *Bioinformatics*, 31(13), 2202-2204.
     - Danecek, P., & McCarthy, S. A. (2017). BCFtools/csq: haplotype-aware variant consequences.
-      *Bioinformatics*, 33(13), 2037–2039.
+      *Bioinformatics*, 33(13), 2037-2039.
 
 Examples:
     Evaluate compound haplotype-aware functional consequences and mutant proteins across a bacterial
@@ -58,16 +67,17 @@ Examples:
 
 from collections.abc import Sequence
 from enum import IntFlag
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
 from baclib._native.loader import Native
 from baclib._native.variants import NativeVariants
-from baclib.seq.align.pairwise import PairwiseAlignments
+from baclib.seq.align.base import AlignedBase
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.genome import AnnotatedSeqs
-from baclib.seq.models import FeatureKey, Reads, Seq, Seqs
+from baclib.seq.models import FeatureKey, Seq, Seqs
+from baclib.seq.reads import Reads
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
@@ -384,6 +394,9 @@ class Variants(Batch[Variant]):
         ```
     """
 
+    type Mode = Literal["haploid", "continuous"]
+    type Phasing = Literal["none", "micro", "alignment"]
+
     seq_indices: Types.UInt32Array
     positions: Types.Int32Array
     refs: Alleles
@@ -393,6 +406,9 @@ class Variants(Batch[Variant]):
     depths: Types.UInt32Array
     alt_depths: Types.UInt32Array
     haplotype_ids: Types.Int32Array
+
+    _MODE_CODES: ClassVar[dict[str, int]] = {"haploid": 0, "continuous": 1}
+    _PHASING_CODES: ClassVar[dict[str, int]] = {"none": 0, "micro": 1, "alignment": 2}
 
     @property
     def is_snp(self) -> Types.BoolArray:
@@ -409,71 +425,170 @@ class Variants(Batch[Variant]):
         cls,
         queries: Seqs[Any],
         targets: Seqs[Any],
-        alignments: PairwiseAlignments,
+        alignments: AlignedBase,
         *,
+        pair_ids: Types.Int32Array | Sequence[int] | None = None,
+        weights: Types.Float32Array | Types.Float64Array | Sequence[float] | None = None,
         alphabet: Alphabet = Alphabet.DNA,
-        min_baseq: int = 0,
+        min_mapq: int = 0,
+        min_baseq: int = 13,
+        min_pident: float = 0.0,
+        edge_trim: int = 0,
         default_qual: int = 30,
-        min_alt_count: int = 1,
+        mode: Mode = "haploid",
+        prior: float = 1e-3,
+        min_qual: float = 0.0,
+        min_alt_count: float = 1.0,
         min_af: float = 0.0,
-        assign_haplotypes: bool = False,
+        phasing: Phasing = "micro",
+        phase_window: int = 300,
     ) -> Self:
-        r"""Extract exact SNPs and VCF-style left-normalized indels directly from CIGAR `alignments`.
+        r"""Call SNPs and VCF-style left-normalized indels from CIGAR `alignments` with Phred likelihoods and phasing.
 
-        Walks each alignment's CIGAR operations in parallel across Rayon workers in
-        $O(\sum L_{\mathrm{aln}} / P)$ time, normalizes every insertion and deletion to its
-        parsimonious left-most coordinate (Tan, Abecasis & Kang, 2015), tallies reference coverage
-        $D$ and alternate support $D_{\mathrm{alt}}$, computes $\mathrm{AF} = D_{\mathrm{alt}} / D$,
-        and filters sites below `min_alt_count` or `min_af`. When `queries` is a
-        [`Reads`][baclib.seq.models.Reads] batch, base calls with numeric Phred quality below
-        `min_baseq` are ignored.
+        Walks CIGAR operations in parallel across Rayon workers, filters alignments by `min_mapq`
+        and `min_pident`, trims `edge_trim` terminal query bases, reconciles overlapping paired-end
+        mates sharing `pair_ids` (summing concordant Phred qualities up to `Q=60` and penalizing
+        discordant overlaps to $|Q_1 - Q_2|$), left-normalizes indels (Tan, Abecasis & Kang, 2015),
+        accumulates optional posterior `weights` in `float64`, and scores Phred-scaled variant
+        quality under the prokaryotic per-base error likelihood (Li, 2011; Deatherage & Barrick,
+        2014):
+
+        $$\Delta\ell(f) = \sum_{i \in \mathrm{alt}} w_i \ln\!\left(\frac{f(1 - \epsilon_i) + (1 - f)\epsilon_{\mathrm{alt},i}}{\epsilon_{\mathrm{alt},i}}\right) + W_{\mathrm{ref}} \ln\!\left(\frac{(1 - f)(1 - \epsilon_{\mathrm{ref}}) + f\epsilon_{\mathrm{back}}}{1 - \epsilon_{\mathrm{ref}}}\right)$$
+
+        where `mode="haploid"` evaluates $f = 1$ vs. $f = 0$ for clonal isolates and
+        `mode="continuous"` maximizes $\Delta\ell(f)$ over $f \in [0, 1]$ for multi-copy plasmid
+        heteroplasmy, experimental evolution, phase variation, and metagenomic mixtures.
+
+        When `alignments` is a [`ReadMappings`][baclib.seq.align.mapper.ReadMappings] batch,
+        `pair_ids`, `mapq`, and posterior `weights` are extracted automatically unless explicitly
+        overridden. When posterior `weights` are supplied, base qualities are not double-penalized
+        by `mapq == 0`.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] or quality-scored
-                [`Reads`][baclib.seq.models.Reads] batch.
+                [`Reads`][baclib.seq.reads.Reads] batch.
             targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch aligned against `queries`.
-            alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] with
-                populated `cigars` (`alignments.has_cigars == True`).
+            alignments: [`AlignedBase`][baclib.seq.align.base.AlignedBase] batch
+                (`PairwiseAlignments`, `ReadMappings`, or `HmmHits`) with populated `cigars`.
+            pair_ids: Optional 1D `int32` fragment identifiers (`len == len(alignments)`) used to
+                deduplicate overlapping paired-end mates and link paired variants during phasing
+                (defaults to `alignments.pair_ids` when available).
+            weights: Optional 1D non-negative alignment observation weights (`len == len(alignments)`,
+                defaulting to `alignments.weights` when available).
             alphabet: Nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet] used for base validation
                 and reverse-strand extraction. Defaults to `Alphabet.DNA`.
+            min_mapq: Minimum alignment `mapq` required to enter variant calling. Defaults to `0`.
             min_baseq: Minimum numeric Phred base quality required when `queries` is `Reads`.
+                Defaults to `13`.
+            min_pident: Minimum alignment percent identity (`0.0` to `100.0`) required per
+                alignment. Defaults to `0.0`.
+            edge_trim: Number of bases excluded from both 5' and 3' ends of each aligned query.
                 Defaults to `0`.
-            default_qual: Default quality score assigned to bases when `queries` lacks Phred scores.
-                Defaults to `30`.
-            min_alt_count: Minimum alternate-supporting observation count $D_{\mathrm{alt}}$ required
-                to emit a variant. Defaults to `1`.
-            min_af: Minimum alternate allele frequency $\mathrm{AF} \in [0.0, 1.0]$ required to emit
-                a variant. Defaults to `0.0`.
-            assign_haplotypes: If `True`, tag each emitted variant with its originating alignment
-                index as `haplotype_id` (ideal for contig-vs-reference bacterial assemblies where
-                co-occurring variants on one contig are inherently phased). Defaults to `False`.
+            default_qual: Default Phred quality assigned when `queries` lacks per-base Phred
+                scores. Defaults to `30`.
+            mode: Prokaryotic calling regime (`"haploid"` for clonal $f \in \{0, 1\}$ or
+                `"continuous"` for polymorphic $f \in [0, 1]$). Defaults to `"haploid"`.
+            prior: Prior polymorphism probability $\theta \in (0, 1)$ used to convert log-likelihood
+                ratios into posterior Phred `qualities`. Defaults to `1e-3`.
+            min_qual: Minimum Phred-scaled posterior variant quality required to emit a call.
+                Defaults to `0.0`.
+            min_alt_count: Minimum weighted alternate-supporting observation count $W_{\mathrm{alt}}$
+                required to emit a variant. Defaults to `1.0`.
+            min_af: Minimum weighted alternate allele frequency $\mathrm{AF} \in [0.0, 1.0]$ required
+                to emit a variant. Defaults to `0.0`.
+            phasing: Haplotype assignment strategy: `"micro"` resolves read/pair-backed local
+                micro-haplotypes within `phase_window` (leaving isolated singletons as `-1` and
+                splitting shared alleles across distinct `haplotype_id`s when co-occurring strains
+                carry different combinations), `"alignment"` tags every template's calls with its
+                originating alignment index (ideal for contig-vs-reference alignments), and `"none"`
+                emits unphased site-level calls (`haplotype_id = -1`). Defaults to `"micro"`.
+            phase_window: Maximum base-pair gap between adjacent surviving alleles clustered into
+                one local micro-haplotype window when `phasing="micro"`. Defaults to `300`.
 
         Returns:
             Extracted [`Variants`][baclib.seq.variants.Variants] batch sorted by target sequence and
             reference position (or `cls.empty()` if no alignments/CIGARs are present).
 
         Raises:
-            ValueError: If reverse-strand alignments are present and `alphabet` does not support
-                complementation.
+            ValueError: If reverse-strand alignments use a non-complementable alphabet, if `mode` or
+                `phasing` is invalid, if scalar thresholds are out of range, or if `pair_ids` /
+                `weights` have mismatched lengths or invalid values.
         """
-        if len(targets) == 0 or len(alignments) == 0 or not alignments.has_cigars:
+        mode_code = cls._MODE_CODES.get(mode)
+        if mode_code is None:
+            raise ValueError(f"Unsupported mode {mode!r}; expected one of {tuple(cls._MODE_CODES)}.")
+        phasing_code = cls._PHASING_CODES.get(phasing)
+        if phasing_code is None:
+            raise ValueError(f"Unsupported phasing {phasing!r}; expected one of {tuple(cls._PHASING_CODES)}.")
+        prior_f = float(prior)
+        if not (0.0 < prior_f < 1.0):
+            raise ValueError(f"prior must be strictly between 0.0 and 1.0, got {prior_f}.")
+        win_i = int(phase_window)
+        if win_i < 1:
+            raise ValueError(f"phase_window must be >= 1, got {win_i}.")
+        min_ac = float(min_alt_count)
+        if min_ac < 0.0 or not np.isfinite(min_ac):
+            raise ValueError(f"min_alt_count must be finite and >= 0.0, got {min_ac}.")
+        min_af_f = float(min_af)
+        if not (0.0 <= min_af_f <= 1.0):
+            raise ValueError(f"min_af must be in [0.0, 1.0], got {min_af_f}.")
+        min_q = float(min_qual)
+        if min_q < 0.0 or not np.isfinite(min_q):
+            raise ValueError(f"min_qual must be finite and >= 0.0, got {min_q}.")
+
+        n_aln = len(alignments)
+        if len(targets) == 0 or n_aln == 0 or not alignments.has_cigars:
             return cls.empty()
         if np.any(alignments.query_intervals.strands < 0) and not alphabet.supports_canonical:
             raise ValueError(
                 f"Reverse-strand variant extraction requires a complement-capable alphabet, got {alphabet}."
             )
+
+        eff_pair_ids = getattr(alignments, "pair_ids", None) if pair_ids is None else pair_ids
+        p_arr: Types.Int32Array | None = None
+        if eff_pair_ids is not None:
+            p_arr = np.ascontiguousarray(eff_pair_ids, dtype=np.int32).ravel()
+            if len(p_arr) != n_aln:
+                raise ValueError("pair_ids length must match len(alignments).")
+
+        eff_mapq = getattr(alignments, "mapq", None)
+        m_arr: Types.UInt8Array | None = None
+        if eff_mapq is not None:
+            m_arr = np.ascontiguousarray(eff_mapq, dtype=np.uint8).ravel()
+            if len(m_arr) != n_aln:
+                raise ValueError("alignments.mapq length must match len(alignments).")
+
+        eff_weights = getattr(alignments, "weights", None) if weights is None else weights
+        w_arr: Types.Float32Array | None = None
+        if eff_weights is not None:
+            w_arr = np.ascontiguousarray(eff_weights, dtype=np.float32).ravel()
+            if len(w_arr) != n_aln:
+                raise ValueError("weights length must match len(alignments).")
+            if not bool(np.all(np.isfinite(w_arr))) or bool(np.any(w_arr < 0.0)):
+                raise ValueError("weights must be finite and non-negative.")
+
         quals = queries.quals if isinstance(queries, Reads) else None
         return NativeVariants.variants_from_alignments(
             queries,
             quals,
             targets,
             alignments,
+            p_arr,
+            m_arr,
+            w_arr,
             alphabet,
-            min_baseq,
-            default_qual,
-            min_alt_count,
-            min_af,
-            assign_haplotypes,
+            int(min_mapq),
+            int(min_baseq),
+            float(min_pident),
+            int(edge_trim),
+            int(default_qual),
+            mode_code,
+            prior_f,
+            min_q,
+            min_ac,
+            min_af_f,
+            phasing_code,
+            win_i,
             cls,
         )
 
@@ -693,11 +808,11 @@ class Variants(Batch[Variant]):
             u_suf = np.strings.mod(np.asarray(b"#h%d"), u_haps)
             suf = u_suf[inv]
         ph_pref = base_ids[ph_idx]
-        _, p_lens, _ = Native.arrow_unpack_fixed_bytes(ph_pref)
+        _, id_lens, _ = Native.arrow_unpack_fixed_bytes(ph_pref)
         wp, ws = ph_pref.dtype.itemsize, suf.dtype.itemsize
         mat = np.zeros((len(ph_idx), wp + ws), dtype=np.uint8)
         mat[:, :wp] = ph_pref.view(np.uint8).reshape(len(ph_idx), wp)
-        mat[np.arange(len(ph_idx))[:, None], p_lens[:, None] + np.arange(ws)[None, :]] = suf.view(np.uint8).reshape(
+        mat[np.arange(len(ph_idx))[:, None], id_lens[:, None] + np.arange(ws)[None, :]] = suf.view(np.uint8).reshape(
             len(ph_idx), ws
         )
         ph_ids = mat.view(f"|S{wp + ws}").reshape(len(ph_idx))

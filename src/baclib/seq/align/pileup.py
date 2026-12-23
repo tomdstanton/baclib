@@ -2,7 +2,7 @@ r"""Multi-alignment `mpileup` columns (`Pileup`, `Pileups`) and canonical left-n
 
 This module implements alphabet-general, base-resolution alignment pileup accumulation
 ([`Pileups.from_alignments`][baclib.seq.align.pileup.Pileups.from_alignments] and
-[`PairwiseAlignments.pileup`][baclib.seq.align.pairwise.PairwiseAlignments.pileup]) alongside
+[`AlignedBase.pileup`][baclib.seq.align.base.AlignedBase.pileup]) alongside
 ragged Structure-of-Arrays (SoA) containers for dense per-position base counts
 ([`Pileup`][baclib.seq.align.pileup.Pileup], [`Pileups`][baclib.seq.align.pileup.Pileups]) and
 deduplicated, parsimony left-aligned indel alleles
@@ -34,8 +34,9 @@ Per-position statistics and consensus calling:
     Quality-weighted majority-vote consensus ([`Pileups.consensus`][baclib.seq.align.pileup.Pileups.consensus])
     calls the symbol maximizing $1024 \cdot Q_{i,a} + (c_{i,a}^{+} + c_{i,a}^{-})$ whenever
     $D_i \ge d_{\min}$, reverting to the reference base at lower coverage. Interval coverage
-    breadth ([`Pileups.interval_stats`][baclib.seq.align.pileup.Pileups.interval_stats]) computes
-    the fraction of positions meeting $d_{\min}$ across arbitrary genomic intervals.
+    ([`Pileups.interval_coverage`][baclib.seq.align.pileup.Pileups.interval_coverage]) returns an
+    [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages] batch with mean depth,
+    breadth meeting $d_{\min}$, and minimum depth across arbitrary genomic intervals.
 
 References:
     - Li, H. (2011). A statistical framework for SNP calling, mutation discovery, association
@@ -73,8 +74,8 @@ Examples:
 
     cons, mean_d = pile.consensus(targets, min_depth=3)
     assert cons[0].seq.tobytes()[9:10] == b"T"
-    mean_iv, breadth, min_d = pile.interval_stats(Interval(0, len(ref)).to_batch(), min_depth=3)
-    assert float(breadth[0]) == 1.0 and float(mean_d[0]) >= 3.0
+    cov = pile.interval_coverage(Interval(0, len(ref)).to_batch(), min_depth=3)
+    assert float(cov.breadths[0]) == 1.0 and float(cov.mean_depths[0]) >= 3.0 and float(mean_d[0]) >= 3.0
     ```
 """
 
@@ -87,12 +88,13 @@ import numpy as np
 from baclib._native.loader import Native
 from baclib._native.variants import NativeVariants
 from baclib.arrow import Arrow
-from baclib.interval import Intervals
+from baclib.interval import Interval, Intervals, Strand
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
-from baclib.seq.models import Reads, Seqs
-from baclib.struct import Column, RaggedBatch, View
+from baclib.seq.models import Seqs
+from baclib.seq.reads import Reads
+from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
 
@@ -210,6 +212,45 @@ class Indels(RaggedBatch[Indel]):
     def is_deletion(self) -> Types.BoolArray:
         r"""1D boolean mask indicating pure deletions (`ref_lengths > 0` and `lengths == 0`)."""
         return (self.ref_lengths > 0) & (self.lengths == 0)
+
+
+# Interval Coverage Containers -----------------------------------------------------------------------------------------
+class IntervalCoverage(View["IntervalCoverages"]):
+    r"""Zero-copy cursor over one interval's depth, coverage breadth, and minimum coverage."""
+
+    __slots__ = ()
+    _batch: IntervalCoverages
+    target_index: Column[int] = Column("target_indices", int)
+    interval: Column[Interval] = Column("intervals")
+    mean_depth: Column[float] = Column("mean_depths", float)
+    breadth: Column[float] = Column("breadths", float)
+    min_depth: Column[float] = Column("min_depths", float)
+
+    def __init__(
+        self,
+        target_index: int,
+        interval: Interval,
+        mean_depth: float,
+        breadth: float,
+        min_depth: float,
+    ) -> None:
+        self._bind_row(
+            target_indices=int(target_index),
+            intervals=interval.to_batch(),
+            mean_depths=float(mean_depth),
+            breadths=float(breadth),
+            min_depths=float(min_depth),
+        )
+
+
+class IntervalCoverages(Batch[IntervalCoverage]):
+    r"""Structure-of-Arrays batch of per-interval mean depth, breadth, and minimum depth metrics."""
+
+    target_indices: Types.UInt32Array
+    intervals: Intervals
+    mean_depths: Types.Float32Array
+    breadths: Types.Float32Array
+    min_depths: Types.Float32Array
 
 
 # Pileup Containers ----------------------------------------------------------------------------------------------------
@@ -569,6 +610,7 @@ class Pileups(RaggedBatch[Pileup]):
         target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
         pair_ids: Types.Int32Array | Sequence[int] | None = None,
         mapq: Types.UInt8Array | Sequence[int] | None = None,
+        weights: Types.Float32Array | Types.Float64Array | Sequence[float] | None = None,
         alphabet: Alphabet = Alphabet.DNA,
         min_mapq: int = 0,
         min_baseq: int = 13,
@@ -584,12 +626,12 @@ class Pileups(RaggedBatch[Pileup]):
         low-quality bases below `min_baseq`, reconciling overlapping mates sharing a `pair_id`
         (retaining the higher-quality base call so paired fragments are never double-counted), and
         canonically left-aligning every insertion and deletion via `vt normalize` (Tan et al.,
-        2015). When `queries` is a [`Reads`][baclib.seq.models.Reads] batch, real per-base Phred
+        2015). When `queries` is a [`Reads`][baclib.seq.reads.Reads] batch, real per-base Phred
         qualities are used; otherwise `default_qual` is applied uniformly.
 
         Args:
             queries: Aligned query [`Seqs`][baclib.seq.models.Seqs] or
-                [`Reads`][baclib.seq.models.Reads] batch.
+                [`Reads`][baclib.seq.reads.Reads] batch.
             targets: Reference target [`Seqs`][baclib.seq.models.Seqs] batch.
             cigars: [`Cigars`][baclib.seq.align.cigar.Cigars] batch describing each alignment.
             query_intervals: Stranded aligned query [`Intervals`][baclib.interval.Intervals].
@@ -600,6 +642,10 @@ class Pileups(RaggedBatch[Pileup]):
                 sharing a non-negative `pair_id` on the same target are overlap-reconciled.
             mapq: Optional 1D `uint8` mapping qualities (`len == len(cigars)`) filtered by
                 `min_mapq`.
+            weights: Optional 1D non-negative alignment observation weights (`len == len(cigars)`),
+                such as multi-mapper posterior weights from `ReadMappings.weights`. When supplied,
+                counts and Phred quality sums accumulate in `float64` per cell before final integer
+                rounding, and base qualities are not double-penalized by `mapq == 0`.
             alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] defining the $K$
                 pileup symbol columns and complement mapping.
             min_mapq: Minimum alignment `mapq` required to enter the pileup.
@@ -660,6 +706,13 @@ class Pileups(RaggedBatch[Pileup]):
             m_arr = np.ascontiguousarray(mapq, dtype=np.uint8).ravel()
             if len(m_arr) != n_aln:
                 raise ValueError("mapq length must match len(cigars).")
+        w_arr: Types.Float32Array | None = None
+        if weights is not None:
+            w_arr = np.ascontiguousarray(weights, dtype=np.float32).ravel()
+            if len(w_arr) != n_aln:
+                raise ValueError("weights length must match len(cigars).")
+            if n_aln > 0 and (not bool(np.all(np.isfinite(w_arr))) or bool(np.any(w_arr < 0.0))):
+                raise ValueError("weights must be finite and non-negative.")
         quals = queries.quals if isinstance(queries, Reads) else None
         return NativeVariants.pileup_build(
             queries,
@@ -672,6 +725,7 @@ class Pileups(RaggedBatch[Pileup]):
             target_intervals,
             p_arr,
             m_arr,
+            w_arr,
             alphabet,
             min_mapq,
             min_baseq,
@@ -682,36 +736,37 @@ class Pileups(RaggedBatch[Pileup]):
             Indels,
         )
 
-    def interval_stats(
+    def interval_coverage(
         self,
-        intervals: Intervals,
+        intervals: Intervals | None = None,
         *,
-        seq_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        min_depth: int = 1,
+        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
+        min_depth: float = 1.0,
         include_deletions: bool = False,
-    ) -> tuple[Types.Float64Array, Types.Float64Array, Types.UInt32Array]:
-        r"""Compute `(mean_depths, breadths, min_depths)` per genomic interval in parallel.
+    ) -> IntervalCoverages:
+        r"""Compute per-interval `(mean_depth, breadth, min_depth)` as an [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages] batch.
 
-        For each interval $I_k = [s_k, e_k)$ on target `seq_indices[k]`, scans pileup positions in
-        parallel in Rust ($O\!\left(\sum_k |I_k|\right)$) to compute mean depth, coverage breadth
+        For each interval $I_k = [s_k, e_k)$ on target `target_indices[k]`, scans pileup positions
+        in parallel in Rust ($O\!\left(\sum_k |I_k|\right)$) to compute mean depth, coverage breadth
         $\frac{1}{|I_k|} \sum_{i \in I_k} \mathbb{I}[D_i^{\mathrm{eff}} \ge d_{\min}] \in [0, 1]$,
         and minimum depth across the interval.
 
         Args:
-            intervals: Query [`Intervals`][baclib.interval.Intervals] (e.g., CDS or operon
-                coordinates).
-            seq_indices: Optional 1D target sequence index per interval (defaults to all `0`).
-            min_depth: Depth threshold $d_{\min}$ used to evaluate coverage breadth.
+            intervals: Optional query [`Intervals`][baclib.interval.Intervals] (defaults to full
+                target spans `[0, L_t)` for every target in `self`).
+            target_indices: Optional 1D target sequence index per interval (defaults to
+                `0..len(self)-1` when `intervals is None`, or all `0` when `intervals` is supplied).
+            min_depth: Minimum depth threshold $d_{\min}$ used to evaluate coverage breadth.
             include_deletions: If `True`, include spanning deletions (`del_fwd + del_rev`) in the
                 effective position depth $D_i^{\mathrm{eff}}$; if `False`, count only base calls.
 
         Returns:
-            Three-tuple `(mean_depths, breadths, min_depths)` consisting of `float64` mean depths,
-            `float64` coverage breadths in `[0.0, 1.0]`, and `uint32` minimum depths aligned with
-            `intervals`.
+            [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages] batch aligned 1-to-1
+            with `intervals`.
 
         Raises:
-            ValueError: If `seq_indices` length does not equal `len(intervals)`.
+            ValueError: If `target_indices` length mismatches `len(intervals)` or contains negative
+                indices.
 
         Examples:
             Measure gene-window mean depth, breadth, and minimum coverage on a pileup:
@@ -724,34 +779,43 @@ class Pileups(RaggedBatch[Pileup]):
             cf = np.array([[4, 0, 0, 0], [4, 0, 0, 0], [0, 0, 0, 0], [2, 0, 0, 0]], dtype=np.uint32)
             cr = np.zeros_like(cf)
             pile = Pileup(cf, cr).to_batch()
-            mean_d, breadth, min_d = pile.interval_stats(Interval(0, 4).to_batch(), min_depth=2)
-            assert float(mean_d[0]) == 2.5
-            assert float(breadth[0]) == 0.75
-            assert int(min_d[0]) == 0
+            cov = pile.interval_coverage(Interval(0, 4).to_batch(), min_depth=2.0)
+            assert float(cov.mean_depths[0]) == 2.5
+            assert float(cov.breadths[0]) == 0.75
+            assert float(cov.min_depths[0]) == 0.0
             ```
         """
-        m = len(intervals)
-        if m == 0:
-            return Types.EMPTY_F64, Types.EMPTY_F64, Types.EMPTY_U32
-        s_idx = (
-            np.zeros(m, dtype=np.int32)
-            if seq_indices is None
-            else np.ascontiguousarray(seq_indices, dtype=np.int32).ravel()
-        )
-        if len(s_idx) != m:
-            raise ValueError("seq_indices length must match len(intervals).")
-        return NativeVariants.pileup_interval_stats(
+        if intervals is None:
+            n_t = len(self)
+            iv_t = np.arange(n_t, dtype=np.uint32)
+            ivs = Intervals(
+                starts=np.zeros(n_t, dtype=np.int32),
+                ends=self.lengths,
+                strands=np.full(n_t, int(Strand.FORWARD), dtype=np.int8),
+            )
+        else:
+            ivs = intervals
+            if target_indices is None:
+                iv_t = np.zeros(len(ivs), dtype=np.uint32)
+            else:
+                raw_t = np.ascontiguousarray(target_indices).ravel()
+                if len(raw_t) != len(ivs):
+                    raise ValueError(f"target_indices length ({len(raw_t)}) must match len(intervals) ({len(ivs)}).")
+                if len(raw_t) > 0 and np.any(raw_t < 0):
+                    raise ValueError("target_indices must be non-negative.")
+                iv_t = np.ascontiguousarray(raw_t, dtype=np.uint32)
+        return NativeVariants.pileup_interval_coverage(
             self.counts_fwd,
             self.counts_rev,
             self.del_fwd,
             self.del_rev,
             self.offsets,
             self.lengths,
-            s_idx,
-            intervals.starts,
-            intervals.ends,
-            min_depth,
-            include_deletions,
+            iv_t,
+            ivs,
+            float(min_depth),
+            bool(include_deletions),
+            IntervalCoverages,
         )
 
     def consensus(

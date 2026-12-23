@@ -73,6 +73,20 @@ where
 }
 
 #[inline]
+pub fn parallel_join<A, B, RA, RB>(op_a: A, op_b: B) -> (RA, RB)
+where
+    A: FnOnce() -> RA + Send,
+    B: FnOnce() -> RB + Send,
+    RA: Send,
+    RB: Send,
+{
+    if num_threads() <= 1 {
+        return (op_a(), op_b());
+    }
+    install(|| rayon::join(op_a, op_b))
+}
+
+#[inline]
 pub fn chunk_plan(total: usize, min_grain: usize) -> (usize, usize) {
     if total == 0 {
         return (0, 1);

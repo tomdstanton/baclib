@@ -19,8 +19,9 @@ from baclib.seq.align.pairwise import PairwiseAlignment, PairwiseAlignments
 from baclib.seq.alphabet import Alphabet, AlphabetSniffer
 from baclib.seq.assembly import Assemblies
 from baclib.seq.genome import AnnotatedSeq, AnnotatedSeqs
-from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Reads, Seqs
+from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
 from baclib.seq.motifs import Motifs
+from baclib.seq.reads import Reads
 from baclib.seq.variants import Variant, Variants
 
 

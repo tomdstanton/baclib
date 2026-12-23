@@ -1,7 +1,8 @@
-//! SIMD 4-line FASTQ batch/chunk parsers (`bl_fastq_parse_4line`, `bl_fastq_parse_4line_chunk`),
-//! parallel batch formatter (`bl_fastq_format_batch`), and `NtHash2` `BloomFilter` read sieve (`sieve`).
+//! SIMD 4-line FASTQ batch/chunk/paired/file reader with optional `NtHash2` `BloomFilter` sieving
+//! (`bl_fastq_read_*`) and parallel batch formatter (`bl_fastq_format_batch`).
 
-pub mod sieve;
+mod gz;
+pub mod read;
 
 use core::ptr;
 
@@ -12,6 +13,17 @@ use crate::soa::simd::{
     find_byte, find_newline, find_newline_no_ws, find_space_or_tab, format_qual_simd,
     pack_seq_qual_simd, trimmed_nul_span,
 };
+
+pub const FASTQ_FALLBACK: u8 = 0;
+pub const FASTQ_OK: u8 = 1;
+pub const FASTQ_ERR_MATE: u8 = 2;
+
+pub const FQ_TRUNC_ID: u8 = 1;
+pub const FQ_UPPER: u8 = 2;
+pub const FQ_INTERLEAVED: u8 = 4;
+pub const FQ_VALIDATE_MATES: u8 = 8;
+pub const FQ_REQUIRE_BOTH: u8 = 16;
+pub const FQ_CANONICAL: u8 = 32;
 
 #[repr(C)]
 pub struct BlFastqParseResult {
@@ -28,22 +40,23 @@ pub struct BlFastqParseResult {
 impl BlFastqParseResult {
     #[inline]
     pub(crate) const fn fail() -> Self {
-        Self {
-            ok: 0,
-            n_records: 0,
-            max_id: 1,
-            ids: BlBuf::empty::<u8>(),
-            seqs: BlBuf::empty::<u8>(),
-            quals: BlBuf::empty::<u8>(),
-            offsets: BlBuf::empty::<i32>(),
-            lengths: BlBuf::empty::<i32>(),
-        }
+        Self::with_status(FASTQ_FALLBACK)
     }
 
     #[inline]
     pub(crate) const fn empty_ok() -> Self {
+        Self::with_status(FASTQ_OK)
+    }
+
+    #[inline]
+    pub(crate) const fn mate_err() -> Self {
+        Self::with_status(FASTQ_ERR_MATE)
+    }
+
+    #[inline]
+    const fn with_status(ok: u8) -> Self {
         Self {
-            ok: 1,
+            ok,
             n_records: 0,
             max_id: 1,
             ids: BlBuf::empty::<u8>(),
@@ -56,239 +69,305 @@ impl BlFastqParseResult {
 }
 
 #[derive(Copy, Clone)]
-struct RecMeta {
-    id_s: usize,
-    id_l: usize,
-    seq_s: usize,
-    qual_s: usize,
+pub(crate) struct RawRecSpan {
+    pub(crate) hdr_s: usize,
+    pub(crate) hdr_e: usize,
+    pub(crate) seq_s: usize,
+    pub(crate) seq_l: usize,
+    pub(crate) qual_s: usize,
+    pub(crate) rec_end: usize,
 }
 
-fn parse_4line_core(
+#[inline]
+pub(crate) fn extract_header_token(buf: &[u8], hdr_s: usize, hdr_e: usize) -> &[u8] {
+    let mut hs = hdr_s;
+    while hs < hdr_e && matches!(buf[hs], b' ' | b'\t') {
+        hs += 1;
+    }
+    let he = find_space_or_tab(&buf[hs..hdr_e]).map_or(hdr_e, |rel| hs + rel);
+    &buf[hs..he]
+}
+
+#[inline]
+pub(crate) fn extract_display_id(
     buf: &[u8],
+    hdr_s: usize,
+    hdr_e: usize,
     truncate_id: bool,
-    uppercase: bool,
-    phred_offset: i32,
+    strip_slash_mate: bool,
+) -> (usize, usize) {
+    let mut hs = hdr_s;
+    while hs < hdr_e && matches!(buf[hs], b' ' | b'\t') {
+        hs += 1;
+    }
+    let mut he = if truncate_id {
+        find_space_or_tab(&buf[hs..hdr_e]).map_or(hdr_e, |rel| hs + rel)
+    } else {
+        let mut e = hdr_e;
+        while e > hs && matches!(buf[e - 1], b' ' | b'\t') {
+            e -= 1;
+        }
+        e
+    };
+    if truncate_id && strip_slash_mate && he >= hs + 3 {
+        let last = buf[he - 1];
+        if buf[he - 2] == b'/' && matches!(last, b'1' | b'2') {
+            he -= 2;
+        }
+    }
+    (hs, he - hs)
+}
+
+#[inline]
+pub(crate) fn mates_match(
+    buf1: &[u8],
+    h1: (usize, usize),
+    buf2: &[u8],
+    h2: (usize, usize),
+) -> bool {
+    let t1 = extract_header_token(buf1, h1.0, h1.1);
+    let t2 = extract_header_token(buf2, h2.0, h2.1);
+    if t1 == t2 {
+        return true;
+    }
+    if let (Some(s1), Some(s2)) = (t1.strip_suffix(b"/1"), t2.strip_suffix(b"/2"))
+        && !s1.is_empty()
+        && s1 == s2
+    {
+        return true;
+    }
+    if let (Some(s1), Some(s2)) = (t1.strip_suffix(b".1"), t2.strip_suffix(b".2"))
+        && !s1.is_empty()
+        && s1 == s2
+    {
+        return true;
+    }
+    false
+}
+
+/// Scan complete 4-line FASTQ record spans from `buf` without decoding sequence or header bytes.
+pub(crate) fn scan_4line_spans(
+    buf: &[u8],
+    is_eof: bool,
     max_records: usize,
     max_bases: usize,
-    is_eof: bool,
-) -> (BlFastqParseResult, usize) {
+) -> (Vec<RawRecSpan>, usize, bool) {
     let n = buf.len();
     if n == 0 {
-        return (BlFastqParseResult::empty_ok(), 0);
+        return (Vec::new(), 0, true);
     }
-
     let est_cap = if max_records > 0 {
         max_records.min((n / 64) + 16)
     } else {
         (n / 128) + 16
     }
-    .clamp(64, 1 << 22);
-
-    let mut metas: Vec<RecMeta> = Vec::with_capacity(est_cap);
-    let mut offsets: Vec<i32> = Vec::with_capacity(est_cap);
-    let mut lengths: Vec<i32> = Vec::with_capacity(est_cap);
-
+    .clamp(16, 1 << 22);
+    let mut recs = Vec::with_capacity(est_cap);
     let mut pos = 0usize;
     let mut tot_bases = 0usize;
-    let mut max_id = 1usize;
+
+    let trim_cr = |s: usize, nl: usize| {
+        if nl > s && buf[nl - 1] == b'\r' {
+            nl - 1
+        } else {
+            nl
+        }
+    };
 
     while pos < n {
-        if max_records > 0 && metas.len() >= max_records {
+        if max_records > 0 && recs.len() >= max_records {
             break;
         }
         if max_bases > 0 && tot_bases >= max_bases {
             break;
         }
-
         let rec_start = pos;
         while pos < n && matches!(buf[pos], b'\n' | b'\r' | b' ' | b'\t') {
             pos += 1;
         }
         if pos >= n {
-            break;
+            return (recs, n, true);
         }
         if buf[pos] != b'@' {
-            return (BlFastqParseResult::fail(), 0);
+            return (Vec::new(), 0, false);
         }
 
-        // Line 0: @header
         let Some(rel_nl0) = find_newline(&buf[pos + 1..]) else {
-            if is_eof {
-                return (BlFastqParseResult::fail(), 0);
-            }
-            pos = rec_start;
-            break;
+            return if is_eof {
+                (Vec::new(), 0, false)
+            } else {
+                (recs, rec_start, true)
+            };
         };
         let nl0 = pos + 1 + rel_nl0;
-        let h_end = if nl0 > pos + 1 && buf[nl0 - 1] == b'\r' {
-            nl0 - 1
-        } else {
-            nl0
-        };
-        let mut hs = pos + 1;
-        while hs < h_end && (buf[hs] == b' ' || buf[hs] == b'\t') {
-            hs += 1;
-        }
-        let he = if truncate_id {
-            match find_space_or_tab(&buf[hs..h_end]) {
-                Some(rel) => hs + rel,
-                None => h_end,
-            }
-        } else {
-            let mut e = h_end;
-            while e > hs && (buf[e - 1] == b' ' || buf[e - 1] == b'\t') {
-                e -= 1;
-            }
-            e
-        };
+        let h_end = trim_cr(pos + 1, nl0);
 
-        // Line 1: sequence (no spaces/tabs allowed on 4-line fast path)
         let l1_s = nl0 + 1;
         if l1_s >= n {
-            if is_eof {
-                return (BlFastqParseResult::fail(), 0);
-            }
-            pos = rec_start;
-            break;
+            return if is_eof {
+                (Vec::new(), 0, false)
+            } else {
+                (recs, rec_start, true)
+            };
         }
         let Ok(rel_nl1) = find_newline_no_ws(&buf[l1_s..]) else {
             if !is_eof
                 && find_newline(&buf[l1_s..]).is_none()
                 && find_space_or_tab(&buf[l1_s..]).is_none()
             {
-                pos = rec_start;
-                break;
+                return (recs, rec_start, true);
             }
-            return (BlFastqParseResult::fail(), 0);
+            return (Vec::new(), 0, false);
         };
         let nl1 = l1_s + rel_nl1;
-        let s_end = if nl1 > l1_s && buf[nl1 - 1] == b'\r' {
-            nl1 - 1
-        } else {
-            nl1
-        };
+        let s_end = trim_cr(l1_s, nl1);
         if find_byte(&buf[l1_s..s_end], b'\r').is_some() {
-            return (BlFastqParseResult::fail(), 0);
+            return (Vec::new(), 0, false);
         }
         let s_len = s_end - l1_s;
 
-        // Line 2: +separator
         let l2_s = nl1 + 1;
         if l2_s >= n {
-            if is_eof {
-                return (BlFastqParseResult::fail(), 0);
-            }
-            pos = rec_start;
-            break;
+            return if is_eof {
+                (Vec::new(), 0, false)
+            } else {
+                (recs, rec_start, true)
+            };
         }
         if buf[l2_s] != b'+' {
-            return (BlFastqParseResult::fail(), 0);
+            return (Vec::new(), 0, false);
         }
         let Some(rel_nl2) = find_newline(&buf[l2_s + 1..]) else {
-            if is_eof {
-                return (BlFastqParseResult::fail(), 0);
-            }
-            pos = rec_start;
-            break;
+            return if is_eof {
+                (Vec::new(), 0, false)
+            } else {
+                (recs, rec_start, true)
+            };
         };
         let nl2 = l2_s + 1 + rel_nl2;
 
-        // Line 3: quality (may reach EOF without trailing newline when `is_eof`)
         let l3_s = nl2 + 1;
         if l3_s > n || (!is_eof && l3_s == n) {
-            if is_eof {
-                return (BlFastqParseResult::fail(), 0);
-            }
-            pos = rec_start;
-            break;
+            return if is_eof {
+                (Vec::new(), 0, false)
+            } else {
+                (recs, rec_start, true)
+            };
         }
         let nl3 = match find_newline_no_ws(&buf[l3_s..]) {
             Ok(rel_nl3) => l3_s + rel_nl3,
             Err(()) => {
                 if find_space_or_tab(&buf[l3_s..]).is_some() {
-                    return (BlFastqParseResult::fail(), 0);
+                    return (Vec::new(), 0, false);
                 }
                 let rem = &buf[l3_s..];
                 let rem_clean = rem.strip_suffix(b"\r").unwrap_or(rem);
                 if find_byte(rem_clean, b'\r').is_some() || rem_clean.len() > s_len {
-                    return (BlFastqParseResult::fail(), 0);
+                    return (Vec::new(), 0, false);
                 }
                 if !is_eof {
-                    pos = rec_start;
-                    break;
+                    return (recs, rec_start, true);
                 }
                 if rem_clean.len() != s_len {
-                    return (BlFastqParseResult::fail(), 0);
+                    return (Vec::new(), 0, false);
                 }
                 n
             }
         };
-        let q_end = if nl3 > l3_s && buf[nl3 - 1] == b'\r' {
-            nl3 - 1
-        } else {
-            nl3
-        };
+        let q_end = trim_cr(l3_s, nl3);
         if (q_end - l3_s) != s_len || find_byte(&buf[l3_s..q_end], b'\r').is_some() {
-            return (BlFastqParseResult::fail(), 0);
+            return (Vec::new(), 0, false);
         }
         if tot_bases.saturating_add(s_len) > (i32::MAX as usize) {
-            if !is_eof && !metas.is_empty() {
-                pos = rec_start;
-                break;
+            if !is_eof && !recs.is_empty() {
+                return (recs, rec_start, true);
             }
-            return (BlFastqParseResult::fail(), 0);
+            return (Vec::new(), 0, false);
         }
 
-        let id_len = he - hs;
-        if id_len > max_id {
-            max_id = id_len;
-        }
-        metas.push(RecMeta {
-            id_s: hs,
-            id_l: id_len,
+        let rec_end = (nl3 + 1).min(n);
+        recs.push(RawRecSpan {
+            hdr_s: pos + 1,
+            hdr_e: h_end,
             seq_s: l1_s,
+            seq_l: s_len,
             qual_s: l3_s,
+            rec_end,
         });
-        offsets.push(tot_bases as i32);
-        lengths.push(s_len as i32);
         tot_bases += s_len;
-        pos = (nl3 + 1).min(n);
+        pos = rec_end;
     }
 
-    let n_recs = metas.len();
-    if n_recs == 0 {
-        return (BlFastqParseResult::empty_ok(), pos);
+    (recs, pos, true)
+}
+
+pub(crate) fn pack_spans_with<'a, F>(
+    n_out: usize,
+    truncate_id: bool,
+    strip_slash_mate: bool,
+    uppercase: bool,
+    phred_offset: i32,
+    get_rec: F,
+) -> BlFastqParseResult
+where
+    F: Fn(usize) -> (&'a [u8], RawRecSpan) + Sync,
+{
+    if n_out == 0 {
+        return BlFastqParseResult::empty_ok();
     }
 
-    let mut ids_u8 = vec![0u8; n_recs * max_id];
+    let mut max_id = 1usize;
+    let mut id_spans: Vec<(usize, usize)> = Vec::with_capacity(n_out);
+    let mut offsets = Vec::with_capacity(n_out);
+    let mut lengths = Vec::with_capacity(n_out);
+    let mut tot_bases = 0usize;
+
+    for out_i in 0..n_out {
+        let (buf, sp) = get_rec(out_i);
+        if tot_bases.saturating_add(sp.seq_l) > (i32::MAX as usize) {
+            return BlFastqParseResult::fail();
+        }
+        let (id_s, id_l) =
+            extract_display_id(buf, sp.hdr_s, sp.hdr_e, truncate_id, strip_slash_mate);
+        if id_l > max_id {
+            max_id = id_l;
+        }
+        id_spans.push((id_s, id_l));
+        offsets.push(tot_bases as i32);
+        lengths.push(sp.seq_l as i32);
+        tot_bases += sp.seq_l;
+    }
+
+    let mut ids_u8 = vec![0u8; n_out * max_id];
     let mut quals_u8: Vec<u8> = Vec::with_capacity(tot_bases);
     let ids_ptr = SendMutPtr(ids_u8.as_mut_ptr());
     let quals_ptr = SendMutPtr(quals_u8.spare_capacity_mut().as_mut_ptr() as *mut u8);
-    let metas_ref = &metas;
+    let id_spans_ref = &id_spans;
     let offs_ref = &offsets;
-    let lens_ref = &lengths;
 
     let seqs_u8 = unsafe {
         let s_vec = alloc_vec_with::<u8>(tot_bases, |raw_seqs_p| {
             let seqs_ptr = SendMutPtr(raw_seqs_p);
-            parallel_for(n_recs, 512, |rs, re| {
-                for r in rs..re {
-                    let m = *metas_ref.get_unchecked(r);
-                    if m.id_l > 0 {
+            parallel_for(n_out, 256, |ks, ke| {
+                for out_i in ks..ke {
+                    let (buf, sp) = get_rec(out_i);
+                    let (id_s, id_l) = id_spans_ref[out_i];
+                    if id_l > 0 {
                         ptr::copy_nonoverlapping(
-                            buf.as_ptr().add(m.id_s),
-                            ids_ptr.ptr().add(r * max_id),
-                            m.id_l,
+                            buf.as_ptr().add(id_s),
+                            ids_ptr.ptr().add(out_i * max_id),
+                            id_l,
                         );
                     }
-                    let ln = *lens_ref.get_unchecked(r) as usize;
-                    if ln > 0 {
-                        let dst = *offs_ref.get_unchecked(r) as usize;
-                        let s_out = core::slice::from_raw_parts_mut(seqs_ptr.ptr().add(dst), ln);
-                        let q_out = core::slice::from_raw_parts_mut(quals_ptr.ptr().add(dst), ln);
+                    if sp.seq_l > 0 {
+                        let dst = offs_ref[out_i] as usize;
+                        let s_out =
+                            core::slice::from_raw_parts_mut(seqs_ptr.ptr().add(dst), sp.seq_l);
+                        let q_out =
+                            core::slice::from_raw_parts_mut(quals_ptr.ptr().add(dst), sp.seq_l);
                         pack_seq_qual_simd(
-                            &buf[m.seq_s..m.seq_s + ln],
-                            &buf[m.qual_s..m.qual_s + ln],
+                            &buf[sp.seq_s..sp.seq_s + sp.seq_l],
+                            &buf[sp.qual_s..sp.qual_s + sp.seq_l],
                             s_out,
                             q_out,
                             uppercase,
@@ -302,80 +381,16 @@ fn parse_4line_core(
         s_vec
     };
 
-    (
-        BlFastqParseResult {
-            ok: 1,
-            n_records: n_recs,
-            max_id,
-            ids: BlBuf::from_vec(ids_u8),
-            seqs: BlBuf::from_vec(seqs_u8),
-            quals: BlBuf::from_vec(quals_u8),
-            offsets: BlBuf::from_vec(offsets),
-            lengths: BlBuf::from_vec(lengths),
-        },
-        pos,
-    )
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_fastq_parse_4line(
-    buf_ptr: *const u8,
-    buf_len: usize,
-    truncate_id: u8,
-    uppercase: u8,
-    phred_offset: i32,
-    max_records: usize,
-    out: *mut BlFastqParseResult,
-) {
-    if out.is_null() {
-        return;
+    BlFastqParseResult {
+        ok: FASTQ_OK,
+        n_records: n_out,
+        max_id,
+        ids: BlBuf::from_vec(ids_u8),
+        seqs: BlBuf::from_vec(seqs_u8),
+        quals: BlBuf::from_vec(quals_u8),
+        offsets: BlBuf::from_vec(offsets),
+        lengths: BlBuf::from_vec(lengths),
     }
-    let buf = unsafe { slice_or_empty(buf_ptr, buf_len) };
-    let (res, _) = parse_4line_core(
-        buf,
-        truncate_id != 0,
-        uppercase != 0,
-        phred_offset,
-        max_records,
-        0,
-        true,
-    );
-    unsafe { *out = res };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_fastq_parse_4line_chunk(
-    buf_ptr: *const u8,
-    buf_len: usize,
-    truncate_id: u8,
-    uppercase: u8,
-    phred_offset: i32,
-    max_records: usize,
-    max_bases: usize,
-    is_eof: u8,
-    out_consumed: *mut usize,
-    out: *mut BlFastqParseResult,
-) {
-    if out.is_null() {
-        if !out_consumed.is_null() {
-            unsafe { *out_consumed = 0 };
-        }
-        return;
-    }
-    let buf = unsafe { slice_or_empty(buf_ptr, buf_len) };
-    let (res, consumed) = parse_4line_core(
-        buf,
-        truncate_id != 0,
-        uppercase != 0,
-        phred_offset,
-        max_records,
-        max_bases,
-        is_eof != 0,
-    );
-    if !out_consumed.is_null() {
-        unsafe { *out_consumed = consumed };
-    }
-    unsafe { *out = res };
 }
 
 #[unsafe(no_mangle)]

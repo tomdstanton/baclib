@@ -1,21 +1,27 @@
-r"""FASTQ (`.fq`, `.fastq`, `.gz`, `.zst`) streaming readers, writers, and Bloom-filtered read sieves.
+r"""FASTQ (`.fq`, `.fastq`, `.gz`, `.zst`) streaming readers, paired-end lockstep loaders, Bloom sieves, and writers.
 
-FASTQ is the standard sequencing read format for short-read (Illumina) and long-read
-(ONT, PacBio) microbial genomics, pairing each nucleotide sequence with per-base Phred
-quality scores in a 4-line record layout (`@header`, sequence, `+`, ASCII quality).
+FASTQ is the standard sequencing read format for short-read and long-read microbial genomics, pairing
+each nucleotide sequence with per-base Phred quality scores in a 4-line record layout (`@header`,
+sequence, `+`, ASCII quality).
 
-Encoding & format notes:
+Encoding & streaming architecture:
     - **Phred quality encoding**: ASCII quality characters $c$ are decoded as
       $Q = \operatorname{ord}(c) - \text{offset}$ into `uint8` Phred scores ($Q \in [0, 93]$)
-      stored in [`Reads`][baclib.seq.models.Reads] (default `phred_offset=33` for
-      Sanger / Illumina 1.8+, ASCII 33–126; `phred_offset=64` for legacy Illumina 1.3–1.7).
-      On write, scores are re-encoded as $\min(Q + \text{offset}, 126)$.
-    - **Fast path & wrapped fallback**: [`FastqReader`][baclib.io.fastq.FastqReader] uses a
-      parallel Rust SIMD parser for standard 4-line FASTQ records and automatically falls back
-      to a line-buffered parser for legacy multi-line wrapped records.
-    - **Compression & streaming**: Plain, `.gz`, `.bz2`, `.xz`, and `.zst` inputs are handled
-      transparently through [`BaseReader`][baclib.io.base.BaseReader] and
-      [`BaseWriter`][baclib.io.base.BaseWriter].
+      stored in [`Reads`][baclib.seq.reads.Reads] (default `phred_offset=33`; legacy `64` also
+      supported). On write, scores are re-encoded as $\min(Q + \text{offset}, 126)$.
+    - **Unified single-end, interleaved, and paired-end (`R1` + `R2`) loading**:
+      [`FastqReader`][baclib.io.fastq.FastqReader] reads single-end files (`from_file`), interleaved
+      paired-end files (`interleaved=True`), and lockstep dual-file pairs (`from_paired(r1, r2)`),
+      stamping [`ReadInfo`][baclib.seq.reads.ReadInfo] metadata (`ReadMate`, `PairOrientation`,
+      `ReadChemistry`, `IS_LONG`, `RUN_ID`, and adjacent `PAIR_TAG`), validating mate synchronization
+      in Rust, and stripping trailing `/1` and `/2` suffixes when `truncate_id=True`.
+    - **Integrated Rust `BloomFilter` read sieving**: Passing `bloom=` to `FastqReader` evaluates
+      rolling `NtHash2` $k$-mers directly inside Rust so non-matching reads or pairs are discarded
+      before allocating Python or NumPy buffers. In paired mode, `pair_mode="any"` (default) keeps
+      both mates in lockstep whenever either `R1` or `R2` hits the filter (`OR`-gated), while
+      `pair_mode="both"` requires both mates to hit (`AND`-gated).
+    - **Compression & fallback**: Plain, `.gz`/BGZF, `.bz2`, `.xz`, and Seekable `.zst` inputs are
+      handled transparently, with automatic fallback for wrapped multi-line FASTQ records.
 
 Examples:
     Round-trip sequencing reads through `FastqWriter` and `FastqReader` and verify Phred-33
@@ -23,7 +29,7 @@ Examples:
 
     ```python
     from baclib.io.fastq import FastqReader, FastqWriter
-    from baclib.seq.models import Reads
+    from baclib.seq.reads import Reads
 
     reads = Reads.from_parts(
         [b"NC_000913_r1", b"NC_000913_r2"],
@@ -43,7 +49,7 @@ Examples:
 from collections.abc import Buffer, Iterator
 from io import BufferedIOBase, BytesIO, RawIOBase
 from pathlib import Path
-from typing import IO, Any, ClassVar
+from typing import IO, Any, ClassVar, Literal, Self
 
 import numpy as np
 
@@ -51,7 +57,8 @@ from baclib._native.io import NativeIO
 from baclib.hashing import BloomFilter
 from baclib.io.base import BaseReader, BaseWriter, BioFormat
 from baclib.seq.hashing import NtHash2, SeqHasherBase
-from baclib.seq.models import Read, Reads, Seq, Seqs
+from baclib.seq.models import Seq, Seqs
+from baclib.seq.reads import PairOrientation, Read, ReadChemistry, ReadInfo, Reads
 from baclib.types import Types
 
 
@@ -63,98 +70,367 @@ class _BaseFastqIO:
 
 
 class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
-    r"""Streaming FASTQ reader, parallel Rust SIMD batch loader, and $k$-mer Bloom read sieve.
+    r"""Streaming single-end, interleaved, and paired-end FASTQ reader with Rust SIMD Bloom sieving.
 
     Parses standard 4-line FASTQ records into contiguous Structure-of-Arrays
-    [`Reads`][baclib.seq.models.Reads] batches (or scalar [`Read`][baclib.seq.models.Read]
-    views) via Rust SIMD kernels, automatically falling back to a general line-buffered parser
-    when records span multiple wrapped sequence or quality lines.
+    [`Reads`][baclib.seq.reads.Reads] batches (or scalar [`Read`][baclib.seq.reads.Read] cursors)
+    via Rust SIMD kernels, automatically falling back to a line-buffered parser for wrapped
+    multi-line records.
 
-    Use [`from_file`][baclib.io.base.BaseReader.from_file] or
-    [`from_bytes`][baclib.io.base.BaseReader.from_bytes] for streaming iteration and
-    [`parse_bytes`][baclib.io.fastq.FastqReader.parse_bytes] for one-shot buffer parsing.
-    For targeted read recruitment directly from compressed FASTQ streams, use
-    [`iter_filtered`][baclib.io.fastq.FastqReader.iter_filtered].
+    Use [`from_file`][baclib.io.fastq.FastqReader.from_file],
+    [`from_paired`][baclib.io.fastq.FastqReader.from_paired], or
+    [`from_bytes`][baclib.io.base.BaseReader.from_bytes] for streaming or one-shot loading, and
+    pass `bloom=` to screen out off-target reads or pairs inside Rust before materialization.
 
     Examples:
-        Stream fixed-size batches from an in-memory FASTQ payload:
+        Recruit paired templates where either mate matches a 7-mer `BloomFilter`:
 
         ```python
+        from baclib.hashing import BloomFilter
         from baclib.io.fastq import FastqReader
+        from baclib.seq.alphabet import Alphabet
+        from baclib.seq.hashing import NtHash2
+        from baclib.seq.kmers.seeds import MinimizerSeeder
+        from baclib.seq.models import Seqs
 
-        raw = (
-            b"@read_1 lane=1\nACGTACGT\n+\nIIIIIIII\n"
-            b"@read_2 lane=1\nTTTTCCCC\n+\n########\n"
-        )
-        with FastqReader.from_bytes(raw) as reader:
-            batches = list(reader.iter_batches(batch_size=1))
-        assert len(batches) == 2
-        assert batches[0][0].id == b"read_1"
-        assert batches[1][0].seq.tobytes() == b"TTTTCCCC"
+        target = Seqs.from_parts([b"KL1"], [b"ATGCGTACGTAGCTAGCTAG"])
+        seeds = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=7, w=1, canonical=True)(target)
+        bf = BloomFilter.from_hashes(seeds.hashes, fpr=0.001)
+
+        r1 = b"@p1/1\nATGCGTACGTAGCTAGCTAG\n+\nIIIIIIIIIIIIIIIIIIII\n@p2/1\nCCCCCCCCCCCCCCCCCCCC\n+\nIIIIIIIIIIIIIIIIIIII\n"
+        r2 = b"@p1/2\nTTTTTTTTTTTTTTTTTTTT\n+\nHHHHHHHHHHHHHHHHHHHH\n@p2/2\nGGGGGGGGGGGGGGGGGGGG\n+\nHHHHHHHHHHHHHHHHHHHH\n"
+        with FastqReader.from_paired(r1, r2, bloom=bf, hasher=NtHash2.DNA, k=7) as reader:
+            kept = reader.load()
+        assert len(kept) == 2 and kept.n_pairs == 1 and kept[0].id == b"p1" and kept[1].id == b"p1"
         ```
     """
 
-    __slots__ = ("_truncate_id", "_uppercase", "_phred_offset", "_buf", "_eof", "_rem")
+    type PairSieveMode = Literal["any", "both"]
+
+    __slots__ = (
+        "_truncate_id",
+        "_uppercase",
+        "_phred_offset",
+        "_interleaved",
+        "_validate_mates",
+        "_orientation",
+        "_chemistry",
+        "_is_long",
+        "_run_names",
+        "_bloom",
+        "_hasher",
+        "_eff_k",
+        "_eff_canon",
+        "_min_hits",
+        "_pair_mode",
+        "_handle_r2",
+        "_source_path",
+        "_source_path_r2",
+        "_buf",
+        "_buf2",
+        "_eof",
+        "_eof2",
+        "_rem",
+        "_pair_counter",
+        "_wrap_r1",
+        "_wrap_r2",
+    )
 
     def __init__(
         self,
         handle: IO[bytes] | BufferedIOBase | RawIOBase,
         *,
+        handle_r2: IO[bytes] | BufferedIOBase | RawIOBase | None = None,
+        interleaved: bool = False,
+        validate_mates: bool = True,
+        orientation: PairOrientation = PairOrientation.FR,
+        chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
+        is_long: bool | None = None,
+        run_name: bytes | str | None = None,
+        bloom: BloomFilter | None = None,
+        hasher: SeqHasherBase = NtHash2.DNA,
+        k: int = 31,
+        canonical: bool = True,
+        min_hits: int = 1,
+        pair_mode: PairSieveMode = "any",
         truncate_id: bool = True,
         uppercase: bool = True,
         phred_offset: int = 33,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        r"""Initialize the stateful FASTQ stream reader.
+        r"""Initialize the stateful single-end, interleaved, or dual-stream paired FASTQ reader.
 
         Args:
-            handle: Open binary stream yielding uncompressed FASTQ bytes.
-            truncate_id: When `True`, keep only the first whitespace-delimited token after `@`
-                as the read identifier; when `False`, preserve the full header line.
-            uppercase: When `True`, normalize lowercase ASCII bases (`a`/`c`/`g`/`t`/`n`) to
-                uppercase during parsing.
-            phred_offset: ASCII offset subtracted from quality characters (`33` for Sanger /
-                Illumina 1.8+, or `64` for legacy Illumina 1.3–1.7).
-            chunk_size: Read buffer size in bytes for incremental streaming chunks.
+            handle: Open binary stream yielding uncompressed FASTQ bytes (`R1` in dual-stream mode).
+            handle_r2: Optional second binary stream for lockstep `R2` reads.
+            interleaved: When `True`, interpret `handle` as interleaved `[R1_0, R2_0, ...]` pairs.
+            validate_mates: When `True` (default), verify mate counts and mate IDs in paired mode.
+            orientation: Expected library pair orientation stamped on paired reads (`FR`, `RF`, `FF`).
+            chemistry: Sequencing chemistry enum stamped in `ReadInfo`.
+            is_long: Explicit long-read flag (`None` derives from `chemistry.is_long_default`).
+            run_name: Optional run/lane provenance label stored in `Reads.run_names`.
+            bloom: Optional [`BloomFilter`][baclib.hashing.BloomFilter] for in-Rust rolling $k$-mer sieving.
+            hasher: Rolling sequence hasher matching `bloom` (defaults to `NtHash2.DNA`).
+            k: $k$-mer length used for Bloom probing (defaults to `31`).
+            canonical: Whether to probe canonical $k$-mers against `bloom` (defaults to `True`).
+            min_hits: Minimum matching $k$-mers required per read (or per matching mate; defaults to `1`).
+            pair_mode: Paired Bloom gate: `"any"` (`hit(R1) || hit(R2)`, default) or `"both"` (`hit(R1) && hit(R2)`).
+            truncate_id: When `True`, keep only the first whitespace-delimited header token (and strip
+                trailing `/1` or `/2` in paired mode).
+            uppercase: When `True`, normalize lowercase ASCII bases to uppercase.
+            phred_offset: ASCII offset subtracted from quality bytes (`33` or `64`).
+            chunk_size: Incremental streaming buffer size in bytes.
 
         Raises:
-            ValueError: If `phred_offset` is not `33` or `64`.
+            ValueError: If `phred_offset`, `pair_mode`, `interleaved` + `handle_r2`, or Bloom $k$-mer
+                parameters are invalid.
         """
         if phred_offset not in (33, 64):
             raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
+        if handle_r2 is not None and interleaved:
+            raise ValueError("Cannot combine handle_r2 (dual-stream paired) with interleaved=True.")
+        if pair_mode not in ("any", "both"):
+            raise ValueError(f"pair_mode must be 'any' or 'both', got {pair_mode!r}.")
+        eff_k, eff_canon = int(k), bool(canonical)
+        if bloom is not None:
+            eff_k, eff_canon, _, _ = SeqHasherBase.validate_kmer_params(hasher.target_alphabet, hasher, k, canonical)
+
         self._truncate_id = bool(truncate_id)
         self._uppercase = bool(uppercase)
         self._phred_offset = int(phred_offset)
+        self._interleaved = bool(interleaved)
+        self._validate_mates = bool(validate_mates)
+        self._orientation = PairOrientation(orientation)
+        self._chemistry = ReadChemistry(chemistry)
+        self._is_long = is_long
+        self._run_names = Reads._coerce_run_names(run_name)
+        self._bloom = bloom
+        self._hasher = hasher
+        self._eff_k = eff_k
+        self._eff_canon = eff_canon
+        self._min_hits = max(int(min_hits), 0)
+        self._pair_mode: FastqReader.PairSieveMode = pair_mode
+        self._handle_r2 = handle_r2
+        self._source_path: Path | None = None
+        self._source_path_r2: Path | None = None
         self._buf = bytearray()
+        self._buf2 = bytearray()
         self._eof = False
+        self._eof2 = handle_r2 is None
         self._rem: Reads | None = None
+        self._pair_counter = 0
+        self._wrap_r1: tuple[list[bytes], list[bytes], list[bytes]] = ([], [], [])
+        self._wrap_r2: tuple[list[bytes], list[bytes], list[bytes]] = ([], [], [])
         super().__init__(handle, chunk_size=chunk_size)
+
+    @property
+    def is_paired(self) -> bool:
+        r"""Whether this reader yields lockstep paired `[R1, R2]` reads."""
+        return self._handle_r2 is not None or self._interleaved
+
+    def close(self) -> None:
+        r"""Release any memory-mapped view and close both primary and optional `R2` streams."""
+        try:
+            super().close()
+        finally:
+            if self._handle_r2 is not None:
+                self._handle_r2.close()
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes match FASTQ record structure.
-
-        Args:
-            peek: Leading uncompressed byte slice sampled from the input stream.
-
-        Returns:
-            `True` when the trimmed buffer begins with `@` and contains a `+` separator
-            line within the first few lines.
-        """
+        r"""Check whether leading uncompressed bytes match FASTQ record structure."""
         s = peek.lstrip(b" \t\r\n")
         if not s.startswith(b"@"):
             return False
         lines = s.splitlines()
         return len(lines) >= 3 and any(ln.startswith(b"+") for ln in lines[1:8])
 
-    # Multi-Line Wrapped FASTQ Fallback & Streaming Parser --------------------------------------------------------------
     @staticmethod
-    def _extract_id(header: bytes, truncate_id: bool) -> bytes:
+    def _is_native_gz_or_plain_path(src: object) -> Path | None:
+        if not isinstance(src, (str, Path)):
+            return None
+        path = Path(src)
+        if path.name.lower().endswith(
+            (".fastq", ".fq", ".fastq.gz", ".fq.gz", ".fastq.zst", ".fq.zst", ".fastq.zstd", ".fq.zstd")
+        ):
+            return path
+        return None
+
+    @classmethod
+    def _open_source_handle(
+        cls, src: str | Path | Buffer | IO[bytes]
+    ) -> tuple[IO[bytes] | BufferedIOBase | RawIOBase, Path | None]:
+        if isinstance(src, (str, Path)):
+            return cls._open_path(src, mode="rb"), cls._is_native_gz_or_plain_path(src)
+        if isinstance(src, Buffer):
+            mv = memoryview(src)
+            hdr = bytes(mv[:6])
+            bio = BytesIO(src)
+            return (cls.wrap_decompressor(bio) if cls.detect_compression(hdr) is not None else bio), None
+        return src, None
+
+    @classmethod
+    def from_file(cls, filepath: str | Path, **kwargs: Any) -> Self:
+        r"""Open a plain or compressed FASTQ file for single-end or interleaved reading and optional Bloom sieving."""
+        inst = super().from_file(filepath, **kwargs)
+        inst._source_path = cls._is_native_gz_or_plain_path(filepath)
+        return inst
+
+    @classmethod
+    def from_paired(
+        cls,
+        r1: str | Path | Buffer | IO[bytes],
+        r2: str | Path | Buffer | IO[bytes],
+        *,
+        orientation: PairOrientation = PairOrientation.FR,
+        chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
+        **kwargs: Any,
+    ) -> Self:
+        r"""Open lockstep `R1` and `R2` FASTQ files, buffers, or streams as a single paired `FastqReader`.
+
+        Supports plain, `.gz`/BGZF, `.bz2`, `.xz`, and Seekable `.zst` sources, optional in-Rust
+        OR/AND-gated `BloomFilter` sieving (`bloom=`, `pair_mode="any"|"both"`), mate-ID validation
+        (`validate_mates=True`), and streaming directly into `Tool.stream(reader)` pipelines.
+        """
+        h1, p1 = cls._open_source_handle(r1)
+        try:
+            h2, p2 = cls._open_source_handle(r2)
+        except Exception:
+            if isinstance(r1, (str, Path, Buffer)):
+                h1.close()
+            raise
+        try:
+            inst = cls(h1, handle_r2=h2, orientation=orientation, chemistry=chemistry, **kwargs)
+        except Exception:
+            if isinstance(r1, (str, Path, Buffer)):
+                h1.close()
+            if isinstance(r2, (str, Path, Buffer)):
+                h2.close()
+            raise
+        inst._source_path = p1
+        inst._source_path_r2 = p2
+        return inst
+
+    # Internal Rust Flag & ReadInfo Builders ---------------------------------------------------------------------------
+    def _rust_flags(self, *, force_interleaved: bool = False) -> int:
+        flags = 0
+        if self._truncate_id:
+            flags |= NativeIO.FQ_TRUNC_ID
+        if self._uppercase:
+            flags |= NativeIO.FQ_UPPER
+        if self._interleaved or force_interleaved:
+            flags |= NativeIO.FQ_INTERLEAVED
+        if self._validate_mates:
+            flags |= NativeIO.FQ_VALIDATE_MATES
+        if self._pair_mode == "both":
+            flags |= NativeIO.FQ_REQUIRE_BOTH
+        if self._eff_canon:
+            flags |= NativeIO.FQ_CANONICAL
+        return flags
+
+    def _make_read_cfg(self, max_records: int = 0, max_bases: int = 0, *, force_interleaved: bool = False) -> Any:
+        flags = self._rust_flags(force_interleaved=force_interleaved)
+        if self._bloom is not None and self._min_hits > 0:
+            return NativeIO.make_read_cfg(
+                flags,
+                self._phred_offset,
+                max_records,
+                max_bases,
+                seed_lut=self._hasher.seed_lut,
+                comp_seed_lut=self._hasher.comp_seed_lut,
+                k=self._eff_k,
+                bloom_words=self._bloom.words,
+                n_blocks=self._bloom.n_blocks,
+                num_hashes=self._bloom.k_hashes,
+                min_hits=self._min_hits,
+            )
+        return NativeIO.make_read_cfg(flags, self._phred_offset, max_records, max_bases)
+
+    def _tuple_to_reads(
+        self,
+        parsed: tuple[
+            int, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array
+        ],
+    ) -> Reads:
+        _, n_recs, max_id, ids_flat, seqs, quals, offs, lens = parsed
+        if n_recs == 0:
+            return Reads.empty().replace(run_names=self._run_names)
+        if self.is_paired:
+            n_pairs = n_recs // 2
+            infos = ReadInfo.make_paired_infos(
+                n_pairs,
+                base_pair_index=self._pair_counter,
+                orientation=self._orientation,
+                chemistry=self._chemistry,
+                is_long=self._is_long,
+            )
+            self._pair_counter += n_pairs
+        else:
+            word = ReadInfo.encode_base(chemistry=self._chemistry, is_long=self._is_long)
+            infos = Types.EMPTY_U32 if word == 0 else np.full(n_recs, np.uint32(word), dtype=np.uint32)
+        return Reads(
+            ids=ids_flat.view(f"|S{max_id}"),
+            seqs=seqs,
+            offsets=offs,
+            lengths=lens,
+            quals=quals,
+            infos=infos,
+            run_names=self._run_names,
+        )
+
+    def _sieve_reads_batch(self, batch: Reads) -> Reads:
+        if self._bloom is None or len(batch) == 0 or self._min_hits <= 0:
+            return batch
+        n = len(batch)
+        id_stride = max(batch.ids.dtype.itemsize, 1)
+        ids_u8 = np.ascontiguousarray(batch.ids).view(np.uint8).reshape(n, id_stride)
+        buf_4line = NativeIO.fastq_format_batch(
+            ids_u8,
+            n,
+            id_stride,
+            batch.seqs,
+            batch.quals,
+            batch.offsets,
+            batch.lengths,
+            False,
+            0,
+            33,
+            True,
+            73,
+            as_buffer=True,
+        )
+        cfg = NativeIO.make_read_cfg(
+            (NativeIO.FQ_INTERLEAVED if self.is_paired else 0)
+            | (NativeIO.FQ_REQUIRE_BOTH if self._pair_mode == "both" else 0)
+            | (NativeIO.FQ_CANONICAL if self._eff_canon else 0),
+            33,
+            0,
+            0,
+            seed_lut=self._hasher.seed_lut,
+            comp_seed_lut=self._hasher.comp_seed_lut,
+            k=self._eff_k,
+            bloom_words=self._bloom.words,
+            n_blocks=self._bloom.n_blocks,
+            num_hashes=self._bloom.k_hashes,
+            min_hits=self._min_hits,
+        )
+        res, _ = NativeIO.fastq_read_chunk(np.frombuffer(buf_4line, dtype=np.uint8), True, cfg)
+        return self._tuple_to_reads(res)
+
+    # Multi-Line Wrapped FASTQ Fallback Parser -------------------------------------------------------------------------
+    @staticmethod
+    def _extract_id(header: bytes, truncate_id: bool, *, strip_mate: bool = False) -> bytes:
         stripped = header.strip(b" \t\r")
         if truncate_id:
             parts = stripped.split(None, 1)
-            return parts[0] if parts else b""
+            tok = parts[0] if parts else b""
+            return Reads.strip_mate_suffix(tok) if strip_mate else tok
         return stripped
+
+    @staticmethod
+    def _header_token(header: bytes) -> bytes:
+        parts = header.strip(b" \t\r").split(None, 1)
+        return parts[0] if parts else b""
 
     @classmethod
     def _consume_records_from_buffer(
@@ -165,8 +441,8 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         truncate_id: bool,
         uppercase: bool,
         limit: int | None = None,
+        return_raw_headers: bool = False,
     ) -> tuple[list[bytes], list[bytes], list[bytes]]:
-        r"""Consume complete 4-line or wrapped multi-line FASTQ records from `buf`, leaving any partial tail intact."""
         ids_out: list[bytes] = []
         seqs_out: list[bytes] = []
         quals_out: list[bytes] = []
@@ -180,7 +456,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                 pos += 1
             if pos >= n:
                 break
-            if buf[pos] != 64:  # '@'
+            if buf[pos] != 64:
                 raise ValueError(f"Expected FASTQ '@' record header at byte {pos}, found {chr(buf[pos])!r}.")
 
             nl0 = buf.find(10, pos + 1)
@@ -204,9 +480,8 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                             found_plus, nl_plus = True, n
                         cur = n
                     break
-                if buf[cur] == 43:  # '+'
-                    found_plus = True
-                    nl_plus = nl
+                if buf[cur] == 43:
+                    found_plus, nl_plus = True, nl
                     break
                 norm_s = Seqs.normalize_seq_bytes(bytes(buf[cur:nl]), uppercase=uppercase)
                 seq_chunks.append(norm_s)
@@ -226,7 +501,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                 nl_empty = buf.find(10, q_cur)
                 if nl_empty == -1 and not eof:
                     break
-                if nl_empty != -1 and nl_empty == q_cur or (nl_empty == q_cur + 1 and buf[q_cur] == 13):
+                if nl_empty != -1 and (nl_empty == q_cur or (nl_empty == q_cur + 1 and buf[q_cur] == 13)):
                     q_cur = nl_empty + 1
 
             while not complete_qual and q_cur < n:
@@ -256,7 +531,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                     f"FASTQ quality length ({qual_len}) does not match sequence length ({seq_len}) for {header_bytes!r}."
                 )
 
-            ids_out.append(cls._extract_id(header_bytes, truncate_id))
+            ids_out.append(header_bytes if return_raw_headers else cls._extract_id(header_bytes, truncate_id))
             seqs_out.append(b"".join(seq_chunks) if len(seq_chunks) != 1 else seq_chunks[0])
             quals_out.append(b"".join(qual_chunks) if len(qual_chunks) != 1 else qual_chunks[0])
             pos = q_cur
@@ -267,6 +542,128 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
             buf.clear()
         return ids_out, seqs_out, quals_out
 
+    def _build_wrapped_paired(
+        self,
+        raw_h1: list[bytes],
+        seqs1: list[bytes],
+        quals1: list[bytes],
+        raw_h2: list[bytes],
+        seqs2: list[bytes],
+        quals2: list[bytes],
+    ) -> Reads:
+        n_pairs = len(raw_h1)
+        if n_pairs == 0:
+            return Reads.empty().replace(run_names=self._run_names)
+        ids_out: list[bytes] = []
+        seqs_out: list[bytes] = []
+        quals_out: list[bytes] = []
+        for i in range(n_pairs):
+            if self._validate_mates and not Reads.mates_match_bytes(
+                self._header_token(raw_h1[i]), self._header_token(raw_h2[i])
+            ):
+                raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+            ids_out.append(self._extract_id(raw_h1[i], self._truncate_id, strip_mate=True))
+            seqs_out.append(seqs1[i])
+            quals_out.append(quals1[i])
+            ids_out.append(self._extract_id(raw_h2[i], self._truncate_id, strip_mate=True))
+            seqs_out.append(seqs2[i])
+            quals_out.append(quals2[i])
+        infos = ReadInfo.make_paired_infos(
+            n_pairs,
+            base_pair_index=self._pair_counter,
+            orientation=self._orientation,
+            chemistry=self._chemistry,
+            is_long=self._is_long,
+        )
+        self._pair_counter += n_pairs
+        batch = Reads.from_parts(
+            ids_out,
+            seqs_out,
+            quals_out,
+            infos=infos,
+            normalize=False,
+            uppercase=False,
+            phred_offset=self._phred_offset,
+        ).replace(run_names=self._run_names)
+        return self._sieve_reads_batch(batch)
+
+    def _pull_wrapped_single_or_interleaved(self, limit: int | None) -> Reads | None:
+        if not self._interleaved:
+            ids_l, seqs_l, quals_l = self._consume_records_from_buffer(
+                self._buf, eof=self._eof, truncate_id=self._truncate_id, uppercase=self._uppercase, limit=limit
+            )
+            if not ids_l:
+                return None
+            word = ReadInfo.encode_base(chemistry=self._chemistry, is_long=self._is_long)
+            infos = np.full(len(ids_l), np.uint32(word), dtype=np.uint32) if word != 0 else None
+            batch = Reads.from_parts(
+                ids_l,
+                seqs_l,
+                quals_l,
+                infos=infos,
+                normalize=False,
+                uppercase=False,
+                phred_offset=self._phred_offset,
+            ).replace(run_names=self._run_names)
+            return self._sieve_reads_batch(batch)
+
+        h_l, s_l, q_l = self._consume_records_from_buffer(
+            self._buf, eof=self._eof, truncate_id=False, uppercase=self._uppercase, limit=limit, return_raw_headers=True
+        )
+        w_h, w_s, w_q = self._wrap_r1
+        w_h.extend(h_l)
+        w_s.extend(s_l)
+        w_q.extend(q_l)
+        n_pairs = len(w_h) // 2
+        if n_pairs == 0:
+            if self._eof and len(w_h) > 0:
+                raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+            return None
+        take = n_pairs * 2
+        rh1, rh2 = w_h[0:take:2], w_h[1:take:2]
+        sq1, sq2 = w_s[0:take:2], w_s[1:take:2]
+        ql1, ql2 = w_q[0:take:2], w_q[1:take:2]
+        del w_h[:take], w_s[:take], w_q[:take]
+        return self._build_wrapped_paired(rh1, sq1, ql1, rh2, sq2, ql2)
+
+    def _pull_wrapped_dual(self, max_pairs: int | None) -> Reads | None:
+        h1, s1, q1 = self._consume_records_from_buffer(
+            self._buf,
+            eof=self._eof,
+            truncate_id=False,
+            uppercase=self._uppercase,
+            limit=max_pairs,
+            return_raw_headers=True,
+        )
+        h2, s2, q2 = self._consume_records_from_buffer(
+            self._buf2,
+            eof=self._eof2,
+            truncate_id=False,
+            uppercase=self._uppercase,
+            limit=max_pairs,
+            return_raw_headers=True,
+        )
+        w1, w2 = self._wrap_r1, self._wrap_r2
+        w1[0].extend(h1)
+        w1[1].extend(s1)
+        w1[2].extend(q1)
+        w2[0].extend(h2)
+        w2[1].extend(s2)
+        w2[2].extend(q2)
+        n_pairs = min(len(w1[0]), len(w2[0]))
+        if max_pairs is not None and max_pairs > 0:
+            n_pairs = min(n_pairs, max_pairs)
+        if n_pairs == 0:
+            if self._eof and self._eof2 and (len(w1[0]) != len(w2[0])):
+                raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+            return None
+        rh1, sq1, ql1 = w1[0][:n_pairs], w1[1][:n_pairs], w1[2][:n_pairs]
+        rh2, sq2, ql2 = w2[0][:n_pairs], w2[1][:n_pairs], w2[2][:n_pairs]
+        del w1[0][:n_pairs], w1[1][:n_pairs], w1[2][:n_pairs]
+        del w2[0][:n_pairs], w2[1][:n_pairs], w2[2][:n_pairs]
+        return self._build_wrapped_paired(rh1, sq1, ql1, rh2, sq2, ql2)
+
+    # One-Shot Byte Parsing & Chunked Streaming ------------------------------------------------------------------------
     @classmethod
     def parse_bytes(
         cls,
@@ -276,98 +673,148 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         uppercase: bool = True,
         phred_offset: int = 33,
         limit: int | None = None,
+        interleaved: bool = False,
+        validate_mates: bool = True,
+        orientation: PairOrientation = PairOrientation.FR,
+        chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
+        is_long: bool | None = None,
+        run_name: bytes | str | None = None,
+        bloom: BloomFilter | None = None,
+        hasher: SeqHasherBase = NtHash2.DNA,
+        k: int = 31,
+        canonical: bool = True,
+        min_hits: int = 1,
+        pair_mode: PairSieveMode = "any",
     ) -> Reads:
-        r"""Parse an in-memory FASTQ byte buffer into a contiguous `Reads` batch.
-
-        Attempts the parallel Rust SIMD 4-line parser first and transparently falls back to
-        multi-line wrapped FASTQ parsing if non-4-line records are encountered.
-
-        Args:
-            raw: Uncompressed FASTQ byte buffer (`bytes`, `bytearray`, `memoryview`, or `Buffer`).
-            truncate_id: When `True`, truncate each `@` header at the first whitespace byte.
-            uppercase: When `True`, convert lowercase sequence letters to uppercase.
-            phred_offset: ASCII Phred quality encoding offset (`33` or `64`).
-            limit: Maximum number of read records to parse, or `None` to parse the full buffer.
-
-        Returns:
-            Contiguous [`Reads`][baclib.seq.models.Reads] Structure-of-Arrays batch with decoded
-            `uint8` Phred quality scores in `Reads.quals`.
-
-        Raises:
-            ValueError: If `phred_offset` is not `33` or `64`, or if a fallback wrapped FASTQ
-                record is truncated or has mismatched sequence and quality lengths.
-
-        Examples:
-            Parse raw FASTQ bytes with Phred-64 encoding and a record limit:
-
-            ```python
-            from baclib.io.fastq import FastqReader
-
-            fq = b"@r1\nacgt\n+\nhhhh\n@r2\ntttt\n+\nBBBB\n"
-            batch = FastqReader.parse_bytes(fq, phred_offset=64, limit=1)
-            assert len(batch) == 1
-            assert batch[0].seq.tobytes() == b"ACGT"
-            assert int(batch[0].qual[0]) == 40
-            ```
-        """
+        r"""Parse an in-memory FASTQ byte buffer into a contiguous `Reads` batch."""
         if phred_offset not in (33, 64):
             raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
+        rn = Reads._coerce_run_names(run_name)
         if limit is not None and limit <= 0:
-            return Reads.empty()
-        buf_bytes = raw if isinstance(raw, (bytes, bytearray, memoryview)) else memoryview(raw)
-        u8 = np.frombuffer(buf_bytes, dtype=np.uint8)
-        if len(u8) == 0:
-            return Reads.empty()
+            return Reads.empty().replace(run_names=rn)
+        with cls.from_bytes(
+            raw,
+            truncate_id=truncate_id,
+            uppercase=uppercase,
+            phred_offset=phred_offset,
+            interleaved=interleaved,
+            validate_mates=validate_mates,
+            orientation=orientation,
+            chemistry=chemistry,
+            is_long=is_long,
+            run_name=run_name,
+            bloom=bloom,
+            hasher=hasher,
+            k=k,
+            canonical=canonical,
+            min_hits=min_hits,
+            pair_mode=pair_mode,
+        ) as reader:
+            return reader.load(limit=limit)
 
-        max_recs = int(limit) if limit is not None else 0
-        ok, n_recs, max_id, ids_flat, seqs, quals, offs, lens = NativeIO.fastq_parse_4line(
-            u8, bool(truncate_id), bool(uppercase), int(phred_offset), max_recs
-        )
-        if ok:
-            if n_recs == 0:
-                return Reads.empty()
-            return Reads(ids=ids_flat.view(f"|S{max_id}"), seqs=seqs, offsets=offs, lengths=lens, quals=quals)
+    def _refill_one(self) -> bool:
+        if self._eof:
+            return False
+        chunk = self._handle.read(self._chunk_size)
+        if not chunk:
+            self._eof = True
+            return False
+        self._buf.extend(chunk)
+        return True
 
-        mut_buf = bytearray(buf_bytes)
-        ids_l, seqs_l, quals_l = cls._consume_records_from_buffer(
-            mut_buf,
-            eof=True,
-            truncate_id=bool(truncate_id),
-            uppercase=bool(uppercase),
-            limit=limit,
-        )
-        if not ids_l:
-            return Reads.empty()
-        return Reads.from_parts(ids_l, seqs_l, quals_l, normalize=False, uppercase=False, phred_offset=phred_offset)
+    def _refill_two(self) -> bool:
+        if self._eof2 or self._handle_r2 is None:
+            return False
+        chunk = self._handle_r2.read(self._chunk_size)
+        if not chunk:
+            self._eof2 = True
+            return False
+        self._buf2.extend(chunk)
+        return True
+
+    def _pull_paired_chunk_batch(self, max_recs: int = 0, max_bp: int = 0) -> Reads | None:
+        buf1, buf2 = self._buf, self._buf2
+        max_pairs = 0 if (max_recs <= 0 or self._bloom is not None) else max(1, (max_recs + 1) // 2)
+        while True:
+            if not self._eof and not buf1:
+                self._refill_one()
+            if not self._eof2 and not buf2:
+                self._refill_two()
+            if not buf1 and not buf2 and not self._wrap_r1[0] and not self._wrap_r2[0]:
+                return None
+
+            while True:
+                u1, u2 = np.frombuffer(buf1, dtype=np.uint8), np.frombuffer(buf2, dtype=np.uint8)
+                res_c, c1, c2 = NativeIO.fastq_read_paired_chunk(
+                    u1, self._eof, u2, self._eof2, self._make_read_cfg(max_pairs, max_bp)
+                )
+                del u1, u2
+                status = res_c[0]
+                if status == NativeIO.FASTQ_ERR_MATE:
+                    raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+                if status == NativeIO.FASTQ_OK:
+                    if c1 > 0:
+                        del buf1[:c1]
+                    elif self._eof and not buf2:
+                        buf1.clear()
+                    if c2 > 0:
+                        del buf2[:c2]
+                    elif self._eof2 and not buf1:
+                        buf2.clear()
+                    batch_c = self._tuple_to_reads(res_c)
+                    if len(batch_c) > 0:
+                        return batch_c
+                    if c1 == 0 and c2 == 0:
+                        if self._eof and self._eof2:
+                            if buf1 or buf2:
+                                raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+                            return None
+                        got1 = self._refill_one() if not self._eof else False
+                        got2 = self._refill_two() if not self._eof2 else False
+                        if not got1 and not got2 and self._eof and self._eof2:
+                            if buf1 or buf2:
+                                raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+                            return None
+                    elif not buf1 or not buf2:
+                        break
+                else:
+                    wrapped = self._pull_wrapped_dual(max_pairs if max_pairs > 0 else None)
+                    if wrapped is not None and len(wrapped) > 0:
+                        return wrapped
+                    if self._eof and self._eof2:
+                        if self._wrap_r1[0] or self._wrap_r2[0]:
+                            raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+                        return None
+                    self._refill_one()
+                    self._refill_two()
 
     def _pull_chunk_batch(self, max_recs: int = 0, max_bp: int = 0) -> Reads | None:
         if self._rem is not None and len(self._rem) > 0:
             out = self._rem
             self._rem = None
             return out
+        if self._handle_r2 is not None:
+            return self._pull_paired_chunk_batch(max_recs=max_recs, max_bp=max_bp)
+
         buf = self._buf
+        eff_max = (
+            0
+            if (max_recs <= 0 or self._bloom is not None)
+            else (((int(max_recs) + 1) & ~1) if self._interleaved else int(max_recs))
+        )
         while True:
             if not self._eof and not buf:
-                chunk = self._handle.read(self._chunk_size)
-                if not chunk:
-                    self._eof = True
-                else:
-                    buf.extend(chunk)
-            if not buf:
+                self._refill_one()
+            if not buf and not self._wrap_r1[0]:
                 return None
             while True:
                 u8_view = np.frombuffer(buf, dtype=np.uint8)
-                res_c, consumed = NativeIO.fastq_parse_4line_chunk(
-                    u8_view,
-                    self._truncate_id,
-                    self._uppercase,
-                    self._phred_offset,
-                    max_recs,
-                    max_bp,
-                    self._eof,
-                )
+                res_c, consumed = NativeIO.fastq_read_chunk(u8_view, self._eof, self._make_read_cfg(eff_max, max_bp))
                 del u8_view
-                if res_c[0]:
+                status = res_c[0]
+                if status == NativeIO.FASTQ_ERR_MATE:
+                    raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+                if status == NativeIO.FASTQ_OK:
                     if consumed > 0:
                         del buf[:consumed]
                     elif self._eof:
@@ -375,54 +822,25 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                     batch_c = self._tuple_to_reads(res_c)
                     if len(batch_c) > 0:
                         return batch_c
+                    if consumed == 0 and self._eof:
+                        return None
+                    if consumed > 0 and not buf:
+                        break
                 else:
-                    ids_l, seqs_l, quals_l = self._consume_records_from_buffer(
-                        buf,
-                        eof=self._eof,
-                        truncate_id=self._truncate_id,
-                        uppercase=self._uppercase,
-                        limit=max_recs if max_recs > 0 else None,
-                    )
-                    if ids_l:
-                        return Reads.from_parts(
-                            ids_l, seqs_l, quals_l, normalize=False, uppercase=False, phred_offset=self._phred_offset
-                        )
+                    wrapped = self._pull_wrapped_single_or_interleaved(eff_max if eff_max > 0 else None)
+                    if wrapped is not None and len(wrapped) > 0:
+                        return wrapped
                 if self._eof:
+                    if self._interleaved and self._wrap_r1[0]:
+                        raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
                     return None
-                chunk = self._handle.read(self._chunk_size)
-                if not chunk:
-                    self._eof = True
-                else:
-                    buf.extend(chunk)
+                self._refill_one()
 
     def iter_batches(self, batch_size: int = 4096) -> Iterator[Reads]:
-        r"""Stream contiguous `Reads` batches of up to `batch_size` records.
-
-        Args:
-            batch_size: Maximum number of reads emitted per yielded batch (must be `>= 1`).
-
-        Yields:
-            Contiguous [`Reads`][baclib.seq.models.Reads] batches containing up to `batch_size`
-            records each (the final batch may be smaller).
-
-        Raises:
-            ValueError: If `batch_size < 1`.
-
-        Examples:
-            Iterate over reads in fixed-size batches:
-
-            ```python
-            from baclib.io.fastq import FastqReader
-
-            fq = b"@r1\nACGT\n+\nIIII\n@r2\nTGCA\n+\nHHHH\n@r3\nGGCC\n+\nGGGG\n"
-            with FastqReader.from_bytes(fq) as reader:
-                sizes = [len(b) for b in reader.iter_batches(batch_size=2)]
-            assert sizes == [2, 1]
-            ```
-        """
+        r"""Stream contiguous `Reads` batches of up to `batch_size` records (pair-aligned in paired mode)."""
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
-        target = int(batch_size)
+        target = ((int(batch_size) + 1) & ~1) if self.is_paired else int(batch_size)
         acc: list[Reads] = []
         acc_n = 0
         while (batch := self._pull_chunk_batch()) is not None:
@@ -466,58 +884,47 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                 yield batch[i]
 
     def load(self, limit: int | None = None, *, max_bases: int | None = None) -> Reads:
-        r"""Load reads from the stream into a contiguous `Reads` batch.
-
-        Supports capping memory usage either by record count (`limit`) or cumulative base count
-        (`max_bases`). Any unconsumed reads remain buffered on the reader for subsequent calls.
-
-        Args:
-            limit: Maximum number of read records to load, or `None` for no record-count cap.
-            max_bases: Soft upper bound on cumulative nucleotide bases to load (capped internally
-                at 2 billion bases per batch), or `None` for no explicit base cap.
-
-        Returns:
-            Contiguous [`Reads`][baclib.seq.models.Reads] batch (empty if EOF or non-positive
-            limits are supplied).
-
-        Examples:
-            Load a bounded prefix of reads capped by total bases:
-
-            ```python
-            from baclib.io.fastq import FastqReader
-
-            fq = b"@r1\nACGTACGT\n+\nIIIIIIII\n@r2\nGGGGCCCC\n+\nIIIIIIII\n"
-            with FastqReader.from_bytes(fq) as reader:
-                first = reader.load(max_bases=10)
-                rest = reader.load()
-            assert len(first) == 1 and first[0].id == b"r1"
-            assert len(rest) == 1 and rest[0].id == b"r2"
-            ```
-        """
+        r"""Load reads from the stream into a contiguous `Reads` batch with optional `limit` / `max_bases` caps."""
         if (limit is not None and limit <= 0) or (max_bases is not None and max_bases <= 0):
-            return Reads.empty()
-        is_fresh = not self._eof and not self._buf and self._rem is None and not self._stream_started
+            return Reads.empty().replace(run_names=self._run_names)
+        is_fresh = not self._eof and not self._buf and not self._buf2 and self._rem is None and not self._stream_started
         if limit is None and max_bases is None and is_fresh:
-            if self._raw_bytes is not None or isinstance(self._handle, BytesIO):
+            if self._handle_r2 is not None and self._source_path is not None and self._source_path_r2 is not None:
+                res = NativeIO.fastq_read_paired_files(
+                    str(self._source_path).encode("utf-8"),
+                    str(self._source_path_r2).encode("utf-8"),
+                    self._make_read_cfg(0, 0),
+                )
+                if res[0] == NativeIO.FASTQ_ERR_MATE:
+                    raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+                if res[0] == NativeIO.FASTQ_OK:
+                    self._eof = True
+                    self._eof2 = True
+                    return self._tuple_to_reads(res)
+            elif self._handle_r2 is None and self._source_path is not None:
+                res = NativeIO.fastq_read_file(str(self._source_path).encode("utf-8"), self._make_read_cfg(0, 0))
+                if res[0] == NativeIO.FASTQ_ERR_MATE:
+                    raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+                if res[0] == NativeIO.FASTQ_OK:
+                    self._eof = True
+                    return self._tuple_to_reads(res)
+            elif self._handle_r2 is None:
+                raw_all = self._read_all_bytes()
                 self._eof = True
-                return self.parse_bytes(
-                    self._read_all_bytes(),
-                    truncate_id=self._truncate_id,
-                    uppercase=self._uppercase,
-                    phred_offset=self._phred_offset,
-                )
-            raw_all = self._read_all_bytes()
-            self._eof = True
-            if memoryview(raw_all).nbytes < 3_800_000_000:
-                return self.parse_bytes(
-                    raw_all,
-                    truncate_id=self._truncate_id,
-                    uppercase=self._uppercase,
-                    phred_offset=self._phred_offset,
-                )
-            self._buf = bytearray(raw_all)
+                if memoryview(raw_all).nbytes < 3_800_000_000:
+                    u8 = np.frombuffer(raw_all, dtype=np.uint8)
+                    if len(u8) == 0:
+                        return Reads.empty().replace(run_names=self._run_names)
+                    res, _ = NativeIO.fastq_read_chunk(u8, True, self._make_read_cfg(0, 0))
+                    if res[0] == NativeIO.FASTQ_ERR_MATE:
+                        raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
+                    if res[0] == NativeIO.FASTQ_OK:
+                        return self._tuple_to_reads(res)
+                self._buf = bytearray(raw_all)
 
         target = int(limit) if limit is not None else (1 << 60)
+        if limit is not None and self.is_paired:
+            target = (target + 1) & ~1
         bp_cap = min(int(max_bases), 2_000_000_000) if max_bases is not None else 2_000_000_000
         batches: list[Reads] = []
         acc_recs = 0
@@ -535,7 +942,9 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
             if cum_bp[-1] > bp_cap:
                 keep_n = int(np.searchsorted(cum_bp, bp_cap, side="right"))
                 if acc_bp == 0 and keep_n == 0:
-                    keep_n = 1
+                    keep_n = 2 if self.is_paired else 1
+                if self.is_paired and (keep_n & 1) != 0:
+                    keep_n = min(len(batch_c), keep_n + 1) if acc_bp == 0 and keep_n == 1 else keep_n - 1
                 if keep_n < len(batch_c):
                     tail = batch_c[keep_n:]
                     self._rem = tail if self._rem is None else Reads.concat((tail, self._rem))
@@ -547,352 +956,18 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
             acc_bp = int(cum_bp[-1])
 
         if not batches:
-            return Reads.empty()
+            return Reads.empty().replace(run_names=self._run_names)
         return batches[0] if len(batches) == 1 else Reads.concat(batches)
-
-    # Native `libz` / BGZF + `BloomFilter` Streaming Read Sieve ---------------------------------------------------------
-    @staticmethod
-    def _is_native_gz_or_plain_path(src: object) -> Path | None:
-        if not isinstance(src, (str, Path)):
-            return None
-        path = Path(src)
-        name_low = path.name.lower()
-        if name_low.endswith(
-            (".fastq", ".fq", ".fastq.gz", ".fq.gz", ".fastq.zst", ".fq.zst", ".fastq.zstd", ".fq.zstd")
-        ):
-            return path
-        return None
-
-    @staticmethod
-    def _tuple_to_reads(
-        parsed: tuple[
-            bool, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array
-        ],
-    ) -> Reads:
-        _, n_recs, max_id, ids_flat, seqs, quals, offs, lens = parsed
-        if n_recs == 0:
-            return Reads.empty()
-        return Reads(ids=ids_flat.view(f"|S{max_id}"), seqs=seqs, offsets=offs, lengths=lens, quals=quals)
-
-    @classmethod
-    def _sieve_reads_batch(
-        cls,
-        batch: Reads,
-        bloom: BloomFilter,
-        hasher: SeqHasherBase,
-        k: int,
-        canonical: bool,
-        min_hits: int,
-    ) -> Reads:
-        if len(batch) == 0 or min_hits <= 0:
-            return batch
-        n = len(batch)
-        id_stride = max(batch.ids.dtype.itemsize, 1)
-        ids_u8 = np.ascontiguousarray(batch.ids).view(np.uint8).reshape(n, id_stride)
-        buf_4line = NativeIO.fastq_format_batch(
-            ids_u8,
-            n,
-            id_stride,
-            batch.seqs,
-            batch.quals,
-            batch.offsets,
-            batch.lengths,
-            False,
-            0,
-            33,
-            True,
-            73,
-            as_buffer=True,
-        )
-        res, _ = NativeIO.fastq_sieve_chunk(
-            np.frombuffer(buf_4line, dtype=np.uint8),
-            True,
-            False,
-            False,
-            33,
-            0,
-            hasher.seed_lut,
-            hasher.comp_seed_lut,
-            k,
-            canonical,
-            bloom.words,
-            bloom.n_blocks,
-            bloom.k_hashes,
-            min_hits,
-        )
-        return cls._tuple_to_reads(res)
-
-    @classmethod
-    def _stream_filtered_handle(
-        cls,
-        handle: IO[bytes],
-        bloom: BloomFilter,
-        hasher: SeqHasherBase,
-        eff_k: int,
-        eff_canon: bool,
-        req_hits: int,
-        truncate_id: bool,
-        uppercase: bool,
-        phred_offset: int,
-        chunk_size: int,
-        limit: int | None,
-    ) -> Iterator[Reads]:
-        buf = bytearray()
-        rem = None if limit is None else int(limit)
-        while rem is None or rem > 0:
-            chunk = handle.read(chunk_size)
-            eof = not chunk
-            if chunk:
-                buf.extend(chunk)
-            if not buf:
-                break
-            u8_view = np.frombuffer(buf, dtype=np.uint8)
-            res_c, consumed = NativeIO.fastq_sieve_chunk(
-                u8_view,
-                eof,
-                truncate_id,
-                uppercase,
-                phred_offset,
-                0 if rem is None else rem,
-                hasher.seed_lut,
-                hasher.comp_seed_lut,
-                eff_k,
-                eff_canon,
-                bloom.words,
-                bloom.n_blocks,
-                bloom.k_hashes,
-                req_hits,
-            )
-            del u8_view
-            if res_c[0]:
-                if rem is not None and consumed > 0:
-                    n_scanned = max(bytes(buf[:consumed]).count(b"\n") // 4, res_c[1])
-                    rem = max(0, rem - n_scanned)
-                if consumed > 0:
-                    del buf[:consumed]
-                elif eof:
-                    buf.clear()
-                batch_c = cls._tuple_to_reads(res_c)
-                if len(batch_c) > 0:
-                    yield batch_c
-            else:
-                ids_l, seqs_l, quals_l = cls._consume_records_from_buffer(
-                    buf,
-                    eof=eof,
-                    truncate_id=truncate_id,
-                    uppercase=uppercase,
-                    limit=rem,
-                )
-                if ids_l:
-                    if rem is not None:
-                        rem = max(0, rem - len(ids_l))
-                    fb = Reads.from_parts(
-                        ids_l, seqs_l, quals_l, normalize=False, uppercase=False, phred_offset=phred_offset
-                    )
-                    kept = cls._sieve_reads_batch(fb, bloom, hasher, eff_k, eff_canon, req_hits)
-                    if len(kept) > 0:
-                        yield kept
-            if eof:
-                break
-
-    @classmethod
-    def iter_filtered(
-        cls,
-        source: str | Path | Buffer | IO[bytes],
-        bloom: BloomFilter,
-        *,
-        hasher: SeqHasherBase = NtHash2.DNA,
-        k: int = 31,
-        canonical: bool = True,
-        min_hits: int = 1,
-        truncate_id: bool = True,
-        uppercase: bool = True,
-        phred_offset: int = 33,
-        chunk_size: int = 8 * 1024 * 1024,
-        limit: int | None = None,
-    ) -> Iterator[Reads]:
-        r"""Stream FASTQ reads matching a rolling $k$-mer `BloomFilter` sieve.
-
-        Evaluates rolling $k$-mer hashes against `bloom` directly inside the Rust FASTQ parser
-        so non-matching reads are discarded before allocating Python or NumPy buffers. Native
-        plain, `.gz`, and `.zst` file paths take a zero-copy file-backed fast path when
-        `limit=None`.
-
-        Args:
-            source: File path (`str` or `Path`), raw FASTQ `Buffer`, or readable binary stream.
-            bloom: Pre-populated [`BloomFilter`][baclib.hashing.BloomFilter] containing target
-                $k$-mer hashes built with matching `hasher`, `k`, and `canonical` settings.
-            hasher: Sequence $k$-mer hasher (defaults to [`NtHash2.DNA`][baclib.seq.hashing.NtHash2]).
-            k: $k$-mer length used for rolling hash queries.
-            canonical: When `True`, hash canonical $k$-mers ($\min(\text{fwd}, \text{rc})$).
-            min_hits: Minimum number of $k$-mer hits required for a read to pass the filter.
-            truncate_id: When `True`, truncate each `@` header at the first whitespace byte.
-            uppercase: When `True`, normalize bases to uppercase in retained reads.
-            phred_offset: ASCII Phred quality encoding offset (`33` or `64`).
-            chunk_size: Chunk size in bytes when streaming from handles or buffers.
-            limit: Maximum number of input records to inspect, or `None` to scan the full stream.
-
-        Yields:
-            Non-empty [`Reads`][baclib.seq.models.Reads] batches containing only reads with at
-            least `min_hits` matching $k$-mers in `bloom`.
-
-        Raises:
-            ValueError: If `phred_offset` is not `33` or `64`, or if `k` / `canonical` are
-                invalid for `hasher`.
-
-        Examples:
-            Recruit reads sharing at least one canonical 7-mer with a target replicon:
-
-            ```python
-            from baclib.hashing import BloomFilter
-            from baclib.io.fastq import FastqReader
-            from baclib.seq.alphabet import Alphabet
-            from baclib.seq.hashing import NtHash2
-            from baclib.seq.kmers.seeds import MinimizerSeeder
-            from baclib.seq.models import Reads, Seqs
-
-            target = Seqs.from_parts([b"NC_000913"], [b"ATGCGTACGTAGCTAGCTAG"])
-            seeds = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=7, w=1, canonical=True)(target)
-            bloom = BloomFilter.from_hashes(seeds.hashes, fpr=0.001)
-
-            fq = (
-                b"@hit\nATGCGTACGTAGCTAGCTAG\n+\nIIIIIIIIIIIIIIIIIIII\n"
-                b"@miss\nCCCCCCCCCCCCCCCCCCCC\n+\nIIIIIIIIIIIIIIIIIIII\n"
-            )
-            kept = Reads.concat(FastqReader.iter_filtered(fq, bloom, hasher=NtHash2.DNA, k=7, min_hits=1))
-            assert len(kept) == 1 and kept[0].id == b"hit"
-            ```
-        """
-        if phred_offset not in (33, 64):
-            raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
-        if limit is not None and limit <= 0:
-            return
-        eff_k, eff_canon, _, _ = SeqHasherBase.validate_kmer_params(hasher.target_alphabet, hasher, k, canonical)
-        req_hits = max(int(min_hits), 0)
-
-        if limit is None and (native_path := cls._is_native_gz_or_plain_path(source)) is not None:
-            res = NativeIO.fastq_sieve_file(
-                str(native_path).encode("utf-8"),
-                truncate_id,
-                uppercase,
-                phred_offset,
-                0,
-                hasher.seed_lut,
-                hasher.comp_seed_lut,
-                eff_k,
-                eff_canon,
-                bloom.words,
-                bloom.n_blocks,
-                bloom.k_hashes,
-                req_hits,
-            )
-            if res[0]:
-                batch = cls._tuple_to_reads(res)
-                if len(batch) > 0:
-                    yield batch
-                return
-
-        if isinstance(source, (bytes, bytearray, memoryview)):
-            u8 = np.frombuffer(source, dtype=np.uint8)
-            res, _ = NativeIO.fastq_sieve_chunk(
-                u8,
-                True,
-                truncate_id,
-                uppercase,
-                phred_offset,
-                0 if limit is None else int(limit),
-                hasher.seed_lut,
-                hasher.comp_seed_lut,
-                eff_k,
-                eff_canon,
-                bloom.words,
-                bloom.n_blocks,
-                bloom.k_hashes,
-                req_hits,
-            )
-            if res[0]:
-                batch = cls._tuple_to_reads(res)
-                if len(batch) > 0:
-                    yield batch
-                return
-            full = cls.parse_bytes(
-                source, truncate_id=truncate_id, uppercase=uppercase, phred_offset=phred_offset, limit=limit
-            )
-            kept = cls._sieve_reads_batch(full, bloom, hasher, eff_k, eff_canon, req_hits)
-            if len(kept) > 0:
-                yield kept
-            return
-
-        if isinstance(source, (str, Path)):
-            with cls._open_path(source, "rb") as fh:
-                yield from cls._stream_filtered_handle(
-                    fh,
-                    bloom,
-                    hasher,
-                    eff_k,
-                    eff_canon,
-                    req_hits,
-                    truncate_id,
-                    uppercase,
-                    phred_offset,
-                    chunk_size,
-                    limit,
-                )
-        elif isinstance(source, Buffer):
-            yield from cls._stream_filtered_handle(
-                BytesIO(memoryview(source).tobytes()),
-                bloom,
-                hasher,
-                eff_k,
-                eff_canon,
-                req_hits,
-                truncate_id,
-                uppercase,
-                phred_offset,
-                chunk_size,
-                limit,
-            )
-        else:
-            yield from cls._stream_filtered_handle(
-                source,
-                bloom,
-                hasher,
-                eff_k,
-                eff_canon,
-                req_hits,
-                truncate_id,
-                uppercase,
-                phred_offset,
-                chunk_size,
-                limit,
-            )
 
 
 class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
-    r"""Parallel Rust SIMD FASTQ 4-line stream writer and batch serializer.
+    r"""Parallel Rust SIMD FASTQ 4-line stream writer and single/paired-file batch serializer.
 
-    Serializes both [`Reads`][baclib.seq.models.Reads] (encoding per-base `uint8` Phred scores
+    Serializes both [`Reads`][baclib.seq.reads.Reads] (encoding per-base `uint8` Phred scores
     as ASCII $\min(Q + \text{offset}, 126)$) and plain [`Seqs`][baclib.seq.models.Seqs]
-    (synthesizing uniform quality lines using `default_qual`).
-
-    Use [`to_bytes`][baclib.io.base.BaseWriter.to_bytes] or
-    [`to_file`][baclib.io.base.BaseWriter.to_file] for one-shot serialization, or
-    [`from_file`][baclib.io.base.BaseWriter.from_file] as a context manager for streaming
-    output (including `.fastq.gz` and `.fastq.zst`).
-
-    Examples:
-        Write plain `Seqs` as synthetic Q40 FASTQ records:
-
-        ```python
-        from baclib.io.fastq import FastqReader, FastqWriter
-        from baclib.seq.models import Seqs
-
-        seqs = Seqs.from_parts([b"dnaA_frag"], [b"ATGAAACGC"])
-        raw = FastqWriter.to_bytes(seqs, phred_offset=33, default_qual=40)
-        assert raw == b"@dnaA_frag\nATGAAACGC\n+\nIIIIIIIII\n"
-        parsed = FastqReader.parse_bytes(raw)
-        assert int(parsed[0].qual[0]) == 40
-        ```
+    (synthesizing uniform quality lines using `default_qual`). Use
+    [`to_paired_files`][baclib.io.fastq.FastqWriter.to_paired_files] to split a paired or hybrid
+    `Reads` batch into synchronized `R1`, `R2`, and optional unpaired FASTQ outputs.
     """
 
     __slots__ = ("_phred_offset", "_default_qual", "_use_indices", "_record_index")
@@ -905,21 +980,6 @@ class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
         default_qual: int = 40,
         use_indices: bool = False,
     ) -> None:
-        r"""Initialize the stateful FASTQ stream writer.
-
-        Args:
-            handle: Open writable binary stream for formatted FASTQ output.
-            phred_offset: ASCII Phred quality offset (`33` for Sanger / Illumina 1.8+, or `64`
-                for legacy Illumina 1.3–1.7).
-            default_qual: Uniform Phred quality score (clamped to `0..93`) synthesized when
-                writing plain [`Seq`][baclib.seq.models.Seq] / [`Seqs`][baclib.seq.models.Seqs]
-                records without quality arrays.
-            use_indices: When `True`, replace sequence identifiers with monotonically increasing
-                0-based integer record indices (`@0`, `@1`, ...).
-
-        Raises:
-            ValueError: If `phred_offset` is not `33` or `64`.
-        """
         if phred_offset not in (33, 64):
             raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
         super().__init__(handle)
@@ -975,3 +1035,60 @@ class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
 
     def _format_batch_buffer(self, batch: Seqs[Any]) -> Buffer:
         return self._format_batch_impl(batch, as_buffer=True)
+
+    @classmethod
+    def to_paired_files(
+        cls,
+        reads: Reads,
+        r1_dest: str | Path | IO[bytes],
+        r2_dest: str | Path | IO[bytes],
+        *,
+        unpaired_dest: str | Path | IO[bytes] | None = None,
+        compression: str | None = None,
+        phred_offset: int = 33,
+        default_qual: int = 40,
+    ) -> None:
+        r"""Write intact paired mates of `reads` into synchronized `R1` and `R2` FASTQ outputs.
+
+        Args:
+            reads: Input [`Reads`][baclib.seq.reads.Reads] batch containing paired (and optionally
+                unpaired or orphaned) records.
+            r1_dest: Output path or writable binary stream for `R1` mates.
+            r2_dest: Output path or writable binary stream for `R2` mates.
+            unpaired_dest: Optional output path or stream receiving unpaired, long, or orphaned reads.
+            compression: Optional explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`).
+            phred_offset: ASCII Phred quality offset (`33` or `64`).
+            default_qual: Fallback Phred quality score (`0..93`).
+        """
+        cls._write_dest(
+            reads.r1, r1_dest, compression=compression, phred_offset=phred_offset, default_qual=default_qual
+        )
+        cls._write_dest(
+            reads.r2, r2_dest, compression=compression, phred_offset=phred_offset, default_qual=default_qual
+        )
+        if unpaired_dest is not None:
+            cls._write_dest(
+                reads.unpaired,
+                unpaired_dest,
+                compression=compression,
+                phred_offset=phred_offset,
+                default_qual=default_qual,
+            )
+
+    @classmethod
+    def _write_dest(
+        cls,
+        batch: Reads,
+        dest: str | Path | IO[bytes],
+        *,
+        compression: str | None,
+        phred_offset: int,
+        default_qual: int,
+    ) -> None:
+        handle, close_on_exit = cls.open_output_stream(dest, compression=compression)
+        writer = cls(handle, phred_offset=phred_offset, default_qual=default_qual)
+        try:
+            writer.write(batch)
+        finally:
+            if close_on_exit:
+                handle.close()

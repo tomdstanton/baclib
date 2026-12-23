@@ -62,31 +62,34 @@ Examples:
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import field
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
 from baclib._native.align import NativeAlign
+from baclib._native.hash import NativeHash
 from baclib._native.loader import Native
 from baclib._native.seq import NativeSeq
+from baclib.coloring import ColoredBase, ColorSets, EquivalenceClasses
 from baclib.hashing import BloomFilter, FNV1a64, HasherBase, SplitMix64, Wang64
 from baclib.pipeline import Tool
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2, SeqHasherBase
 from baclib.seq.models import Seqs
 from baclib.seq.motifs import Motifs
+from baclib.seq.reads import ReadInfo, Reads
 from baclib.struct import RaggedBatch, View
 from baclib.types import Types
 
 
 # Seed Containers ------------------------------------------------------------------------------------------------------
-class Seed(View["Seeds"]):
+class Seed[B: Seeds[Any] = Any](View[B]):
     r"""Zero-copy scalar cursor over one sequence's positional seed hashes, coordinates, and strands in [`Seeds`][baclib.seq.kmers.seeds.Seeds]."""
 
     __slots__ = ()
-    _batch: Seeds
+    _batch: B
 
     def __init__(
         self,
@@ -131,7 +134,7 @@ class Seed(View["Seeds"]):
         return int(self._batch.lengths[self._index])
 
 
-class Seeds(RaggedBatch[Seed]):
+class Seeds[T: Seed[Any] = Seed[Any]](RaggedBatch[T]):
     r"""Ragged Structure-of-Arrays (SoA) container for per-sequence strand-aware positional seeds.
 
     Stores extracted 64-bit seed hashes together with 0-based sequence start coordinates and
@@ -169,6 +172,7 @@ class Seeds(RaggedBatch[Seed]):
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("hashes", "positions", "strands")
+    _view_type: ClassVar[type[Any] | None] = Seed
 
     hashes: Types.UInt64Array
     positions: Types.UInt32Array
@@ -180,6 +184,37 @@ class Seeds(RaggedBatch[Seed]):
     )
     _bloom_cache: BloomFilter | None = field(default=None, init=False, repr=False, compare=False, hash=False)
     _is_canonical: bool = field(default=False, init=False, repr=False, compare=False, hash=False)
+    _read_infos: Types.UInt32Array = field(
+        default_factory=lambda: Types.EMPTY_U32, init=False, repr=False, compare=False, hash=False
+    )
+
+    def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
+        out = super()._get_slice(item)
+        object.__setattr__(out, "_is_canonical", self._is_canonical)
+        if len(self._read_infos) == len(self) and len(out) > 0:
+            if isinstance(item, slice) and item.step in (None, 1):
+                start, stop, _ = item.indices(len(self))
+                object.__setattr__(out, "_read_infos", self._read_infos[start:stop])
+            else:
+                indices = self._normalize_indices(item)
+                object.__setattr__(out, "_read_infos", ReadInfo.clear_orphaned_pair_tags(self._read_infos, indices))
+        return out
+
+    @classmethod
+    def concat(cls, batches: Iterable[Self]) -> Self:
+        r"""Concatenate `Seeds` batches while preserving canonicality and zero-copy `_read_infos` metadata."""
+        all_b = list(batches)
+        non_empty = [b for b in all_b if len(b) > 0]
+        out = super().concat(all_b)
+        if non_empty:
+            object.__setattr__(out, "_is_canonical", non_empty[0]._is_canonical)
+            if any(len(b._read_infos) == len(b) for b in non_empty):
+                parts = [
+                    b._read_infos if len(b._read_infos) == len(b) else np.zeros(len(b), dtype=np.uint32)
+                    for b in non_empty
+                ]
+                object.__setattr__(out, "_read_infos", np.concatenate(parts))
+        return out
 
     @property
     def is_sorted(self) -> bool:
@@ -242,6 +277,147 @@ class Seeds(RaggedBatch[Seed]):
         if fpr == 0.01:
             object.__setattr__(self, "_bloom_cache", bf)
         return bf
+
+
+class ColoredSeed(Seed["ColoredSeeds"]):
+    r"""Zero-copy scalar cursor over one target's positional seeds and deduplicated `color_ids` in [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds]."""
+
+    __slots__ = ()
+    _batch: ColoredSeeds
+
+    def __init__(
+        self,
+        hashes: Types.UInt64Array,
+        positions: Types.UInt32Array,
+        strands: Types.Int8Array | Sequence[int] | None = None,
+        color_ids: Types.UInt32Array | Sequence[int] | None = None,
+        color_sets: ColorSets | None = None,
+    ) -> None:
+        h_arr = np.asarray(hashes, dtype=np.uint64)
+        p_arr = np.asarray(positions, dtype=np.uint32)
+        s_arr = np.ones(len(h_arr), dtype=np.int8) if strands is None else np.asarray(strands, dtype=np.int8)
+        c_arr = np.zeros(len(h_arr), dtype=np.uint32) if color_ids is None else np.asarray(color_ids, dtype=np.uint32)
+        self._bind_batch(
+            ColoredSeeds(
+                hashes=h_arr,
+                positions=p_arr,
+                strands=s_arr,
+                offsets=np.array([0], dtype=np.int32),
+                lengths=np.array([len(h_arr)], dtype=np.int32),
+                color_ids=c_arr,
+                color_sets=ColorSets.empty() if color_sets is None else color_sets,
+            ),
+            0,
+        )
+
+    @property
+    def color_ids(self) -> Types.UInt32Array:
+        r"""Zero-copy 1D `uint32` view of per-seed row indices into `ColoredSeeds.color_sets`."""
+        off = int(self._batch.offsets[self._index])
+        return self._batch.color_ids[off : off + int(self._batch.lengths[self._index])]
+
+
+class ColoredSeeds(Seeds[ColoredSeed], ColoredBase):
+    r"""Colored positional [`Seeds`][baclib.seq.kmers.seeds.Seeds] index backed by deduplicated [`ColorSets`][baclib.coloring.ColorSets].
+
+    Subclasses [`Seeds`][baclib.seq.kmers.seeds.Seeds] and [`ColoredBase`][baclib.coloring.ColoredBase],
+    retaining full per-target `(hashes, positions, strands)` coordinates so one `.bacz`-persisted
+    reference index serves both Stage 1 [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner]
+    equivalence-class deconvolution and downstream [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder]
+    base-level chaining. Lazily caches a sorted unique-hash `(unique_hashes, unique_color_ids)`
+    lookup table for L2/L3-cache-friendly pseudoalignment queries.
+
+    Attributes:
+        color_ids: Flat 1D `uint32` array aligned 1-to-1 with `hashes`, indexing rows of `color_sets`.
+        color_sets: Shared [`ColorSets`][baclib.coloring.ColorSets] mapping each color class to its
+            sorted target sequence indices (`0 .. len(self) - 1`).
+    """
+
+    _ragged_fields: ClassVar[tuple[str, ...]] = ("hashes", "positions", "strands", "color_ids")
+    _view_type: ClassVar[type[Any] | None] = ColoredSeed
+
+    color_ids: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
+    color_sets: ColorSets = field(default_factory=ColorSets.empty)
+    _color_lookup_cache: tuple[Types.UInt64Array, Types.UInt32Array] | None = field(
+        default=None, init=False, repr=False, compare=False, hash=False
+    )
+
+    def __post_init__(self) -> None:
+        if len(self.hashes) > 0 and len(self.color_ids) == 0:
+            object.__setattr__(self, "color_ids", np.zeros(len(self.hashes), dtype=np.uint32))
+        super().__post_init__()
+
+    @classmethod
+    def from_seeds(
+        cls,
+        seeds: Seeds,
+        *,
+        names: Sequence[bytes | str] | Types.BytesArray | None = None,
+    ) -> Self:
+        r"""Compile a positional [`Seeds`][baclib.seq.kmers.seeds.Seeds] batch into a `ColoredSeeds` index in $O(M)$ time.
+
+        Args:
+            seeds: Target positional [`Seeds`][baclib.seq.kmers.seeds.Seeds] batch where record
+                index `i` defines target color `i`.
+            names: Optional target identifiers (e.g. `target_seqs.ids`) stored on `color_sets.names`.
+
+        Returns:
+            A [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] batch with eagerly populated
+            `(unique_hashes, unique_color_ids)` lookup cache.
+        """
+        n_targets = len(seeds)
+        arr_names, eff_nc = ColorSets._coerce_names(names, n_targets)
+        if n_targets == 0:
+            out = cls(
+                hashes=Types.EMPTY_U64,
+                positions=Types.EMPTY_U32,
+                strands=Types.EMPTY_I8,
+                offsets=Types.EMPTY_I32,
+                lengths=Types.EMPTY_I32,
+                color_ids=Types.EMPTY_U32,
+                color_sets=ColorSets(meta=np.array([eff_nc], dtype=np.int32), names=arr_names),
+            )
+            object.__setattr__(out, "_is_canonical", seeds._is_canonical)
+            return out
+        s, e = seeds.active_bounds
+        h_act = seeds.hashes[s:e]
+        p_act = seeds.positions[s:e]
+        st_act = seeds.strands[s:e]
+        offs_norm = (seeds.offsets - np.int32(s)).astype(np.int32, copy=False) if s != 0 else seeds.offsets
+        nc, item_cids, uniq_h, uniq_c, cs_cols, cs_offs, cs_lens = NativeHash.color_u64_ragged(
+            h_act, offs_norm, seeds.lengths
+        )
+        cs = ColorSets(
+            colors=cs_cols,
+            offsets=cs_offs,
+            lengths=cs_lens,
+            meta=np.array([max(nc, eff_nc)], dtype=np.int32),
+            names=arr_names if len(arr_names) == max(nc, eff_nc) else Types.EMPTY_BYTES,
+        )
+        out = cls(
+            hashes=h_act,
+            positions=p_act,
+            strands=st_act,
+            offsets=offs_norm,
+            lengths=seeds.lengths,
+            color_ids=item_cids,
+            color_sets=cs,
+        )
+        object.__setattr__(out, "_is_canonical", seeds._is_canonical)
+        object.__setattr__(out, "_color_lookup_cache", (uniq_h, uniq_c))
+        return out
+
+    def color_lookup(self) -> tuple[Types.UInt64Array, Types.UInt32Array]:
+        r"""Return (and lazily build) the sorted unique-hash `(unique_hashes, unique_color_ids)` lookup table."""
+        if (cached := self._color_lookup_cache) is not None:
+            return cached
+        s, e = self.active_bounds
+        if s >= e:
+            pair = (Types.EMPTY_U64, Types.EMPTY_U32)
+        else:
+            pair = NativeHash.dedup_u64_u32(self.hashes[s:e], self.color_ids[s:e])
+        object.__setattr__(self, "_color_lookup_cache", pair)
+        return pair
 
 
 # Seeder Hierarchy -----------------------------------------------------------------------------------------------------
@@ -337,6 +513,8 @@ class SeederBase(Tool[Seqs, Seeds], ABC):
             return out
         inst = self._extract_seeds(seqs)
         object.__setattr__(inst, "_is_canonical", self._is_canonical)
+        if isinstance(seqs, Reads) and len(seqs.infos) == len(inst):
+            object.__setattr__(inst, "_read_infos", seqs.infos)
         return inst.to_sorted() if self.sort_by_hash else inst
 
 
@@ -663,3 +841,174 @@ class ProfileSeeder(Tool[Motifs, Seeds]):
             out_cls=Seeds,
         )
         return inst.to_sorted() if self.sort_by_hash else inst
+
+
+# Seed Coloring & Quorum Pseudoalignment Tools -------------------------------------------------------------------------
+class SeedColorer(Tool[Seeds, ColoredSeeds]):
+    r"""Pipeline [`Tool`][baclib.pipeline.Tool] compiling positional [`Seeds`][baclib.seq.kmers.seeds.Seeds] into [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds].
+
+    Chains directly after any [`SeederBase`][baclib.seq.kmers.seeds.SeederBase] via `|`
+    (e.g. `MinimizerSeeder(k=21, w=5, canonical=True) | SeedColorer(names=loci.ids)`) to build
+    a `.bacz`-savable colored seed index in $O(M)$ Rust radix-sort time.
+
+    Attributes:
+        names: Optional fixed-width `BytesArray` naming target colors `0 .. len(seeds) - 1`.
+    """
+
+    streamable: ClassVar[bool] = False
+
+    names: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)
+
+    def __call__(self, seeds: Seeds, /) -> ColoredSeeds:
+        r"""Assign deduplicated target color classes to every seed occurrence in `seeds`.
+
+        Args:
+            seeds: Target positional [`Seeds`][baclib.seq.kmers.seeds.Seeds] batch.
+
+        Returns:
+            A [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] batch with cached unique-hash
+            color lookup table.
+
+        Examples:
+            ```python
+            from baclib.seq.alphabet import Alphabet
+            from baclib.seq.kmers.seeds import MinimizerSeeder, SeedColorer
+            from baclib.seq.models import Seqs
+
+            loci = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, rng=5)
+            indexer = MinimizerSeeder(k=15, w=5, canonical=True) | SeedColorer(names=loci.ids)
+            colored = indexer(loci)
+            assert colored.is_colored and colored.num_colors == 2
+            ```
+        """
+        return ColoredSeeds.from_seeds(seeds, names=self.names if len(self.names) > 0 else None)
+
+
+class Pseudoaligner(Tool[tuple[Seeds, ColoredSeeds], EquivalenceClasses]):
+    r"""Parallel quorum and exact equivalence-class pseudoalignment engine over [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds].
+
+    Maps each query sequence or paired template's seed hashes against a pre-indexed
+    [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] target panel in parallel across Rayon
+    workers, aggregating identical compatible target sets into weighted
+    [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses]. Supports strict intersection
+    (`min_fraction=1.0`, Kallisto/Themisto style), error-tolerant quorum voting
+    (`0.0 < min_fraction < 1.0`), high-frequency seed capping (`max_targets_per_seed`), and
+    template-level paired-end voting (`pair_mode="intersect" | "pool" | "independent"`).
+
+    Use `.bind_targets(colored_seeds)` to produce a streamable unary tool composable with any
+    seeder (`MinimizerSeeder(...) | Pseudoaligner().bind_targets(colored_seeds)`).
+
+    Attributes:
+        min_fraction: Minimum fraction $\theta \in (0.0, 1.0]$ of a query's informative matching
+            target seeds that must support a target to include it (`1.0` for strict intersection;
+            defaults to `0.8`).
+        min_hits: Minimum number of matching target seeds required on a query/template to emit an
+            equivalence class (defaults to `1`).
+        max_targets_per_seed: Optional upper cap on color-set cardinality per seed (`0` disables
+            capping; seeds exceeding the cap are skipped unless all hits on the query exceed it).
+        deduplicate_query_hashes: If `True` (default), deduplicate repeated hashes within each
+            query before tallying votes.
+        pair_mode: Paired-end template combination strategy when `queries` originates from paired
+            [`Reads`][baclib.seq.reads.Reads]: `"intersect"` (default; per-mate quorum followed by
+            `EC(R1) & EC(R2)` with single-mate fallback when one mate has 0 target hits), `"pool"`
+            (single quorum over deduplicated `R1 + R2` hashes), or `"independent"` (per-read voting).
+    """
+
+    type PairMode = Literal["intersect", "pool", "independent"]
+
+    _PAIR_MODE_CODES: ClassVar[dict[str, int]] = {
+        "independent": NativeHash.PAIR_MODE_INDEPENDENT,
+        "intersect": NativeHash.PAIR_MODE_INTERSECT,
+        "pool": NativeHash.PAIR_MODE_POOL,
+    }
+
+    min_fraction: float = 0.8
+    min_hits: int = 1
+    max_targets_per_seed: int = 0
+    deduplicate_query_hashes: bool = True
+    pair_mode: PairMode = "intersect"
+
+    def __post_init__(self) -> None:
+        mf = float(self.min_fraction)
+        if not (0.0 < mf <= 1.0):
+            raise ValueError(f"min_fraction must be in (0.0, 1.0], got {self.min_fraction}.")
+        if self.min_hits < 1:
+            raise ValueError(f"min_hits must be >= 1, got {self.min_hits}.")
+        if self.max_targets_per_seed < 0:
+            raise ValueError(f"max_targets_per_seed must be >= 0, got {self.max_targets_per_seed}.")
+        if self.pair_mode not in self._PAIR_MODE_CODES:
+            raise ValueError(f"pair_mode must be 'intersect', 'pool', or 'independent', got {self.pair_mode!r}.")
+        object.__setattr__(self, "min_fraction", mf)
+        object.__setattr__(self, "min_hits", int(self.min_hits))
+        object.__setattr__(self, "max_targets_per_seed", int(self.max_targets_per_seed))
+        object.__setattr__(self, "deduplicate_query_hashes", bool(self.deduplicate_query_hashes))
+
+    def __call__(self, queries: Seeds, targets: ColoredSeeds, /) -> EquivalenceClasses:
+        r"""Pseudoalign query `Seeds` against a pre-indexed `ColoredSeeds` panel into `EquivalenceClasses`.
+
+        When `queries` carries paired [`ReadInfo`][baclib.seq.reads.ReadInfo] metadata propagated from
+        [`Reads`][baclib.seq.reads.Reads] and `pair_mode != "independent"`, each intact `(R1, R2)`
+        pair is scored as a single DNA template (`1.0` count, `n_queries` equal to total templates).
+
+        Args:
+            queries: Query [`Seeds`][baclib.seq.kmers.seeds.Seeds] extracted from sequencing reads
+                or contigs using the same seeder parameters as `targets`.
+            targets: Indexed [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] reference panel.
+
+        Returns:
+            Weighted [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses] summarizing all
+            mapped queries or templates, ready for
+            [`EquivalenceClasses.merge`][baclib.coloring.EquivalenceClasses.merge] or
+            [`EquivalenceClasses.deconvolve`][baclib.coloring.EquivalenceClasses.deconvolve].
+
+        Examples:
+            ```python
+            from baclib.seq.alphabet import Alphabet
+            from baclib.seq.kmers.seeds import MinimizerSeeder, Pseudoaligner, SeedColorer
+            from baclib.seq.models import Seqs
+
+            loci = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, rng=9)
+            seeder = MinimizerSeeder(k=15, w=5, canonical=True)
+            index = SeedColorer(names=loci.ids)(seeder(loci))
+            ecs = Pseudoaligner(min_fraction=0.8)(seeder(loci), index)
+            assert ecs.n_mapped == 2 and ecs.num_colors == 2
+            ```
+        """
+        n_q = len(queries)
+        pm_code = self._PAIR_MODE_CODES[self.pair_mode]
+        read_infos = (
+            queries._read_infos
+            if (pm_code != NativeHash.PAIR_MODE_INDEPENDENT and len(queries._read_infos) == n_q and n_q > 0)
+            else None
+        )
+        if n_q == 0 or len(targets) == 0 or not targets.is_colored:
+            n_q_eff = (
+                n_q - int(np.count_nonzero(ReadInfo.intact_pair_starts(read_infos))) if read_infos is not None else n_q
+            )
+            return EquivalenceClasses(
+                meta=targets.color_sets.meta,
+                names=targets.color_sets.names,
+                query_meta=np.array([n_q_eff, 0], dtype=np.uint64),
+            )
+        uniq_h, uniq_c = targets.color_lookup()
+        nc, n_q_eff, n_mapped, cols, offs, lens, cnts = NativeHash.pseudoalign_quorum(
+            queries,
+            uniq_h,
+            uniq_c,
+            targets.color_sets,
+            self.min_fraction,
+            self.min_hits,
+            self.max_targets_per_seed,
+            self.deduplicate_query_hashes,
+            read_infos,
+            pm_code,
+        )
+        return EquivalenceClasses(
+            colors=cols,
+            offsets=offs,
+            lengths=lens,
+            counts=cnts,
+            meta=np.array([nc], dtype=np.int32),
+            names=targets.color_sets.names if len(targets.color_sets.names) == nc else Types.EMPTY_BYTES,
+            query_meta=np.array([n_q_eff, n_mapped], dtype=np.uint64),
+        )
