@@ -13,7 +13,7 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder, Pseudoaligner, SeedColorer
 from baclib.seq.models import Seqs
-from baclib.seq.reads import PairOrientation, Read, ReadChemistry, ReadMate, Reads
+from baclib.seq.reads import PairOrientation, Read, ReadChemistry, ReadMate, Reads, ReadTrimmer
 
 
 def test_read_info_packing_orphan_clearing_multi_run_and_bacz_store(tmp_path: Path) -> None:
@@ -46,10 +46,10 @@ def test_read_info_packing_orphan_clearing_multi_run_and_bacz_store(tmp_path: Pa
     assert not orphans[0].is_paired and not orphans[1].is_paired
 
     # Quality filtering: keep_orphans=True retains f1/R1 as singleton; keep_orphans=False drops both mates of f1
-    kept_orph = pe.filter_by_qual(min_mean_qual=30.0, keep_orphans=True)
+    kept_orph = ReadTrimmer(mode="none", min_mean_qual=30.0, keep_orphans=True)(pe)
     assert len(kept_orph) == 5 and kept_orph.n_pairs == 2 and kept_orph.n_templates == 3
     assert kept_orph.unpaired.ids.tolist() == [b"f1"]
-    kept_strict = pe.filter_by_qual(min_mean_qual=30.0, keep_orphans=False)
+    kept_strict = ReadTrimmer(mode="none", min_mean_qual=30.0, keep_orphans=False)(pe)
     assert len(kept_strict) == 4 and kept_strict.n_pairs == 2 and kept_strict.unpaired.ids.tolist() == []
 
     # Multi-run hybrid sample concat auto-merges run_names and remaps 7-bit RUN_IDs

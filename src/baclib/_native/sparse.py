@@ -40,6 +40,8 @@ class NativeSparse:
             ("bl_csr_prune", [BlCsrView, f64, sz, u8, p_csr], None),
             ("bl_csr_coarsen_f64", [BlCsrView, sz, vp, p_csr], None),
             ("bl_csr_connected_components", [BlCsrView, f64, vp], sz),
+            ("bl_csr_strongly_connected_components", [BlCsrView, f64, vp], sz),
+            ("bl_csr_shortest_paths", [BlCsrView, vp, sz, f64, u8, sz, u8, vp, vp, vp], i32),
             ("bl_maxplus_dag_longest_path", [BlCsrView, vp, sz, i32, i32, p_buf, vp], None),
             ("bl_semiring_spmv", [i32, BlCsrView, vp, vp, u8, u8, vp], None),
             ("bl_semiring_spmm", [i32, BlCsrView, sz, vp, vp], None),
@@ -264,6 +266,50 @@ class NativeSparse:
         labels = np.empty(csr.n_rows, dtype=np.int32)
         n_cc = int(cls._lib().bl_csr_connected_components(Native.csr_view(csr), float(min_weight), Native.ptr(labels)))
         return labels, n_cc
+
+    @classmethod
+    def csr_strongly_connected_components(cls, csr: Any, min_weight: float) -> tuple[Types.Int32Array, int]:
+        if csr.n_rows <= 0:
+            return Types.EMPTY_I32, 0
+        labels = np.empty(csr.n_rows, dtype=np.int32)
+        n_scc = int(
+            cls._lib().bl_csr_strongly_connected_components(Native.csr_view(csr), float(min_weight), Native.ptr(labels))
+        )
+        return labels, n_scc
+
+    @classmethod
+    def csr_shortest_paths(
+        cls,
+        csr: Any,
+        sources: Types.Int32Array,
+        max_cost: float,
+        max_hops: int | None,
+        unweighted: bool,
+    ) -> tuple[Types.Float64Array, Types.Int32Array, Types.Int32Array]:
+        n = csr.n_rows
+        if n <= 0:
+            return Types.EMPTY_F64, Types.EMPTY_I32, Types.EMPTY_I32
+        src_c = np.ascontiguousarray(sources, dtype=np.int32).ravel()
+        dist = np.empty(n, dtype=np.float64)
+        pred = np.empty(n, dtype=np.int32)
+        roots = np.empty(n, dtype=np.int32)
+        status = int(
+            cls._lib().bl_csr_shortest_paths(
+                Native.csr_view(csr),
+                Native.ptr(src_c),
+                len(src_c),
+                float(max_cost),
+                int(max_hops is not None),
+                0 if max_hops is None else max(0, int(max_hops)),
+                int(bool(unweighted)),
+                Native.ptr(dist),
+                Native.ptr(pred),
+                Native.ptr(roots),
+            )
+        )
+        if status == 1:
+            raise ValueError("CSRMatrix.shortest_paths requires non-negative finite edge weights for Dijkstra.")
+        return dist, pred, roots
 
     @classmethod
     def maxplus_dag_longest_path(

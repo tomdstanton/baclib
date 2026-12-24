@@ -99,6 +99,7 @@ class Edge(BitPacked, total_bits=64):
     SOURCE = BitField(shift=32, width=16)
     TARGET = BitField(shift=48, width=16)
     _match_mask: ClassVar[int] = 0
+    _bidir_mode: ClassVar[int] = 0
 
     def __new__(
         cls,
@@ -573,6 +574,20 @@ class Graphs[T: Graph = Graph](Batch[T]):
         return NativeGraph.logical_edge_lengths(self.node_offsets, self.edge_indptr, self.edge_targets, self.edge_types)
 
     # Batch Topology & Transform Methods -------------------------------------------------------------------------------
+    def _local_components(self, *, strong: bool) -> tuple[Types.Int32Array, Types.Int32Array]:
+        n_g, n_tot = len(self), self.total_nodes
+        n_comps = np.zeros(n_g, dtype=np.int32)
+        if n_g == 0 or n_tot == 0:
+            return n_comps, np.zeros(n_tot, dtype=np.int32)
+        csr = self.to_csr(symmetrize=False, use_weights=False, drop_self_loops=True)
+        all_lbl, _ = csr.strongly_connected_components(0.0) if strong else csr.connected_components(0.0)
+        lens = self.node_lengths.astype(np.int64)
+        nz = lens > 0
+        comp_starts = np.cumulative_sum(lens[nz], dtype=np.int64, include_initial=True)[:-1]
+        local_lbl = all_lbl - np.repeat(np.minimum.reduceat(all_lbl, comp_starts), lens[nz])
+        n_comps[nz] = np.maximum.reduceat(local_lbl, comp_starts) + 1
+        return n_comps, local_lbl
+
     def connected_components(self) -> tuple[Types.Int32Array, Types.Int32Array]:
         r"""Compute weakly connected components for every graph in the batch in $O(V + E)$ time.
 
@@ -596,18 +611,70 @@ class Graphs[T: Graph = Graph](Batch[T]):
             assert labels[0] == labels[1] and labels[2] == labels[3] and labels[0] != labels[2]
             ```
         """
-        n_g, n_tot = len(self), self.total_nodes
-        n_comps = np.zeros(n_g, dtype=np.int32)
-        if n_g == 0 or n_tot == 0:
-            return n_comps, np.zeros(n_tot, dtype=np.int32)
-        all_lbl, _ = self.to_csr(symmetrize=False, use_weights=False, drop_self_loops=True).connected_components(0.0)
-        lens = self.node_lengths.astype(np.int64)
-        nz = lens > 0
-        starts = (self.node_offsets[:-1] - self.node_offsets[0]).astype(np.int64)[nz]
-        local_lbl = all_lbl - np.repeat(all_lbl[starts], lens[nz])
-        comp_starts = np.cumulative_sum(lens[nz], dtype=np.int64, include_initial=True)[:-1]
-        n_comps[nz] = np.maximum.reduceat(local_lbl, comp_starts) + 1
-        return n_comps, local_lbl
+        return self._local_components(strong=False)
+
+    def strongly_connected_components(self) -> tuple[Types.Int32Array, Types.Int32Array]:
+        r"""Compute directed strongly connected components (SCCs) for every graph in the batch in $O(V + E)$ time.
+
+        Executes iterative Tarjan's algorithm across directed CSR adjacency, returning
+        per-graph 0-based SCC identifiers ordered topologically (`local_labels[u] <=
+        local_labels[v]` for every directed edge `u -> v` within each graph).
+
+        Returns:
+            Tuple `(n_components, local_labels)` where `n_components` is a length-`len(self)`
+            `int32` array of SCC counts per graph and `local_labels` is a length-`total_nodes`
+            `int32` array of per-graph 0-based topological SCC IDs.
+
+        Examples:
+            ```python
+            from baclib.graph.models import Graphs
+
+            g = Graphs.from_coo(3, [0, 1, 1], [1, 0, 2], directed=True)
+            n_scc, labels = g.strongly_connected_components()
+            assert int(n_scc[0]) == 2 and labels[0] == labels[1] and labels[1] < labels[2]
+            ```
+        """
+        return self._local_components(strong=True)
+
+    def shortest_paths(
+        self,
+        sources: int | Sequence[int] | Types.Int32Array,
+        *,
+        max_cost: float = float("inf"),
+        max_hops: int | None = None,
+        use_weights: bool = True,
+    ) -> tuple[Types.Float64Array, Types.Int32Array, Types.Int32Array]:
+        r"""Compute single- or multi-source shortest paths across this batched CSR graph container.
+
+        Delegates to [`CSRMatrix.shortest_paths`][baclib.math.sparse.CSRMatrix.shortest_paths]
+        over the block-diagonal directed CSR matrix of active vertices (`0 .. total_nodes - 1`),
+        so paths never cross between distinct graphs in the batch.
+
+        Args:
+            sources: Single 0-based batch vertex index or sequence/array of batch vertex
+                indices in `[0, total_nodes)`.
+            max_cost: Maximum cumulative path cost to explore (default `inf`).
+            max_hops: Optional maximum edge-hop budget (`None` disables the hop limit).
+            use_weights: When `True`, unpack integer `Edge.WEIGHT` costs and run Dijkstra;
+                when `False`, treat every edge as unit cost `1.0` and run linear-time BFS.
+
+        Returns:
+            Tuple `(distances, predecessors, roots)` of length-`total_nodes` arrays.
+
+        Examples:
+            ```python
+            import numpy as np
+            from baclib.graph.models import Edge, Graphs
+
+            et = Edge.WEIGHT.pack_array(np.array([2, 3], dtype=np.uint32)) | Edge.DIRECTED.encode(1)
+            g = Graphs.from_coo(3, [0, 1], [1, 2], et, directed=True)
+            dist, pred, roots = g.shortest_paths(0)
+            assert dist.tolist() == [0.0, 2.0, 5.0] and pred.tolist() == [-1, 0, 1]
+            ```
+        """
+        return self.to_csr(symmetrize=False, use_weights=use_weights, drop_self_loops=True).shortest_paths(
+            sources, max_cost=max_cost, max_hops=max_hops, unweighted=not use_weights
+        )
 
     def _rebuild_subgraph(
         self,
@@ -1319,11 +1386,8 @@ class Graphs[T: Graph = Graph](Batch[T]):
     def _wrap_shared_arrow_col(n_g: int, val: Any) -> Arrow.Column:
         if n_g <= 0:
             return Arrow.Column(Types.EMPTY_I32, Types.EMPTY_I32, val, binary=False)
-        v_len = len(val)
-        offs = np.full(n_g, v_len, dtype=np.int32)
-        offs[0] = 0
-        lens = np.zeros(n_g, dtype=np.int32)
-        lens[0] = v_len
+        offs, lens = np.full(n_g, len(val), dtype=np.int32), np.zeros(n_g, dtype=np.int32)
+        offs[0], lens[0] = 0, len(val)
         return Arrow.Column(offs, lens, val, binary=False)
 
     def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
@@ -1332,8 +1396,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         )
         norm = self.concat([self], _copy_single=True) if has_slack else self
         n_g = len(norm)
-        n_offs = norm.node_offsets[:-1].astype(np.int32)
-        n_lens = np.diff(norm.node_offsets).astype(np.int32)
+        n_offs, n_lens = norm.node_offsets[:-1].astype(np.int32), np.diff(norm.node_offsets).astype(np.int32)
         e_offs = norm.edge_indptr[norm.node_offsets[:-1]].astype(np.int32)
         e_lens = np.diff(norm.edge_indptr[norm.node_offsets]).astype(np.int32)
         cols: dict[str, Any] = {
@@ -1342,12 +1405,10 @@ class Graphs[T: Graph = Graph](Batch[T]):
             f"{prefix}edge_targets": Arrow.Column(e_offs, e_lens, norm.edge_targets, binary=False),
             f"{prefix}edge_types": Arrow.Column(e_offs, e_lens, norm.edge_types, binary=False),
         }
-        for f in self._node_fields:
-            if f in self._field_dtypes:
-                cols[f"{prefix}{f}"] = Arrow.Column(n_offs, n_lens, getattr(norm, f), binary=False)
-        for f in self._edge_fields:
-            if f in self._field_dtypes:
-                cols[f"{prefix}{f}"] = Arrow.Column(e_offs, e_lens, getattr(norm, f), binary=False)
+        for flist, fo, fl in ((self._node_fields, n_offs, n_lens), (self._edge_fields, e_offs, e_lens)):
+            for f in flist:
+                if f in self._field_dtypes:
+                    cols[f"{prefix}{f}"] = Arrow.Column(fo, fl, getattr(norm, f), binary=False)
         for f in self._record_fields:
             cols[f"{prefix}{f}"] = getattr(norm, f)
         for f in self._shared_fields:

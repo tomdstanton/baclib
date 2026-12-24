@@ -7,5 +7,6 @@ pub mod ops;
 pub mod semiring;
 pub mod spmm;
 pub mod transforms;
+pub mod traversal;
 
-pub use {algebra::*, matching::*, ops::*, semiring::*, spmm::*, transforms::*};
+pub use {algebra::*, matching::*, ops::*, semiring::*, spmm::*, transforms::*, traversal::*};

@@ -27,7 +27,7 @@ Examples:
     filter low-quality mates without breaking pairing integrity, and inspect template counts:
 
     ```python
-    from baclib.seq.reads import PairOrientation, ReadChemistry, ReadMate, Reads
+    from baclib.seq.reads import PairOrientation, ReadChemistry, ReadMate, Reads, ReadTrimmer
 
     r1 = Reads.from_parts([b"frag0/1", b"frag1/1"], [b"ATGCGCTA", b"GCTAGCTA"], [b"IIIIIIII", b"IIIIIIII"], phred_offset=33)
     r2 = Reads.from_parts([b"frag0/2", b"frag1/2"], [b"TAGCGCAT", b"TAGCTAGC"], [b"IIIIIIII", b"########"], phred_offset=33)
@@ -39,7 +39,7 @@ Examples:
     assert sample.run_names.tolist() == [b"lane1", b"ont_r10"]
     assert sample[0].mate is ReadMate.R1 and sample[1].mate is ReadMate.R2 and sample[4].is_long
 
-    kept = sample.filter_by_qual(min_mean_qual=30.0, keep_orphans=True)
+    kept = ReadTrimmer(mode="none", min_mean_qual=30.0, keep_orphans=True)(sample)
     assert len(kept) == 4 and kept.n_pairs == 1 and kept.n_templates == 3
     ```
 """
@@ -47,13 +47,14 @@ Examples:
 from collections.abc import Iterable, Sequence
 from dataclasses import field
 from enum import IntEnum
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
-from baclib._native.seq import NativeSeq
+from baclib._native.reads import NativeReads
 from baclib.bitfield import BitField, BitPacked
 from baclib.interval import Strand
+from baclib.pipeline import Tool
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seq, Seqs
 from baclib.struct import Column
@@ -379,7 +380,7 @@ class Reads(Seqs[Read]):
 
         ```python
         import numpy as np
-        from baclib.seq.reads import Reads
+        from baclib.seq.reads import Reads, ReadTrimmer
 
         reads = Reads.from_parts(
             [b"read_hq", b"read_lq"],
@@ -390,7 +391,7 @@ class Reads(Seqs[Read]):
         rc = reads.reverse_complement()
         assert bytes(rc[0].seq) == b"TAGCGCAT"
         assert np.array_equal(rc[0].qual, reads[0].qual[::-1])
-        clean = reads.filter_by_qual(min_mean_qual=30.0, max_expected_errors=0.05)
+        clean = ReadTrimmer(mode="none", min_mean_qual=30.0, max_expected_errors=0.05)(reads)
         assert len(clean) == 1 and bytes(clean[0].id) == b"read_hq"
         ```
     """
@@ -794,7 +795,7 @@ class Reads(Seqs[Read]):
         base = super().extract(indices, starts, ends, strands, new_ids=new_ids, alphabet=alphabet)
         if len(base) == 0:
             return self._empty_preserving_shared()
-        out_q = NativeSeq.reads_extract_quals(
+        out_q = NativeReads.reads_extract_quals(
             self.quals, self.offsets, self.lengths, indices, starts, ends, strands, base.offsets, base.lengths
         )
         idx_i32 = np.ascontiguousarray(indices, dtype=np.int32)
@@ -814,7 +815,7 @@ class Reads(Seqs[Read]):
         if (n := len(self)) == 0:
             return self._empty_preserving_shared()
         base = super().reverse_complement(alphabet=alphabet)
-        out_q = NativeSeq.reads_extract_quals(
+        out_q = NativeReads.reads_extract_quals(
             self.quals,
             self.offsets,
             self.lengths,
@@ -838,63 +839,180 @@ class Reads(Seqs[Read]):
     @property
     def mean_quals(self) -> Types.Float32Array:
         r"""Per-read arithmetic mean Phred quality score $\frac{1}{L_i}\sum_{j=0}^{L_i-1} Q_{i,j}$ (`float32`)."""
-        return NativeSeq.reads_qc_stats(
+        return NativeReads.reads_qc_stats(
             self.quals, self.offsets, self.lengths, self.PHRED_ERR_LUT, want_means=True, want_ees=False
         )[0]
 
     @property
     def expected_errors(self) -> Types.Float32Array:
         r"""Per-read expected base-call error count $E_i = \sum_{j=0}^{L_i-1} 10^{-Q_{i,j} / 10}$ (`float32`)."""
-        return NativeSeq.reads_qc_stats(
+        return NativeReads.reads_qc_stats(
             self.quals, self.offsets, self.lengths, self.PHRED_ERR_LUT, want_means=False, want_ees=True
         )[1]
 
-    def filter_by_qual(
-        self,
-        *,
-        min_mean_qual: float = 0.0,
-        max_expected_errors: float | None = None,
-        min_length: int = 1,
-        keep_orphans: bool = True,
-    ) -> Self:
-        r"""Filter reads by minimum length, mean Phred quality, and/or maximum expected error count.
 
-        Evaluates only the requested quality statistics in a single parallel Rust SIMD pass over
-        `self.quals` in $O(\sum_i L_i / P)$ time. When `keep_orphans=True` (default), a passing mate
-        whose partner fails QC survives as an unpaired singleton (with `PAIR_TAG` cleared to `0`);
-        when `keep_orphans=False`, both mates of any intact pair must pass QC to be retained.
+# Streamable Read Quality Trimming & Filtering Tool --------------------------------------------------------------------
+class ReadTrimmer(Tool[Reads, Reads]):
+    r"""Fused Rust SIMD read quality trimmer and QC filter (`Tool[Reads, Reads]`).
+
+    Performs per-read coordinate trimming and post-trim quality filtering in a single parallel
+    Rayon/SIMD pass while preserving paired-end [`ReadInfo`][baclib.seq.reads.ReadInfo] provenance
+    (clearing `PAIR_TAG` on surviving orphans when `keep_orphans=True`, or dropping both mates of
+    incomplete pairs when `keep_orphans=False`). When every read passes unchanged, returns the
+    original [`Reads`][baclib.seq.reads.Reads] batch zero-copy without allocating new buffers.
+
+    Per-read trimming stages execute in deterministic order:
+        1. Fixed hard crops (`crop_front`, `crop_tail`, `max_crop_length`).
+        2. 2-color dark-cycle 3' poly-G tail stripping (`poly_g_min_len > 0`).
+        3. Leading and trailing ambiguous `N` stripping (`trim_n=True`).
+        4. Quality coordinate trimming (`mode="mott"`, `"window"`, `"tails"`, or `"none"`).
+        5. Post-trim length (`min_length`, `max_length`), mean Phred (`min_mean_qual`), expected
+           error (`max_expected_errors`), and internal `N` count (`max_n_count`) filtering.
+
+    Pipes directly via `|` into downstream read engines (`ReadTrimmer() | Assembler()` or
+    `ReadTrimmer() | mapper.bind_targets(index)`) and streams chunked FASTQ inputs out-of-core via
+    `.stream()` and `.to_store()`.
+
+    Attributes:
+        mode: Quality trimming algorithm (`"mott"` Kadane maximum-subarray error-limit trimming,
+            `"window"` sliding-window 5'/3' cutting, `"tails"` per-base end stripping, or `"none"`
+            to skip quality-based coordinate trimming). Defaults to `"mott"`.
+        trim_qual: Phred quality cutoff for quality trimming (`0.0` disables quality coordinate
+            trimming). Defaults to `20.0`.
+        window_size: Sliding window width in base pairs for `mode="window"`. Defaults to `4`.
+        cut_front: Whether to trim the 5' end in `"window"` and `"tails"` modes. Defaults to `True`.
+        cut_tail: Whether to trim the 3' end in `"window"` and `"tails"` modes. Defaults to `True`.
+        crop_front: Fixed number of 5' bases removed before quality trimming. Defaults to `0`.
+        crop_tail: Fixed number of 3' bases removed before quality trimming. Defaults to `0`.
+        max_crop_length: Optional hard cap on read length after front/tail cropping (`None`
+            disables).
+        trim_n: If `True` (default), strip leading and trailing `N` bases prior to quality
+            trimming.
+        poly_g_min_len: Minimum 3' poly-G tail length (`0` disables; e.g., `10` for 2-color
+            Illumina/Element dark-cycle tails). Defaults to `0`.
+        min_length: Minimum surviving trimmed length in base pairs (`>= 1`). Defaults to `1`.
+        max_length: Optional maximum surviving trimmed length (`None` disables).
+        min_mean_qual: Minimum post-trim arithmetic mean Phred quality. Defaults to `0.0`.
+        max_expected_errors: Optional maximum post-trim expected error sum (`None` disables).
+        max_n_count: Optional maximum internal `N` base count after trimming (`None` disables).
+        keep_orphans: If `True` (default), a passing mate whose partner fails QC survives as an
+            unpaired singleton with `PAIR_TAG` cleared; if `False`, both mates are dropped.
+
+    Examples:
+        Trim low-quality 3' tails and 2-color poly-G artifacts while filtering short fragments:
+
+        ```python
+        from baclib.seq.reads import Reads, ReadTrimmer
+
+        reads = Reads.from_parts(
+            [b"r_clean", b"r_poly_g", b"r_poor"],
+            [b"ACGTACGTACGT", b"ACGTACGTACGTGGGGGGGGGG", b"ACGTACGTACGT"],
+            [b"IIIIIIIIIIII", b"IIIIIIIIIIIIIIIIIIIIII", b"############"],
+            phred_offset=33,
+        )
+        trimmer = ReadTrimmer(mode="mott", trim_qual=20.0, poly_g_min_len=10, min_length=8)
+        out = trimmer(reads)
+        assert len(out) == 2
+        assert bytes(out[0].seq) == b"ACGTACGTACGT"
+        assert bytes(out[1].seq) == b"ACGTACGTACGT"
+        ```
+    """
+
+    type Mode = Literal["mott", "window", "tails", "none"]
+    _MODE_CODES: ClassVar[dict[str, int]] = {"none": 0, "mott": 1, "window": 2, "tails": 3}
+    streamable: ClassVar[bool] = True
+
+    mode: ReadTrimmer.Mode = "mott"
+    trim_qual: float = 20.0
+    window_size: int = 4
+    cut_front: bool = True
+    cut_tail: bool = True
+    crop_front: int = 0
+    crop_tail: int = 0
+    max_crop_length: int | None = None
+    trim_n: bool = True
+    poly_g_min_len: int = 0
+    min_length: int = 1
+    max_length: int | None = None
+    min_mean_qual: float = 0.0
+    max_expected_errors: float | None = None
+    max_n_count: int | None = None
+    keep_orphans: bool = True
+
+    def __post_init__(self) -> None:
+        if self.mode not in self._MODE_CODES:
+            raise ValueError(f"Unsupported ReadTrimmer mode={self.mode!r}; expected one of {tuple(self._MODE_CODES)}.")
+        if float(self.trim_qual) < 0.0 or not np.isfinite(float(self.trim_qual)):
+            raise ValueError(f"ReadTrimmer trim_qual must be finite and >= 0.0, got {self.trim_qual}.")
+        if int(self.window_size) < 1:
+            raise ValueError(f"ReadTrimmer window_size must be >= 1, got {self.window_size}.")
+        if int(self.crop_front) < 0 or int(self.crop_tail) < 0:
+            raise ValueError("ReadTrimmer crop_front and crop_tail must be >= 0.")
+        if self.max_crop_length is not None and int(self.max_crop_length) < 1:
+            raise ValueError(f"ReadTrimmer max_crop_length must be >= 1, got {self.max_crop_length}.")
+        if int(self.poly_g_min_len) < 0:
+            raise ValueError(f"ReadTrimmer poly_g_min_len must be >= 0, got {self.poly_g_min_len}.")
+        if int(self.min_length) < 1:
+            raise ValueError(f"ReadTrimmer min_length must be >= 1, got {self.min_length}.")
+        if self.max_length is not None and int(self.max_length) < int(self.min_length):
+            raise ValueError(f"ReadTrimmer max_length ({self.max_length}) must be >= min_length ({self.min_length}).")
+        if float(self.min_mean_qual) < 0.0 or not np.isfinite(float(self.min_mean_qual)):
+            raise ValueError(f"ReadTrimmer min_mean_qual must be finite and >= 0.0, got {self.min_mean_qual}.")
+        if self.max_expected_errors is not None and (
+            float(self.max_expected_errors) < 0.0 or not np.isfinite(float(self.max_expected_errors))
+        ):
+            raise ValueError(
+                f"ReadTrimmer max_expected_errors must be finite and >= 0.0, got {self.max_expected_errors}."
+            )
+        if self.max_n_count is not None and int(self.max_n_count) < 0:
+            raise ValueError(f"ReadTrimmer max_n_count must be >= 0, got {self.max_n_count}.")
+        super().__post_init__()
+
+    def __call__(self, reads: Reads, /) -> Reads:
+        r"""Trim and filter `reads` in a single parallel Rust pass.
 
         Args:
-            min_mean_qual: Minimum arithmetic mean Phred quality score required to retain a read.
-            max_expected_errors: Optional upper bound on per-read expected errors.
-            min_length: Minimum read length in nucleotides. Defaults to `1`.
-            keep_orphans: Whether passing mates of failed partners survive as unpaired singletons.
+            reads: Input quality-scored [`Reads`][baclib.seq.reads.Reads] batch.
 
         Returns:
-            Filtered [`Reads`][baclib.seq.reads.Reads] batch containing only passing reads.
+            Trimmed and QC-filtered [`Reads`][baclib.seq.reads.Reads] batch preserving `run_names`
+            and synchronized `ReadInfo` pairing metadata (returning `reads` zero-copy when every
+            read passes unmodified).
         """
-        if len(self) == 0:
-            return self
-        keep = self.lengths >= int(min_length)
-        if min_mean_qual > 0.0 or max_expected_errors is not None:
-            means, ees = NativeSeq.reads_qc_stats(
-                self.quals,
-                self.offsets,
-                self.lengths,
-                self.PHRED_ERR_LUT,
-                want_means=(min_mean_qual > 0.0),
-                want_ees=(max_expected_errors is not None),
-            )
-            if min_mean_qual > 0.0:
-                keep &= means >= np.float32(min_mean_qual)
-            if max_expected_errors is not None:
-                keep &= ees <= np.float32(max_expected_errors)
-        if not keep_orphans and len(self) >= 2:
-            starts = ReadInfo.intact_pair_starts(self.infos)
-            if bool(np.any(starts)):
-                both_ok = keep[:-1] & keep[1:]
-                drop_p = starts & ~both_ok
-                keep = keep.copy()
-                keep[:-1] &= ~drop_p
-                keep[1:] &= ~drop_p
-        return self if bool(np.all(keep)) else self._get_slice(keep)
+        if len(reads) == 0:
+            return reads
+        status, n_kept, kept_idx, out_seqs, out_quals, out_offs, out_lens = NativeReads.reads_trim(
+            reads,
+            Reads.PHRED_ERR_LUT,
+            mode_code=self._MODE_CODES[self.mode],
+            trim_qual=float(self.trim_qual),
+            window_size=int(self.window_size),
+            cut_front=bool(self.cut_front),
+            cut_tail=bool(self.cut_tail),
+            crop_front=int(self.crop_front),
+            crop_tail=int(self.crop_tail),
+            max_crop_length=0 if self.max_crop_length is None else int(self.max_crop_length),
+            trim_n=bool(self.trim_n),
+            poly_g_min_len=int(self.poly_g_min_len),
+            min_length=int(self.min_length),
+            max_length=0 if self.max_length is None else int(self.max_length),
+            min_mean_qual=float(self.min_mean_qual),
+            max_ee=-1.0 if self.max_expected_errors is None else float(self.max_expected_errors),
+            max_n_count=-1 if self.max_n_count is None else int(self.max_n_count),
+            keep_orphans=bool(self.keep_orphans),
+        )
+        if status == 1:
+            return reads
+        if n_kept == 0:
+            return reads._empty_preserving_shared()
+        out_ids = reads.ids[kept_idx]
+        out_infos = ReadInfo.clear_orphaned_pair_tags(reads.infos, kept_idx)
+        return Reads(
+            ids=out_ids,
+            seqs=out_seqs,
+            offsets=out_offs,
+            lengths=out_lens,
+            quals=out_quals,
+            infos=out_infos,
+            run_names=reads.run_names,
+        )

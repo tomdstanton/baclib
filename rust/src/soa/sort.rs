@@ -4,37 +4,22 @@ use crate::soa::buf::{slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, num_threads, parallel_for};
 use std::ptr;
 
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn radix_sort_u64_soa_into(
-    keys_in: &[u64],
-    vals1_in: &[u32],
-    vals2_in: &[u32],
-    vals3_in: &[i8],
+pub unsafe fn radix_sort_u64_soa_in_place(
     out_k: &mut [u64],
     out_1: &mut [u32],
     out_2: &mut [u32],
     out_3: &mut [i8],
 ) {
-    let n = keys_in.len();
-    if n == 0 {
+    let n = out_k.len();
+    if n <= 1 {
         return;
     }
-    let has_v2 = vals2_in.len() == n && out_2.len() == n;
-    let has_v3 = vals3_in.len() == n && out_3.len() == n;
-    out_k.copy_from_slice(keys_in);
-    out_1.copy_from_slice(vals1_in);
-    if has_v2 {
-        out_2.copy_from_slice(vals2_in);
-    }
-    if has_v3 {
-        out_3.copy_from_slice(vals3_in);
-    }
-    if n == 1 {
-        return;
-    }
+    let has_v1 = out_1.len() == n;
+    let has_v2 = out_2.len() == n;
+    let has_v3 = out_3.len() == n;
 
     let mut tmp_k = vec![0u64; n];
-    let mut tmp_1 = vec![0u32; n];
+    let mut tmp_1 = if has_v1 { vec![0u32; n] } else { Vec::new() };
     let mut tmp_2 = if has_v2 { vec![0u32; n] } else { Vec::new() };
     let mut tmp_3 = if has_v3 { vec![0i8; n] } else { Vec::new() };
 
@@ -91,7 +76,9 @@ pub unsafe fn radix_sort_u64_soa_into(
                 pos[b] += 1;
                 unsafe {
                     *dst_k.get_unchecked_mut(w) = *src_k.get_unchecked(i);
-                    *dst_1.get_unchecked_mut(w) = *src_1.get_unchecked(i);
+                    if has_v1 {
+                        *dst_1.get_unchecked_mut(w) = *src_1.get_unchecked(i);
+                    }
                     if has_v2 {
                         *dst_2.get_unchecked_mut(w) = *src_2.get_unchecked(i);
                     }
@@ -136,7 +123,11 @@ pub unsafe fn radix_sort_u64_soa_into(
             }
 
             let dk_ptr = SendMutPtr(dst_k.as_mut_ptr());
-            let d1_ptr = SendMutPtr(dst_1.as_mut_ptr());
+            let d1_ptr = SendMutPtr(if has_v1 {
+                dst_1.as_mut_ptr()
+            } else {
+                ptr::null_mut()
+            });
             let d2_ptr = SendMutPtr(if has_v2 {
                 dst_2.as_mut_ptr()
             } else {
@@ -164,7 +155,9 @@ pub unsafe fn radix_sort_u64_soa_into(
                         local_pos[b] += 1;
                         unsafe {
                             *dk_ptr.ptr().add(w) = *src_k.get_unchecked(i);
-                            *d1_ptr.ptr().add(w) = *src_1.get_unchecked(i);
+                            if has_v1 {
+                                *d1_ptr.ptr().add(w) = *src_1.get_unchecked(i);
+                            }
                             if has_v2 {
                                 *d2_ptr.ptr().add(w) = *src_2.get_unchecked(i);
                             }
@@ -181,12 +174,55 @@ pub unsafe fn radix_sort_u64_soa_into(
 
     if !in_out {
         out_k.copy_from_slice(&tmp_k);
-        out_1.copy_from_slice(&tmp_1);
+        if has_v1 {
+            out_1.copy_from_slice(&tmp_1);
+        }
         if has_v2 {
             out_2.copy_from_slice(&tmp_2);
         }
         if has_v3 {
             out_3.copy_from_slice(&tmp_3);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn radix_sort_u64_soa_into(
+    keys_in: &[u64],
+    vals1_in: &[u32],
+    vals2_in: &[u32],
+    vals3_in: &[i8],
+    out_k: &mut [u64],
+    out_1: &mut [u32],
+    out_2: &mut [u32],
+    out_3: &mut [i8],
+) {
+    let n = keys_in.len();
+    if n == 0 {
+        return;
+    }
+    out_k.copy_from_slice(keys_in);
+    if vals1_in.len() == n && out_1.len() == n {
+        out_1.copy_from_slice(vals1_in);
+    }
+    if vals2_in.len() == n && out_2.len() == n {
+        out_2.copy_from_slice(vals2_in);
+    }
+    if vals3_in.len() == n && out_3.len() == n {
+        out_3.copy_from_slice(vals3_in);
+    }
+    unsafe {
+        radix_sort_u64_soa_in_place(out_k, out_1, out_2, out_3);
+    }
+}
+
+#[inline]
+pub fn radix_sort_u64_keys(keys: &mut [u64]) {
+    if keys.len() < 4096 {
+        keys.sort_unstable();
+    } else {
+        unsafe {
+            radix_sort_u64_soa_in_place(keys, &mut [], &mut [], &mut []);
         }
     }
 }

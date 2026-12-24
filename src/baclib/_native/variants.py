@@ -126,6 +126,18 @@ class BlCsqResult(ctypes.Structure):
     )
 
 
+class BlVariantsApplyResult(ctypes.Structure):
+    r"""C-ABI output struct for `bl_variants_apply`."""
+
+    _fields_ = (
+        ("status", ctypes.c_uint8),
+        ("err_var_idx", ctypes.c_size_t),
+        ("seqs", BlBuf),
+        ("offsets", BlBuf),
+        ("lengths", BlBuf),
+    )
+
+
 @final
 class NativeVariants:
     r"""Static namespace wrapping `baclib-core` pileup, variant extraction, and `csq` entry points."""
@@ -186,6 +198,27 @@ class NativeVariants:
                     sz,
                     u8,
                     ctypes.POINTER(BlCsqResult),
+                ],
+                None,
+            ),
+            (
+                "bl_variants_apply",
+                [
+                    BlSeqsView,
+                    vp,
+                    vp,
+                    BlRaggedView,
+                    BlRaggedView,
+                    vp,
+                    vp,
+                    vp,
+                    vp,
+                    ctypes.c_float,
+                    ctypes.c_float,
+                    u8,
+                    ctypes.c_int32,
+                    u8,
+                    ctypes.POINTER(BlVariantsApplyResult),
                 ],
                 None,
             ),
@@ -579,4 +612,43 @@ class NativeVariants:
             t(res.mut_prot_seqs, np.uint8),
             t(res.mut_prot_offsets, np.int32),
             t(res.mut_prot_lengths, np.int32),
+        )
+
+    @classmethod
+    def variants_apply(
+        cls,
+        targets: Any,
+        variants: Any,
+        *,
+        min_qual: float,
+        min_af: float,
+        use_haplotype: bool,
+        haplotype_id: int,
+        verify_ref: bool,
+    ) -> tuple[int, int, Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
+        res = BlVariantsApplyResult()
+        cls._lib().bl_variants_apply(
+            Native.seqs_view(targets),
+            Native.ptr(variants.seq_indices),
+            Native.ptr(variants.positions),
+            Native.ragged_view(variants.refs),
+            Native.ragged_view(variants.alts),
+            Native.ptr(variants.qualities),
+            Native.ptr(variants.frequencies),
+            Native.ptr(variants.alt_depths),
+            Native.ptr(variants.haplotype_ids),
+            float(min_qual),
+            float(min_af),
+            int(bool(use_haplotype)),
+            int(haplotype_id),
+            int(bool(verify_ref)),
+            ctypes.byref(res),
+        )
+        t = Native.take_array
+        return (
+            int(res.status),
+            int(res.err_var_idx),
+            t(res.seqs, np.uint8),
+            t(res.offsets, np.int32),
+            t(res.lengths, np.int32),
         )

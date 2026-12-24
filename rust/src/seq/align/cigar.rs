@@ -150,6 +150,28 @@ pub(crate) fn cigar_span<'a>(
 }
 
 #[inline]
+pub(crate) fn cigar_ops_query_len(ops: &[u32]) -> usize {
+    let mut total = 0usize;
+    for &w in ops {
+        if CONSUMES_QUERY[(step_op(w) as usize).min(8)] {
+            total += step_len_usize(w);
+        }
+    }
+    total
+}
+
+#[inline]
+pub(crate) fn cigar_ops_target_len(ops: &[u32]) -> usize {
+    let mut total = 0usize;
+    for &w in ops {
+        if CONSUMES_TARGET[(step_op(w) as usize).min(8)] {
+            total += step_len_usize(w);
+        }
+    }
+    total
+}
+
+#[inline]
 pub fn parse_cigar_slice(raw: &[u8], out: &mut Vec<u32>) -> bool {
     let mut s = 0usize;
     let mut e = raw.len();

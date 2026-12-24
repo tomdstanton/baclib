@@ -11,6 +11,7 @@ from baclib.client.pathogenwatch import PathogenwatchCollection, PathogenwatchCo
 from baclib.client.uniprot import UniProtEntries, UniProtEntry
 from baclib.graph.matching import GraphMatching, GraphMatchings
 from baclib.graph.pathway import Pathway, Pathways
+from baclib.graph.walks import Walk, Walks
 from baclib.hashing import KeyedBase
 from baclib.interval import Interval, Intervals, LocusBase, Strand
 from baclib.io.store import BatchStore
@@ -25,7 +26,7 @@ from baclib.seq.align.pairwise import PairwiseAligner
 from baclib.seq.align.pileup import Indel, Indels, IntervalCoverage, IntervalCoverages
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
-from baclib.seq.assembly import Assemblies, ContigPath, ContigPaths
+from baclib.seq.assembly import Assemblies
 from baclib.seq.codons import CodonDeltas
 from baclib.seq.gene import Genes
 from baclib.seq.genome import Genomes
@@ -169,7 +170,7 @@ def test_keyed_base_across_core_graph_client_and_store(tmp_path: Path) -> None:
     with pytest.raises(TypeError, match="byte-key indexing"):
         _ = ivs[b"dnaA"]
 
-    # Motifs, Profiles, HmmProfiles, CodonDeltas, ContigPaths, Genomes, Pathways
+    # Motifs, Profiles, HmmProfiles, CodonDeltas, Walks, Genomes, Pathways
     motifs = Motifs.from_probs(
         np.array([b"EcoRI", b"BamHI"], dtype="|S6"),
         np.full((6, 4), 0.25, dtype=np.float32),
@@ -187,7 +188,7 @@ def test_keyed_base_across_core_graph_client_and_store(tmp_path: Path) -> None:
     cd = CodonDeltas.from_seqs(Seqs.from_parts([b"a0", b"a1"], [b"ATGGCTGAATAA", b"ATGGCAGAATAA"]))
     assert isinstance(cd, KeyedBase) and b"a1" in cd and cd.index(b"a1") == 1
 
-    paths = ContigPaths.from_list([ContigPath(b"chr1", [0, 1], [1, -1]), ContigPath(b"p1", [2], [1])])
+    paths = Walks.from_list([Walk(b"chr1", [0, 1], [1, -1]), Walk(b"p1", [2], [1])])
     assert isinstance(paths, KeyedBase) and paths[b"p1"].nodes.tolist() == [2]
 
     feats = Features.from_list(

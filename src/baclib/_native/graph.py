@@ -25,6 +25,37 @@ class BlGraphMatchingsResult(ctypes.Structure):
     )
 
 
+class BlWalkCfg(ctypes.Structure):
+    r"""C-ABI configuration struct for `bl_graphs_walk`."""
+
+    _fields_ = (
+        ("algo", ctypes.c_uint8),
+        ("bidir_mode", ctypes.c_uint8),
+        ("cover_nodes", ctypes.c_uint8),
+        ("close_tips", ctypes.c_uint8),
+        ("deduplicate_twins", ctypes.c_uint8),
+        ("use_weights", ctypes.c_uint8),
+        ("has_node_weights", ctypes.c_uint8),
+        ("weight_shift", ctypes.c_int32),
+        ("weight_max", ctypes.c_uint32),
+        ("break_cost", ctypes.c_int64),
+        ("max_hops", ctypes.c_size_t),
+    )
+
+
+class BlWalksResult(ctypes.Structure):
+    r"""C-ABI output struct for `bl_graphs_walk`."""
+
+    _fields_ = (
+        ("nodes", BlBuf),
+        ("strands", BlBuf),
+        ("offsets", BlBuf),
+        ("lengths", BlBuf),
+        ("graph_indices", BlBuf),
+        ("is_circular", BlBuf),
+    )
+
+
 @final
 class NativeGraph:
     r"""Static namespace wrapping `baclib-core` CSR graph primitives, `LeidenClusterer`, `MarkovClusterer`, `GreedyCoverClusterer`, and `Pathways`."""
@@ -42,8 +73,11 @@ class NativeGraph:
         p_buf = ctypes.POINTER(BlBuf)
         p_cl = ctypes.POINTER(BlGreedyClustersResult)
         p_gm = ctypes.POINTER(BlGraphMatchingsResult)
+        p_wc = ctypes.POINTER(BlWalkCfg)
+        p_wr = ctypes.POINTER(BlWalksResult)
         return (
             ("bl_graphs_greedy_cover", [sz, vp, sz, vp, sz, vp, vp, u8, u8, p_cl], None),
+            ("bl_graphs_walk", [vp, sz, vp, sz, vp, vp, sz, vp, sz, p_wc, p_wr], None),
             ("bl_graphs_slice_csr", [sz, sz, vp, sz, vp, vp, sz, u8, u8, u8, i32, u32, p_csr, p_buf], None),
             ("bl_graphs_logical_edge_lengths", [vp, sz, vp, sz, vp, vp, sz, vp], None),
             (
@@ -655,3 +689,86 @@ class NativeGraph:
             ctypes.byref(res),
         )
         return Native.take_struct(res, out_cls, query_indices=pq_c, target_indices=pt_c)
+
+    # Graph Walk Covers ------------------------------------------------------------------------------------------------
+    @classmethod
+    def graphs_walk(
+        cls,
+        node_offsets: Types.UInt32Array,
+        edge_indptr: Types.UInt32Array,
+        edge_targets: Types.UInt32Array,
+        edge_types: Types.UInt32Array,
+        *,
+        algo: int,
+        bidir_mode: int,
+        cover_nodes: bool,
+        close_tips: bool,
+        deduplicate_twins: bool,
+        use_weights: bool,
+        weight_shift: int,
+        weight_max: int,
+        break_cost: int = 0,
+        max_hops: int = 0,
+        node_weights: Types.Int32Array | Types.Int64Array | None = None,
+    ) -> tuple[
+        Types.BytesArray,
+        Types.Int32Array,
+        Types.Int8Array,
+        Types.Int32Array,
+        Types.Int32Array,
+        Types.UInt32Array,
+        Types.BoolArray,
+    ]:
+        no_c = np.ascontiguousarray(node_offsets, dtype=np.uint32).ravel()
+        n_graphs = max(len(no_c) - 1, 0)
+        if n_graphs == 0:
+            return (
+                Types.EMPTY_BYTES,
+                Types.EMPTY_I32,
+                Types.EMPTY_I8,
+                Types.EMPTY_I32,
+                Types.EMPTY_I32,
+                Types.EMPTY_U32,
+                Types.EMPTY_BOOL,
+            )
+        ip_c = np.ascontiguousarray(edge_indptr, dtype=np.uint32).ravel()
+        tg_c = np.ascontiguousarray(edge_targets, dtype=np.uint32).ravel()
+        et_c = np.ascontiguousarray(edge_types, dtype=np.uint32).ravel()
+        has_nw = node_weights is not None
+        nw_c = np.ascontiguousarray(node_weights, dtype=np.int64).ravel() if has_nw else Types.EMPTY_I64
+        cfg = BlWalkCfg(
+            algo=int(algo),
+            bidir_mode=int(bidir_mode),
+            cover_nodes=int(bool(cover_nodes)),
+            close_tips=int(bool(close_tips)),
+            deduplicate_twins=int(bool(deduplicate_twins)),
+            use_weights=int(bool(use_weights)),
+            has_node_weights=int(has_nw),
+            weight_shift=int(weight_shift),
+            weight_max=int(weight_max) & 0xFFFFFFFF,
+            break_cost=int(break_cost),
+            max_hops=max(0, int(max_hops)),
+        )
+        res = BlWalksResult()
+        cls._lib().bl_graphs_walk(
+            Native.ptr(no_c),
+            n_graphs,
+            Native.ptr(ip_c),
+            len(ip_c),
+            Native.ptr(tg_c),
+            Native.ptr(et_c),
+            len(tg_c),
+            Native.ptr(nw_c) if has_nw else 0,
+            len(nw_c) if has_nw else 0,
+            ctypes.byref(cfg),
+            ctypes.byref(res),
+        )
+        t = Native.take_array
+        nodes = t(res.nodes, np.int32)
+        strands = t(res.strands, np.int8)
+        offsets = t(res.offsets, np.int32)
+        lengths = t(res.lengths, np.int32)
+        graph_indices = t(res.graph_indices, np.uint32)
+        is_circular = t(res.is_circular, np.uint8).view(np.bool_)
+        ids = Native.format_prefixed_ids(b"w", len(offsets), pad_width=0, start=0)
+        return ids, nodes, strands, offsets, lengths, graph_indices, is_circular

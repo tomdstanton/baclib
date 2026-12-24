@@ -6,8 +6,11 @@ use crate::seq::align::pileup::extract::{
     AlnTargetBuckets, BaseObs, BlAlnInputView, TemplateExtractScratch,
 };
 use crate::seq::align::pileup::reconcile_pair_bases;
-use crate::soa::buf::{BlAllelesResult, BlBuf};
-use crate::soa::pool::parallel_map_init;
+use crate::soa::buf::{
+    BlAllelesResult, BlBuf, BlRaggedView, BlSeqsView, alloc_vec_with, slice_or_empty,
+};
+use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map_init};
+use std::collections::{BTreeMap, BTreeSet};
 
 mod phasing;
 
@@ -442,6 +445,232 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
             depths: BlBuf::from_vec(depths),
             alt_depths: BlBuf::from_vec(alt_depths),
             haplotype_ids: BlBuf::from_vec(haplotype_ids),
+        };
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct BlVariantsApplyResult {
+    pub status: u8,
+    pub err_var_idx: usize,
+    pub seqs: BlBuf,
+    pub offsets: BlBuf,
+    pub lengths: BlBuf,
+}
+
+impl BlVariantsApplyResult {
+    const fn empty(status: u8, err_var_idx: usize) -> Self {
+        Self {
+            status,
+            err_var_idx,
+            seqs: BlBuf::empty::<u8>(),
+            offsets: BlBuf::empty::<i32>(),
+            lengths: BlBuf::empty::<i32>(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_variants_apply(
+    targets: BlSeqsView,
+    seq_indices_ptr: *const u32,
+    positions_ptr: *const i32,
+    refs: BlRaggedView,
+    alts: BlRaggedView,
+    qualities_ptr: *const f32,
+    frequencies_ptr: *const f32,
+    alt_depths_ptr: *const u32,
+    haplotype_ids_ptr: *const i32,
+    min_qual: f32,
+    min_af: f32,
+    use_haplotype: u8,
+    req_haplotype_id: i32,
+    verify_ref: u8,
+    out: *mut BlVariantsApplyResult,
+) {
+    if out.is_null() {
+        return;
+    }
+    let n_targets = targets.n_seqs;
+    let n_vars = refs.n_records;
+    if n_targets == 0 || n_vars == 0 {
+        unsafe { *out = BlVariantsApplyResult::empty(3, 0) };
+        return;
+    }
+
+    let v_seq = unsafe { slice_or_empty(seq_indices_ptr, n_vars) };
+    let v_pos = unsafe { slice_or_empty(positions_ptr, n_vars) };
+    let r_bytes = unsafe { refs.data_slice::<u8>() };
+    let r_offs = unsafe { refs.offsets_slice() };
+    let r_lens = unsafe { refs.lengths_slice() };
+    let a_bytes = unsafe { alts.data_slice::<u8>() };
+    let a_offs = unsafe { alts.offsets_slice() };
+    let a_lens = unsafe { alts.lengths_slice() };
+    let v_qual = unsafe { slice_or_empty(qualities_ptr, n_vars) };
+    let v_freq = unsafe { slice_or_empty(frequencies_ptr, n_vars) };
+    let v_adep = unsafe { slice_or_empty(alt_depths_ptr, n_vars) };
+    let v_hap = unsafe { slice_or_empty(haplotype_ids_ptr, n_vars) };
+
+    let mut per_target: Vec<Vec<usize>> = vec![Vec::new(); n_targets];
+    let mut total_cand = 0usize;
+    for v in 0..n_vars {
+        if v_qual[v] < min_qual || v_freq[v] < min_af {
+            continue;
+        }
+        if use_haplotype != 0 && v_hap[v] != req_haplotype_id {
+            continue;
+        }
+        let ti = v_seq[v] as usize;
+        if ti >= n_targets {
+            unsafe { *out = BlVariantsApplyResult::empty(1, v) };
+            return;
+        }
+        let t_seq = unsafe { targets.seq_slice(ti) };
+        let pos = v_pos[v];
+        let rl = r_lens[v];
+        if pos < 0 || rl < 0 {
+            unsafe { *out = BlVariantsApplyResult::empty(1, v) };
+            return;
+        }
+        let pos_u = pos as usize;
+        let rl_u = rl as usize;
+        if pos_u.saturating_add(rl_u) > t_seq.len() {
+            unsafe { *out = BlVariantsApplyResult::empty(1, v) };
+            return;
+        }
+        if verify_ref != 0 && rl_u > 0 {
+            let ro = r_offs[v].max(0) as usize;
+            if ro.saturating_add(rl_u) > r_bytes.len()
+                || !r_bytes[ro..ro + rl_u].eq_ignore_ascii_case(&t_seq[pos_u..pos_u + rl_u])
+            {
+                unsafe { *out = BlVariantsApplyResult::empty(2, v) };
+                return;
+            }
+        }
+        per_target[ti].push(v);
+        total_cand += 1;
+    }
+
+    if total_cand == 0 {
+        unsafe { *out = BlVariantsApplyResult::empty(3, 0) };
+        return;
+    }
+
+    // Greedy consensus selection per target in O(k log k) ranked by (AF, qual, alt_depth)
+    let mut accepted: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n_targets];
+    let mut out_offsets = Vec::<i32>::with_capacity(n_targets);
+    let mut out_lengths = Vec::<i32>::with_capacity(n_targets);
+    let mut total_bytes = 0usize;
+
+    for ti in 0..n_targets {
+        let t_len = unsafe { targets.seq_slice(ti) }.len();
+        let cands = &mut per_target[ti];
+        if cands.is_empty() {
+            out_offsets.push(total_bytes as i32);
+            out_lengths.push(t_len as i32);
+            total_bytes += t_len;
+            continue;
+        }
+        cands.sort_unstable_by(|&a, &b| {
+            v_freq[b]
+                .total_cmp(&v_freq[a])
+                .then_with(|| v_qual[b].total_cmp(&v_qual[a]))
+                .then_with(|| v_adep[b].cmp(&v_adep[a]))
+                .then_with(|| a.cmp(&b))
+        });
+
+        let mut ins_pts = BTreeSet::<usize>::new();
+        let mut spans = BTreeMap::<usize, usize>::new();
+        let mut sel = Vec::<(usize, usize, usize)>::with_capacity(cands.len());
+        let mut delta = 0isize;
+
+        for &v in cands.iter() {
+            let p = v_pos[v] as usize;
+            let rl = r_lens[v] as usize;
+            let conflict = if rl == 0 {
+                ins_pts.contains(&p) || spans.range(..p).next_back().is_some_and(|(_, &e)| p < e)
+            } else {
+                let e = p + rl;
+                spans.range(..=p).next_back().is_some_and(|(_, &pe)| p < pe)
+                    || spans.range(p..).next().is_some_and(|(&ns, _)| ns < e)
+                    || (e > p + 1 && ins_pts.range((p + 1)..e).next().is_some())
+            };
+            if conflict {
+                continue;
+            }
+            if rl == 0 {
+                ins_pts.insert(p);
+            } else {
+                spans.insert(p, p + rl);
+            }
+            let al = a_lens[v].max(0) as usize;
+            delta += (al as isize) - (rl as isize);
+            sel.push((p, rl, v));
+        }
+
+        sel.sort_unstable_by_key(|&(p, rl, _)| (p, rl));
+        let new_len = (t_len as isize + delta).max(0) as usize;
+        out_offsets.push(total_bytes as i32);
+        out_lengths.push(new_len as i32);
+        total_bytes += new_len;
+        accepted[ti] = sel;
+    }
+
+    let acc_ref = &accepted;
+    let oo_ref = &out_offsets;
+    let ol_ref = &out_lengths;
+
+    let out_seqs = unsafe {
+        alloc_vec_with::<u8>(total_bytes, |raw_p| {
+            let dst_all = SendMutPtr(raw_p);
+            parallel_for(n_targets, 16, |ts, te| {
+                for ti in ts..te {
+                    let ln = ol_ref[ti] as usize;
+                    if ln == 0 {
+                        continue;
+                    }
+                    let t_seq = targets.seq_slice(ti);
+                    let dst =
+                        std::slice::from_raw_parts_mut(dst_all.ptr().add(oo_ref[ti] as usize), ln);
+                    let edits = &acc_ref[ti];
+                    if edits.is_empty() {
+                        dst.copy_from_slice(t_seq);
+                        continue;
+                    }
+                    let mut cur = 0usize;
+                    let mut wp = 0usize;
+                    for &(pos, rl, vi) in edits {
+                        let chunk = pos - cur;
+                        if chunk > 0 {
+                            dst[wp..wp + chunk].copy_from_slice(&t_seq[cur..pos]);
+                            wp += chunk;
+                        }
+                        let ao = a_offs[vi].max(0) as usize;
+                        let al = a_lens[vi].max(0) as usize;
+                        if al > 0 {
+                            dst[wp..wp + al].copy_from_slice(&a_bytes[ao..ao + al]);
+                            wp += al;
+                        }
+                        cur = pos + rl;
+                    }
+                    let tail = t_seq.len() - cur;
+                    if tail > 0 {
+                        dst[wp..wp + tail].copy_from_slice(&t_seq[cur..]);
+                    }
+                }
+            });
+        })
+    };
+
+    unsafe {
+        *out = BlVariantsApplyResult {
+            status: 0,
+            err_var_idx: 0,
+            seqs: BlBuf::from_vec(out_seqs),
+            offsets: BlBuf::from_vec(out_offsets),
+            lengths: BlBuf::from_vec(out_lengths),
         };
     }
 }

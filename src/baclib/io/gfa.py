@@ -21,7 +21,7 @@ Record & bidirected graph conventions:
       $(u, s_1) \to (v, s_2)$; [`GfaWriter`][baclib.io.gfa.GfaWriter] deduplicates twin edges
       by default (`deduplicate_twins=True`).
     - **`P` / `W` (Paths & Walks)**: GFA v1.0 `P` paths and GFA v1.1 `W` walks are loaded into
-      [`ContigPaths`][baclib.seq.assembly.ContigPaths].
+      [`Walks`][baclib.graph.walks.Walks].
 
 Examples:
     Parse a two-segment bidirected assembly graph with an overlap link and path, then
@@ -53,9 +53,10 @@ import numpy as np
 
 from baclib._native.io import NativeIO
 from baclib.coloring import ColorSets
+from baclib.graph.walks import Walks
 from baclib.io.base import BaseReader, BaseWriter, BioFormat
 from baclib.seq.align.cigar import Cigars
-from baclib.seq.assembly import Assemblies, Assembly, ContigPaths
+from baclib.seq.assembly import Assemblies, Assembly
 from baclib.seq.models import Seqs
 from baclib.types import Types
 
@@ -193,7 +194,7 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
         contigs = Seqs(ids=seg_ids_u8.view(f"|S{max_sid}"), seqs=seqs_u8, offsets=seq_offs, lengths=seq_lens)
         cigars = Cigars(ops=c_ops, offsets=c_offs, lengths=c_lens) if n_l > 0 else Cigars.empty()
         paths = (
-            ContigPaths(
+            Walks(
                 ids=path_ids_u8.view(f"|S{max_pid}"),
                 nodes=p_nodes,
                 strands=p_strands,
@@ -201,7 +202,7 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
                 lengths=p_lens,
             )
             if n_pw > 0
-            else ContigPaths.empty()
+            else Walks.empty()
         )
         color_sets = (
             ColorSets(
@@ -412,7 +413,7 @@ class GfaWriter(_BaseGfaIO, BaseWriter[Assembly, Assemblies]):
                 `b"1.1"`).
             deduplicate_twins: When `True`, emit only one canonical `L` record for each
                 symmetric pair of reverse-complement twin edges.
-            write_walks: When `True`, serialize [`ContigPaths`][baclib.seq.assembly.ContigPaths]
+            write_walks: When `True`, serialize [`Walks`][baclib.graph.walks.Walks]
                 as GFA v1.1 `W` walk records instead of GFA v1.0 `P` path records.
         """
         super().__init__(handle)

@@ -65,11 +65,11 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://baclib.github.io/baclib/"
-Repository = "https://github.com/baclib/baclib"
-Documentation = "https://baclib.github.io/baclib/"
-"Bug Tracker" = "https://github.com/baclib/baclib/issues"
-Changelog = "https://github.com/baclib/baclib/blob/master/CHANGELOG.md"
+Homepage = "https://tomdstanton.github.io/baclib/"
+Repository = "https://github.com/tomdstanton/baclib"
+Documentation = "https://tomdstanton.github.io/baclib/"
+"Bug Tracker" = "https://github.com/tomdstanton/baclib/issues"
+Changelog = "https://github.com/tomdstanton/baclib/blob/master/CHANGELOG.md"
 
 [build-system]
 build-backend = "hatchling.build"

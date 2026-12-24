@@ -258,5 +258,5 @@ df = pl.from_arrow(genes)
 - **[Architecture & Invariants](https://tomdstanton.github.io/baclib/architecture/):** how `Struct`, `Batch`, `View`, and the Rust C-ABI fit together under the hood.
 - **[Performance Benchmarks](https://tomdstanton.github.io/baclib/benchmarks/):** interactive throughput, latency, and shallow wrapper memory footprint benchmarks across all 17 core kernels.
 - **[Machine Learning with `baclib`](https://tomdstanton.github.io/baclib/tutorials/ml/):** out-of-core sequence tokenizers, DataLoaders, strobemer bags, synteny GNNs, and zero-copy JAX, PyTorch, and Apple MLX bridges.
-- **[Python API Reference](https://tomdstanton.github.io/baclib/reference/baclib/)** and **[Rust Core API (`baclib_core`)](https://baclib.github.io/baclib/rust/baclib_core/index.html):** full auto-generated module documentation.
+- **[Python API Reference](https://tomdstanton.github.io/baclib/reference/baclib/)** and **[Rust Core API (`baclib_core`)](https://tomdstanton.github.io/baclib/rust/baclib_core/index.html):** full auto-generated module documentation.
 - **[Contributing](https://tomdstanton.github.io/baclib/contributing/)** and **[Releases](https://tomdstanton.github.io/baclib/releases/):** local dev setup and changelog.

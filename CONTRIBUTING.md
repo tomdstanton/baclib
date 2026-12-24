@@ -7,7 +7,7 @@ Contributions to **`baclib`** are welcome — from bug reports and documentation
 `baclib` requires Python 3.14+, [`uv`](https://docs.astral.sh/uv/), and the Rust toolchain pinned in `rust-toolchain.toml`.
 
 ```bash
-git clone https://github.com/baclib/baclib.git
+git clone https://github.com/tomdstanton/baclib.git
 cd baclib
 uv sync
 ```

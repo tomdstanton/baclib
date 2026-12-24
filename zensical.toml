@@ -17,7 +17,7 @@ nav = [
   ] },
   { "Tutorials" = "tutorials" },
   { "Python API" = "reference" },
-  { "Rust API" = "https://baclib.github.io/baclib/rust/baclib_core/index.html" },
+  { "Rust API" = "https://tomdstanton.github.io/baclib/rust/baclib_core/index.html" },
   { "Community" = [
     "citation.md",
     "conduct.md",
@@ -96,7 +96,7 @@ toggle.name = "Switch to system preference"
 
 [[project.extra.social]]
 icon = "fontawesome/brands/github"
-link = "https://github.com/baclib/baclib"
+link = "https://github.com/tomdstanton/baclib"
 name = "baclib on GitHub"
 
 [project.extra.status]

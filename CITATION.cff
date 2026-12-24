@@ -8,8 +8,8 @@ authors:
     email: "tomdstanton@gmail.com"
     orcid: "https://orcid.org/0000-0002-8898-4432"
     affiliation: "Monash University"
-repository-code: "https://github.com/baclib/baclib"
-url: "https://baclib.github.io/baclib/"
+repository-code: "https://github.com/tomdstanton/baclib"
+url: "https://tomdstanton.github.io/baclib/"
 license: "GPL-3.0-only"
 keywords:
   - bioinformatics

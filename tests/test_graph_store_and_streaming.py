@@ -8,6 +8,7 @@ from baclib.client.prodoric import RegulonEdge, Regulons
 from baclib.graph.matching import SparseFAQ
 from baclib.graph.models import Graphs
 from baclib.graph.pathway import MetaboliteNode, Pathways, ReactionCatalog, ReactionEdge
+from baclib.graph.walks import Walks
 from baclib.interval import Intervals
 from baclib.io.auto import BioIO
 from baclib.io.bed import BedReader
@@ -20,7 +21,7 @@ from baclib.io.store import BatchStore, BatchWriter
 from baclib.io.zstd import SeekableZstdFile
 from baclib.phylo.models import PhyloTrees
 from baclib.seq.align.cigar import Cigars
-from baclib.seq.assembly import Assemblies, ContigPaths
+from baclib.seq.assembly import Assemblies
 from baclib.seq.gene import GeneFinder
 from baclib.seq.genome import Genomes
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
@@ -134,7 +135,7 @@ def test_batch_store_all_graph_subclasses(tmp_path: Path) -> None:
         sources=np.array([0], dtype=np.int32),
         targets=np.array([1], dtype=np.int32),
         cigars=Cigars.from_exact_matches(np.array([10], dtype=np.int32)),
-        paths=ContigPaths(
+        paths=Walks(
             ids=np.array([b"path1"], dtype="|S8"),
             nodes=np.array([0, 1], dtype=np.int32),
             strands=np.array([1, 1], dtype=np.int8),

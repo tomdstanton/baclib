@@ -108,8 +108,6 @@ class NativeSeq:
             ("bl_seqs_canonicalize_circular", [BlSeqsView, vp, vp, sz, vp, vp, vp, vp], None),
             ("bl_seqs_deduplicate", [BlSeqsView, u8, BlSeqsView, u8, ctypes.POINTER(BlSeqsDedupResult)], None),
             ("bl_seqs_self_scores", [BlSeqsView, vp, vp], None),
-            ("bl_reads_extract_quals", [vp, sz, vp, vp, sz, *[vp] * 4, sz, vp, vp], BlBuf),
-            ("bl_reads_qc_stats", [vp, sz, vp, vp, sz, vp, vp, vp], None),
             ("bl_extract_minimizers", [BlSeqsView, sz, sz, *[u8] * 4, *[vp] * 4, p_seeds], None),
             ("bl_extract_syncmers", [BlSeqsView, sz, sz, *[u8] * 3, vp, vp, p_seeds], None),
             ("bl_extract_randstrobes", [BlSeqsView, *[sz] * 4, *[u8] * 3, vp, vp, p_seeds], None),
@@ -313,66 +311,6 @@ class NativeSeq:
             Native.take_array(out_offs, np.int32),
             Native.take_array(out_lens, np.int32),
         )
-
-    @classmethod
-    def reads_extract_quals(
-        cls,
-        quals: Types.UInt8Array,
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-        indices: Types.Int32Array,
-        starts: Types.Int32Array,
-        ends: Types.Int32Array,
-        strands: Types.Int8Array,
-        out_offsets: Types.Int32Array,
-        out_lengths: Types.Int32Array,
-    ) -> Types.UInt8Array:
-        idx_c = np.ascontiguousarray(indices, dtype=np.int32).ravel()
-        st_c = np.ascontiguousarray(starts, dtype=np.int32).ravel()
-        en_c = np.ascontiguousarray(ends, dtype=np.int32).ravel()
-        sd_c = np.ascontiguousarray(strands, dtype=np.int8).ravel()
-        buf = cls._lib().bl_reads_extract_quals(
-            Native.ptr(quals),
-            len(quals),
-            Native.ptr(offsets),
-            Native.ptr(lengths),
-            len(offsets),
-            Native.ptr(idx_c),
-            Native.ptr(st_c),
-            Native.ptr(en_c),
-            Native.ptr(sd_c),
-            len(idx_c),
-            Native.ptr(out_offsets),
-            Native.ptr(out_lengths),
-        )
-        return Native.take_array(buf, np.uint8)
-
-    @classmethod
-    def reads_qc_stats(
-        cls,
-        quals: Types.UInt8Array,
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-        err_lut: Types.Float64Array,
-        *,
-        want_means: bool = True,
-        want_ees: bool = True,
-    ) -> tuple[Types.Float32Array, Types.Float32Array]:
-        n = len(offsets)
-        means = np.zeros(n, dtype=np.float32) if (want_means and n > 0) else Types.EMPTY_F32
-        ees = np.zeros(n, dtype=np.float32) if (want_ees and n > 0) else Types.EMPTY_F32
-        if n > 0:
-            cls._lib().bl_reads_qc_stats(
-                Native.ptr(quals),
-                len(quals),
-                Native.ptr(offsets),
-                Native.ptr(lengths),
-                n,
-                Native.ptr(err_lut),
-                Native.ptr(means) if want_means else 0,
-                Native.ptr(ees) if want_ees else 0,
-            )
-        return means, ees
 
     # Seeders & Sketchers ----------------------------------------------------------------------------------------------
     @classmethod

@@ -7,7 +7,7 @@ from baclib.seq.alphabet import Alphabet, GeneticCode, ResidueScale
 from baclib.seq.genome import AnnotatedSeq, AnnotatedSeqs, IntergenicOrientation
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifier, Qualifiers, Seqs
 from baclib.seq.orf import OrfFinder, Orfs
-from baclib.seq.reads import Reads
+from baclib.seq.reads import Reads, ReadTrimmer
 
 
 class TestSeqsReadsAndTranslation:
@@ -76,7 +76,7 @@ class TestSeqsReadsAndTranslation:
         )
         ees = reads.expected_errors
         assert ees[0] > ees[1]
-        filtered = reads.filter_by_qual(min_mean_qual=25.0)
+        filtered = ReadTrimmer(mode="none", min_mean_qual=25.0)(reads)
         assert len(filtered) == 1 and filtered[0].id == b"r2"
 
 

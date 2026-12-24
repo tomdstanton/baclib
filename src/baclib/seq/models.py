@@ -28,7 +28,7 @@ Examples:
     ```python
     import numpy as np
     from baclib.seq.models import Seqs
-    from baclib.seq.reads import Reads
+    from baclib.seq.reads import Reads, ReadTrimmer
 
     contigs = Seqs.from_parts([b"NC_000913.3", b"plasmid_1"], [b"ATGCGCTAA", b"GGGGCCCC"])
     assert np.allclose(contigs.gc_contents(), [4 / 9, 1.0], atol=1e-6)
@@ -41,7 +41,7 @@ Examples:
         phred_offset=33,
     )
     assert reads.expected_errors[0] < 0.01 and reads.expected_errors[1] > 4.0
-    passed = reads.filter_by_qual(min_mean_qual=20.0, max_expected_errors=0.5)
+    passed = ReadTrimmer(mode="none", min_mean_qual=20.0, max_expected_errors=0.5)(reads)
     assert len(passed) == 1 and bytes(passed[0].id) == b"r1"
     ```
 """

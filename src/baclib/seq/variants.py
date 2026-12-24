@@ -74,7 +74,9 @@ import numpy as np
 from baclib._native.loader import Native
 from baclib._native.variants import NativeVariants
 from baclib.interval import Intervals, LocusBase
+from baclib.pipeline import Pipeline
 from baclib.seq.align.base import AlignedBase
+from baclib.seq.align.mapper import MapIndexer, ReadMapper
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.genome import AnnotatedSeqs
 from baclib.seq.models import FeatureKey, Seq, Seqs
@@ -757,3 +759,222 @@ class Variants(Batch[Variant], LocusBase):
             out_ids = base_ids.astype(f"|S{max(base_ids.dtype.itemsize, wp + ws)}", copy=True)
             out_ids[ph_idx] = ph_ids
         return csq_batch, Seqs(ids=out_ids, seqs=p_seqs, offsets=p_offs, lengths=p_lens)
+
+    def apply(
+        self,
+        targets: Seqs[Any],
+        *,
+        min_qual: float = 0.0,
+        min_af: float = 0.0,
+        haplotype_id: int | None = None,
+        verify_ref: bool = True,
+    ) -> Seqs[Any]:
+        r"""Patch non-overlapping SNPs, MNVs, and indels from `self` onto `targets` in parallel in Rust.
+
+        Filters candidate alleles by `min_qual`, `min_af`, and optional `haplotype_id`, verifies
+        reference allele spans against `targets` when `verify_ref=True`, resolves competing or
+        overlapping edits greedily by `(frequency, qual, alt_depth)` descending in $O(k \log k)$
+        time per target, and splices the surviving edits directly into contiguous output `Seqs`
+        preserving `targets.ids`. Returns a zero-copy `Seqs` view when no variants apply.
+
+        Args:
+            targets: Target nucleotide [`Seqs`][baclib.seq.models.Seqs] batch to patch.
+            min_qual: Minimum Phred-scaled variant quality required to apply a call. Defaults to
+                `0.0`.
+            min_af: Minimum alternate allele frequency in `[0.0, 1.0]` required to apply a call.
+                Defaults to `0.0`.
+            haplotype_id: Optional exact `haplotype_id` filter restricting edits to a single
+                phased haplotype (`None` considers all variants).
+            verify_ref: If `True` (default), verify that every surviving variant's `ref_allele`
+                matches `targets[seq_index][pos : pos + len(ref_allele)]` case-insensitively and
+                raise `ValueError` on mismatch.
+
+        Returns:
+            Patched [`Seqs`][baclib.seq.models.Seqs] batch aligned 1-to-1 with `targets`.
+
+        Raises:
+            ValueError: If `min_qual` or `min_af` is out of range, if a surviving variant falls
+                outside its target sequence bounds, or if `verify_ref=True` detects a reference
+                allele mismatch.
+            IndexError: If any variant's `seq_index` is outside `[0, len(targets))`.
+
+        Examples:
+            Patch a SNP, a pure insertion, and a VCF-anchored deletion onto a reference contig:
+
+            ```python
+            from baclib.seq.models import Seqs
+            from baclib.seq.variants import Variant, Variants
+
+            targets = Seqs.from_parts([b"KL1_wzy"], [b"ATGAAACCCGGGTTT"])
+            vs = Variants.from_list([
+                Variant(0, 3, b"A", b"G"),      # SNP at pos 3
+                Variant(0, 6, b"", b"TT"),      # 2-bp pure insertion before pos 6
+                Variant(0, 9, b"GGG", b"G"),    # 2-bp VCF-anchored deletion
+            ])
+            patched = vs.apply(targets)
+            assert bytes(patched[0].seq) == b"ATGGAATTCCCGTTT"
+            ```
+        """
+        min_q = float(min_qual)
+        if min_q < 0.0 or not np.isfinite(min_q):
+            raise ValueError(f"min_qual must be finite and >= 0.0, got {min_q}.")
+        min_af_f = float(min_af)
+        if not (0.0 <= min_af_f <= 1.0):
+            raise ValueError(f"min_af must be in [0.0, 1.0], got {min_af_f}.")
+        n_t = len(targets)
+        if n_t == 0:
+            return Seqs.empty()
+        plain = Seqs(ids=targets.ids, seqs=targets.seqs, offsets=targets.offsets, lengths=targets.lengths)
+        if len(self) == 0:
+            return plain
+        if int(self.seq_indices.max()) >= n_t:
+            raise IndexError(f"Variants seq_indices out of bounds for targets batch of length {n_t}.")
+        status, err_vi, out_seqs, out_offs, out_lens = NativeVariants.variants_apply(
+            plain,
+            self,
+            min_qual=min_q,
+            min_af=min_af_f,
+            use_haplotype=haplotype_id is not None,
+            haplotype_id=0 if haplotype_id is None else int(haplotype_id),
+            verify_ref=bool(verify_ref),
+        )
+        if status == 1:
+            raise ValueError(f"Variant {err_vi} interval is out of bounds for its target sequence.")
+        if status == 2:
+            raise ValueError(f"Variant {err_vi} reference allele does not match target sequence.")
+        if status == 3:
+            return plain
+        return Seqs(ids=targets.ids, seqs=out_seqs, offsets=out_offs, lengths=out_lens)
+
+
+# Iterative Read-Based Consensus Polisher Pipeline ---------------------------------------------------------------------
+class Polisher(Pipeline[tuple[Seqs[Any], Seqs], Seqs]):
+    r"""Iterative read-to-contig SNP and indel consensus polisher (`Pipeline[tuple[Seqs[Any], Seqs], Seqs]`).
+
+    Composes [`MapIndexer`][baclib.seq.align.mapper.MapIndexer],
+    [`ReadMapper`][baclib.seq.align.mapper.ReadMapper],
+    [`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments] (haploid Phred
+    likelihood mode with paired-end overlap reconciliation and Polypolish-style multi-mapper
+    softmax weighting), and [`Variants.apply`][baclib.seq.variants.Variants.apply] across up to
+    `rounds` polishing iterations, stopping early as soon as zero variants apply.
+
+    Bind reads via `.bind_queries(reads)` to pipe directly after
+    [`WalkSpeller`][baclib.seq.assembly.WalkSpeller] (`Assembler() | WalkSpeller() | Polisher().bind_queries(reads)`),
+    or bind draft targets via `.bind_targets(contigs)` to pipe directly after
+    [`ReadTrimmer`][baclib.seq.reads.ReadTrimmer].
+
+    Attributes:
+        indexer: [`MapIndexer`][baclib.seq.align.mapper.MapIndexer] re-indexing target contigs at
+            the start of each round.
+        mapper: [`ReadMapper`][baclib.seq.align.mapper.ReadMapper] aligning reads to the current
+            draft contigs (`aligner.emit_cigar` must be `True`).
+        rounds: Maximum number of map, call, and patch iterations (`>= 1`, early-stops on
+            convergence). Defaults to `1`.
+        min_mapq: Minimum alignment `mapq` forwarded to `Variants.from_alignments`. Defaults to
+            `0` so weighted multi-mappers can polish repeated loci.
+        min_baseq: Minimum numeric Phred base quality when `queries` is `Reads`. Defaults to `13`.
+        min_qual: Minimum Phred-scaled posterior variant quality required to patch a site.
+            Defaults to `20.0`.
+        min_alt_count: Minimum weighted alternate observation count required to patch a site.
+            Defaults to `2.0`.
+        min_af: Minimum weighted alternate allele frequency required to patch a site. Defaults to
+            `0.5`.
+        deconvolve: If `True`, reweight multi-mapper alignments via length-normalized EM/VB
+            deconvolution (`ReadMappings.deconvolve`) before calling variants on mixed-strain
+            targets. Defaults to `False`.
+        alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
+            Defaults to `Alphabet.DNA`.
+
+    Examples:
+        Polish a draft locus containing a point error and a 1-bp deletion back to the true sequence:
+
+        ```python
+        import numpy as np
+        from baclib.seq.models import Seqs
+        from baclib.seq.reads import Reads
+        from baclib.seq.variants import Polisher
+
+        rng = np.random.default_rng(12)
+        truth = np.frombuffer(b"ACGT", dtype=np.uint8)[rng.integers(0, 4, size=240)].tobytes()
+        alt_b = b"C" if truth[80:81] != b"C" else b"G"
+        draft_seq = truth[:80] + alt_b + truth[81:150] + truth[151:]
+        draft = Seqs.from_parts([b"KL1_draft"], [draft_seq])
+        reads = Reads.from_parts([f"r{i}".encode() for i in range(6)], [truth] * 6)
+        polished = Polisher(rounds=2)(reads, draft)
+        assert bytes(polished[0].seq) == truth
+        ```
+    """
+
+    streamable: ClassVar[bool] = False
+
+    indexer: MapIndexer = MapIndexer()
+    mapper: ReadMapper = ReadMapper()
+    rounds: int = 1
+    min_mapq: int = 0
+    min_baseq: int = 13
+    min_qual: float = 20.0
+    min_alt_count: float = 2.0
+    min_af: float = 0.5
+    deconvolve: bool = False
+    alphabet: Alphabet = Alphabet.DNA
+
+    def __post_init__(self) -> None:
+        if int(self.rounds) < 1:
+            raise ValueError(f"Polisher rounds must be >= 1, got {self.rounds}.")
+        if int(self.min_mapq) < 0:
+            raise ValueError(f"Polisher min_mapq must be >= 0, got {self.min_mapq}.")
+        if not (0 <= int(self.min_baseq) <= 93):
+            raise ValueError(f"Polisher min_baseq must be in [0, 93], got {self.min_baseq}.")
+        if float(self.min_qual) < 0.0 or not np.isfinite(float(self.min_qual)):
+            raise ValueError(f"Polisher min_qual must be finite and >= 0.0, got {self.min_qual}.")
+        if float(self.min_alt_count) < 0.0 or not np.isfinite(float(self.min_alt_count)):
+            raise ValueError(f"Polisher min_alt_count must be finite and >= 0.0, got {self.min_alt_count}.")
+        if not (0.0 <= float(self.min_af) <= 1.0):
+            raise ValueError(f"Polisher min_af must be in [0.0, 1.0], got {self.min_af}.")
+        if self.mapper.aligner is None or not self.mapper.aligner.emit_cigar:
+            raise ValueError("Polisher requires mapper.aligner with emit_cigar=True.")
+        super().__post_init__()
+
+    def __call__(self, queries: Seqs[Any], targets: Seqs[Any]) -> Seqs[Any]:
+        r"""Iteratively map `queries` onto `targets`, call haploid variants, and patch `targets`.
+
+        Args:
+            queries: Read [`Reads`][baclib.seq.reads.Reads] or [`Seqs`][baclib.seq.models.Seqs]
+                batch providing polishing evidence.
+            targets: Draft contig or locus [`Seqs`][baclib.seq.models.Seqs] batch to polish.
+
+        Returns:
+            Polished [`Seqs`][baclib.seq.models.Seqs] batch aligned 1-to-1 with `targets`.
+        """
+        if len(targets) == 0:
+            return Seqs.empty()
+        cur = Seqs(ids=targets.ids, seqs=targets.seqs, offsets=targets.offsets, lengths=targets.lengths)
+        if len(queries) == 0:
+            return cur
+        for _ in range(int(self.rounds)):
+            index = self.indexer(cur)
+            mappings = self.mapper(queries, index)
+            if len(mappings) == 0:
+                break
+            if self.deconvolve:
+                mappings, _ = mappings.deconvolve(len(cur), target_lengths=cur.lengths)
+            variants = Variants.from_alignments(
+                queries,
+                cur,
+                mappings,
+                alphabet=self.alphabet,
+                min_mapq=int(self.min_mapq),
+                min_baseq=int(self.min_baseq),
+                mode="haploid",
+                min_qual=float(self.min_qual),
+                min_alt_count=float(self.min_alt_count),
+                min_af=float(self.min_af),
+                phasing="none",
+            )
+            if len(variants) == 0:
+                break
+            nxt = variants.apply(cur, verify_ref=True)
+            if nxt == cur:
+                break
+            cur = nxt
+        return cur

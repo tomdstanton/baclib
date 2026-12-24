@@ -142,6 +142,7 @@ class GeneEdge(Edge, total_bits=64):
     MAX_WEIGHT: ClassVar[int] = WEIGHT.max_val
     OPPOSITE_FRAME_DELTA: ClassVar[int] = 3
     _match_mask: ClassVar[int] = int(SRC_3P.mask | TGT_3P.mask)
+    _bidir_mode: ClassVar[int] = 2
 
     def __new__(
         cls,

@@ -683,6 +683,107 @@ class CSRMatrix(Struct):
         """
         return NativeSparse.csr_connected_components(self, float(min_weight))
 
+    def strongly_connected_components(self, min_weight: float = 0.0) -> tuple[Types.Int32Array, int]:
+        r"""Compute strongly connected components (SCCs) of a square directed CSR adjacency matrix in $O(N + \text{nnz})$ time.
+
+        Uses iterative (non-recursive) Tarjan depth-first search over directed entries
+        $A_{uv} > \text{min\_weight}$ and orders component identifiers in forward topological
+        order of the condensation DAG, so every active directed edge $(u \to v)$ satisfies
+        $\text{labels}[u] \le \text{labels}[v]$.
+
+        In bacterial genomics, Tarjan SCCs isolate directed feedback cycles inside metabolic
+        reaction networks, resolve bidirectional repeat tangles in assembly graphs, and
+        order upstream-to-downstream regulatory cascades.
+
+        Args:
+            min_weight: Strict lower bound on directed edge weights included in traversal
+                (default `0.0`).
+
+        Returns:
+            Tuple `(labels, n_components)` where `labels` is a 1D `int32` array of length
+            `n_rows` in `[0, n_components)` and `n_components` is the number of SCCs.
+
+        Raises:
+            ValueError: If this matrix is not square (`n_rows != n_cols`).
+
+        Examples:
+            ```python
+            import numpy as np
+            from baclib.math.sparse import CSRMatrix
+
+            # Cycle 0 <-> 1 feeding sink 2
+            adj = CSRMatrix.from_coo(3, 3, [0, 1, 1], [1, 0, 2], [1.0, 1.0, 1.0])
+            labels, n_scc = adj.strongly_connected_components()
+            assert n_scc == 2 and labels[0] == labels[1] and labels[1] < labels[2]
+            ```
+        """
+        if self.n_rows != self.n_cols:
+            raise ValueError(f"CSRMatrix.strongly_connected_components requires a square matrix, got {self.shape}.")
+        return NativeSparse.csr_strongly_connected_components(self, float(min_weight))
+
+    def shortest_paths(
+        self,
+        sources: int | Sequence[int] | Types.Int32Array,
+        *,
+        max_cost: float = float("inf"),
+        max_hops: int | None = None,
+        unweighted: bool = False,
+    ) -> tuple[Types.Float64Array, Types.Int32Array, Types.Int32Array]:
+        r"""Compute single- or multi-source shortest paths on a square directed CSR matrix.
+
+        Executes level-ordered breadth-first search in $O(N + \text{nnz})$ time when
+        `unweighted=True`, or binary-heap Dijkstra's algorithm in
+        $O((N + \text{nnz}) \log N)$ time over non-negative edge weights $A_{uv} \ge 0$
+        when `unweighted=False`. Multi-source ties break deterministically by smallest
+        source vertex index.
+
+        Args:
+            sources: Single 0-based source vertex index or sequence/array of source indices.
+            max_cost: Maximum cumulative path cost to explore (default `inf`).
+            max_hops: Optional maximum edge-hop budget (`None` disables the hop limit;
+                `0` retains only the source vertices).
+            unweighted: If `True`, treat every stored entry as unit cost `1.0` and run
+                linear-time BFS.
+
+        Returns:
+            Tuple `(distances, predecessors, roots)` of length-`n_rows` arrays:
+            `distances` (`float64`, `inf` if unreachable), `predecessors` (`int32`, `-1`
+            for sources and unreachable vertices), and `roots` (`int32`, winning source
+            vertex index or `-1` if unreachable).
+
+        Raises:
+            ValueError: If this matrix is not square, `max_hops < 0`, any source index is
+                out of bounds, or `unweighted=False` encounters negative or `NaN` weights.
+
+        Examples:
+            ```python
+            import numpy as np
+            from baclib.math.sparse import CSRMatrix
+
+            adj = CSRMatrix.from_coo(4, 4, [0, 0, 1, 2], [1, 2, 3, 3], [1.0, 5.0, 2.0, 1.0])
+            dist, pred, roots = adj.shortest_paths(0)
+            assert dist.tolist() == [0.0, 1.0, 5.0, 3.0]
+            assert pred.tolist() == [-1, 0, 0, 1] and roots.tolist() == [0, 0, 0, 0]
+            ```
+        """
+        if self.n_rows != self.n_cols:
+            raise ValueError(f"CSRMatrix.shortest_paths requires a square matrix, got {self.shape}.")
+        if max_hops is not None and int(max_hops) < 0:
+            raise ValueError(f"max_hops must be >= 0 or None, got {max_hops}.")
+        if isinstance(sources, (int, np.integer)):
+            src_arr = np.array([int(sources)], dtype=np.int32)
+        else:
+            src_arr = np.ascontiguousarray(sources, dtype=np.int32).ravel()
+        if len(src_arr) > 0 and (int(src_arr.min()) < 0 or int(src_arr.max()) >= self.n_rows):
+            raise ValueError(f"sources out of bounds for matrix of size {self.n_rows}.")
+        return NativeSparse.csr_shortest_paths(
+            self,
+            src_arr,
+            float(max_cost),
+            None if max_hops is None else int(max_hops),
+            bool(unweighted),
+        )
+
     def max_weight_matching(self, *, max_cardinality: bool = False) -> tuple[Types.Int32Array, Types.Int32Array, float]:
         r"""Solve exact 1-to-1 maximum-weight bipartite matching via Dijkstra with Johnson dual potentials.
 
