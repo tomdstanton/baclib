@@ -1274,6 +1274,7 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
 
     __slots__ = ()
     _IS_RAGGED: ClassVar[bool] = True
+    _requires_sorted_unique_elements: ClassVar[bool] = False
     _ragged_fields: ClassVar[tuple[str, ...]] = ()
     _ragged_fields_set: ClassVar[frozenset[str]] = frozenset()
     _ragged_array_fields: ClassVar[tuple[str, ...]] = ()

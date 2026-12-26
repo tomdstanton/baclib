@@ -75,11 +75,14 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
     [Rust](https://www.rust-lang.org/) rolling-window loops detect invalid symbols in $O(1)$ time.
 
     Attributes:
+        seed: 64-bit integer seed mixing per-symbol seeds via SplitMix64 when non-zero (0 uses
+            each hasher's canonical seed table).
         seed_lut: Read-only 256-entry forward seed lookup table (0 for invalid or wildcard bytes).
         comp_seed_lut: Read-only 256-entry Watson-Crick complement seed lookup table when
             `target_alphabet.supports_canonical` is `True`, or empty otherwise.
     """
 
+    seed: int = 0
     seed_lut: Types.UInt64Array = field(init=False, repr=False)
     comp_seed_lut: Types.UInt64Array = field(init=False, repr=False)
 
@@ -98,6 +101,9 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
         r"""Build and lock the 256-entry `seed_lut` and `comp_seed_lut` tables from `_build_symbol_seeds`."""
         alph = self.target_alphabet
         sym_seeds = np.ascontiguousarray(self._build_symbol_seeds(), dtype=np.uint64)
+        if self.seed != 0:
+            mix_key = SplitMix64._kernel(np.uint64(int(self.seed) & HasherBase.MASK64))
+            sym_seeds = SplitMix64.hash(sym_seeds ^ mix_key) | np.uint64(1)
         seed_lut = alph.build_lut(sym_seeds, default=np.uint64(0))
         if alph.supports_canonical:
             comp_seed_lut = alph.build_lut(seed_lut[alph.complement], default=np.uint64(0))
@@ -111,6 +117,7 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
     def resolve(
         hasher: type[HasherBase] | SeqHasherBase,
         alphabet: Alphabet,
+        seed: int = 0,
     ) -> tuple[SeqHasherBase | None, type[HasherBase]]:
         r"""Resolve a hasher class or instance into a `(seq_hasher, int_hasher_cls)` pair for `alphabet`.
 
@@ -123,6 +130,8 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
             hasher: Rolling sequence hasher instance/class or integer hasher subclass.
             alphabet: Target biological [`Alphabet`][baclib.seq.alphabet.Alphabet] used when
                 instantiating `NtHash2`.
+            seed: Optional 64-bit seed applied when instantiating or re-seeding rolling sequence
+                hashers.
 
         Returns:
             Tuple `(seq_hasher, int_hasher_cls)` where `seq_hasher` is a configured `SeqHasherBase`
@@ -132,14 +141,23 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
         Raises:
             TypeError: If `hasher` is neither a `SeqHasherBase` instance nor a `HasherBase` subclass.
         """
+        s_val = int(seed)
         match hasher:
             case SeqHasherBase() as inst:
+                if s_val != 0:
+                    eff_seed = (
+                        s_val
+                        if inst.seed == 0
+                        else int(SplitMix64._kernel(np.uint64((int(inst.seed) ^ s_val) & HasherBase.MASK64)))
+                    )
+                    if eff_seed != inst.seed:
+                        inst = inst.replace(seed=eff_seed)
                 return inst, type(inst)
             case type() as cls if issubclass(cls, NtHash2):
-                inst = cls(alphabet=alphabet)
+                inst = cls(alphabet=alphabet, seed=s_val)
                 return inst, cls
             case type() as cls if issubclass(cls, SeqHasherBase):
-                inst = cls()
+                inst = cls(seed=s_val)
                 return inst, cls
             case type() as cls if issubclass(cls, HasherBase):
                 return None, cls
@@ -153,6 +171,7 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
         hasher: type[HasherBase] | SeqHasherBase,
         k: int | None,
         canonical: bool | None = False,
+        seed: int = 0,
     ) -> tuple[int, bool, SeqHasherBase | None, type[HasherBase]]:
         r"""Validate and resolve [k-mer](https://en.wikipedia.org/wiki/K-mer) length, strand canonicalization, and hasher configuration.
 
@@ -168,6 +187,7 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
             k: Requested k-mer length (at least 1), or `None` to adopt `alphabet.default_k`.
             canonical: Whether to compute strand-agnostic canonical k-mer hashes, or `None` to
                 adopt `alphabet.supports_canonical`.
+            seed: Optional 64-bit hash seed forwarded to rolling sequence hashers.
 
         Returns:
             Four-tuple `(resolved_k, resolved_canonical, seq_hasher, int_hasher_cls)` for
@@ -203,7 +223,7 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
         resolved_canonical = alphabet.supports_canonical if canonical is None else bool(canonical)
         if resolved_canonical and not alphabet.supports_canonical:
             raise ValueError(f"Canonical k-mers are not supported for alphabet {alphabet}.")
-        seq_hasher, int_hasher_cls = cls.resolve(hasher, alphabet)
+        seq_hasher, int_hasher_cls = cls.resolve(hasher, alphabet, seed=seed)
         if seq_hasher is None:
             bits = alphabet.bits_per_char
             if resolved_k * bits > 64:

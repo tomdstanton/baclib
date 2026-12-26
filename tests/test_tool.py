@@ -11,7 +11,7 @@ from baclib.graph.matching import GraphMatchings, SparseFAQ
 from baclib.graph.models import Graphs
 from baclib.interval import Intervals
 from baclib.math.clustering import Clusters
-from baclib.phylo.inference import UPGMA, NeighborJoining, RobinsonFoulds
+from baclib.phylo.inference import UPGMA, NeighborJoining, RobinsonFoulds, SupportAnnotator
 from baclib.phylo.models import DistanceMatrices, PhyloTrees
 from baclib.pipeline import Tool
 from baclib.seq.align.anchors import AnchorFinder, Anchors
@@ -56,6 +56,7 @@ _ALL_TOOLS: tuple[tuple[type[Tool[Any, Any]], Any, type[Batch[Any]]], ...] = (
     (UPGMA, DistanceMatrices, PhyloTrees),
     (NeighborJoining, DistanceMatrices, PhyloTrees),
     (RobinsonFoulds, PhyloTrees, DistanceMatrices),
+    (SupportAnnotator, tuple[PhyloTrees, PhyloTrees], PhyloTrees),
 )
 
 

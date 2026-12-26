@@ -44,11 +44,13 @@ Examples:
 """
 
 from abc import ABC, abstractmethod
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from baclib._native.phylo import NativePhylo
+from baclib.math.resampling import Resampler
 from baclib.phylo.models import DistanceMatrices, PhyloTree, PhyloTrees
-from baclib.pipeline import Tool
+from baclib.pipeline import Pipeline, Tool
+from baclib.struct import Batch
 
 
 class TreeInferrer(Tool[DistanceMatrices, PhyloTrees], ABC):
@@ -356,3 +358,175 @@ class RobinsonFoulds(Tool[PhyloTrees, DistanceMatrices]):
             unrooted=bool(self.unrooted),
         )
         return DistanceMatrices.from_dense(rf_mat)
+
+
+class SupportAnnotator(Tool[tuple[PhyloTrees, PhyloTrees], PhyloTrees]):
+    r"""Zobrist split-frequency clade support annotator stamping 0 to 100 supports onto [`PhyloTrees`][baclib.phylo.models.PhyloTrees].
+
+    Evaluates every non-trivial internal clade or unrooted bipartition of each reference tree
+    against a batch of replicate trees (such as bootstrap, jackknife, or multi-locus gene trees)
+    using 128-bit SplitMix64 [Zobrist](https://en.wikipedia.org/wiki/Zobrist_hashing) split hashes
+    in [Rust](https://www.rust-lang.org/), writing rounded percentage frequencies (0 to 100) into
+    [`PhyloNode.SUPPORT`][baclib.phylo.models.PhyloNode] while leaving leaves, roots, and trivial
+    terminal edges unannotated.
+
+    Attributes:
+        unrooted: When `True`, match unrooted bipartitions invariant to root placement; when
+            `False`, match rooted clades strictly.
+
+    Examples:
+        Project split frequencies from 4 replicate trees onto a reference quartet:
+
+        ```python
+        from baclib.phylo.inference import SupportAnnotator
+        from baclib.phylo.models import PhyloTrees
+
+        ref = PhyloTrees.from_parents([-1, 0, 0, 1, 1, 2, 2], taxon_ids=[0, 0, 0, 1, 2, 3, 4])
+        alt = PhyloTrees.from_parents([-1, 0, 0, 1, 1, 2, 2], taxon_ids=[0, 0, 0, 1, 3, 2, 4])
+        reps = PhyloTrees.concat([ref, ref, ref, alt])
+        annotated = SupportAnnotator(unrooted=True)(ref, reps)
+        assert annotated.supports.tolist()[1:3] == [75, 75]
+        ```
+    """
+
+    streamable: ClassVar[bool] = False
+
+    unrooted: bool = True
+
+    def __call__(self, trees: PhyloTrees, replicates: PhyloTrees, /) -> PhyloTrees:
+        r"""Stamp rounded 0 to 100 clade support values from `replicates` onto `trees`.
+
+        Args:
+            trees: Reference [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batch to annotate.
+            replicates: Replicate or gene-tree [`PhyloTrees`][baclib.phylo.models.PhyloTrees]
+                batch providing split counts.
+
+        Returns:
+            New [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batch sharing topology and branch
+            lengths with `trees` and updated `PhyloNode.SUPPORT` fields.
+        """
+        if len(trees) == 0 or len(replicates) == 0:
+            return trees
+        new_nt = NativePhylo.annotate_supports(
+            trees.node_types,
+            trees.node_offsets,
+            trees.edge_indptr,
+            trees.edge_targets,
+            trees.edge_types,
+            replicates.node_types,
+            replicates.node_offsets,
+            replicates.edge_indptr,
+            replicates.edge_targets,
+            replicates.edge_types,
+            unrooted=bool(self.unrooted),
+        )
+        return trees.replace(node_types=new_nt)
+
+
+class PhyloSupport[In = Any](Pipeline[In, PhyloTrees]):
+    r"""Composable phylogenetic confidence [`Pipeline`][baclib.pipeline.Pipeline] pairing tree inference with resampling support projection.
+
+    Infers a primary phylogeny via `estimator`, generates replicate phylogenies via `resampler`
+    (automatically binding `estimator` onto `resampler` when `resampler.estimator` is `None`),
+    and projects replicate split support frequencies (0 to 100) onto the primary tree via
+    [`SupportAnnotator`][baclib.phylo.inference.SupportAnnotator]. Supports both
+    [Mashtree](https://github.com/lskatz/mashtree)-style 50% hash jackknifing and multi-seed
+    bootstrapping as declarative `.bacz`-serializable pipelines.
+
+    Attributes:
+        estimator: Unary [`Tool`][baclib.pipeline.Tool] or [`Pipeline`][baclib.pipeline.Pipeline]
+            producing [`PhyloTrees`][baclib.phylo.models.PhyloTrees].
+        resampler: [`Bootstrap`][baclib.math.resampling.Bootstrap] or
+            [`Jackknife`][baclib.math.resampling.Jackknife] resampler controlling replicate axis,
+            count, and seed.
+        unrooted: When `True`, project unrooted bipartition frequencies; when `False`, project
+            rooted clade frequencies.
+
+    Examples:
+        Run a Mashtree-style 50% hash jackknife pipeline from sequences to a support-annotated tree:
+
+        ```python
+        from baclib.math.resampling import Jackknife
+        from baclib.phylo.inference import NeighborJoining, PhyloSupport
+        from baclib.seq.alphabet import Alphabet
+        from baclib.seq.kmers.sketches import MinHashSketcher, SketchDistancer
+        from baclib.seq.models import Seqs
+
+        a0 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, rng=1)[0].seq.tobytes()
+        b0 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, rng=2)[0].seq.tobytes()
+        a1 = bytearray(a0)
+        b1 = bytearray(b0)
+        for p in range(0, 2500, 100):
+            a1[p] = ord("C") if a1[p] != ord("C") else ord("G")
+            b1[p] = ord("A") if b1[p] != ord("A") else ord("T")
+        seqs = Seqs.from_parts([b"a0", b"a1", b"b0", b"b1"], [a0, bytes(a1), b0, bytes(b1)])
+
+        pipe = MinHashSketcher(k=15, num_hashes=200) | PhyloSupport(
+            estimator=SketchDistancer(k=15) | NeighborJoining(),
+            resampler=Jackknife(axis="elements", fraction=0.5, n_replicates=10, seed=7),
+        )
+        tree = pipe(seqs)
+        assert len(tree) == 1 and int(tree.supports[tree.supports < 127].max()) == 100
+        ```
+    """
+
+    _IS_DYNAMIC_WRAPPER: ClassVar[bool] = True
+    streamable: ClassVar[bool] = False
+
+    estimator: Tool[Any, PhyloTrees]
+    resampler: Resampler[Any, Any]
+    unrooted: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.estimator, Tool):
+            raise TypeError(f"PhyloSupport.estimator must be a Tool instance, got {type(self.estimator).__name__}.")
+        if not self.estimator.unary_input_types:
+            raise TypeError(f"PhyloSupport.estimator {type(self.estimator).__name__} must accept a unary Batch input.")
+        if not issubclass(self.estimator.out_type, PhyloTrees):
+            raise TypeError(f"PhyloSupport.estimator must output PhyloTrees, got {self.estimator.out_type.__name__}.")
+        if not isinstance(self.resampler, Resampler):
+            raise TypeError(
+                f"PhyloSupport.resampler must be a Resampler instance, got {type(self.resampler).__name__}."
+            )
+        if self.resampler.estimator is None:
+            object.__setattr__(self, "resampler", self.resampler.replace(estimator=self.estimator))
+        elif not issubclass(self.resampler.out_type, PhyloTrees):
+            raise TypeError(
+                f"PhyloSupport.resampler.estimator must output PhyloTrees, got {self.resampler.out_type.__name__}."
+            )
+
+    @property
+    def tools(self) -> tuple[Tool[Any, Any], ...]:
+        r"""Constituent primary `estimator` and bound `resampler` tools."""
+        return (self.estimator, self.resampler)
+
+    @property
+    def in_type(self) -> Any:
+        r"""Runtime input `Batch` type specification forwarded from `self.estimator`."""
+        return self.estimator.in_type
+
+    @property
+    def unary_input_types(self) -> tuple[type[Batch[Any]], ...]:
+        r"""Concrete unary `Batch` subclasses forwarded from `self.estimator`."""
+        return self.estimator.unary_input_types
+
+    @property
+    def out_type(self) -> type[Batch[Any]]:
+        r"""Always [`PhyloTrees`][baclib.phylo.models.PhyloTrees]."""
+        return PhyloTrees
+
+    def __call__(self, batch: In, /) -> PhyloTrees:
+        r"""Infer primary trees from `batch` and stamp replicate clade supports in 0 to 100.
+
+        Args:
+            batch: Input `Batch` matching `self.in_type`.
+
+        Returns:
+            Primary [`PhyloTrees`][baclib.phylo.models.PhyloTrees] annotated with replicate
+            clade support frequencies.
+        """
+        ref = self.estimator(batch)
+        if len(ref) == 0:
+            return ref
+        reps = self.resampler(batch)
+        return SupportAnnotator(unrooted=self.unrooted)(ref, reps)

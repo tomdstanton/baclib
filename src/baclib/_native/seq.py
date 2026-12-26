@@ -111,8 +111,16 @@ class NativeSeq:
             ("bl_extract_minimizers", [BlSeqsView, sz, sz, *[u8] * 4, *[vp] * 4, p_seeds], None),
             ("bl_extract_syncmers", [BlSeqsView, sz, sz, *[u8] * 3, vp, vp, p_seeds], None),
             ("bl_extract_randstrobes", [BlSeqsView, *[sz] * 4, *[u8] * 3, vp, vp, p_seeds], None),
-            ("bl_sketch_fracminhash", [BlSeqsView, sz, u64, *[u8] * 5, *[vp] * 4, p_sk], None),
-            ("bl_sketch_minhash", [BlSeqsView, sz, sz, *[u8] * 5, *[vp] * 4, p_sk], None),
+            (
+                "bl_sketch_fracminhash",
+                [BlSeqsView, vp, sz, vp, sz, sz, u64, ctypes.c_uint32, u8, u64, *[u8] * 4, *[vp] * 4, p_sk],
+                None,
+            ),
+            (
+                "bl_sketch_minhash",
+                [BlSeqsView, vp, sz, vp, sz, sz, sz, ctypes.c_uint32, u8, u64, *[u8] * 4, *[vp] * 4, p_sk],
+                None,
+            ),
             ("bl_u64_sets_metrics_matrix", [BlRaggedView, BlRaggedView, sz, i32, vp], None),
             (
                 "bl_u64_sets_filter_pairs",
@@ -403,19 +411,37 @@ class NativeSeq:
         k: int,
         scaled: int,
         canonical: bool,
-        as_sample: bool,
         hasher_kind: int,
         alphabet: Any,
         seq_hasher: Any,
-        out_cls: type[Any] | None = None,
+        out_cls: type[Any],
+        *,
+        quals: Types.UInt8Array | None = None,
+        group_ids: Types.Int32Array | None = None,
+        n_groups: int = 0,
+        min_count: int = 1,
+        min_base_qual: int = 0,
+        hash_seed: int = 0,
     ) -> Any:
+        q_c = (
+            np.ascontiguousarray(quals, dtype=np.uint8).ravel()
+            if (quals is not None and len(quals) > 0 and min_base_qual > 0)
+            else None
+        )
+        g_c = np.ascontiguousarray(group_ids, dtype=np.int32).ravel() if group_ids is not None else None
         res = BlSketchesResult()
         cls._lib().bl_sketch_fracminhash(
             Native.seqs_view(seqs_batch),
+            Native.ptr(q_c) if q_c is not None else 0,
+            len(q_c) if q_c is not None else 0,
+            Native.ptr(g_c) if g_c is not None else 0,
+            int(n_groups),
             int(k),
             int(scaled),
+            max(0, int(min_count)),
+            max(0, min(93, int(min_base_qual))),
+            int(hash_seed) & 0xFFFFFFFFFFFFFFFF,
             int(bool(canonical)),
-            int(bool(as_sample)),
             int(hasher_kind),
             len(alphabet.symbols),
             int(alphabet.bits_per_char),
@@ -425,11 +451,7 @@ class NativeSeq:
             Native.ptr(seq_hasher.comp_seed_lut) if (hasher_kind == cls.HASHER_SEQ and canonical) else 0,
             ctypes.byref(res),
         )
-        if out_cls is not None:
-            return Native.take_struct(res, out_cls)
-        Native.take_array(res.offsets, np.int32)
-        Native.take_array(res.lengths, np.int32)
-        return Native.take_array(res.hashes, np.uint64)
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def sketch_minhash(
@@ -438,19 +460,37 @@ class NativeSeq:
         k: int,
         num_hashes: int,
         canonical: bool,
-        as_sample: bool,
         hasher_kind: int,
         alphabet: Any,
         seq_hasher: Any,
-        out_cls: type[Any] | None = None,
+        out_cls: type[Any],
+        *,
+        quals: Types.UInt8Array | None = None,
+        group_ids: Types.Int32Array | None = None,
+        n_groups: int = 0,
+        min_count: int = 1,
+        min_base_qual: int = 0,
+        hash_seed: int = 0,
     ) -> Any:
+        q_c = (
+            np.ascontiguousarray(quals, dtype=np.uint8).ravel()
+            if (quals is not None and len(quals) > 0 and min_base_qual > 0)
+            else None
+        )
+        g_c = np.ascontiguousarray(group_ids, dtype=np.int32).ravel() if group_ids is not None else None
         res = BlSketchesResult()
         cls._lib().bl_sketch_minhash(
             Native.seqs_view(seqs_batch),
+            Native.ptr(q_c) if q_c is not None else 0,
+            len(q_c) if q_c is not None else 0,
+            Native.ptr(g_c) if g_c is not None else 0,
+            int(n_groups),
             int(k),
             int(num_hashes),
+            max(0, int(min_count)),
+            max(0, min(93, int(min_base_qual))),
+            int(hash_seed) & 0xFFFFFFFFFFFFFFFF,
             int(bool(canonical)),
-            int(bool(as_sample)),
             int(hasher_kind),
             len(alphabet.symbols),
             int(alphabet.bits_per_char),
@@ -460,11 +500,7 @@ class NativeSeq:
             Native.ptr(seq_hasher.comp_seed_lut) if (hasher_kind == cls.HASHER_SEQ and canonical) else 0,
             ctypes.byref(res),
         )
-        if out_cls is not None:
-            return Native.take_struct(res, out_cls)
-        Native.take_array(res.offsets, np.int32)
-        Native.take_array(res.lengths, np.int32)
-        return Native.take_array(res.hashes, np.uint64)
+        return Native.take_struct(res, out_cls)
 
     @classmethod
     def sketch_metrics_matrix(

@@ -773,7 +773,7 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
         if n == 0:
             return Types.EMPTY_U32
         t_arr = (
-            np.zeros(n, dtype=np.uint32)
+            (np.arange(1, n + 1, dtype=np.uint32) if n <= PhyloNode.MAX_TAXON_ID else np.zeros(n, dtype=np.uint32))
             if taxon_ids is None
             else np.ascontiguousarray(taxon_ids, dtype=np.uint64).ravel()
         )

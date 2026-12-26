@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use baclib in your work, please cite it using the following metadata."
-title: "baclib: High-performance Structure-of-Arrays + Rust SIMD Python library for bacterial genomics"
+title: "baclib: High-performance Python library for bacterial genomics"
 type: software
 authors:
   - family-names: "Stanton"

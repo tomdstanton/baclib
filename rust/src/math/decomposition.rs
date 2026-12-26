@@ -538,7 +538,7 @@ pub unsafe extern "C" fn bl_lda_fit(
             n_batch_iter += 1;
         } else {
             let mut ep_rng = Prng::split(seed, ep);
-            ep_rng.shuffle_i32(&mut perm_i32);
+            ep_rng.shuffle_slice(&mut perm_i32);
             let mut start = 0usize;
             while start < n_samples {
                 let end = (start + mb_size).min(n_samples);

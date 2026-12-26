@@ -51,6 +51,11 @@ class NativePhylo:
                 [vp, sz, vp, sz, vp, sz, vp, vp, sz, vp, sz, vp, sz, vp, sz, vp, vp, sz, u8, u8, u8, vp],
                 None,
             ),
+            (
+                "bl_phylo_annotate_supports",
+                [vp, sz, vp, sz, vp, sz, vp, vp, sz, vp, sz, vp, sz, vp, sz, vp, vp, sz, u8, p_buf],
+                None,
+            ),
         )
 
     @classmethod
@@ -508,3 +513,54 @@ class NativePhylo:
             Native.ptr(out),
         )
         return out
+
+    @classmethod
+    def annotate_supports(
+        cls,
+        x_nt: Types.UInt32Array,
+        x_no: Types.UInt32Array,
+        x_ip: Types.UInt32Array,
+        x_tg: Types.UInt32Array,
+        x_et: Types.UInt32Array,
+        y_nt: Types.UInt32Array,
+        y_no: Types.UInt32Array,
+        y_ip: Types.UInt32Array,
+        y_tg: Types.UInt32Array,
+        y_et: Types.UInt32Array,
+        *,
+        unrooted: bool,
+    ) -> Types.UInt32Array:
+        nx = max(len(x_no) - 1, 0)
+        ny = max(len(y_no) - 1, 0)
+        xnt_c = np.ascontiguousarray(x_nt, dtype=np.uint32)
+        if nx == 0 or ny == 0 or len(xnt_c) == 0:
+            return xnt_c
+        xno_c, xip_c = np.ascontiguousarray(x_no, dtype=np.uint32), np.ascontiguousarray(x_ip, dtype=np.uint32)
+        xtg_c, xet_c = np.ascontiguousarray(x_tg, dtype=np.uint32), np.ascontiguousarray(x_et, dtype=np.uint32)
+        ynt_c, yno_c = np.ascontiguousarray(y_nt, dtype=np.uint32), np.ascontiguousarray(y_no, dtype=np.uint32)
+        yip_c = np.ascontiguousarray(y_ip, dtype=np.uint32)
+        ytg_c, yet_c = np.ascontiguousarray(y_tg, dtype=np.uint32), np.ascontiguousarray(y_et, dtype=np.uint32)
+        out_nt = BlBuf()
+        cls._lib().bl_phylo_annotate_supports(
+            Native.ptr(xnt_c),
+            len(xnt_c),
+            Native.ptr(xno_c),
+            nx,
+            Native.ptr(xip_c),
+            len(xip_c),
+            Native.ptr(xtg_c),
+            Native.ptr(xet_c),
+            len(xtg_c),
+            Native.ptr(ynt_c),
+            len(ynt_c),
+            Native.ptr(yno_c),
+            ny,
+            Native.ptr(yip_c),
+            len(yip_c),
+            Native.ptr(ytg_c),
+            Native.ptr(yet_c),
+            len(ytg_c),
+            int(bool(unrooted)),
+            ctypes.byref(out_nt),
+        )
+        return Native.take_array(out_nt, np.uint32)

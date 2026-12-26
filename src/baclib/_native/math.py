@@ -5,7 +5,7 @@ from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
-from baclib._native.loader import BlCsrView, Native
+from baclib._native.loader import BlBuf, BlCsrView, Native
 from baclib.types import Types
 
 
@@ -40,7 +40,15 @@ class NativeMath:
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
-        vp, sz, u8, u64, f64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_uint64, ctypes.c_double
+        vp, sz, u8, i32, u64, f64 = (
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint8,
+            ctypes.c_int32,
+            ctypes.c_uint64,
+            ctypes.c_double,
+        )
+        p_buf = ctypes.POINTER(BlBuf)
         return (
             ("bl_binomial_llr_batch", [vp, vp, vp, sz, vp, vp], None),
             ("bl_fisher_exact_2x2_batch", [vp, vp, vp, vp, sz, vp, vp], None),
@@ -48,6 +56,8 @@ class NativeMath:
             ("bl_fdr_adjust_batch", [vp, sz, sz, u8, vp], None),
             ("bl_spearman_rho_1d", [vp, vp, sz], f64),
             ("bl_kendall_tau_b_1d", [vp, vp, sz], f64),
+            ("bl_resample_indices", [sz, sz, u8, u64, vp], None),
+            ("bl_resample_ragged", [vp, vp, sz, f64, i32, u8, u64, p_buf, p_buf], None),
             (
                 "bl_lda_fit",
                 [BlCsrView, sz, f64, f64, u8, f64, f64, sz, sz, sz, f64, f64, sz, u64, vp],
@@ -409,3 +419,55 @@ class NativeMath:
             Native.ptr(out),
         )
         return out
+
+    # Resampling Kernels -----------------------------------------------------------------------------------------------
+    @classmethod
+    def resample_indices(
+        cls,
+        n_items: int,
+        sample_len: int,
+        with_replacement: bool,
+        seed: int,
+    ) -> Types.Int64Array:
+        n = max(0, int(n_items))
+        k = max(0, int(sample_len)) if with_replacement else min(n, max(0, int(sample_len)))
+        if n == 0 or k == 0:
+            return Types.EMPTY_I64
+        out = np.empty(k, dtype=np.int64)
+        cls._lib().bl_resample_indices(
+            n,
+            k,
+            int(bool(with_replacement)),
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+            Native.ptr(out),
+        )
+        return out
+
+    @classmethod
+    def resample_ragged(
+        cls,
+        offsets: Types.Int32Array,
+        lengths: Types.Int32Array,
+        fraction: float,
+        drop_count: int,
+        mode: int,
+        seed: int,
+    ) -> tuple[Types.Int64Array, Types.Int32Array]:
+        o_c = np.ascontiguousarray(offsets, dtype=np.int32).ravel()
+        l_c = np.ascontiguousarray(lengths, dtype=np.int32).ravel()
+        n = len(o_c)
+        if n == 0:
+            return Types.EMPTY_I64, Types.EMPTY_I32
+        out_g, out_l = BlBuf(), BlBuf()
+        cls._lib().bl_resample_ragged(
+            Native.ptr(o_c),
+            Native.ptr(l_c),
+            n,
+            float(fraction),
+            int(drop_count),
+            int(mode) & 0xFF,
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+            ctypes.byref(out_g),
+            ctypes.byref(out_l),
+        )
+        return Native.take_array(out_g, np.int64), Native.take_array(out_l, np.int32)

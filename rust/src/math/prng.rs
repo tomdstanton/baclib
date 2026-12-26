@@ -50,7 +50,7 @@ pub fn prng_next_int(state: &mut u64, bound: usize) -> usize {
 }
 
 #[inline]
-pub fn prng_shuffle_i32_slice(arr: &mut [i32], state: &mut u64) {
+pub fn prng_shuffle_slice<T>(arr: &mut [T], state: &mut u64) {
     let n = arr.len();
     for i in (1..n).rev() {
         let j = prng_next_int(state, i + 1);
@@ -84,7 +84,7 @@ impl Prng {
     }
 
     #[inline]
-    pub fn shuffle_i32(&mut self, arr: &mut [i32]) {
-        prng_shuffle_i32_slice(arr, &mut self.0);
+    pub fn shuffle_slice<T>(&mut self, arr: &mut [T]) {
+        prng_shuffle_slice(arr, &mut self.0);
     }
 }

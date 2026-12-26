@@ -3,7 +3,7 @@
 use crate::math::prng::splitmix64;
 use crate::phylo::ops::{
     BlPhyloTreeResult, EulerTourRmq, UNANNOTATED_SUPPORT, build_csr_from_parents, f64_to_f16_bits,
-    unpack_phylo_node,
+    unpack_phylo_node, with_phylo_support,
 };
 use crate::phylo::topology::reroot_midpoint_core;
 use crate::soa::buf::{BlBuf, slice_mut_or_empty, slice_or_empty};
@@ -290,6 +290,7 @@ struct PreparedTreeTopology {
     post_order: Vec<usize>,
     parents: Vec<i32>,
     node_tids: Vec<u32>,
+    is_leaf: Vec<u8>,
     sorted_leaf_tids: Vec<u32>,
     n_nodes: usize,
 }
@@ -309,6 +310,7 @@ impl PreparedTreeTopology {
                 post_order: Vec::new(),
                 parents: Vec::new(),
                 node_tids: Vec::new(),
+                is_leaf: Vec::new(),
                 sorted_leaf_tids: Vec::new(),
                 n_nodes: 0,
             };
@@ -319,13 +321,15 @@ impl PreparedTreeTopology {
         visited_u.sort_unstable_by(|&a, &b| et_info.tin[b].cmp(&et_info.tin[a]));
 
         let mut node_tids = Vec::with_capacity(n);
+        let mut is_leaf = Vec::with_capacity(n);
         let mut sorted_leaf_tids = Vec::new();
         for u in 0..n {
             let w = node_types[n_s + u];
-            let is_leaf = (w & 1) != 0;
+            let lf = (w & 1) as u8;
             let tid = (w >> 15) & 0x1_FFFF;
             node_tids.push(tid);
-            if is_leaf && tid > 0 && et_info.tin[u] >= 0 {
+            is_leaf.push(lf);
+            if lf != 0 && tid > 0 && et_info.tin[u] >= 0 {
                 sorted_leaf_tids.push(tid);
             }
         }
@@ -336,15 +340,17 @@ impl PreparedTreeTopology {
             post_order: visited_u,
             parents: et_info.parents,
             node_tids,
+            is_leaf,
             sorted_leaf_tids,
             n_nodes: n,
         }
     }
 
-    fn extract_splits(&self, shared_sorted: &[u32], unrooted: bool) -> Vec<(u64, u64)> {
+    fn node_splits(&self, shared_sorted: &[u32], unrooted: bool) -> Vec<Option<(u64, u64)>> {
+        let mut out = vec![None; self.n_nodes];
         let n_shared = shared_sorted.len();
         if n_shared <= if unrooted { 3 } else { 2 } || self.n_nodes == 0 {
-            return Vec::new();
+            return out;
         }
 
         let mut all_lo = 0u64;
@@ -432,8 +438,10 @@ impl PreparedTreeTopology {
         } else {
             n_shared as u32
         };
-        let mut splits = Vec::with_capacity(self.n_nodes);
         for &u in &self.post_order {
+            if self.parents[u] < 0 || self.is_leaf[u] != 0 {
+                continue;
+            }
             let c = sub_cnt[u];
             if c > 1 && c < max_cnt {
                 let h = (sub_lo[u], sub_hi[u]);
@@ -442,9 +450,18 @@ impl PreparedTreeTopology {
                 } else {
                     h
                 };
-                splits.push(canon);
+                out[u] = Some(canon);
             }
         }
+        out
+    }
+
+    fn extract_splits(&self, shared_sorted: &[u32], unrooted: bool) -> Vec<(u64, u64)> {
+        let mut splits: Vec<(u64, u64)> = self
+            .node_splits(shared_sorted, unrooted)
+            .into_iter()
+            .flatten()
+            .collect();
         splits.sort_unstable();
         splits.dedup();
         splits
@@ -800,4 +817,164 @@ pub unsafe extern "C" fn bl_phylo_robinson_foulds(
             }
         });
     }
+}
+
+/// Stamp rounded 0..100 clade/bipartition support frequencies from `y` replicates onto `x` trees.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_phylo_annotate_supports(
+    x_nt_ptr: *const u32,
+    x_nt_len: usize,
+    x_no_ptr: *const u32,
+    nx: usize,
+    x_ip_ptr: *const u32,
+    x_ip_len: usize,
+    x_tg_ptr: *const u32,
+    x_et_ptr: *const u32,
+    x_edges_len: usize,
+    y_nt_ptr: *const u32,
+    y_nt_len: usize,
+    y_no_ptr: *const u32,
+    ny: usize,
+    y_ip_ptr: *const u32,
+    y_ip_len: usize,
+    y_tg_ptr: *const u32,
+    y_et_ptr: *const u32,
+    y_edges_len: usize,
+    unrooted_flag: u8,
+    out_nt: *mut BlBuf,
+) {
+    if out_nt.is_null() {
+        return;
+    }
+    if x_nt_len == 0 || x_nt_ptr.is_null() {
+        unsafe { *out_nt = BlBuf::empty::<u32>() };
+        return;
+    }
+    let x_nt = unsafe { slice_or_empty(x_nt_ptr, x_nt_len) };
+    let mut updated = x_nt.to_vec();
+    if nx == 0 || ny == 0 || x_no_ptr.is_null() || y_no_ptr.is_null() {
+        unsafe { *out_nt = BlBuf::from_vec(updated) };
+        return;
+    }
+
+    let x_no = unsafe { slice_or_empty(x_no_ptr, nx + 1) };
+    let x_ip = unsafe { slice_or_empty(x_ip_ptr, x_ip_len) };
+    let x_tg = unsafe { slice_or_empty(x_tg_ptr, x_edges_len) };
+    let x_et = unsafe { slice_or_empty(x_et_ptr, x_edges_len) };
+    let y_nt = unsafe { slice_or_empty(y_nt_ptr, y_nt_len) };
+    let y_no = unsafe { slice_or_empty(y_no_ptr, ny + 1) };
+    let y_ip = unsafe { slice_or_empty(y_ip_ptr, y_ip_len) };
+    let y_tg = unsafe { slice_or_empty(y_tg_ptr, y_edges_len) };
+    let y_et = unsafe { slice_or_empty(y_et_ptr, y_edges_len) };
+    let unrooted = unrooted_flag != 0;
+
+    let topos_x: Vec<PreparedTreeTopology> = parallel_map(nx, |i| {
+        PreparedTreeTopology::from_span(
+            x_no[i] as usize,
+            x_no[i + 1] as usize,
+            x_nt,
+            x_ip,
+            x_tg,
+            x_et,
+        )
+    });
+    let topos_y: Vec<PreparedTreeTopology> = parallel_map(ny, |j| {
+        PreparedTreeTopology::from_span(
+            y_no[j] as usize,
+            y_no[j + 1] as usize,
+            y_nt,
+            y_ip,
+            y_tg,
+            y_et,
+        )
+    });
+
+    let ref_leaves = &topos_x[0].sorted_leaf_tids;
+    let same_leaves = topos_x[1..]
+        .iter()
+        .all(|t| &t.sorted_leaf_tids == ref_leaves)
+        && topos_y.iter().all(|t| &t.sorted_leaf_tids == ref_leaves);
+
+    let p_out = SendMutPtr(updated.as_mut_ptr());
+    if same_leaves {
+        let rep_splits: Vec<Vec<(u64, u64)>> =
+            parallel_map(ny, |j| topos_y[j].extract_splits(ref_leaves, unrooted));
+        let total_sp: usize = rep_splits.iter().map(Vec::len).sum();
+        let mut all_rep_splits = Vec::with_capacity(total_sp);
+        for rs in rep_splits {
+            all_rep_splits.extend_from_slice(&rs);
+        }
+        all_rep_splits.sort_unstable();
+        let all_ref = all_rep_splits.as_slice();
+        let inv_ny = 100.0 / (ny as f64);
+
+        parallel_for(nx, 1, |is, ie| {
+            for i in is..ie {
+                let n_s = x_no[i] as usize;
+                let ti = &topos_x[i];
+                let ns = ti.node_splits(ref_leaves, unrooted);
+                for (u, sp_opt) in ns.into_iter().enumerate() {
+                    if ti.is_leaf[u] != 0 || ti.parents[u] < 0 {
+                        continue;
+                    }
+                    let sup = if let Some(sp) = sp_opt {
+                        let lo = all_ref.partition_point(|&x| x < sp);
+                        let hi = all_ref.partition_point(|&x| x <= sp);
+                        (((hi - lo) as f64 * inv_ny).round() as u32).min(100) as u8
+                    } else {
+                        UNANNOTATED_SUPPORT
+                    };
+                    unsafe {
+                        let dst = p_out.ptr().add(n_s + u);
+                        *dst = with_phylo_support(*dst, sup);
+                    }
+                }
+            }
+        });
+    } else {
+        let min_leaves = if unrooted { 3 } else { 2 };
+        parallel_for(nx, 1, |is, ie| {
+            let mut shared = Vec::new();
+            for i in is..ie {
+                let n_s = x_no[i] as usize;
+                let ti = &topos_x[i];
+                let mut numer = vec![0u32; ti.n_nodes];
+                let mut denom = vec![0u32; ti.n_nodes];
+                for tj in &topos_y {
+                    intersect_sorted_u32(&ti.sorted_leaf_tids, &tj.sorted_leaf_tids, &mut shared);
+                    if shared.len() <= min_leaves {
+                        continue;
+                    }
+                    let ns = ti.node_splits(&shared, unrooted);
+                    let rep_sp = tj.extract_splits(&shared, unrooted);
+                    for (u, sp_opt) in ns.into_iter().enumerate() {
+                        if let Some(sp) = sp_opt {
+                            denom[u] += 1;
+                            if rep_sp.binary_search(&sp).is_ok() {
+                                numer[u] += 1;
+                            }
+                        }
+                    }
+                }
+                for u in 0..ti.n_nodes {
+                    if ti.is_leaf[u] != 0 || ti.parents[u] < 0 {
+                        continue;
+                    }
+                    let sup = if denom[u] > 0 {
+                        ((100.0 * f64::from(numer[u]) / f64::from(denom[u])).round() as u32)
+                            .min(100) as u8
+                    } else {
+                        UNANNOTATED_SUPPORT
+                    };
+                    unsafe {
+                        let dst = p_out.ptr().add(n_s + u);
+                        *dst = with_phylo_support(*dst, sup);
+                    }
+                }
+            }
+        });
+    }
+
+    unsafe { *out_nt = BlBuf::from_vec(updated) };
 }

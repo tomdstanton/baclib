@@ -81,6 +81,7 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2, SeqHasherBase
 from baclib.seq.kmers.seeds import SeederBase
 from baclib.seq.models import Seqs
+from baclib.seq.reads import ReadInfo, Reads
 from baclib.struct import RaggedBatch, View
 from baclib.types import Types
 
@@ -160,6 +161,7 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
         "asymmetric_containment": 5,
     }
 
+    _requires_sorted_unique_elements: ClassVar[bool] = True
     _ragged_fields: ClassVar[tuple[str, ...]] = ("hashes",)
     _view_type: ClassVar[type[Any] | None] = Sketch
 
@@ -333,13 +335,16 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
 
 
 # Sketcher Hierarchy ---------------------------------------------------------------------------------------------------
-class SketcherBase(Tool[Seqs, Sketches], ABC):
+class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
     r"""Abstract base class for coordinate-free [k-mer](https://en.wikipedia.org/wiki/K-mer) sequence sketchers.
 
     Subclasses ([`FracMinHashSketcher`][baclib.seq.kmers.sketches.FracMinHashSketcher] and
-    [`MinHashSketcher`][baclib.seq.kmers.sketches.MinHashSketcher]) run single-pass parallel
-    [Rust](https://www.rust-lang.org/) k-mer hashing in per-sequence mode (one sketch per record)
-    and per-sample mode (one pooled sketch per assembly or metagenome batch).
+    [`MinHashSketcher`][baclib.seq.kmers.sketches.MinHashSketcher]) run parallel
+    [Rust](https://www.rust-lang.org/) k-mer hashing in per-record (`group_by="record"`),
+    per-run (`group_by="run"` on multi-sample `Reads`), and pooled sample (`group_by="batch"` or
+    `as_samples=True`) modes, with optional [Phred](https://en.wikipedia.org/wiki/Phred_quality_score)
+    base-quality masking, exact or automatic-valley k-mer abundance filtering (`min_count="auto"`),
+    and deterministic hash seeding (`seed`).
 
     Attributes:
         alphabet: Sequence [`Alphabet`][baclib.seq.alphabet.Alphabet] defining valid symbols and
@@ -350,22 +355,59 @@ class SketcherBase(Tool[Seqs, Sketches], ABC):
         k: k-mer length in symbols.
         canonical: Whether to hash canonical reverse-complement-invariant k-mers (`None` uses
             `alphabet.supports_canonical`).
+        seed: 64-bit hash seed mixed into symbol or integer hashers for multi-seed resampling
+            (0 preserves canonical unseeded hash tables).
+        min_count: Minimum k-mer multiplicity required per sketch (1 disables counting; `"auto"`
+            detects the first error-to-coverage histogram valley on raw reads and falls back to 1 on
+            1x assemblies).
+        min_base_qual: Minimum Phred quality score (0 to 93) when input is `Reads`; bases below
+            this threshold break the rolling k-mer window.
+        group_by: Sketch pooling granularity (`"record"`, `"run"`, or `"batch"`).
     """
+
+    type GroupBy = Literal["record", "run", "batch"]
+    type MinCount = Literal["auto"]
+    _GROUP_BY_MODES: ClassVar[frozenset[str]] = frozenset({"record", "run", "batch"})
 
     alphabet: Alphabet = Alphabet.DNA
     hasher: type[HasherBase] | SeqHasherBase = SplitMix64
     k: int = 21
     canonical: bool | None = None
+    seed: int = 0
+    min_count: int | SketcherBase.MinCount = 1
+    min_base_qual: int = 0
+    group_by: SketcherBase.GroupBy = "record"
+
+    @property
+    def is_streamable(self) -> bool:
+        r"""Whether chunked streaming is valid (`True` only in per-record `group_by="record"` mode)."""
+        return self.group_by == "record" and super().is_streamable
+
+    def _validate_sketcher_params(self) -> None:
+        if isinstance(self.min_count, str):
+            if self.min_count != "auto":
+                raise ValueError(f"min_count must be an integer >= 1 or 'auto'; got {self.min_count!r}.")
+        elif isinstance(self.min_count, bool) or int(self.min_count) < 1:
+            raise ValueError(f"min_count must be an integer >= 1 or 'auto'; got {self.min_count!r}.")
+        if isinstance(self.min_base_qual, bool) or not (0 <= int(self.min_base_qual) <= 93):
+            raise ValueError(f"min_base_qual must be in [0, 93]; got {self.min_base_qual!r}.")
+        if self.group_by not in self._GROUP_BY_MODES:
+            raise ValueError(f"Unsupported group_by={self.group_by!r}; expected one of {sorted(self._GROUP_BY_MODES)}.")
+
+    def _min_count_code(self) -> int:
+        return 0 if self.min_count == "auto" else int(self.min_count)
 
     def _resolve_params(
         self,
     ) -> tuple[int, bool, int, SeqHasherBase]:
         r"""Validate and resolve `(k, canonical, hasher_kind, seq_hasher)` against `self.alphabet`."""
+        self._validate_sketcher_params()
         resolved_k, resolved_canonical, seq_hasher, int_hasher_cls = SeqHasherBase.validate_kmer_params(
             self.alphabet,
             self.hasher,
             self.k,
             self.canonical,
+            seed=self.seed,
         )
         return (
             resolved_k,
@@ -375,58 +417,68 @@ class SketcherBase(Tool[Seqs, Sketches], ABC):
         )
 
     @abstractmethod
-    def _extract_per_seq(self, batch: Seqs) -> Sketches:
-        r"""Extract 1 sorted, deduplicated hash sketch per sequence in `batch`."""
-        ...
-
-    @abstractmethod
-    def _extract_sample(self, batch: Seqs) -> Types.UInt64Array:
-        r"""Extract a single combined, sorted, deduplicated hash sketch across all sequences in `batch`."""
+    def _sketch_native(
+        self,
+        batch: Seqs[Any],
+        group_ids: Types.Int32Array | None,
+        n_groups: int,
+    ) -> Sketches:
+        r"""Dispatch `batch` to the compiled Rust sketcher kernel under grouping `(group_ids, n_groups)`."""
         ...
 
     @overload
-    def __call__(self, seqs: Seqs, /) -> Sketches: ...
+    def __call__(self, seqs: Seqs[Any], /) -> Sketches: ...
 
     @overload
-    def __call__(self, *seqs: Seqs, as_samples: bool = False) -> Sketches: ...
+    def __call__(self, *seqs: Seqs[Any], as_samples: bool = False) -> Sketches: ...
 
-    def __call__(self, *seqs: Seqs, as_samples: bool = False) -> Sketches:
-        r"""Sketch one [`Seqs`][baclib.seq.models.Seqs] batch per sequence or pool batches into sample sketches.
+    def __call__(self, *seqs: Seqs[Any], as_samples: bool = False) -> Sketches:
+        r"""Sketch one [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads] batch or pool batches into sample sketches.
 
-        When called with a single batch and `as_samples=False`, produces one sketch per
-        sequence record (`len(out) == len(seqs[0])`). When called with `as_samples=True` or
-        with multiple `Seqs` arguments (e.g., separate multi-contig bacterial assemblies),
-        pools all valid $k$-mers within each argument into one combined deduplicated sketch
-        (`len(out) == len(seqs)`).
+        When called with a single batch and `as_samples=False`, respects `self.group_by`:
+        `"record"` yields one sketch per sequence record, `"run"` yields one pooled sketch per
+        `ReadInfo.RUN_ID` in a multi-sample `Reads` cohort, and `"batch"` yields one pooled sketch.
+        When called with `as_samples=True` or multiple positional `Seqs` arguments, pools all valid
+        k-mers within each argument into one combined deduplicated sketch (`len(out) == len(seqs)`).
 
         Args:
-            *seqs: Zero, one, or more [`Seqs`][baclib.seq.models.Seqs] batches to sketch.
-            as_samples: If `True`, pool all sequences inside a single passed `Seqs` batch into
-                a 1-record sample sketch instead of sketching each sequence individually.
+            *seqs: Zero, one, or more [`Seqs`][baclib.seq.models.Seqs] or
+                [`Reads`][baclib.seq.reads.Reads] batches to sketch.
+            as_samples: If `True`, pool all sequences inside a single passed batch into a 1-record
+                sample sketch regardless of `group_by`.
 
         Returns:
             A [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch of sorted, deduplicated
             64-bit hash sets.
+
+        Raises:
+            TypeError: If `group_by="run"` is invoked on a non-`Reads` batch.
         """
         self._resolve_params()
         if len(seqs) == 0:
             return Sketches.empty()
 
         if len(seqs) == 1 and not as_samples:
-            return Sketches.empty() if len(batch := seqs[0]) == 0 else self._extract_per_seq(batch)
+            batch = seqs[0]
+            if len(batch) == 0:
+                return Sketches.empty()
+            if self.group_by == "record":
+                return self._sketch_native(batch, None, 0)
+            if self.group_by == "batch":
+                return self._sketch_native(batch, None, 1)
+            if not isinstance(batch, Reads):
+                raise TypeError(f"group_by='run' requires a Reads input batch, got {type(batch).__name__}.")
+            rids = ReadInfo.RUN_ID.extract_array(batch.infos).astype(np.int32, copy=False)
+            n_groups = max(len(batch.run_names), int(rids.max()) + 1)
+            return self._sketch_native(batch, rids, n_groups)
 
-        n_samples = len(seqs)
-        sample_arrays: list[Types.UInt64Array] = []
-        lengths = np.empty(n_samples, dtype=np.int32)
-        for i, sample_batch in enumerate(seqs):
-            h_arr = self._extract_sample(sample_batch) if len(sample_batch) > 0 else Types.EMPTY_U64
-            sample_arrays.append(h_arr)
-            lengths[i] = len(h_arr)
-
-        offsets = RaggedBatch.lengths_to_offsets(lengths)
-        total = int(offsets[n_samples - 1]) + int(lengths[n_samples - 1])
-        out_hashes = np.concatenate(sample_arrays) if total > 0 else Types.EMPTY_U64
-        return Sketches(hashes=out_hashes, offsets=offsets, lengths=lengths)
+        empty_single = Sketches(
+            hashes=Types.EMPTY_U64,
+            offsets=np.zeros(1, dtype=np.int32),
+            lengths=np.zeros(1, dtype=np.int32),
+        )
+        parts = [self._sketch_native(b, None, 1) if len(b) > 0 else empty_single for b in seqs]
+        return Sketches.concat(parts)
 
 
 class FracMinHashSketcher(SketcherBase):
@@ -440,13 +492,8 @@ class FracMinHashSketcher(SketcherBase):
     multi-contig assembly comparisons.
 
     Attributes:
-        alphabet: Sequence [`Alphabet`][baclib.seq.alphabet.Alphabet].
-        hasher: Integer or rolling sequence hasher.
-        k: k-mer length in symbols.
         scaled: Downsampling denominator $c \ge 1$. Larger values shrink sketches at the cost of
             higher variance on short sequences.
-        canonical: Whether to canonicalize reverse complements (`None` enables canonicalization
-            automatically for DNA and RNA alphabets).
 
     References:
         - Irber, L., et al. (2022). Lightweight compositional analysis of metagenomes with
@@ -469,26 +516,37 @@ class FracMinHashSketcher(SketcherBase):
         ```
     """
 
-    alphabet: Alphabet = Alphabet.DNA
-    hasher: type[HasherBase] | SeqHasherBase = SplitMix64
-    k: int = 21
     scaled: int = 100
-    canonical: bool | None = None
 
     def __post_init__(self) -> None:
         if self.scaled < 1:
             raise ValueError(f"scaled must be >= 1; got {self.scaled}.")
         self._resolve_params()
 
-    def _extract_per_seq(self, batch: Seqs) -> Sketches:
+    def _sketch_native(
+        self,
+        batch: Seqs[Any],
+        group_ids: Types.Int32Array | None,
+        n_groups: int,
+    ) -> Sketches:
         rk, rcan, hk, seq_hasher = self._resolve_params()
+        quals = batch.quals if (isinstance(batch, Reads) and int(self.min_base_qual) > 0) else None
         return NativeSeq.sketch_fracminhash(
-            batch, rk, self.scaled, rcan, False, hk, self.alphabet, seq_hasher, Sketches
+            batch,
+            rk,
+            self.scaled,
+            rcan,
+            hk,
+            self.alphabet,
+            seq_hasher,
+            Sketches,
+            quals=quals,
+            group_ids=group_ids,
+            n_groups=n_groups,
+            min_count=self._min_count_code(),
+            min_base_qual=int(self.min_base_qual),
+            hash_seed=int(self.seed),
         )
-
-    def _extract_sample(self, batch: Seqs) -> Types.UInt64Array:
-        rk, rcan, hk, seq_hasher = self._resolve_params()
-        return NativeSeq.sketch_fracminhash(batch, rk, self.scaled, rcan, True, hk, self.alphabet, seq_hasher)
 
 
 class MinHashSketcher(SketcherBase):
@@ -500,12 +558,7 @@ class MinHashSketcher(SketcherBase):
     regardless of genome length.
 
     Attributes:
-        alphabet: Sequence [`Alphabet`][baclib.seq.alphabet.Alphabet].
-        hasher: Integer or rolling sequence hasher.
-        k: k-mer length in symbols.
         num_hashes: Maximum sketch cardinality $s \ge 1$ retained per sequence or sample.
-        canonical: Whether to canonicalize reverse complements (`None` enables canonicalization
-            automatically for DNA and RNA alphabets).
 
     References:
         - Broder, A. Z. (1997). On the resemblance and containment of documents. *Proceedings
@@ -529,26 +582,37 @@ class MinHashSketcher(SketcherBase):
         ```
     """
 
-    alphabet: Alphabet = Alphabet.DNA
-    hasher: type[HasherBase] | SeqHasherBase = SplitMix64
-    k: int = 21
     num_hashes: int = 1000
-    canonical: bool | None = None
 
     def __post_init__(self) -> None:
         if self.num_hashes < 1:
             raise ValueError(f"num_hashes must be >= 1; got {self.num_hashes}.")
         self._resolve_params()
 
-    def _extract_per_seq(self, batch: Seqs) -> Sketches:
+    def _sketch_native(
+        self,
+        batch: Seqs[Any],
+        group_ids: Types.Int32Array | None,
+        n_groups: int,
+    ) -> Sketches:
         rk, rcan, hk, seq_hasher = self._resolve_params()
+        quals = batch.quals if (isinstance(batch, Reads) and int(self.min_base_qual) > 0) else None
         return NativeSeq.sketch_minhash(
-            batch, rk, self.num_hashes, rcan, False, hk, self.alphabet, seq_hasher, Sketches
+            batch,
+            rk,
+            self.num_hashes,
+            rcan,
+            hk,
+            self.alphabet,
+            seq_hasher,
+            Sketches,
+            quals=quals,
+            group_ids=group_ids,
+            n_groups=n_groups,
+            min_count=self._min_count_code(),
+            min_base_qual=int(self.min_base_qual),
+            hash_seed=int(self.seed),
         )
-
-    def _extract_sample(self, batch: Seqs) -> Types.UInt64Array:
-        rk, rcan, hk, seq_hasher = self._resolve_params()
-        return NativeSeq.sketch_minhash(batch, rk, self.num_hashes, rcan, True, hk, self.alphabet, seq_hasher)
 
 
 class SketchDistancer(Tool[Sketches, DistanceMatrices]):

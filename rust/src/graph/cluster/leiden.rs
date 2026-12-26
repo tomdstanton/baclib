@@ -77,7 +77,7 @@ fn leiden_move_nodes_fast(
     let mut free_comms: Vec<usize> = (0..n).rev().filter(|&c| comm_size[c] == 0).collect();
 
     let mut order: Vec<i32> = (0..n as i32).collect();
-    prng.shuffle_i32(&mut order);
+    prng.shuffle_slice(&mut order);
     let mut queue: VecDeque<usize> = VecDeque::with_capacity(n);
     let mut in_queue = vec![1u8; n];
     for &u_i32 in &order {
@@ -236,7 +236,7 @@ fn leiden_refine_partition(
         }
         let ps = s_p_tot[s];
         let slice = &mut s_members[st..en];
-        prng.shuffle_i32(slice);
+        prng.shuffle_slice(slice);
 
         for &u_i32 in slice.iter() {
             let u = u_i32 as usize;

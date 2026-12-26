@@ -98,6 +98,7 @@ pub struct KmerTables {
     pub(crate) comp_seed_lut: [u64; 256],
     pub(crate) seed_srol_k: [u64; 256],
     pub(crate) comp_srol_km1: [u64; 256],
+    pub(crate) seed_xor: u64,
 }
 
 impl KmerTables {
@@ -174,7 +175,18 @@ impl KmerTables {
             comp_seed_lut,
             seed_srol_k,
             comp_srol_km1,
+            seed_xor: 0,
         }
+    }
+
+    #[inline]
+    pub fn with_seed(mut self, hash_seed: u64) -> Self {
+        self.seed_xor = if hash_seed == 0 {
+            0
+        } else {
+            splitmix64(hash_seed)
+        };
+        self
     }
 
     #[inline(always)]
@@ -207,7 +219,13 @@ impl KmerTables {
     }
 
     #[inline(always)]
-    pub fn try_for_each_kmer<B, F>(&self, seq: &[u8], mut on_step: F) -> ControlFlow<B>
+    fn try_for_each_kmer_inner<const CHECK_Q: bool, B, F>(
+        &self,
+        seq: &[u8],
+        qual: &[u8],
+        min_qual: u8,
+        mut on_step: F,
+    ) -> ControlFlow<B>
     where
         F: FnMut(u32, u64, i8, bool) -> ControlFlow<B>,
     {
@@ -223,7 +241,8 @@ impl KmerTables {
                 for j in 0..seq.len() {
                     let b_in = unsafe { *seq.get_unchecked(j) } as usize;
                     let s_in = self.seed_lut[b_in];
-                    if s_in == 0 {
+                    let low_q = CHECK_Q && unsafe { *qual.get_unchecked(j) } < min_qual;
+                    if s_in == 0 || low_q {
                         h_fwd = 0;
                         h_rev = 0;
                         valid = 0;
@@ -264,7 +283,8 @@ impl KmerTables {
                 for j in 0..seq.len() {
                     let b_in = unsafe { *seq.get_unchecked(j) } as usize;
                     let s_in = self.seed_lut[b_in];
-                    if s_in == 0 {
+                    let low_q = CHECK_Q && unsafe { *qual.get_unchecked(j) } < min_qual;
+                    if s_in == 0 || low_q {
                         h_fwd = 0;
                         valid = 0;
                         on_step(0, 0, 1, true)?;
@@ -292,11 +312,13 @@ impl KmerTables {
             let rev_shift = self.rev_shift;
             let n_syms = self.n_syms;
             let hk = self.hasher_kind;
+            let sx = self.seed_xor;
             if self.canonical {
                 for (j, &b_u8) in seq.iter().enumerate() {
                     let b = b_u8 as usize;
                     let val = self.lut[b];
-                    if val >= n_syms {
+                    let low_q = CHECK_Q && unsafe { *qual.get_unchecked(j) } < min_qual;
+                    if val >= n_syms || low_q {
                         k_fwd = 0;
                         k_rev = 0;
                         valid = 0;
@@ -317,14 +339,15 @@ impl KmerTables {
                         } else {
                             (k_fwd, 0i8)
                         };
-                        on_step((j + 1 - k) as u32, mix_int(raw_key, hk), st, false)?;
+                        on_step((j + 1 - k) as u32, mix_int(raw_key ^ sx, hk), st, false)?;
                     }
                 }
             } else {
                 for (j, &b_u8) in seq.iter().enumerate() {
                     let b = b_u8 as usize;
                     let val = self.lut[b];
-                    if val >= n_syms {
+                    let low_q = CHECK_Q && unsafe { *qual.get_unchecked(j) } < min_qual;
+                    if val >= n_syms || low_q {
                         k_fwd = 0;
                         valid = 0;
                         on_step(0, 0, 1, true)?;
@@ -335,7 +358,7 @@ impl KmerTables {
                         valid += 1;
                     }
                     if valid == k {
-                        on_step((j + 1 - k) as u32, mix_int(k_fwd, hk), 1, false)?;
+                        on_step((j + 1 - k) as u32, mix_int(k_fwd ^ sx, hk), 1, false)?;
                     }
                 }
             }
@@ -344,10 +367,44 @@ impl KmerTables {
     }
 
     #[inline(always)]
+    pub fn try_for_each_kmer<B, F>(&self, seq: &[u8], on_step: F) -> ControlFlow<B>
+    where
+        F: FnMut(u32, u64, i8, bool) -> ControlFlow<B>,
+    {
+        self.try_for_each_kmer_inner::<false, B, F>(seq, &[], 0, on_step)
+    }
+
+    #[inline(always)]
     pub fn for_each_kmer<F: FnMut(u32, u64, i8, bool)>(&self, seq: &[u8], mut on_step: F) {
         let _ = self.try_for_each_kmer::<(), _>(seq, |pos, h, st, is_reset| {
             on_step(pos, h, st, is_reset);
             ControlFlow::Continue(())
         });
+    }
+
+    #[inline(always)]
+    pub fn for_each_kmer_qual<F: FnMut(u32, u64, i8, bool)>(
+        &self,
+        seq: &[u8],
+        qual: Option<&[u8]>,
+        min_qual: u8,
+        mut on_step: F,
+    ) {
+        if min_qual > 0
+            && let Some(q) = qual
+            && q.len() >= seq.len()
+        {
+            let _ = self.try_for_each_kmer_inner::<true, (), _>(
+                seq,
+                q,
+                min_qual,
+                |pos, h, st, is_reset| {
+                    on_step(pos, h, st, is_reset);
+                    ControlFlow::Continue(())
+                },
+            );
+        } else {
+            self.for_each_kmer(seq, on_step);
+        }
     }
 }

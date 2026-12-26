@@ -31,6 +31,11 @@ pub(crate) fn unpack_phylo_node(w: u32) -> (u8, u8, u32) {
 }
 
 #[inline(always)]
+pub(crate) fn with_phylo_support(w: u32, support: u8) -> u32 {
+    (w & !(0x7Fu32 << 8)) | (u32::from(support & 0x7F) << 8)
+}
+
+#[inline(always)]
 pub(crate) fn encode_phylo_edge(bl_f16: u16) -> u32 {
     1u32 | (u32::from(bl_f16) << 1) | (1u32 << 17)
 }

@@ -18,7 +18,7 @@ Calling `.to_jax()`, `.to_torch()`, or `.to_mlx()` on any `Struct` or `Batch` re
 - **64-bit floats in Apple MLX** downcast to 32-bit floats by default for Metal GPU compatibility (pass `device="cpu"` to keep 64-bit precision).
 - **Zero-copy CPU DLPack return:** `Cls.from_tensors(tree)` (and direct `Struct(...)` construction) uses NumPy's built-in `np.from_dlpack` over [DLPack](https://dmlc.github.io/dlpack/latest/) on CPU tensors to wrap read-only memory without copying, falling back automatically to host transfer for GPU, TPU, or MPS tensors.
 
-=== "JAX"
+=== ":lucide-lambda: JAX"
 
     ```python
     import jax
@@ -43,7 +43,7 @@ Calling `.to_jax()`, `.to_torch()`, or `.to_mlx()` on any `Struct` or `Batch` re
     assert shifted.starts.tolist() == [150, 550]
     ```
 
-=== "PyTorch"
+=== ":lucide-flame: PyTorch"
 
     ```python
     import numpy as np
@@ -63,7 +63,7 @@ Calling `.to_jax()`, `.to_torch()`, or `.to_mlx()` on any `Struct` or `Batch` re
     assert shifted.starts.tolist() == [150, 550]
     ```
 
-=== "MLX"
+=== ":lucide-apple: MLX"
 
     ```python
     import mlx.core as mx
@@ -98,7 +98,7 @@ pipe = GeneFinder(meta=True) | Translator() | Tokenizer(alphabet=Alphabet.AMINO,
 store = pipe.to_store(BioIO.iter_batches("metagenome.fna.gz", Seqs, batch_size=256), "proteins_tok.bacz")
 ```
 
-=== "JAX"
+=== ":lucide-lambda: JAX"
 
     ```python
     import jax
@@ -119,7 +119,7 @@ store = pipe.to_store(BioIO.iter_batches("metagenome.fna.gz", Seqs, batch_size=2
             reps = forward_pooled(padded_batch.to_jax(), w)
     ```
 
-=== "PyTorch"
+=== ":lucide-flame: PyTorch"
 
     ```python
     import torch
@@ -136,7 +136,7 @@ store = pipe.to_store(BioIO.iter_batches("metagenome.fna.gz", Seqs, batch_size=2
             reps = x.sum(dim=1) / batch.lengths.clamp(min=1).unsqueeze(-1)
     ```
 
-=== "MLX"
+=== ":lucide-apple: MLX"
 
     ```python
     import mlx.core as mx
@@ -189,7 +189,7 @@ def pack_seed_bag(seqs: Seqs) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return bucket_ids, signs, seg_ids
 ```
 
-=== "JAX"
+=== ":lucide-lambda: JAX"
 
     ```python
     import jax
@@ -203,7 +203,7 @@ def pack_seed_bag(seqs: Seqs) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return pooled / jnp.maximum(jnp.linalg.norm(pooled, axis=-1, keepdims=True), 1e-6)
     ```
 
-=== "PyTorch"
+=== ":lucide-flame: PyTorch"
 
     ```python
     import torch
@@ -219,7 +219,7 @@ def pack_seed_bag(seqs: Seqs) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return torch.nn.functional.normalize(pooled, dim=-1, eps=1e-6)
     ```
 
-=== "MLX"
+=== ":lucide-apple: MLX"
 
     ```python
     import mlx.core as mx
@@ -267,7 +267,7 @@ def pack_genomes_gnn(g: Genomes) -> tuple[np.ndarray, np.ndarray, np.ndarray, np
     return v_ids, v_num, v_graph, edges, e_feat
 ```
 
-=== "JAX"
+=== ":lucide-lambda: JAX"
 
     ```python
     import jax
@@ -293,7 +293,7 @@ def pack_genomes_gnn(g: Genomes) -> tuple[np.ndarray, np.ndarray, np.ndarray, np
         return jax.ops.segment_sum(h, v_graph, num_segments=MAX_G + 1)[:MAX_G]
     ```
 
-=== "PyTorch"
+=== ":lucide-flame: PyTorch"
 
     ```python
     import torch
@@ -319,7 +319,7 @@ def pack_genomes_gnn(g: Genomes) -> tuple[np.ndarray, np.ndarray, np.ndarray, np
         return out.index_add_(0, v_graph.long(), h)[:MAX_G]
     ```
 
-=== "MLX"
+=== ":lucide-apple: MLX"
 
     ```python
     import mlx.core as mx
@@ -348,7 +348,7 @@ def pack_genomes_gnn(g: Genomes) -> tuple[np.ndarray, np.ndarray, np.ndarray, np
 
 [`CSRMatrix`](../reference/baclib/math/sparse/#baclib.math.sparse.CSRMatrix) uses standard 3-array [Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) (CSR) layout (`indptr`, `indices`, `values`), so `.to_jax()`, `.to_torch()`, and `.to_mlx()` hand straight into sparse matrix operators:
 
-=== "JAX"
+=== ":lucide-lambda: JAX"
 
     ```python
     import jax.numpy as jnp
@@ -361,7 +361,7 @@ def pack_genomes_gnn(g: Genomes) -> tuple[np.ndarray, np.ndarray, np.ndarray, np
         return BCSR((t.values.astype(jnp.float32), t.indices, t.indptr), shape=csr.shape)
     ```
 
-=== "PyTorch"
+=== ":lucide-flame: PyTorch"
 
     ```python
     import torch
@@ -373,7 +373,7 @@ def pack_genomes_gnn(g: Genomes) -> tuple[np.ndarray, np.ndarray, np.ndarray, np
         return torch.sparse_csr_tensor(t.indptr, t.indices, t.values.float(), size=csr.shape, device=device)
     ```
 
-=== "MLX"
+=== ":lucide-apple: MLX"
 
     ```python
     import mlx.core as mx

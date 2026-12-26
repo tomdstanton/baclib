@@ -1,6 +1,6 @@
 //! Deterministic `SplitMix64` target-shuffled composition-matched `Z-score` batch kernel (`bl_align_zscores`).
 
-use crate::math::prng::{prng_init_state, prng_next_int, splitmix64};
+use crate::math::prng::{prng_init_state, prng_shuffle_slice, splitmix64};
 use crate::seq::align::sw_simd::SwScratch;
 use crate::soa::buf::{BlSeqsView, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for_each_init};
@@ -43,22 +43,15 @@ pub(super) fn compute_null_stats(
     let mut rng = prng_init_state(splitmix64(seed ^ pair_key));
     shuf_buf.clear();
     shuf_buf.extend_from_slice(target_seq);
-    let len = shuf_buf.len();
 
     let mut mean = 0.0f64;
     let mut m2 = 0.0f64;
     let mut done = 0usize;
     while done + 1 < n_shuffles {
-        for i in (1..len).rev() {
-            let j = prng_next_int(&mut rng, i + 1);
-            shuf_buf.swap(i, j);
-        }
+        prng_shuffle_slice(shuf_buf, &mut rng);
         shuf2.clear();
         shuf2.extend_from_slice(shuf_buf);
-        for i in (1..len).rev() {
-            let j = prng_next_int(&mut rng, i + 1);
-            shuf_buf.swap(i, j);
-        }
+        prng_shuffle_slice(shuf_buf, &mut rng);
         let ((s0_i, _), (s1_i, _)) =
             q_prof.score_pair(shuf2, shuf_buf, gap_open, gap_extend, sw_sc);
         for s in [f64::from(s0_i), f64::from(s1_i)] {
@@ -69,10 +62,7 @@ pub(super) fn compute_null_stats(
         }
     }
     if done < n_shuffles {
-        for i in (1..len).rev() {
-            let j = prng_next_int(&mut rng, i + 1);
-            shuf_buf.swap(i, j);
-        }
+        prng_shuffle_slice(shuf_buf, &mut rng);
         let s = f64::from(q_prof.score(shuf_buf, gap_open, gap_extend, sw_sc).0);
         done += 1;
         let delta = s - mean;
