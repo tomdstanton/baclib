@@ -6,4 +6,6 @@ author: Tom Stanton
 icon: lucide/germ
 ---
 
---8<-- "README.md"
+<div align="center">
+  <img class="off-glb" alt="baclib" src="assets/logo.svg" width="557" height="150">
+--8<-- "README.md:3:"

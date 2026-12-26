@@ -20,6 +20,7 @@ class BlAssembleCfg(ctypes.Structure):
         ("has_colors", ctypes.c_uint8),
         ("num_colors", ctypes.c_int32),
         ("max_tip_len", ctypes.c_size_t),
+        ("max_bubble_len", ctypes.c_size_t),
         ("min_depth", ctypes.c_float),
     )
 
@@ -40,6 +41,7 @@ class BlMdbgCfg(ctypes.Structure):
         ("has_colors", ctypes.c_uint8),
         ("num_colors", ctypes.c_int32),
         ("max_tip_len", ctypes.c_size_t),
+        ("max_bubble_len", ctypes.c_size_t),
         ("min_depth", ctypes.c_float),
     )
 
@@ -181,7 +183,8 @@ class NativeAssembly:
         min_base_qual: int,
         canonical: bool,
         max_tip_len: int,
-        min_depth: float,
+        max_bubble_len: int = 0,
+        min_depth: float = 0.0,
         quals: Types.UInt8Array | None = None,
         seq_colors: Types.Int32Array | None = None,
         num_colors: int = 0,
@@ -214,6 +217,7 @@ class NativeAssembly:
             has_colors=int(has_c),
             num_colors=int(num_colors),
             max_tip_len=max(0, int(max_tip_len)),
+            max_bubble_len=max(0, int(max_bubble_len)),
             min_depth=float(min_depth),
         )
         res = BlAssembleResult()
@@ -246,7 +250,8 @@ class NativeAssembly:
         min_base_qual: int,
         canonical: bool,
         max_tip_len: int,
-        min_depth: float,
+        max_bubble_len: int = 0,
+        min_depth: float = 0.0,
         quals: Types.UInt8Array | None = None,
         seq_colors: Types.Int32Array | None = None,
         num_colors: int = 0,
@@ -284,6 +289,7 @@ class NativeAssembly:
             has_colors=int(has_c),
             num_colors=int(num_colors),
             max_tip_len=max(0, int(max_tip_len)),
+            max_bubble_len=max(0, int(max_bubble_len)),
             min_depth=float(min_depth),
         )
         res = BlAssembleResult()

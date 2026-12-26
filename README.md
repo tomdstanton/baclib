@@ -1,5 +1,5 @@
 <div align="center">
-  <img alt='baclib' src='docs/assets/logo.svg' height="150">
+  <img alt="baclib" src="docs/assets/logo.svg" width="557" height="150">
   <p><b>High-performance Python library for bacterial genomics</b></p>
   <p>
     <a href="https://github.com/tomdstanton/baclib/actions/workflows/ci.yml"><img

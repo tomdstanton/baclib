@@ -1228,6 +1228,8 @@ class Assembler(Tool[Seqs[Any], Assemblies]):
             window.
         max_tip_len: Maximum dead-end tip length in base pairs eligible for sibling-aware clipping
             and re-compaction (0 disables tip clipping; typical read-assembly value is $2k$).
+        max_bubble_len: Maximum arm length in base pairs eligible for minor-depth 2-path bubble
+            popping (0 disables bubble popping; never collapses differently colored alleles).
         min_depth: Minimum mean unitig $k$-mer coverage depth retained before re-compaction
             (0.0 disables depth pruning).
         canonical: If `True`, merge reverse-complement $k$-mers into a bidirected DNA graph; if
@@ -1263,9 +1265,36 @@ class Assembler(Tool[Seqs[Any], Assemblies]):
     min_count: int = 1
     min_base_qual: int = 0
     max_tip_len: int = 0
+    max_bubble_len: int = 0
     min_depth: float = 0.0
     canonical: bool = True
     color_by: Assembler.ColorBy = "none"
+
+    @classmethod
+    def _validate_common(
+        cls,
+        owner: str,
+        min_count: int,
+        min_base_qual: int,
+        max_tip_len: int,
+        max_bubble_len: int,
+        min_depth: float,
+        color_by: str,
+    ) -> None:
+        if int(min_count) < 1:
+            raise ValueError(f"{owner} min_count must be >= 1, got {min_count}.")
+        if not (0 <= int(min_base_qual) <= 93):
+            raise ValueError(f"{owner} min_base_qual must be in [0, 93], got {min_base_qual}.")
+        if int(max_tip_len) < 0:
+            raise ValueError(f"{owner} max_tip_len must be >= 0, got {max_tip_len}.")
+        if int(max_bubble_len) < 0:
+            raise ValueError(f"{owner} max_bubble_len must be >= 0, got {max_bubble_len}.")
+        if float(min_depth) < 0.0:
+            raise ValueError(f"{owner} min_depth must be >= 0.0, got {min_depth}.")
+        if color_by not in cls._COLOR_BY_MODES:
+            raise ValueError(
+                f"Unsupported {owner} color_by={color_by!r}; expected one of {sorted(cls._COLOR_BY_MODES)}."
+            )
 
     def __post_init__(self) -> None:
         if not (1 <= int(self.k) <= 128):
@@ -1274,18 +1303,15 @@ class Assembler(Tool[Seqs[Any], Assemblies]):
             raise ValueError(
                 f"Assembler requires odd k when canonical=True to prevent palindromic single-kmer self-loops, got {self.k}."
             )
-        if int(self.min_count) < 1:
-            raise ValueError(f"Assembler min_count must be >= 1, got {self.min_count}.")
-        if not (0 <= int(self.min_base_qual) <= 93):
-            raise ValueError(f"Assembler min_base_qual must be in [0, 93], got {self.min_base_qual}.")
-        if int(self.max_tip_len) < 0:
-            raise ValueError(f"Assembler max_tip_len must be >= 0, got {self.max_tip_len}.")
-        if float(self.min_depth) < 0.0:
-            raise ValueError(f"Assembler min_depth must be >= 0.0, got {self.min_depth}.")
-        if self.color_by not in self._COLOR_BY_MODES:
-            raise ValueError(
-                f"Unsupported Assembler color_by={self.color_by!r}; expected one of {sorted(self._COLOR_BY_MODES)}."
-            )
+        self._validate_common(
+            "Assembler",
+            self.min_count,
+            self.min_base_qual,
+            self.max_tip_len,
+            self.max_bubble_len,
+            self.min_depth,
+            self.color_by,
+        )
         super().__post_init__()
 
     @staticmethod
@@ -1419,6 +1445,7 @@ class Assembler(Tool[Seqs[Any], Assemblies]):
             min_base_qual=int(self.min_base_qual),
             canonical=bool(self.canonical),
             max_tip_len=int(self.max_tip_len),
+            max_bubble_len=int(self.max_bubble_len),
             min_depth=float(self.min_depth),
             quals=quals,
             seq_colors=seq_colors,
@@ -1462,6 +1489,9 @@ class SeederAssembler(Pipeline[Seqs[Any], Assemblies]):
             maximum base quality meets `min_base_qual`.
         max_tip_len: Maximum uncompressed dead-end tip length in base pairs eligible for
             sibling-aware clipping and re-compaction (0 disables tip clipping).
+        max_bubble_len: Maximum uncompressed arm length in base pairs eligible for minor-depth
+            2-path bubble popping (0 disables bubble popping; never collapses differently colored
+            alleles).
         min_depth: Minimum mean unitig tuple coverage depth retained before re-compaction.
         canonical: If `True`, merge reverse-complement tuples into a bidirected DNA graph.
         color_by: Coloring strategy populating `Assemblies.color_sets` (`"none"`, `"record"`, or
@@ -1485,6 +1515,7 @@ class SeederAssembler(Pipeline[Seqs[Any], Assemblies]):
     min_count: int = 2
     min_base_qual: int = 0
     max_tip_len: int = 0
+    max_bubble_len: int = 0
     min_depth: float = 0.0
     canonical: bool = True
     color_by: Assembler.ColorBy = "none"
@@ -1508,18 +1539,15 @@ class SeederAssembler(Pipeline[Seqs[Any], Assemblies]):
             )
         if self.seeder._is_canonical != bool(self.canonical):
             object.__setattr__(self, "seeder", self.seeder.replace(canonical=bool(self.canonical)))
-        if int(self.min_count) < 1:
-            raise ValueError(f"SeederAssembler min_count must be >= 1, got {self.min_count}.")
-        if not (0 <= int(self.min_base_qual) <= 93):
-            raise ValueError(f"SeederAssembler min_base_qual must be in [0, 93], got {self.min_base_qual}.")
-        if int(self.max_tip_len) < 0:
-            raise ValueError(f"SeederAssembler max_tip_len must be >= 0, got {self.max_tip_len}.")
-        if float(self.min_depth) < 0.0:
-            raise ValueError(f"SeederAssembler min_depth must be >= 0.0, got {self.min_depth}.")
-        if self.color_by not in Assembler._COLOR_BY_MODES:
-            raise ValueError(
-                f"Unsupported SeederAssembler color_by={self.color_by!r}; expected one of {sorted(Assembler._COLOR_BY_MODES)}."
-            )
+        Assembler._validate_common(
+            "SeederAssembler",
+            self.min_count,
+            self.min_base_qual,
+            self.max_tip_len,
+            self.max_bubble_len,
+            self.min_depth,
+            self.color_by,
+        )
         super().__post_init__()
 
     def __call__(
@@ -1582,6 +1610,7 @@ class SeederAssembler(Pipeline[Seqs[Any], Assemblies]):
             min_base_qual=int(self.min_base_qual),
             canonical=bool(self.canonical),
             max_tip_len=int(self.max_tip_len),
+            max_bubble_len=int(self.max_bubble_len),
             min_depth=float(self.min_depth),
             quals=quals,
             seq_colors=seq_colors,

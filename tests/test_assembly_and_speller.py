@@ -289,3 +289,44 @@ def test_circular_plasmid_and_three_stage_pipeline() -> None:
     expected_prot = bytes(Translator(to_stop=True, init_met=True)(Seqs.from_parts([b"cds"], [cds]))[0].seq)
     proteins = {bytes(p.seq) for p in Translator(to_stop=True, init_met=True)(orfs)}
     assert expected_prot in proteins
+
+
+def test_assembler_bubble_popping_and_sharded_kmer_widths() -> None:
+    rng = np.random.default_rng(515)
+    template = _rand_dna(rng, 600)
+    q_hi = np.full(100, 35, dtype=np.uint8)
+    clean_reads = Reads.concat(
+        [
+            _tile_reads(template, read_len=100, step=8, qual=35),
+            Reads.from_parts([b"el", b"er"], [template[:100], template[-100:]], [q_hi, q_hi]),
+        ]
+    )
+    mut = bytearray(template[200:300])
+    mut[50] = ord("A") if mut[50] != ord("A") else ord("C")
+    mut_seq = bytes(mut)
+    bub_reads = Reads.concat([clean_reads, Reads.from_parts([b"b0", b"b1", b"b2"], [mut_seq] * 3, [q_hi] * 3)])
+
+    unpopped = Assembler(k=21, min_count=2)(bub_reads)
+    assert unpopped.total_nodes == 4
+    popped = Assembler(k=21, min_count=2, max_bubble_len=120)(bub_reads)
+    assert popped.total_nodes == 1
+    assert bytes(popped.contigs[0].seq) in (template, _rc(template))
+
+    # Colored multi-allele bubbles must not be popped across differing colors
+    flank_l, flank_r = _rand_dna(rng, 60), _rand_dna(rng, 60)
+    alleles = Seqs.from_parts(
+        [b"c1", b"c2"], [flank_l + _rand_dna(rng, 40) + flank_r, flank_l + _rand_dna(rng, 40) + flank_r]
+    )
+    assert Assembler(k=21, max_bubble_len=200, color_by="record")(alleles).total_nodes == 4
+
+    # Cross SHARD_THRESHOLD_BP (65,536 bp) to exercise 256-way parallel sharded counting for u64 & u128
+    genome = _rand_dna(rng, 4000)
+    r_a = _tile_reads(genome, read_len=150, step=8, qual=35, run_name=b"runA")  # ~75 kbp
+    r_b = _tile_reads(genome, read_len=150, step=16, qual=35, run_name=b"runB")  # ~37.5 kbp
+    big_reads = Reads.concat([r_a, r_b])
+    assert int(big_reads.lengths.sum()) > 100_000
+    for k in (31, 55):
+        asm_u = Assembler(k=k, min_count=2)(big_reads)
+        assert asm_u.total_nodes == 1 and bytes(asm_u.contigs[0].seq) in (genome, _rc(genome))
+        asm_c = Assembler(k=k, min_count=2, color_by="run")(big_reads)
+        assert asm_c.is_colored and asm_c.total_nodes == 1 and asm_c.color_names.tolist() == [b"runA", b"runB"]

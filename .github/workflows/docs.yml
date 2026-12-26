@@ -11,6 +11,8 @@ on:
       - "src/**"
       - "rust/**"
       - "zensical.toml"
+      - "README.md"
+      - "CITATION.cff"
       - "CODE_OF_CONDUCT.md"
       - "CONTRIBUTING.md"
       - "CHANGELOG.md"
@@ -59,10 +61,8 @@ jobs:
       - name: Install documentation dependencies
         run: uv sync --frozen --python 3.14 --group docs
 
-      - name: Fetch latest announcement from baclib/.github
+      - name: Fetch latest announcement
         uses: tomdstanton/fetch-announcement@v1
-        with:
-          repository: baclib/.github
 
       - name: Build documentation with Zensical
         run: uv run --no-sync zensical build --clean --strict

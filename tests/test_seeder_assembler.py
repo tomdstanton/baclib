@@ -267,3 +267,49 @@ def test_seeder_assembler_coloring_tips_minimizer_and_polisher() -> None:
         pipe_reads
     )
     assert len(polished) == 1 and len(polished[0].seq) >= len(a1) - 60
+
+    colored_bubble = SeederAssembler(k=5, min_count=1, max_bubble_len=1500, color_by="record")(alleles)
+    assert colored_bubble.total_nodes == 4
+
+
+def test_seeder_assembler_minimizer_indels_and_bubble_popping() -> None:
+    rng = np.random.default_rng(404)
+    chunks = [bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=240, rng=100 + s)[0].seq) for s in range(20)]
+    hps = [b"AAAAA", b"TTTT", b"GGGGG", b"CCCC"]
+    plasmid = b"".join(c + hps[i % len(hps)] for i, c in enumerate(chunks))
+    rc_plasmid = bytes(Seqs.from_parts([b"p"], [plasmid]).reverse_complement()[0].seq)
+    doubled, rc_doubled = plasmid + plasmid, rc_plasmid + rc_plasmid
+
+    def _inject_non_hp_indels(seq: bytes) -> bytes:
+        buf = bytearray(seq)
+        for pos in range(250, len(buf) - 250, 700):
+            if rng.random() < 0.35:
+                del buf[pos]
+            elif rng.random() < 0.35:
+                ins = ord("C") if buf[pos] != ord("C") else ord("G")
+                buf.insert(pos, ins)
+        return bytes(buf)
+
+    read_seqs: list[bytes] = []
+    for i in range(44):
+        pos = int(rng.integers(0, len(plasmid)))
+        frag = _inject_non_hp_indels(_jitter_homopolymers(doubled[pos : pos + 2600], rng, rate=0.15))
+        if i % 2 == 1:
+            frag = bytes(Seqs.from_parts([b"f"], [frag]).reverse_complement()[0].seq)
+        read_seqs.append(frag)
+
+    # Add 4x minor-depth seed-mutation bubble reads (4x vs ~22x true backbone)
+    mut = bytearray(doubled[400:3000])
+    mut[1200] = ord("A") if mut[1200] != ord("A") else ord("T")
+    mut_seq = bytes(mut)
+    read_seqs.extend([mut_seq] * 4)
+
+    reads = Seqs.from_parts([f"ont{i}".encode() for i in range(len(read_seqs))], read_seqs)
+    seeder = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=13, w=15, canonical=True)
+    asm = SeederAssembler(k=5, seeder=seeder, min_count=3, max_tip_len=1500, max_bubble_len=1500)(reads)
+    assert asm.total_nodes == 1
+    assert asm.is_circular_nodes.tolist() == [True]
+    spelled = WalkSpeller(walker=SafeWalker())(asm)
+    assert len(spelled) == 1
+    assert abs(len(spelled[0].seq) - len(plasmid)) <= 120
+    assert (len(doubled) > 0) and (len(rc_doubled) > 0)

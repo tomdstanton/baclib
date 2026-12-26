@@ -2,14 +2,17 @@
 
 use crate::hash::colors::ColorSetInterner;
 use crate::math::prng::splitmix64;
+use crate::seq::assembly::BlAssembleResult;
+use crate::seq::assembly::clean::{clean_and_recompact, compact_state_chains, pack_unitig_result};
+use crate::seq::assembly::consensus::spell_mdbg_unitigs;
 use crate::seq::assembly::kmer::{BASE_ASCII, DNA_2BIT};
-use crate::seq::assembly::{
-    BlAssembleResult, Unitig, clean_and_recompact, compact_state_chains, pack_unitig_result,
-};
 use crate::seq::kmers::seeds::{RingDeque, extract_closed_syncmers_seq, extract_minimizers_seq};
 use crate::seq::kmers::tables::KmerTables;
 use crate::soa::buf::{BlSeqsView, slice_or_empty};
 use crate::soa::pool::parallel_map;
+
+const N_OCC_SHARDS: usize = 256;
+const OCC_SHARD_MASK: usize = N_OCC_SHARDS - 1;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -26,17 +29,17 @@ pub struct BlMdbgCfg {
     pub has_colors: u8,
     pub num_colors: i32,
     pub max_tip_len: usize,
+    pub max_bubble_len: usize,
     pub min_depth: f32,
 }
 
 #[derive(Copy, Clone)]
-struct TupleOcc {
-    key: u128,
-    seg_off: u64,
-    seed_off: u64,
-    hpc_len: u32,
-    color: i32,
-    is_rev: u8,
+pub(super) struct TupleOcc {
+    pub(super) key: u128,
+    pub(super) seg_off: u64,
+    pub(super) seed_off: u64,
+    pub(super) color: i32,
+    pub(super) is_rev: u8,
 }
 
 struct TileData {
@@ -45,49 +48,34 @@ struct TileData {
     seed_h: Vec<u64>,
     seed_p: Vec<u32>,
     seed_st: Vec<i8>,
-    occs: Vec<TupleOcc>,
+    occ_shards: Vec<Vec<TupleOcc>>,
 }
 
-struct SolidTuple {
-    occ_start: usize,
-    occ_end: usize,
-    count: u32,
-    color_id: u32,
-    rep_seg_off: usize,
-    rep_hpc_len: usize,
-    rep_is_rev: bool,
+pub(super) struct SolidTuple {
+    pub(super) occ_start: usize,
+    pub(super) occ_end: usize,
+    pub(super) count: u32,
+    pub(super) color_id: u32,
     in_fwd: u128,
     out_fwd: u128,
     in_rev: u128,
     out_rev: u128,
-    ov_suff: u32,
-    ov_pref: u32,
 }
 
 #[inline]
-fn hash_oriented_tuple(hashes: &[u64], positions: &[u32], strands: &[i8], rev: bool) -> u128 {
+fn hash_oriented_tuple(hashes: &[u64], strands: &[i8], rev: bool) -> u128 {
     let m = hashes.len();
     let mut h1 = splitmix64(0x243F_6A88_85A3_08D3u64 ^ (m as u64));
     let mut h2 =
         splitmix64(0x1319_8A2E_0370_7344u64 ^ (m as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     for r in 0..m {
-        let (sh, st, d) = if !rev {
-            let d = if r + 1 < m {
-                u64::from(positions[r + 1] - positions[r])
-            } else {
-                0
-            };
-            (hashes[r], (i64::from(strands[r]) + 1) as u64, d)
+        let (sh, st) = if !rev {
+            (hashes[r], (i64::from(strands[r]) + 1) as u64)
         } else {
             let idx = m - 1 - r;
-            let d = if r + 1 < m {
-                u64::from(positions[idx] - positions[idx - 1])
-            } else {
-                0
-            };
-            (hashes[idx], (i64::from(-strands[idx]) + 1) as u64, d)
+            (hashes[idx], (i64::from(-strands[idx]) + 1) as u64)
         };
-        let meta = (d << 2) | (st & 3);
+        let meta = st & 3;
         h1 = splitmix64(h1 ^ sh);
         h1 = splitmix64(h1 ^ meta);
         h2 = splitmix64(h2.rotate_left(17) ^ sh.wrapping_mul(0xBF58_476D_1CE4_E5B9));
@@ -97,17 +85,9 @@ fn hash_oriented_tuple(hashes: &[u64], positions: &[u32], strands: &[i8], rev: b
 }
 
 #[inline]
-fn canonical_tuple_key(
-    hashes: &[u64],
-    positions: &[u32],
-    strands: &[i8],
-    canonical: bool,
-) -> (u128, bool) {
+fn canonical_tuple_key(hashes: &[u64], strands: &[i8], canonical: bool) -> (u128, bool) {
     if !canonical {
-        return (
-            hash_oriented_tuple(hashes, positions, strands, false),
-            false,
-        );
+        return (hash_oriented_tuple(hashes, strands, false), false);
     }
     let m = hashes.len();
     let mut is_rev = false;
@@ -124,19 +104,8 @@ fn canonical_tuple_key(
             is_rev = r_st < f_st;
             break;
         }
-        if r + 1 < m {
-            let f_d = positions[r + 1] - positions[r];
-            let r_d = positions[m - 1 - r] - positions[m - 2 - r];
-            if f_d != r_d {
-                is_rev = r_d < f_d;
-                break;
-            }
-        }
     }
-    (
-        hash_oriented_tuple(hashes, positions, strands, is_rev),
-        is_rev,
-    )
+    (hash_oriented_tuple(hashes, strands, is_rev), is_rev)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -199,21 +168,13 @@ fn flush_segment(
     let canonical = cfg.canonical != 0;
     for t in 0..=(n_seeds - k_m) {
         let rel_start = (sp_buf[t] - p0_u32) as usize;
-        let hpc_len = (sp_buf[t + k_m - 1] - sp_buf[t]) as usize + seed_k;
-        if hpc_len > u32::MAX as usize {
-            continue;
-        }
-        let (key, is_rev) = canonical_tuple_key(
-            &sh_buf[t..t + k_m],
-            &sp_buf[t..t + k_m],
-            &sst_buf[t..t + k_m],
-            canonical,
-        );
-        tile.occs.push(TupleOcc {
+        let (key, is_rev) =
+            canonical_tuple_key(&sh_buf[t..t + k_m], &sst_buf[t..t + k_m], canonical);
+        let shard = (key as usize) & OCC_SHARD_MASK;
+        tile.occ_shards[shard].push(TupleOcc {
             key,
             seg_off: arena_base + rel_start as u64,
             seed_off: seed_base + t as u64,
-            hpc_len: hpc_len as u32,
             color: col,
             is_rev: u8::from(is_rev),
         });
@@ -237,7 +198,7 @@ fn extract_tile_mdbg(
         seed_h: Vec::new(),
         seed_p: Vec::new(),
         seed_st: Vec::new(),
-        occs: Vec::new(),
+        occ_shards: (0..N_OCC_SHARDS).map(|_| Vec::new()).collect(),
     };
     let check_q = cfg.min_base_qual > 0 && !quals.is_empty();
     let has_colors = cfg.has_colors != 0;
@@ -381,46 +342,11 @@ fn extract_tile_mdbg(
     tile
 }
 
-#[inline]
-fn state_hpc_byte(
-    solid: &[SolidTuple],
-    hpc_arena: &[u8],
-    comp_lut: &[u8; 256],
-    canonical: bool,
-    state: usize,
-    pos: usize,
-) -> u8 {
-    let ti = if canonical { state >> 1 } else { state };
-    let st_rev = canonical && (state & 1) != 0;
-    let t = &solid[ti];
-    if t.rep_is_rev ^ st_rev {
-        comp_lut[hpc_arena[t.rep_seg_off + t.rep_hpc_len - 1 - pos] as usize]
-    } else {
-        hpc_arena[t.rep_seg_off + pos]
-    }
-}
-
-#[inline]
-fn dsu_find(parent: &mut [u32], mut x: u32) -> u32 {
-    while parent[x as usize] != x {
-        let gp = parent[parent[x as usize] as usize];
-        parent[x as usize] = gp;
-        x = gp;
-    }
-    x
-}
-
-#[inline]
-fn dsu_union(parent: &mut [u32], a: u32, b: u32) {
-    let ra = dsu_find(parent, a);
-    let rb = dsu_find(parent, b);
-    if ra != rb {
-        if ra < rb {
-            parent[rb as usize] = ra;
-        } else {
-            parent[ra as usize] = rb;
-        }
-    }
+struct SolidShardOut {
+    tuples: Vec<SolidTuple>,
+    kept_occs: Vec<TupleOcc>,
+    cols_flat: Vec<i32>,
+    col_lens: Vec<u32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -444,14 +370,17 @@ fn build_mdbg(
     } else {
         vec![(0, seqs.n_seqs)]
     };
-    let tile_results = parallel_map(tiles.len(), |ti| {
+    let mut tile_results = parallel_map(tiles.len(), |ti| {
         let (s0, s1) = tiles[ti];
         extract_tile_mdbg(seqs, quals, seq_colors, s0, s1, cfg, s_tab, k_tab)
     });
 
     let tot_hpc: usize = tile_results.iter().map(|t| t.hpc_arena.len()).sum();
     let tot_seeds: usize = tile_results.iter().map(|t| t.seed_h.len()).sum();
-    let tot_occs: usize = tile_results.iter().map(|t| t.occs.len()).sum();
+    let tot_occs: usize = tile_results
+        .iter()
+        .map(|t| t.occ_shards.iter().map(Vec::len).sum::<usize>())
+        .sum();
     if tot_occs == 0 {
         return BlAssembleResult::empty();
     }
@@ -461,107 +390,141 @@ fn build_mdbg(
     let mut seed_h = Vec::<u64>::with_capacity(tot_seeds);
     let mut seed_p = Vec::<u32>::with_capacity(tot_seeds);
     let mut seed_st = Vec::<i8>::with_capacity(tot_seeds);
-    let mut occs = Vec::<TupleOcc>::with_capacity(tot_occs);
+    let mut tile_bases = Vec::<(u64, u64)>::with_capacity(tile_results.len());
 
-    for t in tile_results {
+    for t in &mut tile_results {
         let h_base = hpc_arena.len() as u64;
         let s_base = seed_h.len() as u64;
-        hpc_arena.extend(t.hpc_arena);
-        run_arena.extend(t.run_arena);
-        seed_h.extend(t.seed_h);
-        seed_p.extend(t.seed_p);
-        seed_st.extend(t.seed_st);
-        for mut occ in t.occs {
-            occ.seg_off += h_base;
-            occ.seed_off += s_base;
-            occs.push(occ);
-        }
+        tile_bases.push((h_base, s_base));
+        hpc_arena.append(&mut t.hpc_arena);
+        run_arena.append(&mut t.run_arena);
+        seed_h.append(&mut t.seed_h);
+        seed_p.append(&mut t.seed_p);
+        seed_st.append(&mut t.seed_st);
     }
 
-    occs.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.color.cmp(&b.color)));
+    // Stage 2: Parallel 256-shard solid tuple filtering and (k_m - 1)-overlap endpoint hashing
+    let tile_results_ref = &tile_results;
+    let tile_bases_ref = &tile_bases;
+    let seed_h_ref = &seed_h;
+    let seed_st_ref = &seed_st;
 
-    // Stage 2: Solid tuple filtering, coloring, and (k_m - 1)-overlap graph
-    let mut interner = ColorSetInterner::with_capacity(64);
-    let mut row_cols = Vec::<i32>::new();
-    let mut solid = Vec::<SolidTuple>::new();
-    let mut i = 0usize;
-    while i < occs.len() {
-        let cur_key = occs[i].key;
-        let mut j = i + 1;
-        while j < occs.len() && occs[j].key == cur_key {
-            j += 1;
+    let shard_outs: Vec<SolidShardOut> = parallel_map(N_OCC_SHARDS, |s| {
+        let cap: usize = tile_results_ref.iter().map(|t| t.occ_shards[s].len()).sum();
+        let mut s_occs = Vec::<TupleOcc>::with_capacity(cap);
+        for (ti, t) in tile_results_ref.iter().enumerate() {
+            let (h_base, s_base) = tile_bases_ref[ti];
+            for &occ in &t.occ_shards[s] {
+                s_occs.push(TupleOcc {
+                    key: occ.key,
+                    seg_off: occ.seg_off + h_base,
+                    seed_off: occ.seed_off + s_base,
+                    color: occ.color,
+                    is_rev: occ.is_rev,
+                });
+            }
         }
-        let cnt = (j - i).min(u32::MAX as usize) as u32;
-        if cnt >= min_count {
-            let cid = if has_colors {
-                row_cols.clear();
-                let mut prev = -1i32;
-                for occ in &occs[i..j] {
-                    if occ.color >= 0 && occ.color != prev {
-                        row_cols.push(occ.color);
-                        prev = occ.color;
+        s_occs.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.color.cmp(&b.color)));
+
+        let mut tuples = Vec::<SolidTuple>::new();
+        let mut kept_occs = Vec::<TupleOcc>::new();
+        let mut cols_flat = Vec::<i32>::new();
+        let mut col_lens = Vec::<u32>::new();
+
+        let mut i = 0usize;
+        while i < s_occs.len() {
+            let cur_key = s_occs[i].key;
+            let mut j = i + 1;
+            while j < s_occs.len() && s_occs[j].key == cur_key {
+                j += 1;
+            }
+            let cnt = (j - i).min(u32::MAX as usize) as u32;
+            if cnt >= min_count {
+                if has_colors {
+                    let c_start = cols_flat.len();
+                    let mut prev = -1i32;
+                    for occ in &s_occs[i..j] {
+                        if occ.color >= 0 && occ.color != prev {
+                            cols_flat.push(occ.color);
+                            prev = occ.color;
+                        }
                     }
+                    col_lens.push((cols_flat.len() - c_start) as u32);
                 }
-                interner.intern_sorted(&row_cols)
-            } else {
-                0
-            };
-            let rep = occs[i];
-            let so = rep.seed_off as usize;
-            let sh = &seed_h[so..so + k_m];
-            let sp = &seed_p[so..so + k_m];
-            let sst = &seed_st[so..so + k_m];
-            let rep_rev = rep.is_rev != 0;
-            let hlen = rep.hpc_len;
-            let (in_fwd, out_fwd, in_rev, out_rev, ov_suff, ov_pref) = if !rep_rev {
-                let d_first = sp[1] - sp[0];
-                let d_last = sp[k_m - 1] - sp[k_m - 2];
-                let inf =
-                    hash_oriented_tuple(&sh[..k_m - 1], &sp[..k_m - 1], &sst[..k_m - 1], false);
-                let outf = hash_oriented_tuple(&sh[1..], &sp[1..], &sst[1..], false);
-                let (inr, outr) = if canonical {
-                    (
-                        hash_oriented_tuple(&sh[1..], &sp[1..], &sst[1..], true),
-                        hash_oriented_tuple(&sh[..k_m - 1], &sp[..k_m - 1], &sst[..k_m - 1], true),
-                    )
+                let rep = s_occs[i];
+                let so = rep.seed_off as usize;
+                let sh = &seed_h_ref[so..so + k_m];
+                let sst = &seed_st_ref[so..so + k_m];
+                let rep_rev = rep.is_rev != 0;
+                let (in_fwd, out_fwd, in_rev, out_rev) = if !rep_rev {
+                    let inf = hash_oriented_tuple(&sh[..k_m - 1], &sst[..k_m - 1], false);
+                    let outf = hash_oriented_tuple(&sh[1..], &sst[1..], false);
+                    let (inr, outr) = if canonical {
+                        (
+                            hash_oriented_tuple(&sh[1..], &sst[1..], true),
+                            hash_oriented_tuple(&sh[..k_m - 1], &sst[..k_m - 1], true),
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    (inf, outf, inr, outr)
                 } else {
-                    (0, 0)
+                    let inf = hash_oriented_tuple(&sh[1..], &sst[1..], true);
+                    let outf = hash_oriented_tuple(&sh[..k_m - 1], &sst[..k_m - 1], true);
+                    let inr = hash_oriented_tuple(&sh[..k_m - 1], &sst[..k_m - 1], false);
+                    let outr = hash_oriented_tuple(&sh[1..], &sst[1..], false);
+                    (inf, outf, inr, outr)
                 };
-                (inf, outf, inr, outr, hlen - d_first, hlen - d_last)
-            } else {
-                let d_first = sp[1] - sp[0];
-                let d_last = sp[k_m - 1] - sp[k_m - 2];
-                let inf = hash_oriented_tuple(&sh[1..], &sp[1..], &sst[1..], true);
-                let outf =
-                    hash_oriented_tuple(&sh[..k_m - 1], &sp[..k_m - 1], &sst[..k_m - 1], true);
-                let inr =
-                    hash_oriented_tuple(&sh[..k_m - 1], &sp[..k_m - 1], &sst[..k_m - 1], false);
-                let outr = hash_oriented_tuple(&sh[1..], &sp[1..], &sst[1..], false);
-                (inf, outf, inr, outr, hlen - d_last, hlen - d_first)
-            };
-            solid.push(SolidTuple {
-                occ_start: i,
-                occ_end: j,
-                count: cnt,
-                color_id: cid,
-                rep_seg_off: rep.seg_off as usize,
-                rep_hpc_len: hlen as usize,
-                rep_is_rev: rep_rev,
-                in_fwd,
-                out_fwd,
-                in_rev,
-                out_rev,
-                ov_suff,
-                ov_pref,
-            });
+                let occ_start = kept_occs.len();
+                kept_occs.extend_from_slice(&s_occs[i..j]);
+                let occ_end = kept_occs.len();
+                tuples.push(SolidTuple {
+                    occ_start,
+                    occ_end,
+                    count: cnt,
+                    color_id: 0,
+                    in_fwd,
+                    out_fwd,
+                    in_rev,
+                    out_rev,
+                });
+            }
+            i = j;
         }
-        i = j;
+        SolidShardOut {
+            tuples,
+            kept_occs,
+            cols_flat,
+            col_lens,
+        }
+    });
+    drop(tile_results);
+
+    let total_solid: usize = shard_outs.iter().map(|s| s.tuples.len()).sum();
+    if total_solid == 0 {
+        return BlAssembleResult::empty();
+    }
+    let total_kept_occs: usize = shard_outs.iter().map(|s| s.kept_occs.len()).sum();
+    let mut solid = Vec::<SolidTuple>::with_capacity(total_solid);
+    let mut solid_occs = Vec::<TupleOcc>::with_capacity(total_kept_occs);
+    let mut interner = ColorSetInterner::with_capacity(64);
+    for sh in shard_outs {
+        let occ_base = solid_occs.len();
+        solid_occs.extend(sh.kept_occs);
+        let mut c_off = 0usize;
+        for (idx, mut tup) in sh.tuples.into_iter().enumerate() {
+            tup.occ_start += occ_base;
+            tup.occ_end += occ_base;
+            if has_colors {
+                let clen = sh.col_lens[idx] as usize;
+                tup.color_id = interner.intern_sorted(&sh.cols_flat[c_off..c_off + clen]);
+                c_off += clen;
+            }
+            solid.push(tup);
+        }
     }
 
     let m = solid.len();
-    if m == 0 {
-        return BlAssembleResult::empty();
-    }
     let (cs_colors, cs_offsets, cs_lengths) = if has_colors {
         interner.into_parts()
     } else {
@@ -569,26 +532,24 @@ fn build_mdbg(
     };
 
     let n_states = if canonical { 2 * m } else { m };
-    let mut out_eps = Vec::<(u128, u32, u32)>::with_capacity(n_states);
+    let mut out_eps = Vec::<(u128, u32)>::with_capacity(n_states);
     let mut in_eps = Vec::<(u128, u32)>::with_capacity(n_states);
     for (ti, t) in solid.iter().enumerate() {
         if canonical {
-            out_eps.push((t.out_fwd, (2 * ti) as u32, t.ov_suff));
+            out_eps.push((t.out_fwd, (2 * ti) as u32));
             in_eps.push((t.in_fwd, (2 * ti) as u32));
-            out_eps.push((t.out_rev, (2 * ti + 1) as u32, t.ov_pref));
+            out_eps.push((t.out_rev, (2 * ti + 1) as u32));
             in_eps.push((t.in_rev, (2 * ti + 1) as u32));
         } else {
-            out_eps.push((t.out_fwd, ti as u32, t.ov_suff));
+            out_eps.push((t.out_fwd, ti as u32));
             in_eps.push((t.in_fwd, ti as u32));
         }
     }
-    out_eps.sort_unstable_by_key(|&(k, s, _)| (k, s));
+    out_eps.sort_unstable_by_key(|&(k, s)| (k, s));
     in_eps.sort_unstable_by_key(|&(k, s)| (k, s));
 
     let mut out_adj = vec![Vec::<u32>::new(); n_states];
-    let mut out_adj_ov = vec![Vec::<u32>::new(); n_states];
     let mut in_deg = vec![0usize; n_states];
-
     let (mut oi, mut ii) = (0usize, 0usize);
     while oi < out_eps.len() && ii < in_eps.len() {
         let ko = out_eps[oi].0;
@@ -606,37 +567,12 @@ fn build_mdbg(
             while ie < in_eps.len() && in_eps[ie].0 == ki {
                 ie += 1;
             }
-            for &(_, sx_u32, ov_u32) in &out_eps[oi..oe] {
+            for &(_, sx_u32) in &out_eps[oi..oe] {
                 let sx = sx_u32 as usize;
-                let tx = if canonical { sx >> 1 } else { sx };
-                let lx = solid[tx].rep_hpc_len;
-                let ov = ov_u32 as usize;
                 for &(_, sy_u32) in &in_eps[ii..ie] {
-                    let sy = sy_u32 as usize;
-                    let ty = if canonical { sy >> 1 } else { sy };
-                    let ly = solid[ty].rep_hpc_len;
-                    if ov > lx || ov > ly {
-                        continue;
-                    }
-                    let mut ok = true;
-                    for p in 0..ov {
-                        if state_hpc_byte(
-                            &solid,
-                            &hpc_arena,
-                            comp_ascii_lut,
-                            canonical,
-                            sx,
-                            lx - ov + p,
-                        ) != state_hpc_byte(&solid, &hpc_arena, comp_ascii_lut, canonical, sy, p)
-                        {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok && !out_adj[sx].contains(&sy_u32) {
+                    if !out_adj[sx].contains(&sy_u32) {
                         out_adj[sx].push(sy_u32);
-                        out_adj_ov[sx].push(ov_u32);
-                        in_deg[sy] += 1;
+                        in_deg[sy_u32 as usize] += 1;
                     }
                 }
             }
@@ -658,190 +594,31 @@ fn build_mdbg(
         return BlAssembleResult::empty();
     }
 
-    let find_ov = |sx: usize, sy: u32| -> u32 {
-        out_adj[sx]
-            .iter()
-            .position(|&y| y == sy)
-            .map_or(0, |idx| out_adj_ov[sx][idx])
-    };
+    // Stage 3: Parallel modal 2-seed HPC step consensus + Union-Find homopolymer run expansion
+    let (mut unitigs, mut links) = spell_mdbg_unitigs(
+        &kept_chains,
+        &raw_links,
+        &solid,
+        &solid_occs,
+        &hpc_arena,
+        &run_arena,
+        &seed_p,
+        comp_ascii_lut,
+        k_m,
+        cfg.seed_k,
+        canonical,
+        hpc,
+    );
 
-    // Stage 3: Spell initial HPC unitigs and record solid tuple -> (unitig, hpc_off, rev)
-    let n_u = kept_chains.len();
-    let mut hpc_unitigs = Vec::<Vec<u8>>::with_capacity(n_u);
-    let mut u_kc = Vec::<u64>::with_capacity(n_u);
-    let mut u_span = Vec::<usize>::with_capacity(n_u);
-    let mut u_cid = Vec::<u32>::with_capacity(n_u);
-    let mut tuple_loc = vec![(u32::MAX, 0u32, 0u8); m];
-
-    for (u_idx, canon_ch) in kept_chains.iter().enumerate() {
-        let first_ti = if canonical {
-            (canon_ch[0] >> 1) as usize
-        } else {
-            canon_ch[0] as usize
-        };
-        let mut hseq = Vec::<u8>::new();
-        let mut kc = 0u64;
-        for (step, &st) in canon_ch.iter().enumerate() {
-            let st_u = st as usize;
-            let ti = if canonical { st_u >> 1 } else { st_u };
-            let st_rev = canonical && (st_u & 1) != 0;
-            let t = &solid[ti];
-            kc = kc.saturating_add(u64::from(t.count));
-            let ov = if step == 0 {
-                0usize
-            } else {
-                find_ov(canon_ch[step - 1] as usize, st) as usize
-            };
-            let hpc_off = hseq.len().saturating_sub(ov);
-            tuple_loc[ti] = (u_idx as u32, hpc_off as u32, u8::from(st_rev));
-            let start_p = ov.min(t.rep_hpc_len);
-            for p in start_p..t.rep_hpc_len {
-                hseq.push(state_hpc_byte(
-                    &solid,
-                    &hpc_arena,
-                    comp_ascii_lut,
-                    canonical,
-                    st_u,
-                    p,
-                ));
-            }
-        }
-        hpc_unitigs.push(hseq);
-        u_kc.push(kc);
-        u_span.push(canon_ch.len());
-        u_cid.push(solid[first_ti].color_id);
-    }
-
-    let mut hpc_links = Vec::<(usize, u8, usize, u8, u32)>::with_capacity(raw_links.len());
-    for (nu, sr, nv, tr) in raw_links {
-        let s_exit = if sr == 0 {
-            *kept_chains[nu].last().unwrap() as usize
-        } else {
-            (kept_chains[nu][0] as usize) ^ 1
-        };
-        let s_enter = if tr == 0 {
-            kept_chains[nv][0]
-        } else {
-            (*kept_chains[nv].last().unwrap()) ^ 1
-        };
-        hpc_links.push((nu, sr, nv, tr, find_ov(s_exit, s_enter)));
-    }
-
-    // Per-HPC-base run-length consensus + Union-Find unification across all link overlaps
-    let (mut unitigs, mut links) = if hpc {
-        let mut u_off = Vec::<usize>::with_capacity(n_u);
-        let mut total_hpc = 0usize;
-        for hseq in &hpc_unitigs {
-            u_off.push(total_hpc);
-            total_hpc += hseq.len();
-        }
-        let mut run_sum = vec![0u64; total_hpc];
-        let mut run_cnt = vec![0u32; total_hpc];
-        for (ti, t) in solid.iter().enumerate() {
-            let (u_idx, h_off, u_rev) = tuple_loc[ti];
-            if u_idx == u32::MAX {
-                continue;
-            }
-            let base = u_off[u_idx as usize] + h_off as usize;
-            let len = t.rep_hpc_len;
-            for occ in &occs[t.occ_start..t.occ_end] {
-                let r_off = occ.seg_off as usize;
-                let eff_rev = (occ.is_rev != 0) ^ (u_rev != 0);
-                if !eff_rev {
-                    for p in 0..len {
-                        run_sum[base + p] += u64::from(run_arena[r_off + p]);
-                        run_cnt[base + p] = run_cnt[base + p].saturating_add(1);
-                    }
-                } else {
-                    for p in 0..len {
-                        run_sum[base + p] += u64::from(run_arena[r_off + len - 1 - p]);
-                        run_cnt[base + p] = run_cnt[base + p].saturating_add(1);
-                    }
-                }
-            }
-        }
-
-        let mut parent: Vec<u32> = (0..total_hpc as u32).collect();
-        for &(u, sr, v, tr, ov_u32) in &hpc_links {
-            let ov = ov_u32 as usize;
-            let lu = hpc_unitigs[u].len();
-            let lv = hpc_unitigs[v].len();
-            for t in 0..ov {
-                let pu = u_off[u] + if sr == 0 { lu - ov + t } else { ov - 1 - t };
-                let pv = u_off[v] + if tr == 0 { t } else { lv - 1 - t };
-                dsu_union(&mut parent, pu as u32, pv as u32);
-            }
-        }
-        for p in 0..total_hpc {
-            let r = dsu_find(&mut parent, p as u32) as usize;
-            if r != p {
-                run_sum[r] = run_sum[r].saturating_add(run_sum[p]);
-                run_cnt[r] = run_cnt[r].saturating_add(run_cnt[p]);
-            }
-        }
-
-        let mut exp_run = vec![1usize; total_hpc];
-        for p in 0..total_hpc {
-            let r = dsu_find(&mut parent, p as u32) as usize;
-            let c = u64::from(run_cnt[r]);
-            exp_run[p] = (run_sum[r] + c / 2)
-                .checked_div(c)
-                .map_or(1, |q| q.max(1) as usize);
-        }
-
-        let mut out_u = Vec::<Unitig>::with_capacity(n_u);
-        for (u, hseq) in hpc_unitigs.iter().enumerate() {
-            let base = u_off[u];
-            let bp_len: usize = (0..hseq.len()).map(|j| exp_run[base + j]).sum();
-            let mut seq = Vec::<u8>::with_capacity(bp_len);
-            for (j, &b) in hseq.iter().enumerate() {
-                for _ in 0..exp_run[base + j] {
-                    seq.push(b);
-                }
-            }
-            out_u.push(Unitig {
-                seq,
-                kc: u_kc[u],
-                span: u_span[u],
-                color_id: u_cid[u],
-                alive: true,
-            });
-        }
-        let mut out_l = Vec::with_capacity(hpc_links.len());
-        for &(u, sr, v, tr, ov_u32) in &hpc_links {
-            let ov = ov_u32 as usize;
-            let lv = hpc_unitigs[v].len();
-            let mut ov_bp = 0u32;
-            for t in 0..ov {
-                let pv = u_off[v] + if tr == 0 { t } else { lv - 1 - t };
-                ov_bp = ov_bp.saturating_add(exp_run[pv] as u32);
-            }
-            out_l.push((u, sr, v, tr, ov_bp));
-        }
-        (out_u, out_l)
-    } else {
-        let out_u: Vec<Unitig> = hpc_unitigs
-            .into_iter()
-            .enumerate()
-            .map(|(u, seq)| Unitig {
-                seq,
-                kc: u_kc[u],
-                span: u_span[u],
-                color_id: u_cid[u],
-                alive: true,
-            })
-            .collect();
-        (out_u, hpc_links)
-    };
-
-    // Stage 4: Tip clipping, depth pruning, base-space re-compaction, and packing
-    if cfg.max_tip_len > 0 || cfg.min_depth > 0.0 {
+    // Stage 4: Iterative tip clipping, 2-path bubble popping, depth pruning, and packing
+    if cfg.max_tip_len > 0 || cfg.max_bubble_len > 0 || cfg.min_depth > 0.0 {
         clean_and_recompact(
             &mut unitigs,
             &mut links,
             canonical,
             has_colors,
             cfg.max_tip_len,
+            cfg.max_bubble_len,
             cfg.min_depth,
             comp_ascii_lut,
         );

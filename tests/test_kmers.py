@@ -15,24 +15,33 @@ from baclib.seq.models import Seqs
 
 class TestSeeders:
     def test_simd_minimizers_canonical_strand_invariance(self) -> None:
-        dna = Seqs.random(Alphabet.DNA, n_seqs=6, length=600, rng=7)
+        dna = Seqs.random(Alphabet.DNA, n_seqs=4, length=5000, rng=7)
         dna_rc = dna.reverse_complement()
 
-        for w in (5, 10, 11):
-            seeder = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=15, w=w, canonical=True)
+        for k, w in ((15, 5), (15, 10), (15, 11), (13, 15)):
+            seeder = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=k, w=w, canonical=True)
             s_fwd = seeder(dna)
             s_rev = seeder(dna_rc)
             assert s_fwd.total_elements > 0
             for i in range(len(dna)):
-                np.testing.assert_array_equal(np.sort(s_fwd[i].hashes), np.sort(s_rev[i].hashes))
+                p_fwd = s_fwd[i].positions
+                p_rev = s_rev[i].positions
+                assert np.all(np.diff(p_fwd) > 0)
+                assert np.all(np.diff(p_rev) > 0)
+                np.testing.assert_array_equal(s_fwd[i].hashes, s_rev[i].hashes[::-1])
+                np.testing.assert_array_equal((len(dna[i]) - k) - p_fwd, p_rev[::-1])
 
         fwd_only = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=17, w=8, canonical=False)(dna)
         assert np.all(fwd_only.strands == 1)
+        for i in range(len(dna)):
+            assert np.all(np.diff(fwd_only[i].positions) > 0)
 
     def test_syncmers_and_randstrobes(self) -> None:
-        dna = Seqs.random(Alphabet.DNA, n_seqs=4, length=500, rng=19)
+        dna = Seqs.random(Alphabet.DNA, n_seqs=4, length=5000, rng=19)
         sync = SyncmerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=15, s=5)(dna)
         assert sync.total_elements > 0
+        for i in range(len(dna)):
+            assert np.all(np.diff(sync[i].positions) > 0)
 
         sync_int = SyncmerSeeder(alphabet=Alphabet.DNA, hasher=SplitMix64, k=15, s=5)(dna)
         assert sync_int.total_elements > 0

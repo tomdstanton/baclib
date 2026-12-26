@@ -245,6 +245,8 @@ fn extract_simd_minimizers_seq(
             } else {
                 simd_minimizers::minimizers(k, w_eff).run(packed.as_slice(), pos_buf);
             }
+            pos_buf.sort_unstable();
+            pos_buf.dedup();
             let base_p = span_s as u32;
             for &rel_p in pos_buf.iter() {
                 let (h, st) = tables.eval_nthash_at(span, rel_p as usize);
@@ -389,6 +391,8 @@ pub(crate) fn extract_closed_syncmers_seq(
                 let packed = PackedSeqVec::from_ascii(span);
                 pos_buf.clear();
                 simd_minimizers::closed_syncmers(s, w_sync).run(packed.as_slice(), pos_buf);
+                pos_buf.sort_unstable();
+                pos_buf.dedup();
                 let base_p = span_s as u32;
                 for &rel_p in pos_buf.iter() {
                     let (h, _) = k_tab.eval_nthash_at(span, rel_p as usize);
