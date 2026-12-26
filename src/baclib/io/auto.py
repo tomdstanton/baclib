@@ -286,11 +286,37 @@ class BioIO:
             "Cannot sniff non-seekable stream in-place; use `with BioIO.open(source) as r:` and inspect `r.format`."
         )
 
+    @staticmethod
+    def _check_paired_target(as_type: type[Any] | None, caller: str) -> None:
+        if as_type is not None:
+            if not (isinstance(as_type, type) and issubclass(as_type, Batch)):
+                raise TypeError(f"Unsupported {caller} target Batch type: {as_type!r}.")
+            if as_type not in (Reads, Seqs):
+                raise ValueError(f"Paired r2 input cannot be coerced to {as_type.__name__}; expected Reads or Seqs.")
+
+    @classmethod
+    def _open_paired_fastq(
+        cls,
+        source: Source,
+        r2: Source,
+        *,
+        fmt: BioFormat | str | None = None,
+        **kwargs: Any,
+    ) -> FastqReader:
+        if fmt is not None and BioFormat.resolve(fmt) is not BioFormat.FASTQ:
+            raise ValueError(f"Paired r2 input requires BioFormat.FASTQ, got {BioFormat.resolve(fmt).name}.")
+        if isinstance(source, (str, Path)) and isinstance(r2, (str, Path)) and str(source) == "-" and str(r2) == "-":
+            raise ValueError("Cannot stream both R1 and R2 from '-' (stdin); use an interleaved FASTQ stream instead.")
+        src1: Any = cls.open_stream("-") if isinstance(source, (str, Path)) and str(source) == "-" else source
+        src2: Any = cls.open_stream("-") if isinstance(r2, (str, Path)) and str(r2) == "-" else r2
+        return FastqReader.from_paired(src1, src2, **kwargs)
+
     @classmethod
     def open_reader(
         cls,
         source: Source,
         *,
+        r2: Source | None = None,
         fmt: BioFormat | str | None = None,
         **kwargs: Any,
     ) -> BaseReader[Any, Any]:
@@ -300,11 +326,13 @@ class BioIO:
         regular paths with a matching extension, delegates to `reader_cls.from_file()` so plain
         files retain the zero-copy
         [memory-mapped](https://en.wikipedia.org/wiki/Memory-mapped_file) fast path and seekable
-        `.zst` files use parallel frame decompression.
+        `.zst` files use parallel frame decompression. Pass `r2` to open a lockstep paired-end
+        [`FastqReader`][baclib.io.fastq.FastqReader].
 
         Args:
             source: File path, `"-"` for stdin, `Buffer`, binary stream, `PeekableReader`, or
                 existing `BaseReader`.
+            r2: Optional reverse-mate (R2) FASTQ source paired lockstep with `source`.
             fmt: Explicit `BioFormat`, format name, or extension overriding sniffing.
             **kwargs: Format-specific keyword arguments forwarded to the concrete reader
                 constructor (for example `uppercase=False` or `chunk_size`).
@@ -315,8 +343,11 @@ class BioIO:
 
         Raises:
             ValueError: If `source` is an open `BaseReader` whose `.format` disagrees with an
-                explicit `fmt`, or if format sniffing fails.
+                explicit `fmt`, if `r2` is combined with a non-FASTQ `fmt`, or if format sniffing
+                fails.
         """
+        if r2 is not None:
+            return cls._open_paired_fastq(source, r2, fmt=fmt, **kwargs)
         if isinstance(source, BaseReader):
             if fmt is not None and source.format != BioFormat.resolve(fmt):
                 raise ValueError(f"Open reader has format {source.format!r}, expected {BioFormat.resolve(fmt)!r}.")
@@ -519,6 +550,20 @@ class BioIO:
         source: Source,
         as_type: None = None,
         *,
+        r2: Source,
+        fmt: BioFormat | str | None = None,
+        limit: int | None = None,
+        **kwargs: Any,
+    ) -> Reads: ...
+
+    @overload
+    @classmethod
+    def read(
+        cls,
+        source: Source,
+        as_type: None = None,
+        *,
+        r2: Source | None = None,
         fmt: BioFormat | str | None = None,
         limit: int | None = None,
         **kwargs: Any,
@@ -531,6 +576,7 @@ class BioIO:
         source: Source,
         as_type: type[B],
         *,
+        r2: Source | None = None,
         fmt: BioFormat | str | None = None,
         limit: int | None = None,
         **kwargs: Any,
@@ -542,6 +588,7 @@ class BioIO:
         source: Source,
         as_type: type[Any] | None = None,
         *,
+        r2: Source | None = None,
         fmt: BioFormat | str | None = None,
         limit: int | None = None,
         **kwargs: Any,
@@ -560,6 +607,7 @@ class BioIO:
             source: File path, `"-"` (stdin), `Buffer`, binary handle, `PeekableReader`, or
                 open `BaseReader`.
             as_type: Target `Batch` subclass to coerce into.
+            r2: Optional reverse-mate (R2) FASTQ source paired lockstep with `source`.
             fmt: Explicit `BioFormat`, format name, or extension overriding sniffing.
             limit: Maximum number of records to load (non-positive values return an empty batch).
             **kwargs: Format-specific keyword arguments forwarded to the underlying loader.
@@ -570,7 +618,8 @@ class BioIO:
 
         Raises:
             TypeError: If `as_type` is not a supported `Batch` class.
-            ValueError: If `source` cannot be sniffed or is incompatible with `as_type` or `fmt`.
+            ValueError: If `source` cannot be sniffed or is incompatible with `as_type`, `r2`, or
+                `fmt`.
 
         Examples:
             ```python
@@ -585,6 +634,9 @@ class BioIO:
             assert len(ann.features) == 0
             ```
         """
+        if r2 is not None:
+            cls._check_paired_target(as_type, "BioIO.read")
+            return cls.read_reads(source, r2=r2, fmt=fmt, limit=limit, **kwargs)
         if as_type is None:
             if isinstance(source, BaseReader):
                 if fmt is not None and source.format != BioFormat.resolve(fmt):
@@ -631,6 +683,20 @@ class BioIO:
         source: Source,
         as_type: None = None,
         *,
+        r2: Source,
+        batch_size: int = 4096,
+        fmt: BioFormat | str | None = None,
+        **kwargs: Any,
+    ) -> Iterator[Reads]: ...
+
+    @overload
+    @classmethod
+    def iter_batches(
+        cls,
+        source: Source,
+        as_type: None = None,
+        *,
+        r2: Source | None = None,
         batch_size: int = 4096,
         fmt: BioFormat | str | None = None,
         **kwargs: Any,
@@ -643,6 +709,7 @@ class BioIO:
         source: Source,
         as_type: type[B],
         *,
+        r2: Source | None = None,
         batch_size: int = 4096,
         fmt: BioFormat | str | None = None,
         **kwargs: Any,
@@ -654,6 +721,7 @@ class BioIO:
         source: Source,
         as_type: type[Any] | None = None,
         *,
+        r2: Source | None = None,
         batch_size: int = 4096,
         fmt: BioFormat | str | None = None,
         **kwargs: Any,
@@ -662,12 +730,14 @@ class BioIO:
 
         Avoids materializing multi-gigabyte bacterial genome cohorts in memory while supporting
         the same transparent compression detection and cross-format coercion matrix as
-        [`BioIO.read`][baclib.io.auto.BioIO.read].
+        [`BioIO.read`][baclib.io.auto.BioIO.read]. Pass `r2` for lockstep paired-end FASTQ
+        streaming (`as_type` of `None`, `Reads`, or `Seqs`).
 
         Args:
             source: File path, `"-"` (stdin), `Buffer`, binary handle, `PeekableReader`, or
                 open `BaseReader`.
             as_type: Target `Batch` subclass to coerce each yielded chunk into.
+            r2: Optional reverse-mate (R2) FASTQ source paired lockstep with `source`.
             batch_size: Maximum number of records per yielded `Batch` (at least 1).
             fmt: Explicit `BioFormat`, format name, or extension overriding sniffing.
             **kwargs: Format-specific keyword arguments forwarded to the underlying reader.
@@ -676,8 +746,8 @@ class BioIO:
             Contiguous Structure of Arrays `Batch` chunks of at most `batch_size` records.
 
         Raises:
-            ValueError: If `batch_size` is less than 1 or the source format cannot be coerced
-                to `as_type`.
+            ValueError: If `batch_size` is less than 1, `r2` is incompatible with `as_type` or
+                `fmt`, or the source format cannot be coerced to `as_type`.
             TypeError: If `as_type` is not a supported `Batch` subclass.
 
         Examples:
@@ -693,6 +763,11 @@ class BioIO:
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
         step = int(batch_size)
+        if r2 is not None:
+            cls._check_paired_target(as_type, "BioIO.iter_batches")
+            with cls._open_paired_fastq(source, r2, fmt=fmt, **kwargs) as rdr:
+                yield from rdr.iter_batches(batch_size=step)
+            return
         if as_type is None:
             if isinstance(source, BaseReader):
                 if fmt is not None and source.format != BioFormat.resolve(fmt):
@@ -875,42 +950,26 @@ class BioIO:
             kw = promo_kw or {}
             if isinstance(chunk, Reads):
                 return Reads.from_seqs(chunk, **kw) if kw else chunk
-            if isinstance(chunk, Seqs):
-                return Reads.from_seqs(chunk, **kw)
-            if isinstance(chunk, AnnotatedSeqs):
-                return Reads.from_seqs(chunk.seqs, **kw)
+            if isinstance(chunk, (Seqs, AnnotatedSeqs)):
+                return Reads.from_seqs(chunk.seqs if isinstance(chunk, AnnotatedSeqs) else chunk, **kw)
             raise ValueError(f"BACZ archive contains {type(chunk).__name__}, which cannot be coerced to Reads.")
-        if as_type is Seqs:
-            if isinstance(chunk, Seqs):
-                return chunk
-            if isinstance(chunk, AnnotatedSeqs):
-                return chunk.seqs
-            if isinstance(chunk, Assemblies):
-                return cls._assemblies_contigs(chunk)
-            raise ValueError(f"BACZ archive contains {type(chunk).__name__}, which cannot be coerced to Seqs.")
-        if as_type is AnnotatedSeqs:
-            if isinstance(chunk, AnnotatedSeqs):
-                return chunk
-            if isinstance(chunk, Seqs):
-                return cls._seqs_to_annotated(chunk)
-            raise ValueError(f"BACZ archive contains {type(chunk).__name__}, which cannot be coerced to AnnotatedSeqs.")
-        if as_type is Features:
-            if isinstance(chunk, Features):
-                return chunk
-            if isinstance(chunk, AnnotatedSeqs):
-                return chunk.features
-            raise ValueError(f"BACZ archive contains {type(chunk).__name__}, which cannot be coerced to Features.")
-        if as_type is Assemblies:
-            if isinstance(chunk, Assemblies):
-                return chunk
-            if isinstance(chunk, AnnotatedSeqs):
-                return Assemblies.from_annotated(chunk, per_record=per_record, expand_twins=expand_twins)
-            if isinstance(chunk, Seqs):
-                return Assemblies.from_seqs(chunk, per_record=per_record, expand_twins=expand_twins)
-            raise ValueError(f"BACZ archive contains {type(chunk).__name__}, which cannot be coerced to Assemblies.")
-        if not isinstance(chunk, as_type):
-            raise TypeError(f"BACZ archive contains {type(chunk).__name__}, expected {as_type.__name__}.")
-        return chunk
+        if isinstance(chunk, as_type):
+            return chunk
+        if as_type is Seqs and isinstance(chunk, (AnnotatedSeqs, Assemblies)):
+            return chunk.seqs if isinstance(chunk, AnnotatedSeqs) else cls._assemblies_contigs(chunk)
+        if as_type is AnnotatedSeqs and isinstance(chunk, Seqs):
+            return cls._seqs_to_annotated(chunk)
+        if as_type is Features and isinstance(chunk, AnnotatedSeqs):
+            return chunk.features
+        if as_type is Assemblies and isinstance(chunk, AnnotatedSeqs):
+            return Assemblies.from_annotated(chunk, per_record=per_record, expand_twins=expand_twins)
+        if as_type is Assemblies and isinstance(chunk, Seqs):
+            return Assemblies.from_seqs(chunk, per_record=per_record, expand_twins=expand_twins)
+        if as_type in (Seqs, AnnotatedSeqs, Features, Assemblies):
+            raise ValueError(
+                f"BACZ archive contains {type(chunk).__name__}, which cannot be coerced to {as_type.__name__}."
+            )
+        raise TypeError(f"BACZ archive contains {type(chunk).__name__}, expected {as_type.__name__}.")
 
     @classmethod
     def _read_bacz_as(
@@ -1016,9 +1075,7 @@ class BioIO:
                 raise ValueError(f"Paired r2 input requires BioFormat.FASTQ, got {BioFormat.resolve(fmt).name}.")
             if limit is not None and limit <= 0:
                 return Reads.empty()
-            src1: Any = cls.open_stream("-") if isinstance(source, (str, Path)) and str(source) == "-" else source
-            src2: Any = cls.open_stream("-") if isinstance(r2, (str, Path)) and str(r2) == "-" else r2
-            with FastqReader.from_paired(src1, src2, **kwargs) as rdr:
+            with cls._open_paired_fastq(source, r2, fmt=fmt, **kwargs) as rdr:
                 return rdr.load(limit=limit)
 
         if limit is not None and limit <= 0:
@@ -1185,6 +1242,28 @@ class BioIO:
                     raise ValueError(f"BioIO.read_features does not support format {resolved_fmt.name}.")
 
     @classmethod
+    def _read_direct_or_bacz[B: Batch[Any]](
+        cls,
+        source: Source,
+        target_cls: type[B],
+        allowed: tuple[BioFormat, ...],
+        caller: str,
+        *,
+        fmt: BioFormat | str | None = None,
+        limit: int | None = None,
+        **reader_kw: Any,
+    ) -> B:
+        if limit is not None and limit <= 0:
+            return target_cls.empty()
+        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
+            if resolved_fmt in allowed:
+                with cls._reader_scope(src, fmt=resolved_fmt, **reader_kw) as rdr:
+                    return cast(B, rdr.load(limit=limit))
+            if resolved_fmt is BioFormat.BACZ:
+                return cast(B, cls._read_bacz_as(src, target_cls, limit=limit))
+            raise ValueError(f"BioIO.{caller} does not support format {resolved_fmt.name}.")
+
+    @classmethod
     def read_motifs(
         cls,
         source: Source,
@@ -1207,17 +1286,15 @@ class BioIO:
         Raises:
             ValueError: If `source` is not in MEME, TRANSFAC, or `.bacz` format.
         """
-        if limit is not None and limit <= 0:
-            return Motifs.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            match resolved_fmt:
-                case BioFormat.MEME | BioFormat.TRANSFAC:
-                    with cls._reader_scope(src, fmt=resolved_fmt, pseudocount=pseudocount) as rdr:
-                        return rdr.load(limit=limit)
-                case BioFormat.BACZ:
-                    return cast(Motifs, cls._read_bacz_as(src, Motifs, limit=limit))
-                case _:
-                    raise ValueError(f"BioIO.read_motifs does not support format {resolved_fmt.name}.")
+        return cls._read_direct_or_bacz(
+            source,
+            Motifs,
+            (BioFormat.MEME, BioFormat.TRANSFAC),
+            "read_motifs",
+            fmt=fmt,
+            limit=limit,
+            pseudocount=pseudocount,
+        )
 
     @classmethod
     def read_alignments(
@@ -1245,17 +1322,16 @@ class BioIO:
         Raises:
             ValueError: If `source` is not in PAF or `.bacz` format.
         """
-        if limit is not None and limit <= 0:
-            return PairwiseAlignments.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            match resolved_fmt:
-                case BioFormat.PAF:
-                    with cls._reader_scope(src, fmt=BioFormat.PAF, queries=queries, targets=targets) as rdr:
-                        return rdr.load(limit=limit)
-                case BioFormat.BACZ:
-                    return cast(PairwiseAlignments, cls._read_bacz_as(src, PairwiseAlignments, limit=limit))
-                case _:
-                    raise ValueError(f"BioIO.read_alignments does not support format {resolved_fmt.name}.")
+        return cls._read_direct_or_bacz(
+            source,
+            PairwiseAlignments,
+            (BioFormat.PAF,),
+            "read_alignments",
+            fmt=fmt,
+            limit=limit,
+            queries=queries,
+            targets=targets,
+        )
 
     @classmethod
     def read_variants(
@@ -1283,17 +1359,9 @@ class BioIO:
         Raises:
             ValueError: If `source` is not in VCF or `.bacz` format.
         """
-        if limit is not None and limit <= 0:
-            return Variants.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            match resolved_fmt:
-                case BioFormat.VCF:
-                    with cls._reader_scope(src, fmt=BioFormat.VCF, seqs=seqs, pass_only=pass_only) as rdr:
-                        return rdr.load(limit=limit)
-                case BioFormat.BACZ:
-                    return cast(Variants, cls._read_bacz_as(src, Variants, limit=limit))
-                case _:
-                    raise ValueError(f"BioIO.read_variants does not support format {resolved_fmt.name}.")
+        return cls._read_direct_or_bacz(
+            source, Variants, (BioFormat.VCF,), "read_variants", fmt=fmt, limit=limit, seqs=seqs, pass_only=pass_only
+        )
 
     @classmethod
     def read_hmms(
@@ -1316,17 +1384,7 @@ class BioIO:
         Raises:
             ValueError: If `source` is not in `BioFormat.HMM` or `.bacz` format.
         """
-        if limit is not None and limit <= 0:
-            return HmmProfiles.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            match resolved_fmt:
-                case BioFormat.HMM:
-                    with cls._reader_scope(src, fmt=BioFormat.HMM) as rdr:
-                        return rdr.load(limit=limit)
-                case BioFormat.BACZ:
-                    return cast(HmmProfiles, cls._read_bacz_as(src, HmmProfiles, limit=limit))
-                case _:
-                    raise ValueError(f"BioIO.read_hmms does not support format {resolved_fmt.name}.")
+        return cls._read_direct_or_bacz(source, HmmProfiles, (BioFormat.HMM,), "read_hmms", fmt=fmt, limit=limit)
 
     @classmethod
     def read_assemblies(
@@ -1408,17 +1466,9 @@ class BioIO:
         Raises:
             ValueError: If `source` is not in Newick or `.bacz` format.
         """
-        if limit is not None and limit <= 0:
-            return PhyloTrees.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            match resolved_fmt:
-                case BioFormat.NEWICK:
-                    with cls._reader_scope(src, fmt=BioFormat.NEWICK, taxa=taxa) as rdr:
-                        return rdr.load(limit=limit)
-                case BioFormat.BACZ:
-                    return cast(PhyloTrees, cls._read_bacz_as(src, PhyloTrees, limit=limit))
-                case _:
-                    raise ValueError(f"BioIO.read_trees does not support format {resolved_fmt.name}.")
+        return cls._read_direct_or_bacz(
+            source, PhyloTrees, (BioFormat.NEWICK,), "read_trees", fmt=fmt, limit=limit, taxa=taxa
+        )
 
     @classmethod
     def _infer_write_format(

@@ -318,7 +318,7 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
         if kind == self.SEEDER_RANDSTROBE:
             return RandstrobeSeeder(k=k, s=s, w_min=w_min, w_max=w_max, hasher=hasher)
         if kind == self.SEEDER_SYNCMER:
-            return SyncmerSeeder(k=k, s=s, hasher=hasher)
+            return SyncmerSeeder(k=k, s=s, canonical=bool(canon), hasher=hasher)
         return MinimizerSeeder(k=k, w=max(1, w), canonical=bool(canon), hasher=hasher)
 
     def extract_query_seeds(self, queries: Seqs[Any], *, both_strands: bool = True) -> tuple[Seeds, Seeds | None]:
@@ -405,7 +405,7 @@ class MapIndexer(Pipeline[Seqs, MapIndex]):
         if isinstance(sd, RandstrobeSeeder):
             vals = (MapIndex.SEEDER_RANDSTROBE, h_code, sd.k, 0, sd.s, sd.w_min, sd.w_max, 0, max_occurrences)
         elif isinstance(sd, SyncmerSeeder):
-            vals = (MapIndex.SEEDER_SYNCMER, h_code, sd.k, 0, sd.s, 0, 0, 0, max_occurrences)
+            vals = (MapIndex.SEEDER_SYNCMER, h_code, sd.k, 0, sd.s, 0, 0, int(is_canon), max_occurrences)
         elif isinstance(sd, MinimizerSeeder):
             vals = (MapIndex.SEEDER_MINIMIZER, h_code, sd.k, sd.w, 0, 0, 0, int(is_canon), max_occurrences)
         else:

@@ -109,7 +109,7 @@ class NativeSeq:
             ("bl_seqs_deduplicate", [BlSeqsView, u8, BlSeqsView, u8, ctypes.POINTER(BlSeqsDedupResult)], None),
             ("bl_seqs_self_scores", [BlSeqsView, vp, vp], None),
             ("bl_extract_minimizers", [BlSeqsView, sz, sz, *[u8] * 4, *[vp] * 4, p_seeds], None),
-            ("bl_extract_syncmers", [BlSeqsView, sz, sz, *[u8] * 3, vp, vp, p_seeds], None),
+            ("bl_extract_syncmers", [BlSeqsView, sz, sz, *[u8] * 4, *[vp] * 4, p_seeds], None),
             ("bl_extract_randstrobes", [BlSeqsView, *[sz] * 4, *[u8] * 3, vp, vp, p_seeds], None),
             (
                 "bl_sketch_fracminhash",
@@ -356,6 +356,7 @@ class NativeSeq:
         seqs_batch: Any,
         k: int,
         s: int,
+        canonical: bool,
         hasher_kind: int,
         alphabet: Any,
         seq_hasher: Any,
@@ -366,14 +367,17 @@ class NativeSeq:
             Native.seqs_view(seqs_batch),
             int(k),
             int(s),
+            int(bool(canonical)),
             int(hasher_kind),
             len(alphabet.symbols),
             int(alphabet.bits_per_char),
             Native.ptr(alphabet.kmer_lut),
+            Native.ptr(alphabet.comp_kmer_lut),
             Native.ptr(seq_hasher.seed_lut) if hasher_kind == cls.HASHER_SEQ else 0,
+            Native.ptr(seq_hasher.comp_seed_lut) if (hasher_kind == cls.HASHER_SEQ and canonical) else 0,
             ctypes.byref(res),
         )
-        return Native.take_struct(res, out_cls)
+        return Native.take_struct(res, out_cls, _is_canonical=bool(canonical))
 
     @classmethod
     def extract_randstrobes(

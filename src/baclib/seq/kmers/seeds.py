@@ -605,6 +605,9 @@ class SyncmerSeeder(SeederBase):
         hasher: Rolling or integer hasher (pass `NtHash2` for DNA SIMD acceleration).
         k: Outer k-mer length in symbols.
         s: Internal sub-k-mer length satisfying $1 \le s < k$.
+        canonical: If `True`, hash canonical reverse-complement-invariant $s$-mers and $k$-mers
+            using tie-safe endpoint equality and record strand orientation (+1, -1, or 0 for
+            palindromes) in `Seeds.strands`.
 
     References:
         - Edgar, R. (2021). Syncmers are more sensitive than minimizers for selecting conserved
@@ -635,15 +638,20 @@ class SyncmerSeeder(SeederBase):
     hasher: type[HasherBase] | SeqHasherBase = SplitMix64
     k: int = 15
     s: int = 5
+    canonical: bool = False
 
     def __post_init__(self) -> None:
-        self._resolve_hasher()
+        self._resolve_hasher(canonical=self.canonical)
         if self.s < 1 or self.s >= self.k:
             raise ValueError(f"Sub-k-mer size s ({self.s}) must satisfy 1 <= s < k ({self.k}).")
 
+    @property
+    def _is_canonical(self) -> bool:
+        return self.canonical
+
     def _extract_seeds(self, batch: Seqs[Any]) -> Seeds:
-        hk, seq_hasher = self._resolve_hasher()
-        return NativeSeq.extract_syncmers(batch, self.k, self.s, hk, self.alphabet, seq_hasher, Seeds)
+        hk, seq_hasher = self._resolve_hasher(canonical=self.canonical)
+        return NativeSeq.extract_syncmers(batch, self.k, self.s, self.canonical, hk, self.alphabet, seq_hasher, Seeds)
 
 
 class RandstrobeSeeder(SeederBase):

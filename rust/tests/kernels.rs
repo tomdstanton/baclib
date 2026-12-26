@@ -223,10 +223,13 @@ fn simd_minimizers_and_syncmers_extract_dna_seeds() {
             15,
             5,
             0,
+            0,
             4,
             2,
             kmer_lut.as_ptr(),
+            comp_lut.as_ptr(),
             seed_lut.as_ptr(),
+            comp_seed_lut.as_ptr(),
             &raw mut out,
         );
         assert!(out.total_seeds > 0);
@@ -235,6 +238,74 @@ fn simd_minimizers_and_syncmers_extract_dna_seeds() {
         bl_free_buf(&raw mut out.strands);
         bl_free_buf(&raw mut out.offsets);
         bl_free_buf(&raw mut out.lengths);
+
+        let rc_dna: Vec<u8> = seq
+            .iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                _ => b'N',
+            })
+            .collect();
+        let rc_view = BlSeqsView {
+            seqs: rc_dna.as_ptr(),
+            seqs_len: rc_dna.len(),
+            offsets: offs.as_ptr(),
+            lengths: lens.as_ptr(),
+            n_seqs: 1,
+        };
+        let mut out_rc = BlSeedsResult::empty(0);
+        bl_extract_syncmers(
+            view,
+            15,
+            5,
+            1,
+            0,
+            4,
+            2,
+            kmer_lut.as_ptr(),
+            comp_lut.as_ptr(),
+            seed_lut.as_ptr(),
+            comp_seed_lut.as_ptr(),
+            &raw mut out,
+        );
+        bl_extract_syncmers(
+            rc_view,
+            15,
+            5,
+            1,
+            0,
+            4,
+            2,
+            kmer_lut.as_ptr(),
+            comp_lut.as_ptr(),
+            seed_lut.as_ptr(),
+            comp_seed_lut.as_ptr(),
+            &raw mut out_rc,
+        );
+        assert!(out.total_seeds > 0);
+        assert_eq!(out.total_seeds, out_rc.total_seeds);
+        let h_f = core::slice::from_raw_parts(out.hashes.ptr as *const u64, out.total_seeds);
+        let h_r = core::slice::from_raw_parts(out_rc.hashes.ptr as *const u64, out_rc.total_seeds);
+        let st_f = core::slice::from_raw_parts(out.strands.ptr as *const i8, out.total_seeds);
+        let st_r = core::slice::from_raw_parts(out_rc.strands.ptr as *const i8, out_rc.total_seeds);
+        for i in 0..out.total_seeds {
+            assert_eq!(h_f[i], h_r[out.total_seeds - 1 - i]);
+            assert_eq!(st_f[i], -st_r[out.total_seeds - 1 - i]);
+        }
+        bl_free_buf(&raw mut out.hashes);
+        bl_free_buf(&raw mut out.positions);
+        bl_free_buf(&raw mut out.strands);
+        bl_free_buf(&raw mut out.offsets);
+        bl_free_buf(&raw mut out.lengths);
+        bl_free_buf(&raw mut out_rc.hashes);
+        bl_free_buf(&raw mut out_rc.positions);
+        bl_free_buf(&raw mut out_rc.strands);
+        bl_free_buf(&raw mut out_rc.offsets);
+        bl_free_buf(&raw mut out_rc.lengths);
     }
 }
 

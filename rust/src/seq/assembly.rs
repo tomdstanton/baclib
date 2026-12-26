@@ -2,8 +2,10 @@
 //! and walk-to-sequence spelling (`bl_assembly_spell_walks`).
 
 mod kmer;
+pub mod mdbg;
 mod spell;
 
+pub use mdbg::*;
 pub use spell::*;
 
 use crate::hash::colors::ColorSetInterner;
@@ -40,6 +42,7 @@ pub struct BlAssembleResult {
     pub targets: BlBuf,
     pub src_revs: BlBuf,
     pub tgt_revs: BlBuf,
+    pub link_overlaps: BlBuf,
     pub cs_colors: BlBuf,
     pub cs_offsets: BlBuf,
     pub cs_lengths: BlBuf,
@@ -59,6 +62,7 @@ impl BlAssembleResult {
             targets: BlBuf::empty::<i32>(),
             src_revs: BlBuf::empty::<u8>(),
             tgt_revs: BlBuf::empty::<u8>(),
+            link_overlaps: BlBuf::empty::<i32>(),
             cs_colors: BlBuf::empty::<i32>(),
             cs_offsets: BlBuf::empty::<i32>(),
             cs_lengths: BlBuf::empty::<i32>(),
@@ -66,22 +70,18 @@ impl BlAssembleResult {
     }
 }
 
-struct Unitig {
-    seq: Vec<u8>,
-    kc: u64,
-    color_id: u32,
-    alive: bool,
+pub(crate) struct Unitig {
+    pub(crate) seq: Vec<u8>,
+    pub(crate) kc: u64,
+    pub(crate) span: usize,
+    pub(crate) color_id: u32,
+    pub(crate) alive: bool,
 }
 
 impl Unitig {
     #[inline]
-    fn kmer_span(&self, k: usize) -> usize {
-        self.seq.len().saturating_sub(k).saturating_add(1).max(1)
-    }
-
-    #[inline]
-    fn depth(&self, k: usize) -> f32 {
-        (self.kc as f64 / self.kmer_span(k) as f64) as f32
+    pub(crate) fn depth(&self) -> f32 {
+        (self.kc as f64 / self.span.max(1) as f64) as f32
     }
 }
 
@@ -142,7 +142,7 @@ fn extract_tile_kmers<K: KmerWord, const COLORED: bool>(
     }
 }
 
-fn collect_tiled<T: Send>(
+pub(crate) fn collect_tiled<T: Send>(
     seqs: BlSeqsView,
     k: usize,
     fill: impl Fn(usize, usize, &mut Vec<T>) + Sync,
@@ -328,7 +328,7 @@ fn collect_solid_kmers<K: KmerWord>(
 
 /// Compact maximal 1-to-1 non-branching chains (respecting color boundaries), deduplicate
 /// reverse-complement twin chains, and emit remapped links between compacted chains.
-fn compact_state_chains<'a>(
+pub(crate) fn compact_state_chains<'a>(
     n_items: usize,
     canonical: bool,
     has_colors: bool,
@@ -453,10 +453,9 @@ fn compact_state_chains<'a>(
 
 /// Clean noisy dead-end tips and low-depth unitigs, then re-compact newly unbranched 1-to-1 chains.
 #[allow(clippy::too_many_arguments)]
-fn clean_and_recompact(
+pub(crate) fn clean_and_recompact(
     unitigs: &mut Vec<Unitig>,
-    links: &mut Vec<(usize, u8, usize, u8)>,
-    k: usize,
+    links: &mut Vec<(usize, u8, usize, u8, u32)>,
     canonical: bool,
     has_colors: bool,
     max_tip_len: usize,
@@ -473,7 +472,7 @@ fn clean_and_recompact(
             let mut out_adj = vec![Vec::<usize>::new(); n_p];
             let mut in_adj = vec![Vec::<usize>::new(); n_p];
             let mut self_loop = vec![false; n_u];
-            for &(u, sr, v, tr) in links.iter() {
+            for &(u, sr, v, tr, _) in links.iter() {
                 if !unitigs[u].alive || !unitigs[v].alive {
                     continue;
                 }
@@ -492,7 +491,7 @@ fn clean_and_recompact(
                     continue;
                 }
                 let p_fwd = if canonical { 2 * u } else { u };
-                let d_u = utg.depth(k);
+                let d_u = utg.depth();
                 let mut clip = false;
                 // 5' dead-end (no incoming, single outgoing to parent pole)
                 if in_adj[p_fwd].is_empty() && out_adj[p_fwd].len() == 1 {
@@ -501,7 +500,7 @@ fn clean_and_recompact(
                     if parent_u != u
                         && in_adj[tgt_p].iter().any(|&sib_p| {
                             let su = if canonical { sib_p >> 1 } else { sib_p };
-                            su != u && unitigs[su].depth(k) >= d_u
+                            su != u && unitigs[su].depth() >= d_u
                         })
                     {
                         clip = true;
@@ -514,7 +513,7 @@ fn clean_and_recompact(
                     if parent_u != u
                         && out_adj[src_p].iter().any(|&sib_p| {
                             let su = if canonical { sib_p >> 1 } else { sib_p };
-                            su != u && unitigs[su].depth(k) >= d_u
+                            su != u && unitigs[su].depth() >= d_u
                         })
                     {
                         clip = true;
@@ -537,7 +536,7 @@ fn clean_and_recompact(
     // 2. Minimum mean depth pruning
     if min_depth > 0.0 {
         for utg in unitigs.iter_mut() {
-            if utg.alive && utg.depth(k) < min_depth {
+            if utg.alive && utg.depth() < min_depth {
                 utg.alive = false;
                 removed_any = true;
             }
@@ -552,8 +551,9 @@ fn clean_and_recompact(
     let n_old = unitigs.len();
     let n_states = if canonical { 2 * n_old } else { n_old };
     let mut out_adj = vec![Vec::<u32>::new(); n_states];
+    let mut out_adj_ov = vec![Vec::<u32>::new(); n_states];
     let mut in_deg = vec![0usize; n_states];
-    for &(u, sr, v, tr) in links.iter() {
+    for &(u, sr, v, tr, ov) in links.iter() {
         if !unitigs[u].alive || !unitigs[v].alive {
             continue;
         }
@@ -562,11 +562,12 @@ fn clean_and_recompact(
         let y_u32 = y as u32;
         if !out_adj[x].contains(&y_u32) {
             out_adj[x].push(y_u32);
+            out_adj_ov[x].push(ov);
             in_deg[y] += 1;
         }
     }
 
-    let (kept_chains, new_links) = compact_state_chains(
+    let (kept_chains, raw_links) = compact_state_chains(
         n_old,
         canonical,
         has_colors,
@@ -576,7 +577,13 @@ fn clean_and_recompact(
         |x| &out_adj[x],
     );
 
-    let ov = k.saturating_sub(1);
+    let find_ov = |sx: usize, sy: u32| -> u32 {
+        out_adj[sx]
+            .iter()
+            .position(|&y| y == sy)
+            .map_or(0, |idx| out_adj_ov[sx][idx])
+    };
+
     let mut new_unitigs = Vec::<Unitig>::with_capacity(kept_chains.len());
     for canon_ch in &kept_chains {
         let first_u = if canonical {
@@ -586,6 +593,7 @@ fn clean_and_recompact(
         };
         let mut seq = Vec::<u8>::new();
         let mut kc = 0u64;
+        let mut span = 0usize;
         for (step, &st) in canon_ch.iter().enumerate() {
             let u = if canonical {
                 (st >> 1) as usize
@@ -595,7 +603,12 @@ fn clean_and_recompact(
             let rev = canonical && (st & 1) != 0;
             let raw = &unitigs[u].seq;
             kc = kc.saturating_add(unitigs[u].kc);
-            let trim = if step == 0 { 0 } else { ov.min(raw.len()) };
+            span = span.saturating_add(unitigs[u].span);
+            let trim = if step == 0 {
+                0
+            } else {
+                (find_ov(canon_ch[step - 1] as usize, st) as usize).min(raw.len())
+            };
             let keep = raw.len().saturating_sub(trim);
             if keep > 0 {
                 let dst_start = seq.len();
@@ -610,13 +623,88 @@ fn clean_and_recompact(
         new_unitigs.push(Unitig {
             seq,
             kc,
+            span,
             color_id: unitigs[first_u].color_id,
             alive: true,
         });
     }
 
+    let mut new_links = Vec::with_capacity(raw_links.len());
+    for (nu, sr, nv, tr) in raw_links {
+        let s_exit = if sr == 0 {
+            *kept_chains[nu].last().unwrap() as usize
+        } else {
+            (kept_chains[nu][0] as usize) ^ 1
+        };
+        let s_enter = if tr == 0 {
+            kept_chains[nv][0]
+        } else {
+            (*kept_chains[nv].last().unwrap()) ^ 1
+        };
+        new_links.push((nu, sr, nv, tr, find_ov(s_exit, s_enter)));
+    }
+
     *unitigs = new_unitigs;
     *links = new_links;
+}
+
+pub(crate) fn pack_unitig_result(
+    unitigs: &[Unitig],
+    links: &[(usize, u8, usize, u8, u32)],
+    cs_colors: Vec<i32>,
+    cs_offsets: Vec<i32>,
+    cs_lengths: Vec<i32>,
+) -> BlAssembleResult {
+    let n_unitigs = unitigs.len();
+    if n_unitigs == 0 {
+        return BlAssembleResult::empty();
+    }
+    let total_bp: usize = unitigs.iter().map(|u| u.seq.len()).sum();
+    let mut seqs_out = Vec::<u8>::with_capacity(total_bp);
+    let mut offsets_out = Vec::<i32>::with_capacity(n_unitigs);
+    let mut lengths_out = Vec::<i32>::with_capacity(n_unitigs);
+    let mut kc_out = Vec::<u32>::with_capacity(n_unitigs);
+    let mut dp_out = Vec::<f32>::with_capacity(n_unitigs);
+    let mut cid_out = Vec::<u32>::with_capacity(n_unitigs);
+    for u in unitigs {
+        offsets_out.push(seqs_out.len() as i32);
+        lengths_out.push(u.seq.len() as i32);
+        seqs_out.extend_from_slice(&u.seq);
+        kc_out.push(u.kc.min(u32::MAX as u64) as u32);
+        dp_out.push(u.depth());
+        cid_out.push(u.color_id);
+    }
+
+    let mut srcs = Vec::<i32>::with_capacity(links.len());
+    let mut tgts = Vec::<i32>::with_capacity(links.len());
+    let mut srs = Vec::<u8>::with_capacity(links.len());
+    let mut trs = Vec::<u8>::with_capacity(links.len());
+    let mut ovs = Vec::<i32>::with_capacity(links.len());
+    for &(u, sr, v, tr, ov) in links {
+        srcs.push(u as i32);
+        tgts.push(v as i32);
+        srs.push(sr);
+        trs.push(tr);
+        ovs.push(ov.min(i32::MAX as u32) as i32);
+    }
+
+    BlAssembleResult {
+        n_unitigs,
+        seqs: BlBuf::from_vec(seqs_out),
+        seq_offsets: BlBuf::from_vec(offsets_out),
+        seq_lengths: BlBuf::from_vec(lengths_out),
+        kmer_counts: BlBuf::from_vec(kc_out),
+        depths: BlBuf::from_vec(dp_out),
+        color_ids: BlBuf::from_vec(cid_out),
+        sources: BlBuf::from_vec(srcs),
+        targets: BlBuf::from_vec(tgts),
+        src_revs: BlBuf::from_vec(srs),
+        tgt_revs: BlBuf::from_vec(trs),
+        link_overlaps: BlBuf::from_vec(ovs),
+        cs_colors: BlBuf::from_vec(cs_colors),
+        cs_offsets: BlBuf::from_vec(cs_offsets),
+        cs_lengths: BlBuf::from_vec(cs_lengths),
+    }
 }
 
 fn build_cdbg_typed<K: KmerWord>(
@@ -706,7 +794,7 @@ fn build_cdbg_typed<K: KmerWord>(
     }
 
     // Direct 1-to-1 compaction into color-coherent unitigs and outgoing links
-    let (kept_chains, mut links) = compact_state_chains(
+    let (kept_chains, raw_links) = compact_state_chains(
         m,
         canonical,
         has_colors,
@@ -715,6 +803,11 @@ fn build_cdbg_typed<K: KmerWord>(
         |x| in_deg[x] as usize,
         |x| &out_nbr[x][..out_deg[x] as usize],
     );
+    let ov_u32 = k.saturating_sub(1) as u32;
+    let mut links: Vec<(usize, u8, usize, u8, u32)> = raw_links
+        .into_iter()
+        .map(|(u, sr, v, tr)| (u, sr, v, tr, ov_u32))
+        .collect();
 
     let mut unitigs = Vec::<Unitig>::with_capacity(kept_chains.len());
     for canon_ch in &kept_chains {
@@ -746,6 +839,7 @@ fn build_cdbg_typed<K: KmerWord>(
         unitigs.push(Unitig {
             seq,
             kc,
+            span: canon_ch.len(),
             color_id: solid.color_ids[first_idx],
             alive: true,
         });
@@ -755,7 +849,6 @@ fn build_cdbg_typed<K: KmerWord>(
         clean_and_recompact(
             &mut unitigs,
             &mut links,
-            k,
             canonical,
             has_colors,
             cfg.max_tip_len,
@@ -764,54 +857,13 @@ fn build_cdbg_typed<K: KmerWord>(
         );
     }
 
-    let n_unitigs = unitigs.len();
-    if n_unitigs == 0 {
-        return BlAssembleResult::empty();
-    }
-
-    let total_bp: usize = unitigs.iter().map(|u| u.seq.len()).sum();
-    let mut seqs_out = Vec::<u8>::with_capacity(total_bp);
-    let mut offsets_out = Vec::<i32>::with_capacity(n_unitigs);
-    let mut lengths_out = Vec::<i32>::with_capacity(n_unitigs);
-    let mut kc_out = Vec::<u32>::with_capacity(n_unitigs);
-    let mut dp_out = Vec::<f32>::with_capacity(n_unitigs);
-    let mut cid_out = Vec::<u32>::with_capacity(n_unitigs);
-    for u in &unitigs {
-        offsets_out.push(seqs_out.len() as i32);
-        lengths_out.push(u.seq.len() as i32);
-        seqs_out.extend_from_slice(&u.seq);
-        kc_out.push(u.kc.min(u32::MAX as u64) as u32);
-        dp_out.push(u.depth(k));
-        cid_out.push(u.color_id);
-    }
-
-    let mut srcs = Vec::<i32>::with_capacity(links.len());
-    let mut tgts = Vec::<i32>::with_capacity(links.len());
-    let mut srs = Vec::<u8>::with_capacity(links.len());
-    let mut trs = Vec::<u8>::with_capacity(links.len());
-    for (u, sr, v, tr) in links {
-        srcs.push(u as i32);
-        tgts.push(v as i32);
-        srs.push(sr);
-        trs.push(tr);
-    }
-
-    BlAssembleResult {
-        n_unitigs,
-        seqs: BlBuf::from_vec(seqs_out),
-        seq_offsets: BlBuf::from_vec(offsets_out),
-        seq_lengths: BlBuf::from_vec(lengths_out),
-        kmer_counts: BlBuf::from_vec(kc_out),
-        depths: BlBuf::from_vec(dp_out),
-        color_ids: BlBuf::from_vec(cid_out),
-        sources: BlBuf::from_vec(srcs),
-        targets: BlBuf::from_vec(tgts),
-        src_revs: BlBuf::from_vec(srs),
-        tgt_revs: BlBuf::from_vec(trs),
-        cs_colors: BlBuf::from_vec(solid.cs_colors),
-        cs_offsets: BlBuf::from_vec(solid.cs_offsets),
-        cs_lengths: BlBuf::from_vec(solid.cs_lengths),
-    }
+    pack_unitig_result(
+        &unitigs,
+        &links,
+        solid.cs_colors,
+        solid.cs_offsets,
+        solid.cs_lengths,
+    )
 }
 
 // C-ABI Entry Point ---------------------------------------------------------------------------------------------------

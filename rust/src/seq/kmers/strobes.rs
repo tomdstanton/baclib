@@ -1,7 +1,7 @@
 //! Parallel randstrobe pairing (`bl_extract_randstrobes`).
 
 use crate::seq::kmers::seeds::{
-    BlSeedsResult, RingDeque, SeedBlock, assemble_seeds_tiles, extract_open_syncmers_seq,
+    BlSeedsResult, RingDeque, SeedBlock, assemble_seeds_tiles, extract_closed_syncmers_seq,
     kmer_base_tiles,
 };
 use crate::seq::kmers::tables::{KmerTables, mix_int};
@@ -71,23 +71,28 @@ pub unsafe extern "C" fn bl_extract_randstrobes(
         let mut blk = SeedBlock::with_capacity(est);
         let mut tile_lens = Vec::with_capacity(e_idx - s_idx);
         let mut deque = RingDeque::with_window(m);
+        let mut s_ring: Vec<u64> = Vec::new();
         let mut pos_buf: Vec<u32> = Vec::new();
         let mut sync_h: Vec<u64> = Vec::new();
         let mut sync_p: Vec<u32> = Vec::new();
+        let mut sync_st: Vec<i8> = Vec::new();
         let mut partner_mixed: Vec<u64> = Vec::new();
 
         for i in s_idx..e_idx {
             let seq = unsafe { seqs.seq_slice(i) };
             sync_h.clear();
             sync_p.clear();
-            let n_sync = extract_open_syncmers_seq(
+            sync_st.clear();
+            let n_sync = extract_closed_syncmers_seq(
                 seq,
                 &s_tab,
                 &k_tab,
                 &mut deque,
+                &mut s_ring,
                 &mut pos_buf,
                 &mut sync_h,
                 &mut sync_p,
+                &mut sync_st,
             );
             let mut emitted = 0usize;
             if n_sync > w_min {

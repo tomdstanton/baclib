@@ -904,6 +904,8 @@ class Arrow:
             return custom(batch, prefix=prefix)
         if getattr(batch, "_IS_RAGGED", False):
             return cls._ragged_to_columns(batch, prefix=prefix)
+        if getattr(batch, "_IS_GRAPH_BATCH", False):
+            return cls._graph_to_columns(batch, prefix=prefix)
         out: dict[str, Any] = {}
         shared = getattr(batch, "_shared_fields_set", frozenset())
         for f in batch._all_fields:
@@ -950,6 +952,8 @@ class Arrow:
             return custom(cols, prefix=prefix)
         if getattr(batch_cls, "_IS_RAGGED", False):
             return cls._ragged_from_columns(batch_cls, cols, prefix=prefix)
+        if getattr(batch_cls, "_IS_GRAPH_BATCH", False):
+            return cls._graph_from_columns(batch_cls, cols, prefix=prefix)
         kwargs: dict[str, Any] = {}
         shared = getattr(batch_cls, "_shared_fields_set", frozenset())
         for f in batch_cls._all_fields:
@@ -1114,6 +1118,111 @@ class Arrow:
         kwargs["offsets"] = offsets
         kwargs["lengths"] = lengths
         return batch_cls(**kwargs)
+
+    @classmethod
+    def _graph_to_columns(cls, batch: Any, prefix: str = "") -> dict[str, Any]:
+        r"""Flatten a `Graphs` batch into [Apache Arrow](https://arrow.apache.org/) `Arrow.Column` and record columns."""
+        has_slack = len(batch.node_offsets) > 1 and (
+            int(batch.node_offsets[0]) > 0 or int(batch.node_offsets[-1]) < len(batch.node_types)
+        )
+        norm = batch.concat([batch], _copy_single=True) if has_slack else batch
+        n_g = len(norm)
+        n_offs, n_lens = norm.node_offsets[:-1].astype(np.int32), np.diff(norm.node_offsets).astype(np.int32)
+        e_offs = norm.edge_indptr[norm.node_offsets[:-1]].astype(np.int32)
+        e_lens = np.diff(norm.edge_indptr[norm.node_offsets]).astype(np.int32)
+        cols: dict[str, Any] = {
+            f"{prefix}node_types": cls.Column(n_offs, n_lens, norm.node_types, binary=False),
+            f"{prefix}node_degrees": cls.Column(n_offs, n_lens, np.diff(norm.edge_indptr), binary=False),
+            f"{prefix}edge_targets": cls.Column(e_offs, e_lens, norm.edge_targets, binary=False),
+            f"{prefix}edge_types": cls.Column(e_offs, e_lens, norm.edge_types, binary=False),
+        }
+        for flist, fo, fl in ((norm._node_fields, n_offs, n_lens), (norm._edge_fields, e_offs, e_lens)):
+            for f in flist:
+                if f in norm._field_dtypes:
+                    cols[f"{prefix}{f}"] = cls.Column(fo, fl, getattr(norm, f), binary=False)
+        for f in norm._record_fields:
+            cols[f"{prefix}{f}"] = getattr(norm, f)
+        for f in norm._shared_fields:
+            if f in norm._field_dtypes:
+                cols[f"{prefix}{f}"] = cls.wrap_shared_column(n_g, getattr(norm, f))
+        aux_ip_by_child = {ch_f: ip_f for ip_f, ch_f in norm._aux_indptr_fields}
+        for f in norm._nested_fields:
+            child = getattr(norm, f)
+            wrap: tuple[Types.Int32Array, Types.Int32Array] | None = None
+            if f in norm._node_fields_set and len(child) == norm.total_nodes > 0:
+                wrap = (n_offs, n_lens)
+            elif f in norm._edge_fields_set and len(child) == norm.total_nnz > 0:
+                wrap = (e_offs, e_lens)
+            elif f in aux_ip_by_child and len(child) > 0:
+                ip_a = getattr(norm, aux_ip_by_child[f])
+                wrap = (ip_a[:-1].astype(np.int32), np.diff(ip_a).astype(np.int32))
+            if wrap is not None:
+                cols.update(
+                    {
+                        f"{prefix}{f}.{ck}": cls.Column(*wrap, cv, binary=False)
+                        for ck, cv in cls.to_columns(child).items()
+                    }
+                )
+            elif f in norm._shared_fields_set:
+                cols.update(
+                    {f"{prefix}{f}.{ck}": cls.wrap_shared_column(n_g, cv) for ck, cv in cls.to_columns(child).items()}
+                )
+            elif getattr(child, "_IS_COLUMNAR_BATCH", False) and len(child) == n_g:
+                cols.update(cls.to_columns(child, prefix=f"{prefix}{f}."))
+        return cols
+
+    @classmethod
+    def _graph_from_columns(cls, batch_cls: type[Any], cols: Mapping[str, Any], prefix: str = "") -> Any:
+        r"""Reconstruct a `Graphs` subclass `batch_cls` from flattened [Apache Arrow](https://arrow.apache.org/) columns."""
+
+        def unwrap(raw: Any, dt: np.dtype[Any]) -> np.ndarray[Any, Any]:
+            return cls.coerce_column(raw.values if isinstance(raw, cls.Column) else raw, dt)
+
+        nt_raw = cols[f"{prefix}node_types"]
+        n_lens = nt_raw.lengths if isinstance(nt_raw, cls.Column) else np.array([len(nt_raw)], dtype=np.int32)
+        nt, degs = unwrap(nt_raw, np.dtype(np.uint32)), unwrap(cols[f"{prefix}node_degrees"], np.dtype(np.uint32))
+        tg = unwrap(cols[f"{prefix}edge_targets"], np.dtype(np.uint32))
+        et = unwrap(cols[f"{prefix}edge_types"], np.dtype(np.uint32))
+        no = (
+            np.cumulative_sum(n_lens.astype(np.uint32), dtype=np.uint32, include_initial=True)
+            if len(n_lens)
+            else Types.ZERO_INDPTR_U32
+        )
+        ip = np.cumulative_sum(degs, dtype=np.uint32, include_initial=True) if len(degs) else Types.ZERO_INDPTR_U32
+        kw: dict[str, Any] = dict(zip(batch_cls._GRAPH_FIELDS, (nt, no, ip, tg, et), strict=True))
+        kw.update(batch_cls._default_extra_fields(len(nt), len(n_lens), len(tg)))
+        for f in (
+            *batch_cls._node_fields,
+            *batch_cls._edge_fields,
+            *batch_cls._record_fields,
+            *batch_cls._shared_fields,
+        ):
+            if f in batch_cls._field_dtypes and f"{prefix}{f}" in cols:
+                kw[f] = unwrap(cols[f"{prefix}{f}"], batch_cls._field_dtypes[f])
+        aux_ip_by_child = {ch_f: ip_f for ip_f, ch_f in batch_cls._aux_indptr_fields}
+        nested_wrapped = (
+            batch_cls._shared_fields_set
+            | batch_cls._node_fields_set
+            | batch_cls._edge_fields_set
+            | aux_ip_by_child.keys()
+        )
+        for f, child_cls in batch_cls._nested_fields.items():
+            sub_prefix = f"{prefix}{f}."
+            if not any(ck.startswith(sub_prefix) for ck in cols):
+                continue
+            if f not in nested_wrapped:
+                kw[f] = cls.from_columns(child_cls, cols, prefix=sub_prefix)
+                continue
+            sub_cols: dict[str, Any] = {}
+            for ck, cv in cols.items():
+                if ck.startswith(sub_prefix):
+                    if f in aux_ip_by_child and isinstance(cv, cls.Column):
+                        kw[aux_ip_by_child[f]] = np.cumulative_sum(
+                            cv.lengths.astype(np.uint32), dtype=np.uint32, include_initial=True
+                        )
+                    sub_cols[ck[len(sub_prefix) :]] = cv.values if isinstance(cv, cls.Column) and not cv.binary else cv
+            kw[f] = cls.from_columns(child_cls, sub_cols)
+        return batch_cls(**kw)
 
 
 Arrow._init_c_api()

@@ -137,6 +137,20 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
             return ln.startswith((b"H\t", b"S\t", b"L\t", b"P\t", b"W\t", b"C\t", b"J\t"))
         return False
 
+    @staticmethod
+    def _extract_header_name(raw: bytes | bytearray | memoryview) -> bytes | None:
+        raw_b = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
+        for ln in raw_b.splitlines()[:16]:
+            s = ln.lstrip(b" \r")
+            if not s or s.startswith(b"#"):
+                continue
+            if not s.startswith(b"H\t"):
+                break
+            for tag in s.rstrip(b"\r").split(b"\t")[1:]:
+                if tag.startswith(b"NM:Z:") and len(tag) > 5:
+                    return bytes(tag[5:])
+        return None
+
     @classmethod
     def _parse_single_graph_bytes(
         cls,
@@ -146,8 +160,9 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
         expand_twins: bool,
     ) -> Assemblies:
         u8 = np.frombuffer(raw, dtype=np.uint8)
+        hdr_name = cls._extract_header_name(raw)
         if len(u8) == 0:
-            return Assemblies.from_parts(Seqs.empty(), expand_twins=expand_twins)
+            return Assemblies.from_parts(Seqs.empty(), names=hdr_name, expand_twins=expand_twins)
 
         (
             status,
@@ -192,7 +207,7 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
         if status == 3:
             raise ValueError("GFA 'P' or 'W' record references an unknown segment or malformed step.")
         if n_v == 0:
-            return Assemblies.from_parts(Seqs.empty(), expand_twins=expand_twins)
+            return Assemblies.from_parts(Seqs.empty(), names=hdr_name, expand_twins=expand_twins)
 
         contigs = Seqs(ids=seg_ids_u8.view(f"|S{max_sid}"), seqs=seqs_u8, offsets=seq_offs, lengths=seq_lens)
         cigars = Cigars(ops=c_ops, offsets=c_offs, lengths=c_lens) if n_l > 0 else Cigars.empty()
@@ -232,6 +247,7 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
             paths=paths,
             color_ids=cids,
             color_sets=color_sets,
+            names=hdr_name,
             expand_twins=expand_twins,
         )
 
@@ -424,7 +440,15 @@ class GfaWriter(_BaseGfaIO, BaseWriter[Assembly, Assemblies]):
         self._deduplicate_twins = bool(deduplicate_twins)
         self._write_walks = bool(write_walks)
 
+    def _inject_header_name(self, raw: bytes, name: bytes) -> bytes:
+        nl = raw.find(b"\n")
+        if nl != -1 and raw.startswith(b"H\t"):
+            return raw[:nl] + b"\tNM:Z:" + name + raw[nl:]
+        return b"H\tVN:Z:" + self._version + b"\tNM:Z:" + name + b"\n" + raw
+
     def _format_scalar_buffer(self, item: Assembly) -> Buffer:
+        if item.name:
+            return self._format_scalar(item)
         return NativeIO.gfa_format_graph(
             item, self._version, self._deduplicate_twins, self._write_walks, as_buffer=True
         )
@@ -433,7 +457,8 @@ class GfaWriter(_BaseGfaIO, BaseWriter[Assembly, Assemblies]):
         out = NativeIO.gfa_format_graph(
             item, self._version, self._deduplicate_twins, self._write_walks, as_buffer=False
         )
-        return out if isinstance(out, bytes) else bytes(out)
+        raw = out if isinstance(out, bytes) else bytes(out)
+        return self._inject_header_name(raw, item.name) if item.name else raw
 
     def _format_batch_buffer(self, batch: Assemblies) -> Buffer:
         if len(batch) == 0:

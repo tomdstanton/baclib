@@ -1,8 +1,8 @@
-//! Parallel 1-pass strand-aware minimizer and open-syncmer seed extractors (`bl_extract_minimizers`, `bl_extract_syncmers`).
+//! Parallel 1-pass strand-aware minimizer and closed-syncmer seed extractors (`bl_extract_minimizers`, `bl_extract_syncmers`).
 
 use simd_minimizers::packed_seq::{PackedSeqVec, SeqVec};
 
-use crate::hash::index::srol1;
+use crate::hash::index::{srol, srol1, sror1};
 use crate::soa::buf::{BlBuf, BlSeqsView, alloc_vec_with};
 use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map};
 
@@ -35,13 +35,13 @@ impl BlSeedsResult {
 }
 
 #[derive(Copy, Clone, Default)]
-pub(super) struct MinEntry {
-    pub(super) hash: u64,
-    pub(super) pos: u32,
-    pub(super) strand: i8,
+pub(crate) struct MinEntry {
+    pub(crate) hash: u64,
+    pub(crate) pos: u32,
+    pub(crate) strand: i8,
 }
 
-pub(super) struct RingDeque {
+pub(crate) struct RingDeque {
     buf: Vec<MinEntry>,
     mask: usize,
     head: usize,
@@ -49,7 +49,7 @@ pub(super) struct RingDeque {
 }
 
 impl RingDeque {
-    pub(super) fn with_window(w: usize) -> Self {
+    pub(crate) fn with_window(w: usize) -> Self {
         let cap = (w.saturating_add(2)).next_power_of_two().max(4);
         Self {
             buf: vec![MinEntry::default(); cap],
@@ -60,13 +60,13 @@ impl RingDeque {
     }
 
     #[inline(always)]
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.head = 0;
         self.tail = 0;
     }
 
     #[inline(always)]
-    pub(super) fn push_minimizer(&mut self, hash: u64, pos: u32, strand: i8, w: u32) {
+    pub(crate) fn push_minimizer(&mut self, hash: u64, pos: u32, strand: i8, w: u32) {
         while self.head != self.tail {
             let front = unsafe { *self.buf.get_unchecked(self.head & self.mask) };
             if front.pos.wrapping_add(w) <= pos {
@@ -96,7 +96,7 @@ impl RingDeque {
     }
 
     #[inline(always)]
-    pub(super) fn front(&self) -> MinEntry {
+    pub(crate) fn front(&self) -> MinEntry {
         unsafe { *self.buf.get_unchecked(self.head & self.mask) }
     }
 }
@@ -211,11 +211,13 @@ fn extract_simd_minimizers_seq(
     tables: &KmerTables,
     w_eff: usize,
     pos_buf: &mut Vec<u32>,
-    blk: &mut SeedBlock,
+    out_h: &mut Vec<u64>,
+    out_p: &mut Vec<u32>,
+    out_st: &mut Vec<i8>,
 ) {
     let k = tables.k;
     let win_bp = k + w_eff - 1;
-    let before = blk.hashes.len();
+    let before = out_h.len();
     let mut i = 0usize;
     let n = seq.len();
     let mut last_short_span: Option<(usize, usize)> = None;
@@ -246,9 +248,9 @@ fn extract_simd_minimizers_seq(
             let base_p = span_s as u32;
             for &rel_p in pos_buf.iter() {
                 let (h, st) = tables.eval_nthash_at(span, rel_p as usize);
-                blk.hashes.push(h);
-                blk.positions.push(base_p + rel_p);
-                blk.strands.push(st);
+                out_h.push(h);
+                out_p.push(base_p + rel_p);
+                out_st.push(st);
             }
         } else if span_len >= k {
             last_short_span = Some((span_s, span_e));
@@ -257,7 +259,7 @@ fn extract_simd_minimizers_seq(
         }
     }
 
-    if blk.hashes.len() == before
+    if out_h.len() == before
         && let Some((ss, se)) = last_short_span
     {
         let span = &seq[ss..se];
@@ -275,22 +277,90 @@ fn extract_simd_minimizers_seq(
             }
         }
         if any {
-            blk.hashes.push(best_h);
-            blk.positions.push(best_p);
-            blk.strands.push(best_st);
+            out_h.push(best_h);
+            out_p.push(best_p);
+            out_st.push(best_st);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) fn extract_open_syncmers_seq(
+pub(crate) fn extract_minimizers_seq(
     seq: &[u8],
-    s_tab: &KmerTables,
-    k_tab: &KmerTables,
+    tables: &KmerTables,
+    w_eff: usize,
     deque: &mut RingDeque,
     pos_buf: &mut Vec<u32>,
     out_h: &mut Vec<u64>,
     out_p: &mut Vec<u32>,
+    out_st: &mut Vec<i8>,
+) -> usize {
+    let k = tables.k;
+    let before = out_h.len();
+    if seq.len() < k || k == 0 {
+        return 0;
+    }
+    let use_simd_dna = tables.hasher_kind == HASHER_SEQ
+        && tables.n_syms == 4
+        && k <= 32
+        && w_eff >= 2
+        && (!tables.canonical || (k + w_eff - 1) % 2 == 1);
+    if w_eff == 1 {
+        tables.for_each_kmer(seq, |pos, h, st, is_reset| {
+            if !is_reset {
+                out_h.push(h);
+                out_p.push(pos);
+                out_st.push(st);
+            }
+        });
+    } else if use_simd_dna {
+        extract_simd_minimizers_seq(seq, tables, w_eff, pos_buf, out_h, out_p, out_st);
+    } else {
+        deque.clear();
+        let mut kmer_cnt = 0usize;
+        let mut last_emitted = u32::MAX;
+        let w_u32 = w_eff as u32;
+        tables.for_each_kmer(seq, |pos, h, st, is_reset| {
+            if is_reset {
+                kmer_cnt = 0;
+                deque.clear();
+            } else {
+                deque.push_minimizer(h, pos, st, w_u32);
+                kmer_cnt += 1;
+                if kmer_cnt >= w_eff {
+                    let f = deque.front();
+                    if f.pos != last_emitted {
+                        out_h.push(f.hash);
+                        out_p.push(f.pos);
+                        out_st.push(f.strand);
+                        last_emitted = f.pos;
+                    }
+                }
+            }
+        });
+        if kmer_cnt > 0 && kmer_cnt < w_eff && out_h.len() == before {
+            let f = deque.front();
+            out_h.push(f.hash);
+            out_p.push(f.pos);
+            out_st.push(f.strand);
+        }
+    }
+    out_h.len() - before
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn extract_closed_syncmers_seq(
+    seq: &[u8],
+    s_tab: &KmerTables,
+    k_tab: &KmerTables,
+    deque: &mut RingDeque,
+    s_ring: &mut Vec<u64>,
+    pos_buf: &mut Vec<u32>,
+    out_h: &mut Vec<u64>,
+    out_p: &mut Vec<u32>,
+    out_st: &mut Vec<i8>,
 ) -> usize {
     let k = k_tab.k;
     let s = s_tab.k;
@@ -299,7 +369,7 @@ pub(super) fn extract_open_syncmers_seq(
     }
     let start_len = out_h.len();
 
-    if k_tab.hasher_kind == HASHER_SEQ && k_tab.n_syms == 4 && k <= 32 {
+    if !k_tab.canonical && k_tab.hasher_kind == HASHER_SEQ && k_tab.n_syms == 4 && k <= 32 {
         let w_sync = k - s + 1;
         let mut i = 0usize;
         let n = seq.len();
@@ -324,99 +394,222 @@ pub(super) fn extract_open_syncmers_seq(
                     let (h, _) = k_tab.eval_nthash_at(span, rel_p as usize);
                     out_h.push(h);
                     out_p.push(base_p + rel_p);
+                    out_st.push(1i8);
                 }
             }
         }
         return out_h.len() - start_len;
     }
 
-    let m = (k - s + 1) as u32;
+    let m_usize = k - s + 1;
+    let m = m_usize as u32;
+    if k_tab.canonical && s_ring.len() < m_usize {
+        s_ring.resize(m_usize, 0);
+    }
     deque.clear();
+    let mut s_step = 0usize;
 
     if k_tab.hasher_kind == HASHER_SEQ {
         let mut s_fwd = 0u64;
+        let mut s_rev = 0u64;
         let mut s_valid = 0usize;
         let mut k_fwd = 0u64;
+        let mut k_rev = 0u64;
         let mut k_valid = 0usize;
 
-        for j in 0..seq.len() {
-            let b_in = unsafe { *seq.get_unchecked(j) } as usize;
-            let seed_in = k_tab.seed_lut[b_in];
-            if seed_in == 0 {
-                s_fwd = 0;
-                s_valid = 0;
-                k_fwd = 0;
-                k_valid = 0;
-                deque.clear();
-                continue;
+        if k_tab.canonical {
+            for j in 0..seq.len() {
+                let b_in = unsafe { *seq.get_unchecked(j) } as usize;
+                let seed_in = k_tab.seed_lut[b_in];
+                if seed_in == 0 {
+                    s_fwd = 0;
+                    s_rev = 0;
+                    s_valid = 0;
+                    k_fwd = 0;
+                    k_rev = 0;
+                    k_valid = 0;
+                    s_step = 0;
+                    deque.clear();
+                    continue;
+                }
+                if s_valid < s {
+                    s_fwd = srol1(s_fwd) ^ seed_in;
+                    s_rev ^= srol(s_tab.comp_seed_lut[b_in], s_valid);
+                    s_valid += 1;
+                } else {
+                    let bs_out = unsafe { *seq.get_unchecked(j - s) } as usize;
+                    s_fwd = srol1(s_fwd) ^ s_tab.seed_srol_k[bs_out] ^ seed_in;
+                    s_rev = sror1(s_rev ^ s_tab.comp_seed_lut[bs_out]) ^ s_tab.comp_srol_km1[b_in];
+                }
+                if k_valid < k {
+                    k_fwd = srol1(k_fwd) ^ seed_in;
+                    k_rev ^= srol(k_tab.comp_seed_lut[b_in], k_valid);
+                    k_valid += 1;
+                } else {
+                    let bk_out = unsafe { *seq.get_unchecked(j - k) } as usize;
+                    k_fwd = srol1(k_fwd) ^ k_tab.seed_srol_k[bk_out] ^ seed_in;
+                    k_rev = sror1(k_rev ^ k_tab.comp_seed_lut[bk_out]) ^ k_tab.comp_srol_km1[b_in];
+                }
+                if s_valid >= s {
+                    let s_pos = (j + 1 - s) as u32;
+                    let s_h = s_fwd.wrapping_add(s_rev);
+                    s_ring[s_step % m_usize] = s_h;
+                    s_step += 1;
+                    deque.push_minimizer(s_h, s_pos, 1, m);
+                    if k_valid >= k {
+                        let min_h = deque.front().hash;
+                        let first_h = s_ring[(s_step - m_usize) % m_usize];
+                        if first_h == min_h || s_h == min_h {
+                            let st = if k_fwd < k_rev {
+                                1i8
+                            } else if k_rev < k_fwd {
+                                -1i8
+                            } else {
+                                0i8
+                            };
+                            out_h.push(k_fwd.wrapping_add(k_rev));
+                            out_p.push((j + 1 - k) as u32);
+                            out_st.push(st);
+                        }
+                    }
+                }
             }
-            if s_valid < s {
-                s_fwd = srol1(s_fwd) ^ seed_in;
-                s_valid += 1;
-            } else {
-                let bs_out = unsafe { *seq.get_unchecked(j - s) } as usize;
-                s_fwd = srol1(s_fwd) ^ s_tab.seed_srol_k[bs_out] ^ seed_in;
-            }
-
-            if k_valid < k {
-                k_fwd = srol1(k_fwd) ^ seed_in;
-                k_valid += 1;
-            } else {
-                let bk_out = unsafe { *seq.get_unchecked(j - k) } as usize;
-                k_fwd = srol1(k_fwd) ^ k_tab.seed_srol_k[bk_out] ^ seed_in;
-            }
-
-            if s_valid >= s {
-                let s_pos = (j + 1 - s) as u32;
-                deque.push_minimizer(s_fwd, s_pos, 1, m);
-                if k_valid >= k {
-                    let k_pos = (j + 1 - k) as u32;
-                    let min_s_pos = deque.front().pos;
-                    if min_s_pos == k_pos || min_s_pos == s_pos {
-                        out_h.push(k_fwd);
-                        out_p.push(k_pos);
+        } else {
+            for j in 0..seq.len() {
+                let b_in = unsafe { *seq.get_unchecked(j) } as usize;
+                let seed_in = k_tab.seed_lut[b_in];
+                if seed_in == 0 {
+                    s_fwd = 0;
+                    s_valid = 0;
+                    k_fwd = 0;
+                    k_valid = 0;
+                    deque.clear();
+                    continue;
+                }
+                if s_valid < s {
+                    s_fwd = srol1(s_fwd) ^ seed_in;
+                    s_valid += 1;
+                } else {
+                    let bs_out = unsafe { *seq.get_unchecked(j - s) } as usize;
+                    s_fwd = srol1(s_fwd) ^ s_tab.seed_srol_k[bs_out] ^ seed_in;
+                }
+                if k_valid < k {
+                    k_fwd = srol1(k_fwd) ^ seed_in;
+                    k_valid += 1;
+                } else {
+                    let bk_out = unsafe { *seq.get_unchecked(j - k) } as usize;
+                    k_fwd = srol1(k_fwd) ^ k_tab.seed_srol_k[bk_out] ^ seed_in;
+                }
+                if s_valid >= s {
+                    let s_pos = (j + 1 - s) as u32;
+                    deque.push_minimizer(s_fwd, s_pos, 1, m);
+                    if k_valid >= k {
+                        let k_pos = (j + 1 - k) as u32;
+                        let min_s_pos = deque.front().pos;
+                        if min_s_pos == k_pos || min_s_pos == s_pos {
+                            out_h.push(k_fwd);
+                            out_p.push(k_pos);
+                            out_st.push(1i8);
+                        }
                     }
                 }
             }
         }
     } else {
         let mut s_fwd = 0u64;
+        let mut s_rev = 0u64;
         let mut s_valid = 0usize;
         let mut k_fwd = 0u64;
+        let mut k_rev = 0u64;
         let mut k_valid = 0usize;
         let bpc = k_tab.bpc;
         let s_mask = s_tab.mask;
         let k_mask = k_tab.mask;
+        let s_rev_shift = s_tab.rev_shift;
+        let k_rev_shift = k_tab.rev_shift;
         let n_syms = k_tab.n_syms;
         let hk = k_tab.hasher_kind;
 
-        for (j, &b_u8) in seq.iter().enumerate() {
-            let val = k_tab.lut[b_u8 as usize];
-            if val >= n_syms {
-                s_fwd = 0;
-                s_valid = 0;
-                k_fwd = 0;
-                k_valid = 0;
-                deque.clear();
-                continue;
+        if k_tab.canonical {
+            for (j, &b_u8) in seq.iter().enumerate() {
+                let b = b_u8 as usize;
+                let val = k_tab.lut[b];
+                if val >= n_syms {
+                    s_fwd = 0;
+                    s_rev = 0;
+                    s_valid = 0;
+                    k_fwd = 0;
+                    k_rev = 0;
+                    k_valid = 0;
+                    s_step = 0;
+                    deque.clear();
+                    continue;
+                }
+                let comp = u64::from(k_tab.comp_lut[b]);
+                s_fwd = ((s_fwd << bpc) & s_mask) | u64::from(val);
+                s_rev = (s_rev >> bpc) | (comp << s_rev_shift);
+                if s_valid < s {
+                    s_valid += 1;
+                }
+                k_fwd = ((k_fwd << bpc) & k_mask) | u64::from(val);
+                k_rev = (k_rev >> bpc) | (comp << k_rev_shift);
+                if k_valid < k {
+                    k_valid += 1;
+                }
+                if s_valid >= s {
+                    let s_pos = (j + 1 - s) as u32;
+                    let s_h = mix_int(s_fwd.min(s_rev), hk);
+                    s_ring[s_step % m_usize] = s_h;
+                    s_step += 1;
+                    deque.push_minimizer(s_h, s_pos, 1, m);
+                    if k_valid >= k {
+                        let min_h = deque.front().hash;
+                        let first_h = s_ring[(s_step - m_usize) % m_usize];
+                        if first_h == min_h || s_h == min_h {
+                            let (raw_k, st) = if k_fwd < k_rev {
+                                (k_fwd, 1i8)
+                            } else if k_rev < k_fwd {
+                                (k_rev, -1i8)
+                            } else {
+                                (k_fwd, 0i8)
+                            };
+                            out_h.push(mix_int(raw_k, hk));
+                            out_p.push((j + 1 - k) as u32);
+                            out_st.push(st);
+                        }
+                    }
+                }
             }
-            s_fwd = ((s_fwd << bpc) & s_mask) | u64::from(val);
-            if s_valid < s {
-                s_valid += 1;
-            }
-            k_fwd = ((k_fwd << bpc) & k_mask) | u64::from(val);
-            if k_valid < k {
-                k_valid += 1;
-            }
-            if s_valid >= s {
-                let s_pos = (j + 1 - s) as u32;
-                deque.push_minimizer(mix_int(s_fwd, hk), s_pos, 1, m);
-                if k_valid >= k {
-                    let k_pos = (j + 1 - k) as u32;
-                    let min_s_pos = deque.front().pos;
-                    if min_s_pos == k_pos || min_s_pos == s_pos {
-                        out_h.push(mix_int(k_fwd, hk));
-                        out_p.push(k_pos);
+        } else {
+            for (j, &b_u8) in seq.iter().enumerate() {
+                let val = k_tab.lut[b_u8 as usize];
+                if val >= n_syms {
+                    s_fwd = 0;
+                    s_valid = 0;
+                    k_fwd = 0;
+                    k_valid = 0;
+                    deque.clear();
+                    continue;
+                }
+                s_fwd = ((s_fwd << bpc) & s_mask) | u64::from(val);
+                if s_valid < s {
+                    s_valid += 1;
+                }
+                k_fwd = ((k_fwd << bpc) & k_mask) | u64::from(val);
+                if k_valid < k {
+                    k_valid += 1;
+                }
+                if s_valid >= s {
+                    let s_pos = (j + 1 - s) as u32;
+                    deque.push_minimizer(mix_int(s_fwd, hk), s_pos, 1, m);
+                    if k_valid >= k {
+                        let k_pos = (j + 1 - k) as u32;
+                        let min_s_pos = deque.front().pos;
+                        if min_s_pos == k_pos || min_s_pos == s_pos {
+                            out_h.push(mix_int(k_fwd, hk));
+                            out_p.push(k_pos);
+                            out_st.push(1i8);
+                        }
                     }
                 }
             }
@@ -473,12 +666,6 @@ pub unsafe extern "C" fn bl_extract_minimizers(
             comp_seed_lut_ptr,
         )
     };
-    let use_simd_dna = tables.hasher_kind == HASHER_SEQ
-        && tables.n_syms == 4
-        && k <= 32
-        && w_eff >= 2
-        && (!tables.canonical || (k + w_eff - 1) % 2 == 1);
-
     let tiles = kmer_base_tiles(&seqs);
     let tile_results = parallel_map(tiles.len(), |ti| {
         let (s_idx, e_idx) = tiles[ti];
@@ -494,50 +681,17 @@ pub unsafe extern "C" fn bl_extract_minimizers(
 
         for i in s_idx..e_idx {
             let seq = unsafe { seqs.seq_slice(i) };
-            let before = blk.hashes.len();
-            if seq.len() >= k {
-                if w_eff == 1 {
-                    tables.for_each_kmer(seq, |pos, h, st, is_reset| {
-                        if !is_reset {
-                            blk.hashes.push(h);
-                            blk.positions.push(pos);
-                            blk.strands.push(st);
-                        }
-                    });
-                } else if use_simd_dna {
-                    extract_simd_minimizers_seq(seq, &tables, w_eff, &mut pos_buf, &mut blk);
-                } else {
-                    deque.clear();
-                    let mut kmer_cnt = 0usize;
-                    let mut last_emitted = u32::MAX;
-                    let w_u32 = w_eff as u32;
-                    tables.for_each_kmer(seq, |pos, h, st, is_reset| {
-                        if is_reset {
-                            kmer_cnt = 0;
-                            deque.clear();
-                        } else {
-                            deque.push_minimizer(h, pos, st, w_u32);
-                            kmer_cnt += 1;
-                            if kmer_cnt >= w_eff {
-                                let f = deque.front();
-                                if f.pos != last_emitted {
-                                    blk.hashes.push(f.hash);
-                                    blk.positions.push(f.pos);
-                                    blk.strands.push(f.strand);
-                                    last_emitted = f.pos;
-                                }
-                            }
-                        }
-                    });
-                    if kmer_cnt > 0 && kmer_cnt < w_eff && blk.hashes.len() == before {
-                        let f = deque.front();
-                        blk.hashes.push(f.hash);
-                        blk.positions.push(f.pos);
-                        blk.strands.push(f.strand);
-                    }
-                }
-            }
-            tile_lens.push((blk.hashes.len() - before) as i32);
+            let cnt = extract_minimizers_seq(
+                seq,
+                &tables,
+                w_eff,
+                &mut deque,
+                &mut pos_buf,
+                &mut blk.hashes,
+                &mut blk.positions,
+                &mut blk.strands,
+            );
+            tile_lens.push(cnt as i32);
         }
         (blk, tile_lens)
     });
@@ -551,11 +705,14 @@ pub unsafe extern "C" fn bl_extract_syncmers(
     seqs: BlSeqsView,
     k: usize,
     s: usize,
+    canonical_flag: u8,
     hasher_kind: u8,
     n_syms: u8,
     bits_per_char: u8,
     lut_ptr: *const u8,
+    comp_lut_ptr: *const u8,
     seed_lut_ptr: *const u64,
+    comp_seed_lut_ptr: *const u64,
     out: *mut BlSeedsResult,
 ) {
     if out.is_null() {
@@ -566,30 +723,31 @@ pub unsafe extern "C" fn bl_extract_syncmers(
         unsafe { *out = BlSeedsResult::empty(n_seqs) };
         return;
     }
+    let canonical = canonical_flag != 0;
     let s_tab = unsafe {
         KmerTables::from_ptrs(
             hasher_kind,
-            false,
+            canonical,
             s,
             n_syms,
             bits_per_char,
             lut_ptr,
-            core::ptr::null(),
+            comp_lut_ptr,
             seed_lut_ptr,
-            core::ptr::null(),
+            comp_seed_lut_ptr,
         )
     };
     let k_tab = unsafe {
         KmerTables::from_ptrs(
             hasher_kind,
-            false,
+            canonical,
             k,
             n_syms,
             bits_per_char,
             lut_ptr,
-            core::ptr::null(),
+            comp_lut_ptr,
             seed_lut_ptr,
-            core::ptr::null(),
+            comp_seed_lut_ptr,
         )
     };
     let m = k - s + 1;
@@ -605,20 +763,22 @@ pub unsafe extern "C" fn bl_extract_syncmers(
         let mut blk = SeedBlock::with_capacity(est);
         let mut tile_lens = Vec::with_capacity(e_idx - s_idx);
         let mut deque = RingDeque::with_window(m);
+        let mut s_ring = Vec::new();
         let mut pos_buf: Vec<u32> = Vec::new();
 
         for i in s_idx..e_idx {
             let seq = unsafe { seqs.seq_slice(i) };
-            let cnt = extract_open_syncmers_seq(
+            let cnt = extract_closed_syncmers_seq(
                 seq,
                 &s_tab,
                 &k_tab,
                 &mut deque,
+                &mut s_ring,
                 &mut pos_buf,
                 &mut blk.hashes,
                 &mut blk.positions,
+                &mut blk.strands,
             );
-            blk.strands.resize(blk.hashes.len(), 1i8);
             tile_lens.push(cnt as i32);
         }
         (blk, tile_lens)

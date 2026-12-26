@@ -24,8 +24,28 @@ class BlAssembleCfg(ctypes.Structure):
     )
 
 
+class BlMdbgCfg(ctypes.Structure):
+    r"""C-ABI configuration struct for `bl_assemble_mdbg`."""
+
+    _fields_ = (
+        ("k", ctypes.c_size_t),
+        ("seed_k", ctypes.c_size_t),
+        ("seed_param", ctypes.c_size_t),
+        ("seeder_kind", ctypes.c_uint8),
+        ("hasher_kind", ctypes.c_uint8),
+        ("homopolymer_compress", ctypes.c_uint8),
+        ("canonical", ctypes.c_uint8),
+        ("min_count", ctypes.c_uint32),
+        ("min_base_qual", ctypes.c_uint8),
+        ("has_colors", ctypes.c_uint8),
+        ("num_colors", ctypes.c_int32),
+        ("max_tip_len", ctypes.c_size_t),
+        ("min_depth", ctypes.c_float),
+    )
+
+
 class BlAssembleResult(ctypes.Structure):
-    r"""C-ABI output struct for `bl_assemble_cdbg`."""
+    r"""C-ABI output struct for `bl_assemble_cdbg` and `bl_assemble_mdbg`."""
 
     _fields_ = (
         ("n_unitigs", ctypes.c_size_t),
@@ -39,6 +59,7 @@ class BlAssembleResult(ctypes.Structure):
         ("targets", BlBuf),
         ("src_revs", BlBuf),
         ("tgt_revs", BlBuf),
+        ("link_overlaps", BlBuf),
         ("cs_colors", BlBuf),
         ("cs_offsets", BlBuf),
         ("cs_lengths", BlBuf),
@@ -85,6 +106,20 @@ class NativeAssembly:
                 None,
             ),
             (
+                "bl_assemble_mdbg",
+                [
+                    BlSeqsView,
+                    vp,
+                    sz,
+                    vp,
+                    sz,
+                    *[vp] * 5,
+                    ctypes.POINTER(BlMdbgCfg),
+                    ctypes.POINTER(BlAssembleResult),
+                ],
+                None,
+            ),
+            (
                 "bl_assembly_spell_walks",
                 [ctypes.POINTER(BlSpellWalksView), ctypes.POINTER(BlAllelesResult)],
                 None,
@@ -95,6 +130,45 @@ class NativeAssembly:
     def _lib(cls) -> ctypes.CDLL:
         lib = Native.lib()
         return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
+
+    @staticmethod
+    def _unpack_result(
+        res: BlAssembleResult,
+    ) -> tuple[
+        int,
+        Types.UInt8Array,
+        Types.Int32Array,
+        Types.Int32Array,
+        Types.UInt32Array,
+        Types.Float32Array,
+        Types.UInt32Array,
+        Types.Int32Array,
+        Types.Int32Array,
+        Types.UInt8Array,
+        Types.UInt8Array,
+        Types.Int32Array,
+        Types.Int32Array,
+        Types.Int32Array,
+        Types.Int32Array,
+    ]:
+        t = Native.take_array
+        return (
+            int(res.n_unitigs),
+            t(res.seqs, np.uint8),
+            t(res.seq_offsets, np.int32),
+            t(res.seq_lengths, np.int32),
+            t(res.kmer_counts, np.uint32),
+            t(res.depths, np.float32),
+            t(res.color_ids, np.uint32),
+            t(res.sources, np.int32),
+            t(res.targets, np.int32),
+            t(res.src_revs, np.uint8),
+            t(res.tgt_revs, np.uint8),
+            t(res.link_overlaps, np.int32),
+            t(res.cs_colors, np.int32),
+            t(res.cs_offsets, np.int32),
+            t(res.cs_lengths, np.int32),
+        )
 
     @classmethod
     def assemble_cdbg(
@@ -126,6 +200,7 @@ class NativeAssembly:
         Types.Int32Array,
         Types.Int32Array,
         Types.Int32Array,
+        Types.Int32Array,
     ]:
         has_q = quals is not None and len(quals) > 0
         q_c = np.ascontiguousarray(quals, dtype=np.uint8).ravel() if has_q else Types.EMPTY_U8
@@ -152,23 +227,81 @@ class NativeAssembly:
             ctypes.byref(cfg),
             ctypes.byref(res),
         )
-        t = Native.take_array
-        return (
-            int(res.n_unitigs),
-            t(res.seqs, np.uint8),
-            t(res.seq_offsets, np.int32),
-            t(res.seq_lengths, np.int32),
-            t(res.kmer_counts, np.uint32),
-            t(res.depths, np.float32),
-            t(res.color_ids, np.uint32),
-            t(res.sources, np.int32),
-            t(res.targets, np.int32),
-            t(res.src_revs, np.uint8),
-            t(res.tgt_revs, np.uint8),
-            t(res.cs_colors, np.int32),
-            t(res.cs_offsets, np.int32),
-            t(res.cs_lengths, np.int32),
+        return cls._unpack_result(res)
+
+    @classmethod
+    def assemble_mdbg(
+        cls,
+        seqs: Any,
+        *,
+        alphabet: Any,
+        seq_hasher: Any,
+        hasher_kind: int,
+        seeder_kind: int,
+        k: int,
+        seed_k: int,
+        seed_param: int,
+        homopolymer_compress: bool,
+        min_count: int,
+        min_base_qual: int,
+        canonical: bool,
+        max_tip_len: int,
+        min_depth: float,
+        quals: Types.UInt8Array | None = None,
+        seq_colors: Types.Int32Array | None = None,
+        num_colors: int = 0,
+    ) -> tuple[
+        int,
+        Types.UInt8Array,
+        Types.Int32Array,
+        Types.Int32Array,
+        Types.UInt32Array,
+        Types.Float32Array,
+        Types.UInt32Array,
+        Types.Int32Array,
+        Types.Int32Array,
+        Types.UInt8Array,
+        Types.UInt8Array,
+        Types.Int32Array,
+        Types.Int32Array,
+        Types.Int32Array,
+        Types.Int32Array,
+    ]:
+        has_q = quals is not None and len(quals) > 0
+        q_c = np.ascontiguousarray(quals, dtype=np.uint8).ravel() if has_q else Types.EMPTY_U8
+        has_c = seq_colors is not None and len(seq_colors) > 0
+        sc_c = np.ascontiguousarray(seq_colors, dtype=np.int32).ravel() if has_c else Types.EMPTY_I32
+        cfg = BlMdbgCfg(
+            k=int(k),
+            seed_k=int(seed_k),
+            seed_param=int(seed_param),
+            seeder_kind=int(seeder_kind),
+            hasher_kind=int(hasher_kind),
+            homopolymer_compress=int(bool(homopolymer_compress)),
+            canonical=int(bool(canonical)),
+            min_count=max(1, int(min_count)),
+            min_base_qual=max(0, min(93, int(min_base_qual))),
+            has_colors=int(has_c),
+            num_colors=int(num_colors),
+            max_tip_len=max(0, int(max_tip_len)),
+            min_depth=float(min_depth),
         )
+        res = BlAssembleResult()
+        cls._lib().bl_assemble_mdbg(
+            Native.seqs_view(seqs),
+            Native.ptr(q_c) if has_q else 0,
+            len(q_c) if has_q else 0,
+            Native.ptr(sc_c) if has_c else 0,
+            len(sc_c) if has_c else 0,
+            Native.ptr(alphabet.kmer_lut),
+            Native.ptr(alphabet.comp_kmer_lut),
+            Native.ptr(alphabet.complement_lut),
+            Native.ptr(seq_hasher.seed_lut) if hasher_kind == 0 else 0,
+            Native.ptr(seq_hasher.comp_seed_lut) if (hasher_kind == 0 and canonical) else 0,
+            ctypes.byref(cfg),
+            ctypes.byref(res),
+        )
+        return cls._unpack_result(res)
 
     @classmethod
     def spell_walks(

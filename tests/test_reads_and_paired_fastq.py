@@ -1,5 +1,8 @@
 """Tests for unified `Reads` metadata, paired-end lockstep `FastqReader` + Bloom sieve, and template `Pseudoaligner`."""
 
+import gzip
+from compression import zstd
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -7,13 +10,15 @@ import pytest
 
 from baclib.coloring import EquivalenceClasses
 from baclib.hashing import BloomFilter
+from baclib.io.auto import BioIO
 from baclib.io.bacz import BaczWriter
+from baclib.io.base import PeekableReader
 from baclib.io.fastq import FastqReader, FastqWriter
 from baclib.io.store import BatchStore
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder, Pseudoaligner, SeedColorer
-from baclib.seq.models import Seqs
+from baclib.seq.models import Features, Seqs
 from baclib.seq.reads import PairOrientation, Read, ReadChemistry, ReadMate, Reads, ReadTrimmer
 
 
@@ -229,3 +234,94 @@ def test_template_pseudoaligner_intersect_vs_pool_and_streaming_deconvolve(tmp_p
     ecs_chunked = Pseudoaligner(min_fraction=0.8, pair_mode="intersect")(seeder(pe_all), index)
     assert ecs_chunked.n_queries == 200 and ecs_chunked.n_mapped == 100
     assert np.allclose(ecs_chunked.deconvolve(bic_prune=True).proportions, [0.7, 0.3, 0.0], atol=0.02)
+
+
+def test_interleaved_auto_detection_and_bioio_paired_iter_batches(tmp_path: Path) -> None:
+    s1, s2, s3, s4 = b"ATGCGTACGTAGCTAG", b"GCTAGCTACGTACGCA", b"TTGGCCAATTGGCCAA", b"CCAATTGGCCAATTGG"
+    q = b"I" * 16
+    sra_inter = (
+        b"@SRR33236245.1 1 length=16\n" + s1 + b"\n+\n" + q + b"\n"
+        b"@SRR33236245.1 2 length=16\n" + s2 + b"\n+\n" + q + b"\n"
+        b"@SRR33236245.2 1 length=16\n" + s3 + b"\n+\n" + q + b"\n"
+        b"@SRR33236245.2 2 length=16\n" + s4 + b"\n+\n" + q + b"\n"
+    )
+    want_ids = [b"SRR33236245.1", b"SRR33236245.1", b"SRR33236245.2", b"SRR33236245.2"]
+
+    with FastqReader.from_bytes(sra_inter) as rdr:
+        assert rdr.is_paired is True
+        loaded = rdr.load()
+    assert loaded.n_pairs == 2 and loaded.ids.tolist() == want_ids
+    with FastqReader.from_bytes(sra_inter, interleaved=False) as rdr_se:
+        assert rdr_se.is_paired is False and rdr_se.load().n_pairs == 0
+
+    for ext, payload in (
+        (".fq", sra_inter),
+        (".fq.gz", gzip.compress(sra_inter)),
+        (".fq.zst", zstd.compress(sra_inter)),
+    ):
+        p = tmp_path / f"sra_inter{ext}"
+        p.write_bytes(payload)
+        with FastqReader.from_file(p) as rdr:
+            assert rdr.is_paired is True and rdr.load().n_pairs == 2
+        with FastqReader.from_file(p) as rdr:
+            chunks = list(rdr.iter_batches(batch_size=2))
+        assert [len(c) for c in chunks] == [2, 2] and Reads.concat(chunks).n_pairs == 2
+        assert BioIO.read_reads(p).n_pairs == 2
+
+    with PeekableReader(BytesIO(sra_inter)) as pr:
+        streamed_auto = Reads.concat(BioIO.iter_batches(pr, Reads, batch_size=2))
+    assert streamed_auto.n_pairs == 2 and streamed_auto.ids.tolist() == want_ids
+
+    # Positive & negative auto-detection edge cases
+    sra_se_4 = b"".join(f"@SRR999.{i} {i} length=16\n{s1.decode()}\n+\n{q.decode()}\n".encode() for i in range(1, 5))
+    sra_se_2 = b"".join(f"@SRR999.{i} {i} length=16\n{s1.decode()}\n+\n{q.decode()}\n".encode() for i in range(1, 3))
+    sra_dot = (
+        b"@SRR999.1.1\n" + s1 + b"\n+\n" + q + b"\n@SRR999.1.2\n" + s2 + b"\n+\n" + q + b"\n"
+        b"@SRR999.2.1\n" + s3 + b"\n+\n" + q + b"\n@SRR999.2.2\n" + s4 + b"\n+\n" + q + b"\n"
+    )
+    casava_ok = (
+        b"@inst:1 1:N:0:ATCG\n" + s1 + b"\n+\n" + q + b"\n@inst:1 2:N:0:ATCG\n" + s2 + b"\n+\n" + q + b"\n"
+        b"@inst:2 1:N:0:ATCG\n" + s3 + b"\n+\n" + q + b"\n@inst:2 2:N:0:ATCG\n" + s4 + b"\n+\n" + q + b"\n"
+    )
+    casava_dup = b"@inst:1 1:N:0:ATCG\n" + s1 + b"\n+\n" + q + b"\n@inst:1 1:N:0:ATCG\n" + s2 + b"\n+\n" + q + b"\n"
+    sim_dup = b"".join(b"@sim\n" + s1 + b"\n+\n" + q + b"\n" for _ in range(4))
+    slash_one = b"@rA/1\n" + s1 + b"\n+\n" + q + b"\n@rA/2\n" + s2 + b"\n+\n" + q + b"\n"
+    at_qual = b"@r1\n" + s1 + b"\n+\n" + b"@" * 16 + b"\n@r2\n" + s2 + b"\n+\n" + b"@" * 16 + b"\n"
+    odd_hybrid = sra_inter + b"@orphan\n" + s1 + b"\n+\n" + q + b"\n"
+
+    assert FastqReader.parse_bytes(sra_se_4).n_pairs == 0
+    assert FastqReader.parse_bytes(sra_se_2).n_pairs == 0
+    assert FastqReader.parse_bytes(sra_dot).n_pairs == 2
+    assert FastqReader.parse_bytes(casava_ok).n_pairs == 2
+    assert FastqReader.parse_bytes(casava_dup).n_pairs == 0
+    assert FastqReader.parse_bytes(sim_dup).n_pairs == 0
+    assert FastqReader.parse_bytes(slash_one).n_pairs == 1
+    assert FastqReader.parse_bytes(at_qual).n_pairs == 0
+    assert FastqReader.parse_bytes(odd_hybrid).n_pairs == 0 and len(FastqReader.parse_bytes(odd_hybrid)) == 5
+    with pytest.raises(ValueError, match="interleaved"):
+        FastqReader.from_bytes(sra_inter, interleaved="bad")  # type: ignore[arg-type]
+
+    # Paired r2 across BioIO.iter_batches, BioIO.read, and BioIO.open_reader + Bloom sieve
+    p1, p2 = tmp_path / "pair_R1.fq.gz", tmp_path / "pair_R2.fq.gz"
+    r1_b = b"@p0/1\n" + s1 + b"\n+\n" + q + b"\n@p1/1\n" + s3 + b"\n+\n" + q + b"\n"
+    r2_b = b"@p0/2\n" + s2 + b"\n+\n" + q + b"\n@p1/2\n" + s4 + b"\n+\n" + q + b"\n"
+    p1.write_bytes(gzip.compress(r1_b))
+    p2.write_bytes(gzip.compress(r2_b))
+    bf = BloomFilter.from_hashes(
+        MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=11, w=1, canonical=True)(
+            Seqs.from_parts([b"t"], [s1])
+        ).hashes,
+        fpr=1e-3,
+    )
+    pe_chunks = list(BioIO.iter_batches(p1, Reads, r2=p2, batch_size=2, bloom=bf, k=11))
+    assert len(pe_chunks) == 1 and pe_chunks[0].n_pairs == 1 and pe_chunks[0].r1.ids.tolist() == [b"p0"]
+    assert Reads.concat(BioIO.iter_batches(p1, r2=p2, batch_size=2)).n_pairs == 2
+    assert BioIO.read(p1, r2=p2).n_pairs == 2
+    with BioIO.open_reader(p1, r2=p2) as rdr_pe:
+        assert isinstance(rdr_pe, FastqReader) and rdr_pe.is_paired is True and rdr_pe.load().n_pairs == 2
+    with pytest.raises(ValueError, match="BioFormat.FASTQ"):
+        list(BioIO.iter_batches(p1, Reads, r2=p2, fmt="fasta"))
+    with pytest.raises(ValueError, match="expected Reads or Seqs"):
+        list(BioIO.iter_batches(p1, Features, r2=p2))
+    with pytest.raises(ValueError, match="interleaved=True"):
+        list(BioIO.iter_batches(p1, Reads, r2=p2, interleaved=True))

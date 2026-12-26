@@ -11,7 +11,8 @@ Encoding & streaming architecture:
       supported). On write, scores are re-encoded as $\min(Q + \text{offset}, 126)$.
     - **Unified single-end, interleaved, and paired-end (R1 + R2) loading**:
       [`FastqReader`][baclib.io.fastq.FastqReader] reads single-end files (`from_file`), interleaved
-      paired-end files (`interleaved=True`), and lockstep dual-file pairs (`from_paired(r1, r2)`),
+      paired-end files (`interleaved="auto"` by default via a non-destructive 64 KiB header peek, or
+      explicit `interleaved=True`/`False`), and lockstep dual-file pairs (`from_paired(r1, r2)`),
       stamping [`ReadInfo`][baclib.seq.reads.ReadInfo] metadata (`ReadMate`, `PairOrientation`,
       `ReadChemistry`, `IS_LONG`, `RUN_ID`, and adjacent `PAIR_TAG`), validating mate synchronization
       in [Rust](https://www.rust-lang.org/), and stripping trailing `/1` and `/2` suffixes when
@@ -48,7 +49,11 @@ Examples:
     ```
 """
 
+import bz2
+import gzip
+import lzma
 from collections.abc import Buffer, Iterator
+from compression import zstd
 from io import BufferedIOBase, BytesIO, RawIOBase
 from pathlib import Path
 from typing import IO, Any, ClassVar, Literal, Self
@@ -57,7 +62,8 @@ import numpy as np
 
 from baclib._native.io import NativeIO
 from baclib.hashing import BloomFilter
-from baclib.io.base import BaseReader, BaseWriter, BioFormat
+from baclib.io.base import BaseReader, BaseWriter, BioFormat, PeekableReader
+from baclib.io.zstd import SeekableZstdFile
 from baclib.seq.hashing import NtHash2, SeqHasherBase
 from baclib.seq.models import Seq, Seqs
 from baclib.seq.reads import PairOrientation, Read, ReadChemistry, ReadInfo, Reads
@@ -107,6 +113,9 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
     """
 
     type PairSieveMode = Literal["any", "both"]
+    type InterleavedMode = bool | Literal["auto"]
+
+    _AUTO_PEEK_BYTES: ClassVar[int] = 65_536
 
     __slots__ = (
         "_truncate_id",
@@ -131,6 +140,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         "_buf2",
         "_eof",
         "_eof2",
+        "_consumed_any",
         "_rem",
         "_pair_counter",
         "_wrap_r1",
@@ -142,7 +152,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         handle: IO[bytes] | BufferedIOBase | RawIOBase,
         *,
         handle_r2: IO[bytes] | BufferedIOBase | RawIOBase | None = None,
-        interleaved: bool = False,
+        interleaved: InterleavedMode = "auto",
         validate_mates: bool = True,
         orientation: PairOrientation = PairOrientation.FR,
         chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
@@ -164,7 +174,10 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         Args:
             handle: Open binary stream yielding uncompressed FASTQ bytes (R1 in dual-stream mode).
             handle_r2: Second binary stream for lockstep R2 reads.
-            interleaved: Interpret `handle` as interleaved R1/R2 pairs.
+            interleaved: Single-stream interleaved pairing mode. `"auto"` performs a non-destructive
+                64 KiB header peek (up to 16 records) when `handle_r2` is `None` to detect
+                interleaved R1/R2 pairs (and resolves to dual-stream paired when `handle_r2` is
+                provided); `True` or `False` forces the exact mode.
             validate_mates: Verify mate counts and mate IDs in paired mode.
             orientation: Expected library pair orientation stamped on paired reads.
             chemistry: Sequencing chemistry stamped in `ReadInfo`.
@@ -186,12 +199,14 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
             chunk_size: Incremental streaming buffer size in bytes.
 
         Raises:
-            ValueError: If `phred_offset`, `pair_mode`, `interleaved` with `handle_r2`, or $k$-mer
-                parameters are invalid.
+            ValueError: If `phred_offset`, `pair_mode`, `interleaved`, `interleaved=True` with
+                `handle_r2`, or $k$-mer parameters are invalid.
         """
         if phred_offset not in (33, 64):
             raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
-        if handle_r2 is not None and interleaved:
+        if not isinstance(interleaved, bool) and interleaved != "auto":
+            raise ValueError(f"interleaved must be True, False, or 'auto', got {interleaved!r}.")
+        if handle_r2 is not None and interleaved is True:
             raise ValueError("Cannot combine handle_r2 (dual-stream paired) with interleaved=True.")
         if pair_mode not in ("any", "both"):
             raise ValueError(f"pair_mode must be 'any' or 'both', got {pair_mode!r}.")
@@ -202,7 +217,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         self._truncate_id = bool(truncate_id)
         self._uppercase = bool(uppercase)
         self._phred_offset = int(phred_offset)
-        self._interleaved = bool(interleaved)
+        self._interleaved = False
         self._validate_mates = bool(validate_mates)
         self._orientation = PairOrientation(orientation)
         self._chemistry = ReadChemistry(chemistry)
@@ -221,11 +236,14 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         self._buf2 = bytearray()
         self._eof = False
         self._eof2 = handle_r2 is None
+        self._consumed_any = False
         self._rem: Reads | None = None
         self._pair_counter = 0
         self._wrap_r1: tuple[list[bytes], list[bytes], list[bytes]] = ([], [], [])
         self._wrap_r2: tuple[list[bytes], list[bytes], list[bytes]] = ([], [], [])
         super().__init__(handle, chunk_size=chunk_size)
+        if handle_r2 is None:
+            self._interleaved = interleaved if isinstance(interleaved, bool) else self._auto_detect_interleaved()
 
     @property
     def is_paired(self) -> bool:
@@ -248,6 +266,109 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
             return False
         lines = s.splitlines()
         return len(lines) >= 3 and any(ln.startswith(b"+") for ln in lines[1:8])
+
+    @classmethod
+    def _scan_fastq_headers(
+        cls,
+        peek: bytes | bytearray,
+        *,
+        eof: bool,
+        max_records: int = 16,
+    ) -> tuple[list[bytes], int, bool]:
+        try:
+            hdrs, _, _, pos = cls._scan_records(
+                peek, eof=eof, limit=max_records if max_records > 0 else None, return_raw_headers=True
+            )
+        except ValueError:
+            return [], 0, False
+        return [h.strip(b" \t\r") for h in hdrs], pos, True
+
+    @classmethod
+    def _detect_interleaved_bytes(cls, peek: bytes | bytearray, *, eof: bool = False) -> bool:
+        headers, pos, valid = cls._scan_fastq_headers(peek, eof=eof, max_records=16)
+        if not valid or len(headers) < 2:
+            return False
+        n = len(peek)
+        pos_ws = pos
+        while pos_ws < n and peek[pos_ws] in (10, 13, 32, 9):
+            pos_ws += 1
+        at_end = pos_ws >= n
+        if eof and at_end and (len(headers) & 1) != 0:
+            return False
+
+        m = len(headers) // 2
+        used_equal_tok = False
+        tokens: list[bytes] = []
+        for i in range(m):
+            if not headers[2 * i] or not headers[2 * i + 1]:
+                return False
+            tok_a, desc_a = (headers[2 * i].split(None, 1) + [b""])[:2]
+            tok_b, desc_b = (headers[2 * i + 1].split(None, 1) + [b""])[:2]
+            tokens.extend((tok_a, tok_b))
+            if tok_a == tok_b:
+                casava = (
+                    len(desc_a) >= 2
+                    and len(desc_b) >= 2
+                    and desc_a[1] == 58 == desc_b[1]
+                    and 48 <= desc_a[0] <= 57
+                    and 48 <= desc_b[0] <= 57
+                )
+                if casava and (desc_a[0] != 49 or desc_b[0] != 50):
+                    return False
+                used_equal_tok = True
+            elif not (
+                len(tok_a) > 2
+                and tok_a[:-2] == tok_b[:-2]
+                and (
+                    (tok_a.endswith(b"/1") and tok_b.endswith(b"/2"))
+                    or (m >= 2 and tok_a.endswith(b".1") and tok_b.endswith(b".2"))
+                )
+            ):
+                return False
+
+        if m >= 2 and used_equal_tok:
+            if not any(
+                Reads.strip_mate_suffix(tokens[2 * i + 1]) != Reads.strip_mate_suffix(tokens[2 * i + 2])
+                for i in range(m - 1)
+            ):
+                return False
+
+        if eof and not at_end:
+            rem_hdrs, _, rem_valid = cls._scan_fastq_headers(peek[pos_ws:], eof=True, max_records=0)
+            if not rem_valid or ((len(headers) + len(rem_hdrs)) & 1) != 0:
+                return False
+        return True
+
+    def _auto_detect_interleaved(self) -> bool:
+        h = self._handle
+        is_decompressor = isinstance(h, (gzip.GzipFile, bz2.BZ2File, lzma.LZMAFile, zstd.ZstdFile, SeekableZstdFile))
+        if isinstance(h, BytesIO) or (
+            not isinstance(h, PeekableReader) and not is_decompressor and hasattr(h, "seekable") and h.seekable()
+        ):
+            pos = h.tell()
+            sample = h.read(self._AUTO_PEEK_BYTES)
+            eof = len(sample) < self._AUTO_PEEK_BYTES and h.read(1) == b""
+            h.seek(pos)
+            return self._detect_interleaved_bytes(sample, eof=eof)
+
+        is_live_pipe = (
+            not h._is_seekable_raw()
+            if isinstance(h, PeekableReader)
+            else not (is_decompressor or (hasattr(h, "seekable") and h.seekable()))
+        )
+        read1 = getattr(h, "read1", None) if is_live_pipe else None
+        while len(self._buf) < self._AUTO_PEEK_BYTES:
+            req = self._AUTO_PEEK_BYTES - len(self._buf)
+            chunk = read1(req) if callable(read1) else h.read(req)
+            if not chunk:
+                self._eof = True
+                break
+            self._buf.extend(chunk)
+            if is_live_pipe and len(chunk) < req:
+                hdrs, _, _ = self._scan_fastq_headers(self._buf, eof=False, max_records=4)
+                if len(hdrs) >= 2:
+                    break
+        return self._detect_interleaved_bytes(self._buf, eof=self._eof)
 
     @staticmethod
     def _is_native_gz_or_plain_path(src: object) -> Path | None:
@@ -319,20 +440,14 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
 
     # Internal Rust Flag & ReadInfo Builders ---------------------------------------------------------------------------
     def _rust_flags(self, *, force_interleaved: bool = False) -> int:
-        flags = 0
-        if self._truncate_id:
-            flags |= NativeIO.FQ_TRUNC_ID
-        if self._uppercase:
-            flags |= NativeIO.FQ_UPPER
-        if self._interleaved or force_interleaved:
-            flags |= NativeIO.FQ_INTERLEAVED
-        if self._validate_mates:
-            flags |= NativeIO.FQ_VALIDATE_MATES
-        if self._pair_mode == "both":
-            flags |= NativeIO.FQ_REQUIRE_BOTH
-        if self._eff_canon:
-            flags |= NativeIO.FQ_CANONICAL
-        return flags
+        return (
+            (NativeIO.FQ_TRUNC_ID if self._truncate_id else 0)
+            | (NativeIO.FQ_UPPER if self._uppercase else 0)
+            | (NativeIO.FQ_INTERLEAVED if (self._interleaved or force_interleaved) else 0)
+            | (NativeIO.FQ_VALIDATE_MATES if self._validate_mates else 0)
+            | (NativeIO.FQ_REQUIRE_BOTH if self._pair_mode == "both" else 0)
+            | (NativeIO.FQ_CANONICAL if self._eff_canon else 0)
+        )
 
     def _make_read_cfg(self, max_records: int = 0, max_bases: int = 0, *, force_interleaved: bool = False) -> Any:
         flags = self._rust_flags(force_interleaved=force_interleaved)
@@ -439,16 +554,16 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         return parts[0] if parts else b""
 
     @classmethod
-    def _consume_records_from_buffer(
+    def _scan_records(
         cls,
-        buf: bytearray,
+        buf: bytes | bytearray,
         *,
         eof: bool,
-        truncate_id: bool,
-        uppercase: bool,
+        truncate_id: bool = False,
+        uppercase: bool = False,
         limit: int | None = None,
         return_raw_headers: bool = False,
-    ) -> tuple[list[bytes], list[bytes], list[bytes]]:
+    ) -> tuple[list[bytes], list[bytes], list[bytes], int]:
         ids_out: list[bytes] = []
         seqs_out: list[bytes] = []
         quals_out: list[bytes] = []
@@ -542,6 +657,27 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
             quals_out.append(b"".join(qual_chunks) if len(qual_chunks) != 1 else qual_chunks[0])
             pos = q_cur
 
+        return ids_out, seqs_out, quals_out, pos
+
+    @classmethod
+    def _consume_records_from_buffer(
+        cls,
+        buf: bytearray,
+        *,
+        eof: bool,
+        truncate_id: bool,
+        uppercase: bool,
+        limit: int | None = None,
+        return_raw_headers: bool = False,
+    ) -> tuple[list[bytes], list[bytes], list[bytes]]:
+        ids_out, seqs_out, quals_out, pos = cls._scan_records(
+            buf,
+            eof=eof,
+            truncate_id=truncate_id,
+            uppercase=uppercase,
+            limit=limit,
+            return_raw_headers=return_raw_headers,
+        )
         if pos > 0:
             del buf[:pos]
         elif eof:
@@ -679,7 +815,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         uppercase: bool = True,
         phred_offset: int = 33,
         limit: int | None = None,
-        interleaved: bool = False,
+        interleaved: InterleavedMode = "auto",
         validate_mates: bool = True,
         orientation: PairOrientation = PairOrientation.FR,
         chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
@@ -795,6 +931,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                     self._refill_two()
 
     def _pull_chunk_batch(self, max_recs: int = 0, max_bp: int = 0) -> Reads | None:
+        self._consumed_any = True
         if self._rem is not None and len(self._rem) > 0:
             out = self._rem
             self._rem = None
@@ -858,26 +995,20 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                 sub = batch if (pos == 0 and take == n_b) else batch[pos : pos + take]
                 pos += take
                 if acc_n == 0 and take == target:
-                    if pos < n_b:
-                        self._rem = batch[pos:]
-                    yield sub
-                    if self._rem is not None:
-                        batch = self._rem
-                        self._rem = None
-                        pos, n_b = 0, len(batch)
-                    continue
-                acc.append(sub)
-                acc_n += take
-                if acc_n == target:
-                    out = acc[0] if len(acc) == 1 else Reads.concat(acc)
-                    acc.clear()
-                    acc_n = 0
+                    out: Reads | None = sub
+                else:
+                    acc.append(sub)
+                    acc_n += take
+                    out = None if acc_n < target else (acc[0] if len(acc) == 1 else Reads.concat(acc))
+                    if out is not None:
+                        acc.clear()
+                        acc_n = 0
+                if out is not None:
                     if pos < n_b:
                         self._rem = batch[pos:]
                     yield out
                     if self._rem is not None:
-                        batch = self._rem
-                        self._rem = None
+                        batch, self._rem = self._rem, None
                         pos, n_b = 0, len(batch)
         if acc:
             yield acc[0] if len(acc) == 1 else Reads.concat(acc)
@@ -893,7 +1024,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         r"""Load reads from the stream into a contiguous [`Reads`][baclib.seq.reads.Reads] batch with optional `limit` and `max_bases` caps."""
         if (limit is not None and limit <= 0) or (max_bases is not None and max_bases <= 0):
             return Reads.empty().replace(run_names=self._run_names)
-        is_fresh = not self._eof and not self._buf and not self._buf2 and self._rem is None and not self._stream_started
+        is_fresh = not self._consumed_any and self._rem is None and not self._stream_started
         if limit is None and max_bases is None and is_fresh:
             if self._handle_r2 is not None and self._source_path is not None and self._source_path_r2 is not None:
                 res = NativeIO.fastq_read_paired_files(
@@ -904,19 +1035,29 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                 if res[0] == NativeIO.FASTQ_ERR_MATE:
                     raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
                 if res[0] == NativeIO.FASTQ_OK:
+                    self._buf.clear()
+                    self._buf2.clear()
                     self._eof = True
                     self._eof2 = True
+                    self._consumed_any = True
                     return self._tuple_to_reads(res)
             elif self._handle_r2 is None and self._source_path is not None:
                 res = NativeIO.fastq_read_file(str(self._source_path).encode("utf-8"), self._make_read_cfg(0, 0))
                 if res[0] == NativeIO.FASTQ_ERR_MATE:
                     raise ValueError("Paired FASTQ mate mismatch or unequal R1/R2 record counts.")
                 if res[0] == NativeIO.FASTQ_OK:
+                    self._buf.clear()
                     self._eof = True
+                    self._consumed_any = True
                     return self._tuple_to_reads(res)
             elif self._handle_r2 is None:
-                raw_all = self._read_all_bytes()
+                if not self._buf and not self._eof:
+                    raw_all: Buffer = self._read_all_bytes()
+                else:
+                    raw_all = bytes(self._buf) if self._eof else (bytes(self._buf) + bytes(self._read_all_bytes()))
+                    self._buf.clear()
                 self._eof = True
+                self._consumed_any = True
                 if memoryview(raw_all).nbytes < 3_800_000_000:
                     u8 = np.frombuffer(raw_all, dtype=np.uint8)
                     if len(u8) == 0:
