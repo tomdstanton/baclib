@@ -1,45 +1,21 @@
-r"""Collinear anchor chaining (`minimap2`-style concave-gap Rust DP) and `Intervals`-backed ragged SoA containers.
+r"""Collinear anchor chaining (Minimap2-style concave-gap Rust DP) and `Intervals`-backed chain containers.
 
-This module implements parallel collinear anchor chaining ([`Chainer`][baclib.seq.align.chaining.Chainer])
-and its ragged Structure-of-Arrays (SoA) output containers ([`Chain`][baclib.seq.align.chaining.Chain],
-[`Chains`][baclib.seq.align.chaining.Chains]). Chaining groups scattered seed hits from
-[`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder] (in `mode="all"`) or exact matches from
-[`Anchors.from_matches`][baclib.seq.align.anchors.Anchors.from_matches] into globally ordered
-syntenic backbones before base-level alignment in
+Implements parallel collinear anchor chaining ([`Chainer`][baclib.seq.align.chaining.Chainer]) and
+its ragged output containers ([`Chain`][baclib.seq.align.chaining.Chain],
+[`Chains`][baclib.seq.align.chaining.Chains]) in [Rust](https://www.rust-lang.org/) with
+[Rayon](https://github.com/rayon-rs/rayon). Chaining groups scattered seed hits from
+[`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder] (with `mode="all"`) or exact matches from
+[`Anchors.from_matches`][baclib.seq.align.anchors.Anchors.from_matches] into ordered syntenic
+backbones before base-level alignment in
 [`PairwiseAligner.align_chains`][baclib.seq.align.pairwise.PairwiseAligner.align_chains].
 
-In microbial genomics, concave logarithmic gap penalties allow a single collinear chain to bridge
-point substitutions, small indels, and large structural disruptions, such as IS-element insertions,
-prophage integrations, or mobile gene cassettes, across bacterial chromosomes and plasmids without
-fragmenting the alignment.
-
-Dynamic programming recurrence:
-    Within each `(query_index, target_index, strand)` group, anchors are sorted by `(t_pos, q_pos)`
-    and scored via the `minimap2` collinear recurrence (Li, 2018):
-
-    $$
-    f(i) = \max\!\left\{ w_i,\; \max_{\substack{j < i \\ 0 < \Delta x \le D_x,\; 0 < \Delta y \le D_y \\ |\Delta y - \Delta x| \le W}} \bigl(f(j) + \alpha(j, i) - \beta(j, i)\bigr) \right\}
-    $$
-
-    where $\Delta x = t_i - t_j$, $\Delta y = q_i - q_j$, $w_i = \text{span}_i$, the overlap-capped
-    match gain is $\alpha(j, i) = \min(\Delta x, \Delta y, w_i)$, the gap length is
-    $\ell = |\Delta y - \Delta x|$, and the concave logarithmic gap penalty with
-    $\gamma = \text{gap\_scale}$ is:
-
-    $$
-    \beta(j, i) = \begin{cases}
-        0 & \text{if } \ell = 0, \\
-        \left\lfloor \gamma \cdot \bigl(0.01\, w_i\, \ell + 0.5\, \log_2 \max(2, \ell)\bigr) \right\rfloor & \text{if } \ell > 0.
-    \end{cases}
-    $$
-
-    Each primary chain receives a heuristic mapping quality (`MAPQ`) derived from its score $f_1$,
-    the best competing secondary chain score $f_2$, its anchor count $n_a$, and the number of
-    competing secondary chains $n_{\mathrm{sub}}$:
-
-    $$
-    \mathrm{MAPQ} = \operatorname{clamp}_{[0, 60]}\!\left(\operatorname{round}\!\left(40 \left(1 - \frac{\max(0, f_2)}{f_1}\right) \operatorname{clamp}_{[0.2, 1]}\!\left(\frac{n_a}{10}\right) \ln \max(2, f_1) - \frac{10}{\ln 10} \ln \max(1, n_{\mathrm{sub}})\right)\right)
-    $$
+Within each `(query_index, target_index, strand)` group, anchors are sorted by `(t_pos, q_pos)`
+and scored with the [Minimap2](https://github.com/lh3/minimap2) concave-gap dynamic programming
+recurrence (Li, 2018), combining overlap-capped match gains with logarithmic gap penalties scaled
+by `gap_scale`. Concave penalties let a single chain span substitutions, small indels, and larger
+insertions or deletions without fragmenting the backbone. Primary chains receive heuristic
+[Phred-scaled](https://en.wikipedia.org/wiki/Phred_quality_score) MAPQ estimates (0 to 60) derived
+from the primary-to-secondary score gap, anchor count, and number of competing secondary chains.
 
 References:
     - Li, H. (2018). Minimap2: pairwise alignment for nucleotide sequences. *Bioinformatics*,
@@ -47,7 +23,7 @@ References:
 
 Examples:
     Chain seed anchors across two bacterial contigs separated by a 30 bp deletion and inspect
-    primary status, chain coordinates, and `MAPQ`:
+    primary status, chain coordinates, and MAPQ:
 
     ```python
     from baclib.seq.align.anchors import AnchorFinder
@@ -94,7 +70,7 @@ class Chain(View["Chains"]):
 
     Backed by a parent [`Chains`][baclib.seq.align.chaining.Chains] batch, exposing scalar chain
     metadata (`query_index`, `target_index`, `score`, `sub_score`, `mapq`, `query_interval`,
-    `target_interval`, `is_primary`) and zero-copy 1D views of its ordered anchor coordinates
+    `target_interval`, `is_primary`) and zero-copy views of its ordered anchor coordinates
     (`q_pos`, `t_pos`, `spans`).
     """
 
@@ -146,19 +122,19 @@ class Chain(View["Chains"]):
 
     @property
     def q_pos(self) -> Types.Int32Array:
-        r"""Zero-copy 1D array view of anchor query start coordinates (in $5' \to 3'$ oriented query space)."""
+        r"""Zero-copy view of anchor query start coordinates in $5' \to 3'$ oriented query space."""
         off = int(self._batch.offsets[self._index])
         return self._batch.anchor_q_pos[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def t_pos(self) -> Types.Int32Array:
-        r"""Zero-copy 1D array view of anchor target start coordinates."""
+        r"""Zero-copy view of anchor target start coordinates."""
         off = int(self._batch.offsets[self._index])
         return self._batch.anchor_t_pos[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def spans(self) -> Types.UInt16Array:
-        r"""Zero-copy 1D array view of anchor match spans (`k`)."""
+        r"""Zero-copy view of anchor match spans ($k$)."""
         off = int(self._batch.offsets[self._index])
         return self._batch.anchor_spans[off : off + int(self._batch.lengths[self._index])]
 
@@ -168,33 +144,32 @@ class Chain(View["Chains"]):
 
 
 class Chains(RaggedBatch[Chain], MappedBase):
-    r"""Ragged Structure-of-Arrays (SoA) batch container for collinear anchor chains.
+    r"""Ragged batch container for collinear anchor chains.
 
     Packs variable-length ordered anchor backbones (`anchor_q_pos`, `anchor_t_pos`, `anchor_spans`)
     into flat contiguous arrays indexed by per-chain `offsets` and `lengths`, paired with
-    [`Intervals`][baclib.interval.Intervals] spans and `minimap2`-style primary/secondary
-    classifications and `MAPQ` estimates.
+    [`Intervals`][baclib.interval.Intervals] spans and [Minimap2](https://github.com/lh3/minimap2)-style
+    primary/secondary classifications and [Phred-scaled](https://en.wikipedia.org/wiki/Phred_quality_score)
+    MAPQ estimates.
 
     Attributes:
-        query_indices: 1D `uint32` query sequence index per chain.
-        target_indices: 1D `uint32` target sequence index per chain.
-        scores: 1D `int32` optimal collinear DP chain score $f(i_{\mathrm{end}})$.
-        sub_scores: 1D `int32` score of the highest-scoring competing secondary chain on the same
-            query (`0` when no competing secondary chain exists).
-        mapq: 1D `uint8` heuristic Phred-scaled mapping quality in `[0, 60]` (`0` for secondary
-            chains).
+        query_indices: Query sequence index per chain.
+        target_indices: Target sequence index per chain.
+        scores: Optimal collinear DP chain score.
+        sub_scores: Score of the highest-scoring competing secondary chain on the same query (0
+            when none exists).
+        mapq: Heuristic Phred-scaled mapping quality in [0, 60] (0 for secondary chains).
         query_intervals: [`Intervals`][baclib.interval.Intervals] span covered on each query
-            (projected back to forward genomic query coordinates when `queries` lengths were passed
-            to [`Chainer.__call__`][baclib.seq.align.chaining.Chainer.__call__]).
+            (projected back to forward genomic query coordinates when `queries` was passed to
+            [`Chainer.__call__`][baclib.seq.align.chaining.Chainer.__call__]).
         target_intervals: [`Intervals`][baclib.interval.Intervals] span covered on each target.
-        is_primary: 1D boolean mask distinguishing primary chains (`True`) from overlapping
-            secondary chains (`False`).
-        offsets: 1D `int32` start offset of each chain's anchors in the flat anchor arrays.
-        lengths: 1D `int32` number of anchors forming each chain.
-        anchor_q_pos: Flat 1D `int32` anchor query start coordinates in $5' \to 3'$ oriented query
-            space.
-        anchor_t_pos: Flat 1D `int32` anchor target start coordinates in forward target space.
-        anchor_spans: Flat 1D `uint16` anchor match spans (`k`).
+        is_primary: Mask distinguishing primary chains (`True`) from overlapping secondary chains
+            (`False`).
+        offsets: Start offset of each chain's anchors in the flat anchor arrays.
+        lengths: Number of anchors forming each chain.
+        anchor_q_pos: Flat anchor query start coordinates in $5' \to 3'$ oriented query space.
+        anchor_t_pos: Flat anchor target start coordinates in forward target space.
+        anchor_spans: Flat anchor match spans ($k$).
 
     Examples:
         Construct a `Chains` batch from a single `Chain` cursor and convert it to pair-level
@@ -241,9 +216,9 @@ class Chains(RaggedBatch[Chain], MappedBase):
     def to_anchors(self) -> Anchors:
         r"""Convert chains into pair-level consensus [`Anchors`][baclib.seq.align.anchors.Anchors].
 
-        Emits one anchor per chain anchored at its first oriented anchor coordinate with
-        `offset = q_oriented - t_start`, `score = max(0, score)`, and `span` clamped to `uint16`.
-        Useful for feeding chained hits into anchor-guided aligners.
+        Emits one anchor per chain positioned at its first oriented anchor coordinate with
+        `offsets = q_pos - t_pos`, non-negative `scores`, and `spans` clamped to 65,535, suitable
+        for anchor-guided aligners.
 
         Returns:
             [`Anchors`][baclib.seq.align.anchors.Anchors] batch with one entry per chain in `self`.
@@ -268,31 +243,31 @@ class Chains(RaggedBatch[Chain], MappedBase):
 
 
 class Chainer(Tool[Anchors, Chains]):
-    r"""Collinear anchor chaining engine backed by `minimap2`-style concave-gap Rust DP.
+    r"""Collinear anchor chaining engine backed by [Minimap2](https://github.com/lh3/minimap2)-style concave-gap [Rust](https://www.rust-lang.org/) DP.
 
     Partitions input [`Anchors`][baclib.seq.align.anchors.Anchors] by
     `(query_index, target_index, strand)`, runs LUT-accelerated $\log_2$ concave-gap dynamic
-    programming across Rayon threads with early-termination skip pruning (`max_skip`), extracts
-    disjoint maximal chains via greedy score-ordered backtracking, and classifies overlapping
-    query chains into primary vs. secondary hits using `mask_level`. Typical time complexity is
-    $O(m \log m + m \cdot \text{max\_skip})$ per `(query, target, strand)` pair of $m$ anchors.
+    programming across [Rayon](https://github.com/rayon-rs/rayon) threads with early-termination
+    skip pruning (`max_skip`), extracts disjoint maximal chains via greedy score-ordered
+    backtracking, and classifies overlapping query chains into primary and secondary hits using
+    `mask_level`. Typical time complexity is $O(m \log m + m \cdot \text{max\_skip})$ per
+    `(query, target, strand)` group of $m$ anchors.
 
     Attributes:
         max_dist_x: Maximum target distance $\Delta x = t_i - t_j$ allowed between consecutive
             chained anchors.
         max_dist_y: Maximum query distance $\Delta y = q_i - q_j$ allowed between consecutive
             chained anchors.
-        max_band: Maximum diagonal deviation $|\Delta y - \Delta x|$ (indel band width $W$)
-            between consecutive chained anchors.
+        max_band: Maximum diagonal deviation $|\Delta y - \Delta x|$ (indel band width) between
+            consecutive chained anchors.
         min_cnt: Minimum number of anchors required to emit a chain.
         min_score: Minimum DP chain score required to emit a chain.
-        gap_scale: Multiplier $\gamma$ scaling the concave gap penalty
-            $\beta(j, i) = \lfloor \gamma (0.01 w_i \ell + 0.5 \log_2 \max(2, \ell)) \rfloor$.
-        max_skip: Maximum number of consecutive non-improving predecessor anchors evaluated during
-            lookback before terminating the inner DP loop (`minimap2` `-h` heuristic).
-        mask_level: Query-span overlap fraction threshold in `[0.0, 1.0]` above which a lower-scoring
+        gap_scale: Multiplier scaling the concave logarithmic gap penalty.
+        max_skip: Maximum consecutive non-improving predecessor anchors checked before terminating
+            the inner DP lookback loop (Minimap2 skip heuristic).
+        mask_level: Query-span overlap fraction threshold in [0, 1] above which a lower-scoring
             chain on the same query is flagged as secondary (`is_primary=False`) and contributes to
-            the primary chain's `sub_score` and `MAPQ`.
+            the primary chain's `sub_score` and MAPQ.
 
     References:
         - Li, H. (2018). Minimap2: pairwise alignment for nucleotide sequences. *Bioinformatics*,
@@ -340,17 +315,17 @@ class Chainer(Tool[Anchors, Chains]):
 
         Args:
             anchors: Input [`Anchors`][baclib.seq.align.anchors.Anchors] batch (typically produced
-                by [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder] with `mode='all'` or
+                by [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder] with `mode="all"` or
                 [`Anchors.from_matches`][baclib.seq.align.anchors.Anchors.from_matches]).
-            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch or 1D `int32` sequence
-                length array. Supplying `queries` projects reverse-strand chain `query_intervals`
-                back into forward genomic query coordinates (`[L_q - q_end, L_q - q_start)`).
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch or sequence lengths; when
+                supplied, reverse-strand `query_intervals` are projected back into forward genomic
+                query coordinates $[L_q - q_{\mathrm{end}}, L_q - q_{\mathrm{start}})$.
             primary_only: If `True`, drop secondary overlapping chains and return only chains with
                 `is_primary == True`.
 
         Returns:
             [`Chains`][baclib.seq.align.chaining.Chains] batch sorted by `(query_index, -score)`
-            with primary flags, secondary scores, and `MAPQ` populated.
+            with primary flags, secondary scores, and MAPQ populated.
 
         Examples:
             Chain forward and reverse-complement anchors while recovering forward genomic query

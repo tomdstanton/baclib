@@ -1,29 +1,31 @@
 r"""Unified sequencing read containers (`Read`, `Reads`) with bit-packed pairing, chemistry, and run provenance.
 
-Microbial isolate and metagenomic samples frequently combine multiple FASTQ runs in one analysis:
-paired-end short reads (`R1` and `R2` across multiple sequencing lanes), unpaired singleton survivors
-after quality filtering, mate-pair libraries (`RF`), and long-read runs (ONT Simplex/Duplex or PacBio
-HiFi). Rather than fragmenting downstream pipelines across separate single-end and paired-end container
-types, [`Reads`][baclib.seq.reads.Reads] subclasses [`Seqs`][baclib.seq.models.Seqs] directly and packs
-all per-read structural, platform, and run metadata into a single 32-bit unsigned
-[`ReadInfo`][baclib.seq.reads.ReadInfo] word (`infos`, 4 bytes per read, defaulting to `0`):
+Microbial isolate and metagenomic samples frequently combine multiple
+[FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) runs in one analysis: paired-end short reads
+(R1 and R2 across sequencing lanes), unpaired singleton survivors after quality filtering,
+mate-pair libraries (RF), and long-read runs (ONT Simplex/Duplex or PacBio HiFi). Rather than
+splitting pipelines across separate single-end and paired-end container types,
+[`Reads`][baclib.seq.reads.Reads] subclasses [`Seqs`][baclib.seq.models.Seqs] and packs per-read
+structural, platform, and run metadata into a 32-bit unsigned
+[`ReadInfo`][baclib.seq.reads.ReadInfo] word (`infos`, 4 bytes per read):
 
-- **Bit layout (`ReadInfo`, 32 bits)**:
-  - Bits `0..1` (`MATE`): [`ReadMate`][baclib.seq.reads.ReadMate] (`UNPAIRED = 0`, `R1 = 1`, `R2 = 2`).
-  - Bits `2..3` (`ORIENTATION`): [`PairOrientation`][baclib.seq.reads.PairOrientation]
-    (`NONE = 0`, `FR = 1`, `RF = 2`, `FF = 3`).
-  - Bits `4..7` (`CHEMISTRY`): [`ReadChemistry`][baclib.seq.reads.ReadChemistry] (`UNKNOWN`, `ILLUMINA`,
-    `BGI`, `ELEMENT`, `ION_TORRENT`, `ONT`, `ONT_DUPLEX`, `PACBIO_CLR`, `PACBIO_HIFI`, `SANGER`).
-  - Bit `8` (`IS_LONG`): explicit long-read flag (defaulting to `chemistry.is_long_default`).
-  - Bits `9..15` (`RUN_ID`): 7-bit index (`0..127`) into the shared `run_names` table (`BytesArray`),
-    automatically merged and remapped across multi-file runs by [`Reads.concat`][baclib.seq.reads.Reads.concat].
-  - Bits `16..31` (`PAIR_TAG`): `0` for unpaired or orphaned reads, or a cycling non-zero 16-bit tag
-    (`1..65535`) shared by adjacent lockstep `(R1, R2)` mates. Contiguous slices preserve `PAIR_TAG`
-    zero-copy for lossless `.bacz` row-group reunification, while non-contiguous slices and quality
-    filtering clear `PAIR_TAG` to `0` on orphaned survivors so two adjacent orphans never falsely pair.
+- `ReadInfo.MATE` (bits 0-1): [`ReadMate`][baclib.seq.reads.ReadMate] template segment role.
+- `ReadInfo.ORIENTATION` (bits 2-3): [`PairOrientation`][baclib.seq.reads.PairOrientation]
+  library orientation (FR, RF, FF, or none).
+- `ReadInfo.CHEMISTRY` (bits 4-7): [`ReadChemistry`][baclib.seq.reads.ReadChemistry] platform
+  and chemistry class.
+- `ReadInfo.IS_LONG` (bit 8): explicit long-read flag (derived from `chemistry.is_long_default`
+  when unspecified).
+- `ReadInfo.RUN_ID` (bits 9-15): 7-bit index (0 to 127) into the shared `run_names` table,
+  merged and remapped across multi-file runs by [`Reads.concat`][baclib.seq.reads.Reads.concat].
+- `ReadInfo.PAIR_TAG` (bits 16-31): 0 for unpaired or orphaned reads, or a cycling non-zero
+  16-bit tag (1 to 65535) shared by adjacent lockstep (R1, R2) mates. Contiguous slices preserve
+  `PAIR_TAG` zero-copy for lossless `.bacz` row-group reunification, while non-contiguous slices
+  and quality filtering clear `PAIR_TAG` to 0 on orphaned survivors so adjacent orphans never
+  falsely pair.
 
 Examples:
-    Build a hybrid sample combining paired-end short reads (`FR`, `ILLUMINA`) with long reads (`ONT`),
+    Build a hybrid sample combining paired-end short reads (FR, Illumina) with long reads (ONT),
     filter low-quality mates without breaking pairing integrity, and inspect template counts:
 
     ```python
@@ -66,9 +68,9 @@ class ReadMate(IntEnum):
     r"""Template segment role of a sequencing read inside [`ReadInfo`][baclib.seq.reads.ReadInfo].
 
     Attributes:
-        UNPAIRED: Single-end short read, long read, or unlinked single-molecule record (`0`).
-        R1: Forward / first mate of a paired-end or mate-pair template (`1`).
-        R2: Reverse / second mate of a paired-end or mate-pair template (`2`).
+        UNPAIRED: Single-end short read, long read, or unlinked single-molecule record.
+        R1: Forward / first mate of a paired-end or mate-pair template.
+        R2: Reverse / second mate of a paired-end or mate-pair template.
     """
 
     UNPAIRED = 0
@@ -80,10 +82,10 @@ class PairOrientation(IntEnum):
     r"""Expected library mate-pair strand orientation encoded in [`ReadInfo`][baclib.seq.reads.ReadInfo].
 
     Attributes:
-        NONE: Unpaired or single-molecule library without mate orientation constraints (`0`).
-        FR: Standard inward-facing paired-end library (`---> <---`, Illumina / BGI / Element; `1`).
-        RF: Outward-facing mate-pair / jumping library (`<--- --->`; `2`).
-        FF: Tandem same-strand paired library (`---> --->`; `3`).
+        NONE: Unpaired or single-molecule library without mate orientation constraints.
+        FR: Inward-facing paired-end library (Illumina / BGI / Element).
+        RF: Outward-facing mate-pair / jumping library.
+        FF: Tandem same-strand paired library.
     """
 
     NONE = 0
@@ -112,7 +114,7 @@ class ReadChemistry(IntEnum):
 
     @property
     def is_long_default(self) -> bool:
-        r"""Whether this chemistry produces long reads by default (`ONT`, `ONT_DUPLEX`, `PACBIO_CLR`, `PACBIO_HIFI`)."""
+        r"""Whether this chemistry produces long reads by default (ONT, ONT Duplex, PacBio CLR, PacBio HiFi)."""
         return self in (
             ReadChemistry.ONT,
             ReadChemistry.ONT_DUPLEX,
@@ -124,14 +126,16 @@ class ReadChemistry(IntEnum):
 class ReadInfo(BitPacked, total_bits=32):
     r"""32-bit bit-packed metadata word stored per read in [`Reads.infos`][baclib.seq.reads.Reads].
 
-    Layout (`uint32`, 4 bytes per read, synchronized with `rust/src/hash/colors/pseudoalign.rs`):
-        - `MATE` (bits `0..1`): [`ReadMate`][baclib.seq.reads.ReadMate] (`0..2`).
-        - `ORIENTATION` (bits `2..3`): [`PairOrientation`][baclib.seq.reads.PairOrientation] (`0..3`).
-        - `CHEMISTRY` (bits `4..7`): [`ReadChemistry`][baclib.seq.reads.ReadChemistry] (`0..15`).
-        - `IS_LONG` (bit `8`): long-read regime bit (`0` or `1`).
-        - `RUN_ID` (bits `9..15`): 7-bit source run index (`0..127`) into `Reads.run_names`.
-        - `PAIR_TAG` (bits `16..31`): 16-bit cycling non-zero template tag (`1..65535`) linking
-          adjacent `(R1, R2)` mates, or `0` for unpaired / orphaned reads.
+    Synchronized with `rust/src/hash/colors/pseudoalign.rs` (4 bytes per read).
+
+    Attributes:
+        MATE: 2-bit template mate role (bits 0-1, [`ReadMate`][baclib.seq.reads.ReadMate]).
+        ORIENTATION: 2-bit pair orientation (bits 2-3, [`PairOrientation`][baclib.seq.reads.PairOrientation]).
+        CHEMISTRY: 4-bit platform/chemistry code (bits 4-7, [`ReadChemistry`][baclib.seq.reads.ReadChemistry]).
+        IS_LONG: 1-bit long-read regime flag (bit 8).
+        RUN_ID: 7-bit source run index (bits 9-15, 0 to 127) into `Reads.run_names`.
+        PAIR_TAG: 16-bit cycling non-zero template tag (bits 16-31, 1 to 65535) linking adjacent
+            (R1, R2) mates, or 0 for unpaired/orphaned reads.
     """
 
     __slots__ = ()
@@ -176,7 +180,7 @@ class ReadInfo(BitPacked, total_bits=32):
         is_long: bool | None = None,
         run_id: int = 0,
     ) -> Types.UInt32Array:
-        r"""Build a `2 * n_pairs` interleaved `[R1_0, R2_0, ...]` `uint32` `ReadInfo` array with cycling `PAIR_TAG`s."""
+        r"""Build a `2 * n_pairs` interleaved (R1, R2) `ReadInfo` array with cycling `PAIR_TAG` values."""
         if n_pairs <= 0:
             return Types.EMPTY_U32
         tags = (1 + ((np.arange(n_pairs, dtype=np.uint64) + np.uint64(base_pair_index)) % np.uint64(65535))).astype(
@@ -208,7 +212,7 @@ class ReadInfo(BitPacked, total_bits=32):
 
     @classmethod
     def intact_pair_starts(cls, infos: Types.UInt32Array) -> Types.BoolArray:
-        r"""Return a length `max(len(infos) - 1, 0)` mask flagging every `i` where `(i, i + 1)` is a live `(R1, R2)` pair."""
+        r"""Return a mask of length `max(len(infos) - 1, 0)` flagging every index `i` where `(i, i + 1)` is a live (R1, R2) pair."""
         if len(infos) < 2:
             return Types.EMPTY_BOOL
         mates = cls.MATE.extract_array(infos)
@@ -222,7 +226,7 @@ class ReadInfo(BitPacked, total_bits=32):
 
     @classmethod
     def clear_orphaned_pair_tags(cls, infos: Types.UInt32Array, indices: Types.Int32Array) -> Types.UInt32Array:
-        r"""Slice `infos[indices]` and clear `PAIR_TAG` to `0` on any read whose adjacent mate was dropped or separated."""
+        r"""Slice `infos[indices]` and clear `PAIR_TAG` to 0 on any read whose adjacent mate was dropped or separated."""
         if len(indices) == 0:
             return Types.EMPTY_U32
         sub = infos[indices]
@@ -290,23 +294,23 @@ class Read(Seq["Reads"]):
 
     @property
     def qual(self) -> Types.UInt8Array:
-        r"""Zero-copy 1D `uint8` numeric Phred quality array view (`0..93`)."""
+        r"""Zero-copy numeric [Phred quality score](https://en.wikipedia.org/wiki/Phred_quality_score) view (0 to 93)."""
         off = int(self._batch.offsets[self._index])
         return self._batch.quals[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def mate(self) -> ReadMate:
-        r"""Template mate role (`UNPAIRED`, `R1`, or `R2`)."""
+        r"""Template mate role as a [`ReadMate`][baclib.seq.reads.ReadMate]."""
         return ReadMate(ReadInfo.MATE.extract(int(self._batch.infos[self._index])))
 
     @property
     def orientation(self) -> PairOrientation:
-        r"""Expected pair orientation (`NONE`, `FR`, `RF`, or `FF`)."""
+        r"""Expected pair orientation as a [`PairOrientation`][baclib.seq.reads.PairOrientation]."""
         return PairOrientation(ReadInfo.ORIENTATION.extract(int(self._batch.infos[self._index])))
 
     @property
     def chemistry(self) -> ReadChemistry:
-        r"""Sequencing chemistry / platform enum."""
+        r"""Sequencing chemistry and platform as a [`ReadChemistry`][baclib.seq.reads.ReadChemistry]."""
         return ReadChemistry(ReadInfo.CHEMISTRY.extract(int(self._batch.infos[self._index])))
 
     @property
@@ -316,7 +320,7 @@ class Read(Seq["Reads"]):
 
     @property
     def run_id(self) -> int:
-        r"""0-based run/file provenance index (`0..127`) into `Reads.run_names`."""
+        r"""0-based run/file provenance index (0 to 127) into `Reads.run_names`."""
         return ReadInfo.RUN_ID.extract(int(self._batch.infos[self._index]))
 
     @property
@@ -348,25 +352,27 @@ class Read(Seq["Reads"]):
 class Reads(Seqs[Read]):
     r"""Ragged Structure-of-Arrays (SoA) batch of sequencing reads for a single sample or hybrid run set.
 
-    Subclasses [`Seqs`][baclib.seq.models.Seqs] with a base-aligned flat `quals` tape storing numeric
-    Phred scores $Q_j \in [0, 93]$ ($Q_j = -10 \log_{10} P_{\mathrm{err}, j}$), a per-read 32-bit
+    Subclasses [`Seqs`][baclib.seq.models.Seqs] with a base-aligned flat `quals` tape storing
+    numeric [Phred quality scores](https://en.wikipedia.org/wiki/Phred_quality_score)
+    $Q_j \in [0, 93]$ ($Q_j = -10 \log_{10} P_{\mathrm{err}, j}$), a per-read 32-bit
     [`ReadInfo`][baclib.seq.reads.ReadInfo] column (`infos`) encoding mate role, pair orientation,
     sequencing chemistry, long/short regime, run ID, and adjacent mate linkage, and a shared
     `run_names` table for multi-file provenance.
 
-    Because `Reads` subclasses `Seqs`, single-end, lockstep paired-end (`[R1_0, R2_0, ...]`),
-    orphan-filtered, and hybrid short+long sample batches pass transparently through every
-    `Tool[Seqs, ...]` in `baclib` (seeders, sketchers, aligners, pileup/variant callers,
+    Because `Reads` subclasses `Seqs`, single-end, lockstep paired-end (R1, R2), orphan-filtered,
+    and hybrid short/long sample batches pass through every `Tool[Seqs, ...]` in baclib (seeders,
+    sketchers, aligners, pileup/variant callers,
     [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner], and `.bacz`
     [`BatchStore`][baclib.io.store.BatchStore]).
 
     Attributes:
-        quals: Flat contiguous 1D `uint8` array of numeric Phred quality scores (`0..93`) aligned
-            byte-for-byte with inherited `seqs` (`len(quals) == len(seqs)`).
-        infos: Per-read 1D `uint32` array of bit-packed [`ReadInfo`][baclib.seq.reads.ReadInfo]
-            words (`len(infos) == len(offsets)`).
-        run_names: Shared fixed-width `BytesArray` naming source runs `0..K-1` referenced by
-            `ReadInfo.RUN_ID`.
+        quals: Flat contiguous numeric Phred quality scores (0 to 93) aligned byte-for-byte with
+            inherited `seqs` (`len(quals) == len(seqs)`).
+        infos: Per-read bit-packed [`ReadInfo`][baclib.seq.reads.ReadInfo] words
+            (`len(infos) == len(offsets)`).
+        run_names: Shared table naming source runs 0 to $K - 1$ referenced by `ReadInfo.RUN_ID`.
+        PHRED_ERR_LUT: Read-only 256-entry lookup table mapping numeric Phred scores to error
+            probabilities $10^{-Q / 10}$.
 
     References:
         - Ewing, B., & Green, P. (1998). Base-calling of automated sequencer traces using Phred.
@@ -375,8 +381,9 @@ class Reads(Seqs[Read]):
           for next-generation sequencing reads. *Bioinformatics*, 31(21), 3476-3482.
 
     Examples:
-        Construct reads from FASTQ Phred+33 ASCII qualities, reverse-complement sequences and
-        qualities jointly, and filter by expected error count:
+        Construct reads from [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) Phred+33 ASCII
+        qualities, reverse-complement sequences and qualities jointly, and filter by expected
+        error count:
 
         ```python
         import numpy as np
@@ -406,7 +413,7 @@ class Reads(Seqs[Read]):
     run_names: Types.BytesArray = field(default_factory=lambda: Types.EMPTY_BYTES)
 
     def __post_init__(self) -> None:
-        r"""Validate `quals` and `infos` alignment, defaulting empty `infos` to all-zero `uint32`."""
+        r"""Validate `quals` and `infos` alignment, initializing empty `infos` to zeros."""
         if len(self.quals) != len(self.seqs):
             raise ValueError(f"Reads.quals length ({len(self.quals)}) must match seqs length ({len(self.seqs)}).")
         n = len(self.offsets)
@@ -438,14 +445,14 @@ class Reads(Seqs[Read]):
 
     @staticmethod
     def strip_mate_suffix(raw_id: bytes) -> bytes:
-        r"""Strip a trailing `/1` or `/2` mate suffix when present (leaving stems of length `>= 1`)."""
+        r"""Strip a trailing `b"/1"` or `b"/2"` mate suffix when present (leaving stems of length >= 1)."""
         if len(raw_id) >= 3 and raw_id[-2] == 47 and raw_id[-1] in (49, 50):
             return raw_id[:-2]
         return raw_id
 
     @staticmethod
     def mates_match_bytes(id1: bytes, id2: bytes) -> bool:
-        r"""Return `True` if two truncated read IDs match directly or up to `/1`/`/2` or `.1`/`.2` suffixes."""
+        r"""Return `True` if two truncated read IDs match directly or up to `b"/1"`/`b"/2"` or `b".1"`/`b".2"` suffixes."""
         if id1 == id2:
             return True
         if id1.endswith(b"/1") and id2.endswith(b"/2") and len(id1) > 2 and id1[:-2] == id2[:-2]:
@@ -462,7 +469,7 @@ class Reads(Seqs[Read]):
         is_long: bool | None = None,
         run_name: bytes | str | None = None,
     ) -> Self:
-        r"""Promote a [`Seqs`][baclib.seq.models.Seqs] batch into `Reads` with uniform Phred quality and metadata."""
+        r"""Promote a [`Seqs`][baclib.seq.models.Seqs] batch into `Reads` with uniform [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality and metadata."""
         rn = cls._coerce_run_names(run_name)
         base_word = ReadInfo.encode_base(chemistry=chemistry, is_long=is_long)
         if isinstance(seqs, cls):
@@ -566,23 +573,25 @@ class Reads(Seqs[Read]):
         run_name: bytes | str | None = None,
         validate_mates: bool = True,
     ) -> Self:
-        r"""Interleave equal-length `r1` and `r2` batches into lockstep paired `Reads` with shared `PAIR_TAG`s.
+        r"""Interleave equal-length `r1` and `r2` batches into lockstep paired `Reads` with shared `PAIR_TAG` values.
 
-        Validates mate-ID synchronization (allowing identical IDs, `/1`/`/2`, or `.1`/`.2` pairs) and
-        strips trailing `/1` and `/2` suffixes so both mates share one canonical template identifier.
+        Validates mate-ID synchronization (allowing identical IDs, `b"/1"`/`b"/2"`, or
+        `b".1"`/`b".2"` pairs) and strips trailing `b"/1"` and `b"/2"` suffixes so both mates
+        share one canonical template identifier.
 
         Args:
-            r1: Forward (`R1`) read or sequence batch.
-            r2: Reverse (`R2`) read or sequence batch of equal length.
-            default_qual: Uniform Phred score used when promoting plain `Seqs` without qualities.
-            orientation: Expected library mate orientation (defaults to `PairOrientation.FR`).
-            chemistry: Sequencing platform / chemistry enum (defaults to `ReadChemistry.UNKNOWN`).
-            is_long: Optional explicit long-read flag (defaults to `chemistry.is_long_default`).
-            run_name: Optional run/lane provenance label stored in `Reads.run_names`.
-            validate_mates: When `True` (default), verify that `r1[i].id` and `r2[i].id` match.
+            r1: Forward (R1) read or sequence batch.
+            r2: Reverse (R2) read or sequence batch of equal length.
+            default_qual: Uniform [Phred quality score](https://en.wikipedia.org/wiki/Phred_quality_score)
+                used when promoting plain `Seqs` without qualities.
+            orientation: Expected library mate orientation.
+            chemistry: Sequencing platform and chemistry class.
+            is_long: Explicit long-read flag (`None` uses `chemistry.is_long_default`).
+            run_name: Run/lane provenance label stored in `Reads.run_names`.
+            validate_mates: When `True`, verify that `r1[i].id` and `r2[i].id` match.
 
         Returns:
-            Interleaved `Reads` batch of length `2 * len(r1)` (`[R1_0, R2_0, ...]`).
+            Interleaved `Reads` batch of length `2 * len(r1)` in lockstep (R1, R2) order.
 
         Raises:
             ValueError: If `len(r1) != len(r2)` or any pair fails mate-ID validation.
@@ -629,32 +638,32 @@ class Reads(Seqs[Read]):
     # Bit-Packed Metadata Properties & Selectors -----------------------------------------------------------------------
     @property
     def mates(self) -> Types.UInt8Array:
-        r"""Per-read [`ReadMate`][baclib.seq.reads.ReadMate] codes (`uint8`: `0=UNPAIRED`, `1=R1`, `2=R2`)."""
+        r"""Per-read [`ReadMate`][baclib.seq.reads.ReadMate] codes."""
         return ReadInfo.MATE.extract_array(self.infos).astype(np.uint8)
 
     @property
     def orientations(self) -> Types.UInt8Array:
-        r"""Per-read [`PairOrientation`][baclib.seq.reads.PairOrientation] codes (`uint8`)."""
+        r"""Per-read [`PairOrientation`][baclib.seq.reads.PairOrientation] codes."""
         return ReadInfo.ORIENTATION.extract_array(self.infos).astype(np.uint8)
 
     @property
     def chemistries(self) -> Types.UInt8Array:
-        r"""Per-read [`ReadChemistry`][baclib.seq.reads.ReadChemistry] codes (`uint8`)."""
+        r"""Per-read [`ReadChemistry`][baclib.seq.reads.ReadChemistry] codes."""
         return ReadInfo.CHEMISTRY.extract_array(self.infos).astype(np.uint8)
 
     @property
     def run_ids(self) -> Types.UInt8Array:
-        r"""Per-read 7-bit run provenance indices (`uint8`, `0..127`) into `self.run_names`."""
+        r"""Per-read 7-bit run provenance indices (0 to 127) into `self.run_names`."""
         return ReadInfo.RUN_ID.extract_array(self.infos).astype(np.uint8)
 
     @property
     def is_long_mask(self) -> Types.BoolArray:
-        r"""Per-read boolean mask flagging long-read records (`ReadInfo.IS_LONG == 1`)."""
+        r"""Per-read boolean mask flagging long-read records (`ReadInfo.IS_LONG`)."""
         return ReadInfo.IS_LONG.extract_array(self.infos) != 0
 
     @property
     def pair_mask(self) -> Types.BoolArray:
-        r"""Per-read boolean mask flagging reads participating in an intact adjacent `(R1, R2)` pair."""
+        r"""Per-read boolean mask flagging reads participating in an intact adjacent (R1, R2) pair."""
         n = len(self)
         if n < 2:
             return np.zeros(n, dtype=np.bool_)
@@ -666,7 +675,7 @@ class Reads(Seqs[Read]):
 
     @property
     def n_pairs(self) -> int:
-        r"""Number of intact adjacent `(R1, R2)` template pairs in this batch."""
+        r"""Number of intact adjacent (R1, R2) template pairs in this batch."""
         return int(np.count_nonzero(ReadInfo.intact_pair_starts(self.infos)))
 
     @property
@@ -676,7 +685,7 @@ class Reads(Seqs[Read]):
 
     @property
     def r1(self) -> Self:
-        r"""Sub-batch of forward (`R1`) mates from intact pairs, ordered 1-to-1 with `self.r2`."""
+        r"""Sub-batch of forward (R1) mates from intact pairs, ordered 1-to-1 with `self.r2`."""
         if len(self) < 2:
             return self._empty_preserving_shared()
         starts = np.flatnonzero(ReadInfo.intact_pair_starts(self.infos)).astype(np.int32)
@@ -684,7 +693,7 @@ class Reads(Seqs[Read]):
 
     @property
     def r2(self) -> Self:
-        r"""Sub-batch of reverse (`R2`) mates from intact pairs, ordered 1-to-1 with `self.r1`."""
+        r"""Sub-batch of reverse (R2) mates from intact pairs, ordered 1-to-1 with `self.r1`."""
         if len(self) < 2:
             return self._empty_preserving_shared()
         starts = np.flatnonzero(ReadInfo.intact_pair_starts(self.infos)).astype(np.int32)
@@ -692,7 +701,7 @@ class Reads(Seqs[Read]):
 
     @property
     def paired(self) -> Self:
-        r"""Sub-batch retaining only intact adjacent `(R1, R2)` paired templates."""
+        r"""Sub-batch retaining only intact adjacent (R1, R2) paired templates."""
         mask = self.pair_mask
         return self if bool(np.all(mask)) else self._get_slice(mask)
 
@@ -701,6 +710,65 @@ class Reads(Seqs[Read]):
         r"""Sub-batch retaining only single-end, long-read, and orphaned singleton reads."""
         mask = ~self.pair_mask
         return self if bool(np.all(mask)) else self._get_slice(mask)
+
+    def select_templates(
+        self,
+        selection: Types.BoolArray | Types.Int32Array | Types.UInt32Array | Types.Int64Array | Sequence[int | bool],
+    ) -> Self:
+        r"""Select complete physical templates (expanding hit mates to intact (R1, R2) pairs).
+
+        Accepts either a boolean mask of length `len(self)` or a sequence/array of read indices
+        (such as `ReadMappings.query_indices`, which may be unsorted or contain duplicate
+        multi-mapping hits). Whenever either mate of an intact adjacent (R1, R2) pair is selected,
+        both mates are retained in lockstep (R1, R2) order with their `PAIR_TAG` preserved;
+        unpaired, long, and already-orphaned reads are retained iff directly selected.
+
+        Args:
+            selection: Boolean mask of length `len(self)` or integer indices referencing rows in
+                `self`.
+
+        Returns:
+            Deduplicated sub-batch of `Self` preserving original row order and intact mate pairing.
+
+        Raises:
+            ValueError: If `selection` is not 1D or a boolean mask length disagrees with `len(self)`.
+            IndexError: If any integer index is out of bounds for `len(self)`.
+            TypeError: If `selection` has an unsupported dtype.
+        """
+        n = len(self)
+        arr = np.asarray(selection)
+        if arr.ndim != 1:
+            raise ValueError(f"selection must be 1D, got shape {arr.shape}.")
+        if arr.dtype.kind == "b":
+            if len(arr) != n:
+                raise ValueError(f"Boolean selection mask length ({len(arr)}) must match len(reads) ({n}).")
+            if n == 0:
+                return self._empty_preserving_shared()
+            keep: Types.BoolArray = arr.copy()
+        elif arr.dtype.kind in ("i", "u") or len(arr) == 0:
+            if len(arr) == 0:
+                return self._empty_preserving_shared()
+            if n == 0:
+                raise IndexError("Read index out of bounds for empty Reads batch.")
+            idx = arr.astype(np.int64, copy=False)
+            if arr.dtype.kind == "i" and bool(np.any(idx < 0)):
+                idx = np.where(idx < 0, idx + n, idx)
+            if int(np.min(idx)) < 0 or int(np.max(idx)) >= n:
+                raise IndexError(f"Read index out of bounds for Reads batch of length {n}.")
+            keep = np.zeros(n, dtype=np.bool_)
+            keep[idx] = True
+        else:
+            raise TypeError(f"selection must be a 1D boolean mask or integer index array, got dtype {arr.dtype}.")
+
+        if n >= 2:
+            starts = ReadInfo.intact_pair_starts(self.infos)
+            hit_pair = starts & (keep[:-1] | keep[1:])
+            keep[:-1] |= hit_pair
+            keep[1:] |= hit_pair
+
+        if not bool(np.any(keep)):
+            return self._empty_preserving_shared()
+        return self if bool(np.all(keep)) else self._get_slice(keep)
 
     # Slicing, Multi-Run Concatenation, & Quality Operations -----------------------------------------------------------
     def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
@@ -791,7 +859,7 @@ class Reads(Seqs[Read]):
         *,
         alphabet: Alphabet = Alphabet.DNA,
     ) -> Reads:
-        r"""Extract oriented read sub-sequences together with strand-aligned Phred qualities and metadata."""
+        r"""Extract oriented read sub-sequences together with strand-aligned [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) qualities and metadata."""
         base = super().extract(indices, starts, ends, strands, new_ids=new_ids, alphabet=alphabet)
         if len(base) == 0:
             return self._empty_preserving_shared()
@@ -838,14 +906,14 @@ class Reads(Seqs[Read]):
 
     @property
     def mean_quals(self) -> Types.Float32Array:
-        r"""Per-read arithmetic mean Phred quality score $\frac{1}{L_i}\sum_{j=0}^{L_i-1} Q_{i,j}$ (`float32`)."""
+        r"""Per-read arithmetic mean [Phred quality score](https://en.wikipedia.org/wiki/Phred_quality_score) $\frac{1}{L_i}\sum_{j=0}^{L_i-1} Q_{i,j}$."""
         return NativeReads.reads_qc_stats(
             self.quals, self.offsets, self.lengths, self.PHRED_ERR_LUT, want_means=True, want_ees=False
         )[0]
 
     @property
     def expected_errors(self) -> Types.Float32Array:
-        r"""Per-read expected base-call error count $E_i = \sum_{j=0}^{L_i-1} 10^{-Q_{i,j} / 10}$ (`float32`)."""
+        r"""Per-read expected base-call error count $E_i = \sum_{j=0}^{L_i-1} 10^{-Q_{i,j} / 10}$."""
         return NativeReads.reads_qc_stats(
             self.quals, self.offsets, self.lengths, self.PHRED_ERR_LUT, want_means=False, want_ees=True
         )[1]
@@ -853,50 +921,52 @@ class Reads(Seqs[Read]):
 
 # Streamable Read Quality Trimming & Filtering Tool --------------------------------------------------------------------
 class ReadTrimmer(Tool[Reads, Reads]):
-    r"""Fused Rust SIMD read quality trimmer and QC filter (`Tool[Reads, Reads]`).
+    r"""Fused [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) read quality trimmer and QC filter.
 
     Performs per-read coordinate trimming and post-trim quality filtering in a single parallel
-    Rayon/SIMD pass while preserving paired-end [`ReadInfo`][baclib.seq.reads.ReadInfo] provenance
-    (clearing `PAIR_TAG` on surviving orphans when `keep_orphans=True`, or dropping both mates of
-    incomplete pairs when `keep_orphans=False`). When every read passes unchanged, returns the
-    original [`Reads`][baclib.seq.reads.Reads] batch zero-copy without allocating new buffers.
+    [Rayon](https://github.com/rayon-rs/rayon)/SIMD pass while preserving paired-end
+    [`ReadInfo`][baclib.seq.reads.ReadInfo] provenance (clearing `PAIR_TAG` on surviving orphans
+    when `keep_orphans=True`, or dropping both mates of incomplete pairs when
+    `keep_orphans=False`). When every read passes unchanged, returns the original
+    [`Reads`][baclib.seq.reads.Reads] batch zero-copy without allocating new buffers.
 
     Per-read trimming stages execute in deterministic order:
         1. Fixed hard crops (`crop_front`, `crop_tail`, `max_crop_length`).
         2. 2-color dark-cycle 3' poly-G tail stripping (`poly_g_min_len > 0`).
-        3. Leading and trailing ambiguous `N` stripping (`trim_n=True`).
-        4. Quality coordinate trimming (`mode="mott"`, `"window"`, `"tails"`, or `"none"`).
-        5. Post-trim length (`min_length`, `max_length`), mean Phred (`min_mean_qual`), expected
-           error (`max_expected_errors`), and internal `N` count (`max_n_count`) filtering.
+        3. Leading and trailing ambiguous N stripping (`trim_n=True`).
+        4. Quality coordinate trimming (`mode` using `"mott"`, `"window"`, `"tails"`, or `"none"`).
+        5. Post-trim length (`min_length`, `max_length`), mean
+           [Phred quality](https://en.wikipedia.org/wiki/Phred_quality_score) (`min_mean_qual`),
+           expected error (`max_expected_errors`), and internal N count (`max_n_count`) filtering.
 
-    Pipes directly via `|` into downstream read engines (`ReadTrimmer() | Assembler()` or
-    `ReadTrimmer() | mapper.bind_targets(index)`) and streams chunked FASTQ inputs out-of-core via
-    `.stream()` and `.to_store()`.
+    Pipes via `|` into downstream read engines (`ReadTrimmer() | Assembler()` or
+    `ReadTrimmer() | mapper.bind_targets(index)`) and streams chunked
+    [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) inputs out-of-core via `.stream()` and
+    `.to_store()`.
 
     Attributes:
-        mode: Quality trimming algorithm (`"mott"` Kadane maximum-subarray error-limit trimming,
-            `"window"` sliding-window 5'/3' cutting, `"tails"` per-base end stripping, or `"none"`
-            to skip quality-based coordinate trimming). Defaults to `"mott"`.
-        trim_qual: Phred quality cutoff for quality trimming (`0.0` disables quality coordinate
-            trimming). Defaults to `20.0`.
-        window_size: Sliding window width in base pairs for `mode="window"`. Defaults to `4`.
-        cut_front: Whether to trim the 5' end in `"window"` and `"tails"` modes. Defaults to `True`.
-        cut_tail: Whether to trim the 3' end in `"window"` and `"tails"` modes. Defaults to `True`.
-        crop_front: Fixed number of 5' bases removed before quality trimming. Defaults to `0`.
-        crop_tail: Fixed number of 3' bases removed before quality trimming. Defaults to `0`.
-        max_crop_length: Optional hard cap on read length after front/tail cropping (`None`
-            disables).
-        trim_n: If `True` (default), strip leading and trailing `N` bases prior to quality
-            trimming.
-        poly_g_min_len: Minimum 3' poly-G tail length (`0` disables; e.g., `10` for 2-color
-            Illumina/Element dark-cycle tails). Defaults to `0`.
-        min_length: Minimum surviving trimmed length in base pairs (`>= 1`). Defaults to `1`.
-        max_length: Optional maximum surviving trimmed length (`None` disables).
-        min_mean_qual: Minimum post-trim arithmetic mean Phred quality. Defaults to `0.0`.
-        max_expected_errors: Optional maximum post-trim expected error sum (`None` disables).
-        max_n_count: Optional maximum internal `N` base count after trimming (`None` disables).
-        keep_orphans: If `True` (default), a passing mate whose partner fails QC survives as an
-            unpaired singleton with `PAIR_TAG` cleared; if `False`, both mates are dropped.
+        mode: Quality trimming algorithm: `"mott"`
+            ([Kadane's maximum-subarray](https://en.wikipedia.org/wiki/Maximum_subarray_problem)
+            error-limit trimming), `"window"` (sliding-window 5'/3' cutting), `"tails"` (per-base
+            end stripping), or `"none"` (skip quality coordinate trimming).
+        trim_qual: Phred quality cutoff for quality trimming (0.0 disables quality coordinate
+            trimming).
+        window_size: Sliding window width in base pairs for `mode="window"`.
+        cut_front: Whether to trim the 5' end in `"window"` and `"tails"` modes.
+        cut_tail: Whether to trim the 3' end in `"window"` and `"tails"` modes.
+        crop_front: Fixed number of 5' bases removed before quality trimming.
+        crop_tail: Fixed number of 3' bases removed before quality trimming.
+        max_crop_length: Hard cap on read length after front/tail cropping (`None` disables).
+        trim_n: If `True`, strip leading and trailing N bases prior to quality trimming.
+        poly_g_min_len: Minimum 3' poly-G tail length (0 disables; e.g., 10 for 2-color
+            Illumina/Element dark-cycle tails).
+        min_length: Minimum surviving trimmed length in base pairs ($\ge 1$).
+        max_length: Maximum surviving trimmed length (`None` disables).
+        min_mean_qual: Minimum post-trim arithmetic mean Phred quality.
+        max_expected_errors: Maximum post-trim expected error sum (`None` disables).
+        max_n_count: Maximum internal N base count after trimming (`None` disables).
+        keep_orphans: If `True`, a passing mate whose partner fails QC survives as an unpaired
+            singleton with `PAIR_TAG` cleared; if `False`, both mates are dropped.
 
     Examples:
         Trim low-quality 3' tails and 2-color poly-G artifacts while filtering short fragments:
@@ -969,7 +1039,7 @@ class ReadTrimmer(Tool[Reads, Reads]):
         super().__post_init__()
 
     def __call__(self, reads: Reads, /) -> Reads:
-        r"""Trim and filter `reads` in a single parallel Rust pass.
+        r"""Trim and filter `reads` in a single parallel [Rust](https://www.rust-lang.org/) pass.
 
         Args:
             reads: Input quality-scored [`Reads`][baclib.seq.reads.Reads] batch.

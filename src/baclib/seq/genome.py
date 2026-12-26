@@ -1,22 +1,25 @@
-r"""CSR-native bidirected gene synteny graphs and annotated genomic sequence containers.
+r"""Bidirected gene synteny graphs and annotated genomic sequence containers.
 
 Prokaryotic chromosomes and plasmids organize functionally coupled genes into dense,
 strand-oriented operons, frequently featuring overlapping stop/start codons (such as the
-canonical $-4\text{ bp}$ `ATGA` overlap), nested features, and circular replicons whose
-coding sequences can span the linear coordinate origin `0 / L`. This module provides two
-complementary Structure-of-Arrays (SoA) representations built on
-[`Graphs`][baclib.graph.models.Graphs] and [`RaggedBatch`][baclib.struct.RaggedBatch]:
+canonical $-4\text{ bp}$ ATGA overlap), nested features, and circular replicons whose coding
+sequences can span the linear coordinate origin 0/L. This module provides two complementary
+Structure-of-Arrays (SoA) representations built on [`Graphs`][baclib.graph.models.Graphs] and
+[`RaggedBatch`][baclib.struct.RaggedBatch]:
 
 - [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] / [`AnnotatedSeq`][baclib.seq.genome.AnnotatedSeq]:
   Pairs nucleotide replicon [`Seqs`][baclib.seq.models.Seqs], per-record `circular` topology
   flags, and ragged [`Features`][baclib.seq.models.Features] annotations (CDS, rRNA, tRNA,
-  regulatory boxes) loaded from GenBank/GFF3 or built in memory. Supports origin-spanning
-  circular interval extraction ($0 \le s < L < e$ wrapped modulo $L$) and multi-table genetic
-  code translation honoring `codon_start`, `transl_table`, and pseudogene readthrough.
+  regulatory boxes) loaded from [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) or
+  [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) or built
+  in memory. Supports origin-spanning circular interval extraction ($0 \le s < L < e$ wrapped
+  modulo $L$) and multi-table genetic code translation honoring codon_start, transl_table, and
+  pseudogene readthrough.
 - [`Genomes`][baclib.seq.genome.Genomes] / [`Genome`][baclib.seq.genome.Genome]:
-  Compiles annotated features into Compressed Sparse Row (CSR) bidirected synteny graphs
-  with 32-bit [`GeneNode`][baclib.seq.genome.GeneNode] vertices and 64-bit
-  [`GeneEdge`][baclib.seq.genome.GeneEdge] edges for operon walking, pangenome gene-order
+  Compiles annotated features into
+  [Compressed Sparse Row (CSR)](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+  bidirected synteny graphs with 32-bit [`GeneNode`][baclib.seq.genome.GeneNode] vertices and
+  64-bit [`GeneEdge`][baclib.seq.genome.GeneEdge] edges for operon walking, pangenome gene-order
   comparison, and graph neural network pipelines.
 
 Mathematical Model:
@@ -26,14 +29,15 @@ Mathematical Model:
     $v = [s_v, e_v, \sigma_v)$ with strands $\sigma_u, \sigma_v \in \{+1, -1\}$:
 
     - **Intergenic gap**: $g_{uv} = s_v - e_u$ (negative when overlapping, clamped in magnitude
-      to `GeneEdge.MAX_DISTANCE = 32_767`).
+      to `GeneEdge.MAX_DISTANCE`).
     - **Reading-frame delta**: $\Delta f = g_{uv} \bmod 3 \in \{0, 1, 2\}$ for codirectional
-      pairs (`SRC_3P != TGT_3P`), or `OPPOSITE_FRAME_DELTA = 3` for convergent/divergent pairs.
+      pairs (`GeneEdge.SRC_3P != GeneEdge.TGT_3P`), or `GeneEdge.OPPOSITE_FRAME_DELTA` for
+      convergent/divergent pairs.
     - **Circular wrap-around**: On circular replicons of length $L$, the terminal outer
-      feature connects across `0 / L` to the first feature with gap $g = (L - e_{\text{last}}) +
+      feature connects across 0/L to the first feature with gap $g = (L - e_{\text{last}}) +
       s_{\text{first}}$.
-    - **Quantized node length**: Encoded in 10 bits at $12\text{ bp}$ ($4\text{ aa}$) resolution:
-      $\text{bin} = \min\!\left(\left\lfloor \frac{\ell_{\text{bp}} + 6}{12} \right\rfloor,\, 1023\right)$.
+    - **Quantized node length**: Encoded in 10 bits at 12 bp (4 aa) resolution:
+      $\text{bin} = \min(\lfloor (\ell_{\text{bp}} + 6) / 12 \rfloor, 1023)$.
 
 Examples:
     Compile a circular replicon with an origin-spanning CDS into `AnnotatedSeqs`, translate
@@ -91,11 +95,11 @@ class IntergenicOrientation(IntEnum):
 
     Attributes:
         CODIRECTIONAL: Tandem same-strand transcription ($\to\to$ or $\leftarrow\leftarrow$,
-            `SRC_3P != TGT_3P`).
-        CONVERGENT: Tail-to-tail opposing transcription ($\to\leftarrow$, `SRC_3P = 1`,
-            `TGT_3P = 1`).
+            `GeneEdge.SRC_3P != GeneEdge.TGT_3P`).
+        CONVERGENT: Tail-to-tail opposing transcription ($\to\leftarrow$, `GeneEdge.SRC_3P` and
+            `GeneEdge.TGT_3P` both set).
         DIVERGENT: Head-to-head bidirectional promoter orientation ($\leftarrow\to$,
-            `SRC_3P = 0`, `TGT_3P = 0`).
+            `GeneEdge.SRC_3P` and `GeneEdge.TGT_3P` both clear).
     """
 
     CODIRECTIONAL = 0
@@ -112,21 +116,21 @@ class GeneEdge(Edge, total_bits=64):
     with endpoint vertex indices packed in the upper bits via [`Edge`][baclib.graph.models.Edge].
 
     Attributes:
-        SRC_3P: 1-bit source pole flag (bit `1`); `1` if the arc exits the source's $3'$ end,
-            `0` if it exits the $5'$ end.
-        TGT_3P: 1-bit target pole flag (bit `2`); `1` if the arc enters the target's $3'$ end,
-            `0` if it enters the $5'$ end.
-        FRAME_DELTA: 2-bit phase offset (bits `3..4`): `gap % 3` in `{0, 1, 2}` for
-            codirectional pairs, or `OPPOSITE_FRAME_DELTA` (`3`) for opposite-strand pairs.
-        IS_OVERLAP: 1-bit overlap sign bit (bit `5`); `1` when `gap < 0` (overlapping intervals).
-        DISTANCE: 15-bit absolute intergenic distance $|g|$ in base pairs (bits `6..20`,
-            clamped to `MAX_DISTANCE = 32_767`).
-        WEIGHT: 10-bit integer edge weight (bits `21..30`, clamped to `MAX_WEIGHT = 1023`).
-        IS_CROSS_CONTIG: 1-bit flag (bit `31`) set when the link bridges two contigs via
+        SRC_3P: 1-bit source pole flag (bit 1): 1 if the arc exits the source's $3'$ end, 0 if it
+            exits the $5'$ end.
+        TGT_3P: 1-bit target pole flag (bit 2): 1 if the arc enters the target's $3'$ end, 0 if
+            it enters the $5'$ end.
+        FRAME_DELTA: 2-bit phase offset (bits 3-4): `gap % 3` in 0, 1, 2 for codirectional pairs,
+            or `OPPOSITE_FRAME_DELTA` for opposite-strand pairs.
+        IS_OVERLAP: 1-bit overlap sign bit (bit 5): 1 when `gap < 0` (overlapping intervals).
+        DISTANCE: 15-bit absolute intergenic distance $|g|$ in base pairs (bits 6-20, clamped to
+            `MAX_DISTANCE`).
+        WEIGHT: 10-bit integer edge weight (bits 21-30, clamped to `MAX_WEIGHT`).
+        IS_CROSS_CONTIG: 1-bit flag (bit 31) set when the link bridges two contigs via
             [`Assemblies.to_genomes`][baclib.seq.assembly.Assemblies.to_genomes].
-        MAX_DISTANCE: Maximum encodable absolute distance in base pairs (`32_767`).
-        MAX_WEIGHT: Maximum encodable edge weight (`1023`).
-        OPPOSITE_FRAME_DELTA: Sentinel `FRAME_DELTA` value (`3`) for opposite-strand edges.
+        MAX_DISTANCE: Maximum encodable absolute distance in base pairs.
+        MAX_WEIGHT: Maximum encodable edge weight.
+        OPPOSITE_FRAME_DELTA: Sentinel `FRAME_DELTA` value for opposite-strand edges.
     """
 
     __slots__ = ()
@@ -164,18 +168,18 @@ class GeneEdge(Edge, total_bits=64):
         Args:
             source: 0-based source vertex index, or a raw packed 64-bit word when `target`
                 and `edge_type` are both `None`.
-            target: Optional 0-based target vertex index.
-            edge_type: Optional pre-packed 32-bit lower edge payload overriding orientation,
-                gap, and weight arguments.
+            target: 0-based target vertex index.
+            edge_type: Pre-packed 32-bit lower edge payload overriding orientation, gap, and
+                weight arguments.
             orientation: [`IntergenicOrientation`][baclib.seq.genome.IntergenicOrientation]
                 used to derive `(src_3p, tgt_3p)` when both pole flags are `None`.
-            src_3p: Optional explicit source pole flag (`True` for $3'$, `False` for $5'$).
-            tgt_3p: Optional explicit target pole flag (`True` for $3'$, `False` for $5'$).
-            frame_delta: Optional explicit 2-bit phase offset (`gap % 3` for codirectional or
+            src_3p: Explicit source pole flag (`True` for $3'$, `False` for $5'$).
+            tgt_3p: Explicit target pole flag (`True` for $3'$, `False` for $5'$).
+            frame_delta: Explicit 2-bit phase offset (`gap % 3` for codirectional or
                 `OPPOSITE_FRAME_DELTA` for opposite-strand pairs when `None`).
             gap: Signed intergenic spacing in base pairs (negative denotes overlap).
             directed: Whether the edge is stored as directed.
-            weight: Non-negative integer weight clamped to `[0, MAX_WEIGHT]`.
+            weight: Non-negative integer weight clamped to 0 through `MAX_WEIGHT`.
             is_cross_contig: Whether the edge bridges across assembly contigs.
 
         Returns:
@@ -256,23 +260,23 @@ class GeneEdge(Edge, total_bits=64):
 class GeneNode(Node, total_bits=32):
     r"""32-bit bit-packed gene or feature vertex word stored in [`Genomes.node_types`][baclib.seq.genome.Genomes].
 
-    Packs strand orientation, annotation quality flags (`partial`, `frameshifted`, `split`,
-    `pseudo`), a 10-bit quantized length in $4\text{ aa}$ ($12\text{ bp}$) increments, and a
-    17-bit orthologous family/cluster `ID` (`0..131_071`) into a single `uint32` word.
+    Packs strand orientation, annotation quality flags (partial, frameshifted, split, pseudo),
+    a 10-bit quantized length in 4 aa (12 bp) increments, and a 17-bit orthologous family/cluster
+    `ID` into a single 32-bit word.
 
     Attributes:
-        STRAND: 1-bit genomic strand flag (bit `0`); `1` for forward (`+`), `0` for reverse (`-`).
-        IS_PARTIAL: 1-bit truncated/partial CDS flag (bit `1`).
-        IS_FRAMESHIFTED: 1-bit frameshift or ribosomal-slippage flag (bit `2`).
-        IS_SPLIT: 1-bit contig-edge split-gene flag (bit `3`).
-        IS_PSEUDO: 1-bit pseudogene flag (bit `4`).
-        LENGTH: 10-bit quantized length bin (bits `5..14`) in units of `LENGTH_STEP_AA = 4` aa
-            (`LENGTH_STEP_BP = 12` bp), up to `MAX_LENGTH_BINS = 1023` ($\approx 4092\text{ aa}$).
-        ID: 17-bit orthologous cluster or gene-family identifier (bits `15..31`, `0..131_071`).
-        LENGTH_STEP_AA: Quantization bin width in amino acids (`4`).
-        LENGTH_STEP_BP: Quantization bin width in base pairs (`12`).
-        MAX_LENGTH_BINS: Maximum representable length bin (`1023`).
-        MAX_ID: Maximum representable gene/cluster ID (`131_071`).
+        STRAND: 1-bit genomic strand flag (bit 0): 1 for forward (+), 0 for reverse (-).
+        IS_PARTIAL: 1-bit truncated/partial CDS flag (bit 1).
+        IS_FRAMESHIFTED: 1-bit frameshift or ribosomal-slippage flag (bit 2).
+        IS_SPLIT: 1-bit contig-edge split-gene flag (bit 3).
+        IS_PSEUDO: 1-bit pseudogene flag (bit 4).
+        LENGTH: 10-bit quantized length bin (bits 5-14) in units of `LENGTH_STEP_AA` aa
+            (`LENGTH_STEP_BP` bp), up to `MAX_LENGTH_BINS`.
+        ID: 17-bit orthologous cluster or gene-family identifier (bits 15-31, up to `MAX_ID`).
+        LENGTH_STEP_AA: Quantization bin width in amino acids.
+        LENGTH_STEP_BP: Quantization bin width in base pairs.
+        MAX_LENGTH_BINS: Maximum representable length bin.
+        MAX_ID: Maximum representable gene/cluster ID.
     """
 
     __slots__ = ()
@@ -305,13 +309,14 @@ class GeneNode(Node, total_bits=32):
         r"""Pack gene strand, quality flags, quantized length, and cluster ID into a `GeneNode`.
 
         Args:
-            val: Optional raw packed 32-bit vertex word wrapped directly when all keyword
-                arguments remain at their defaults.
-            id: Non-negative orthologous cluster ID clamped to `[0, MAX_ID]`.
-            length_aa: Optional protein length in amino acids (quantized in 4 aa bins; takes
-                precedence over `length_bp`).
-            length_bp: Optional nucleotide length in base pairs (quantized in 12 bp bins).
-            strand: Genomic [`Strand`][baclib.interval.Strand] (`>= 0` forward, `< 0` reverse).
+            val: Raw packed 32-bit vertex word wrapped directly when all keyword arguments remain
+                at their defaults.
+            id: Non-negative orthologous cluster ID clamped to 0 through `MAX_ID`.
+            length_aa: Protein length in amino acids (quantized in 4 aa bins; takes precedence
+                over `length_bp`).
+            length_bp: Nucleotide length in base pairs (quantized in 12 bp bins).
+            strand: Genomic [`Strand`][baclib.interval.Strand] (non-negative for forward,
+                negative for reverse).
             is_partial: Mark feature as truncated/partial.
             is_frameshifted: Mark feature as frameshifted or undergoing ribosomal slippage.
             is_split: Mark feature as split across contig boundaries.
@@ -339,7 +344,7 @@ class GeneNode(Node, total_bits=32):
 
     @property
     def strand(self) -> Strand:
-        r"""Genomic [`Strand`][baclib.interval.Strand] orientation (`FORWARD` or `REVERSE`)."""
+        r"""Genomic [`Strand`][baclib.interval.Strand] orientation (`Strand.FORWARD` or `Strand.REVERSE`)."""
         return Strand.FORWARD if GeneNode.STRAND.extract(self) != 0 else Strand.REVERSE
 
     @property
@@ -375,7 +380,7 @@ class GeneNode(Node, total_bits=32):
 
 
 class Genome[B: Genomes = Any](Graph[B]):
-    r"""Zero-copy CSR cursor view of one bidirected gene/feature synteny graph in [`Genomes`][baclib.seq.genome.Genomes].
+    r"""Zero-copy [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) cursor view of one bidirected gene/feature synteny graph in [`Genomes`][baclib.seq.genome.Genomes].
 
     Attributes:
         name: ASCII genome or replicon identifier bytes.
@@ -394,7 +399,7 @@ class Genome[B: Genomes = Any](Graph[B]):
 
     @property
     def contig_indices(self) -> Types.UInt32Array:
-        r"""Zero-copy 1D `uint32` view of source contig indices for each vertex in this genome."""
+        r"""Zero-copy view of source contig indices for each vertex in this genome."""
         return self._node_slice(self._batch.contig_indices)
 
     @property
@@ -414,34 +419,38 @@ class Genome[B: Genomes = Any](Graph[B]):
 
     @property
     def color_ids(self) -> Types.UInt32Array:
-        r"""Zero-copy 1D `uint32` view of row indices into `Genomes.color_sets` ([`ColorSets`][baclib.coloring.ColorSets])."""
+        r"""Zero-copy view of row indices into `Genomes.color_sets` ([`ColorSets`][baclib.coloring.ColorSets])."""
         return self._node_slice(self._batch.color_ids)
 
 
 class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
-    r"""CSR-native Structure-of-Arrays (SoA) batch of bidirected gene and feature synteny graphs.
+    r"""[CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) Structure-of-Arrays (SoA) batch of bidirected gene and feature synteny graphs.
 
     Represents one or more bacterial chromosomes, plasmids, or multi-contig draft genomes as
     bidirected positional CSR graphs where vertices are [`GeneNode`][baclib.seq.genome.GeneNode]
     words and edges are [`GeneEdge`][baclib.seq.genome.GeneEdge] intergenic arcs carrying
     orientation, signed gap, reading-frame delta, and cross-contig flags.
 
-    Graph construction in Rust (`bl_genomes_build_projected`) runs in parallel per genome in
+    Graph construction in [Rust](https://www.rust-lang.org/) runs in parallel per genome in
     $O(N \log N)$ time: features are stably ordered within each contig by `(start, -end)`,
     outer-envelope neighbors are chained sequentially while nested features attach to their
-    enclosing host, circular replicons wrap across the replication origin `0 / L`, and
-    assembly-projected batches bridge contig breaks via bounded Dijkstra search.
+    enclosing host, circular replicons wrap across the replication origin 0/L, and
+    assembly-projected batches bridge contig breaks via bounded
+    [Dijkstra](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm) search.
 
     Attributes:
-        contig_indices: 1D `uint32` array mapping each vertex to its 0-based source contig.
+        contig_indices: 0-based source contig index per vertex.
+        color_ids: Row index into `color_sets` per vertex.
         features: Node-aligned [`Features`][baclib.seq.models.Features] batch (or empty).
         intervals: Node-aligned [`Intervals`][baclib.interval.Intervals] coordinates (or empty).
         seqs: Node-aligned extracted coding/feature nucleotide [`Seqs`][baclib.seq.models.Seqs]
             (or empty).
-        names: Fixed-width byte string array of per-genome identifiers (`len(names) == len(self)`).
-        lengths_bp: 1D `int64` array of total genome lengths in base pairs.
-        circular: 1D boolean array indicating whether each genome consists solely of circular
+        names: Per-genome identifiers (`len(names) == len(self)`).
+        lengths_bp: Total genome lengths in base pairs.
+        circular: Boolean mask indicating whether each genome consists solely of circular
             replicons.
+        color_sets: Shared [`ColorSets`][baclib.coloring.ColorSets] table of unique sorted
+            sample/genome color subsets.
 
     Examples:
         Construct a two-gene operon from raw features and inspect sense-strand synteny:
@@ -538,16 +547,17 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
     def translate(self, code: GeneticCode | None = None, *, to_stop: bool = True, init_met: bool = True) -> Seqs:
         r"""Translate active node coding DNA [`Seqs`][baclib.seq.models.Seqs] into protein sequences.
 
-        When `code` is `None`, inspects per-feature `transl_table` qualifiers on
-        `active_features` (supporting NCBI tables `1`, `4`, and `11`) and defaults to
-        `GeneticCode.BACTERIAL` (table 11). When `init_met=True`, patches non-5'-partial
-        bacterial alternative start codons (`GTG`, `TTG`, etc.) to initiator methionine (`M`).
+        When `code` is `None`, inspects per-feature transl_table qualifiers on `active_features`
+        (supporting [NCBI genetic code tables](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+        1, 4, and 11) and falls back to `GeneticCode.BACTERIAL` (table 11). When `init_met=True`,
+        patches non-5'-partial bacterial alternative start codons (GTG, TTG, etc.) to initiator
+        methionine (M).
 
         Args:
             code: Explicit [`GeneticCode`][baclib.seq.alphabet.GeneticCode] overriding any
-                per-feature `transl_table` qualifiers (`None` auto-dispatches per feature).
+                per-feature transl_table qualifiers (`None` auto-dispatches per feature).
             to_stop: If `True`, halt translation at the first in-frame stop codon.
-            init_met: If `True`, translate complete 5' initiation codons as `M` following
+            init_met: If `True`, translate complete 5' initiation codons as M following
                 prokaryotic fMet initiation rules.
 
         Returns:
@@ -555,7 +565,7 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
             1-to-1 with `self.active_seqs`.
 
         Examples:
-            Translate a bacterial CDS initiating with `GTG` into initiator `M`:
+            Translate a bacterial CDS initiating with GTG into initiator M:
 
             ```python
             from baclib.interval import Interval, Strand
@@ -575,7 +585,7 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
             return Seqs.empty()
         tbl_ids: Types.Int32Array | None = None
         if code is None and len(af := self.active_features) == m:
-            tt_q = AnnotatedSeqs._first_qualifier_indices(af, (b"transl_table",))
+            tt_q = af._first_qualifier_indices((b"transl_table",))
             if bool(np.any(tt_q >= 0)):
                 tbl_ids = np.full(m, 11, dtype=np.int32)
                 tt_locs = np.flatnonzero(tt_q >= 0)
@@ -607,7 +617,7 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
 
     @property
     def ids(self) -> Types.UInt32Array:
-        r"""1D `uint32` array of 17-bit [`GeneNode.ID`][baclib.seq.genome.GeneNode] cluster identifiers across active nodes."""
+        r"""17-bit [`GeneNode.ID`][baclib.seq.genome.GeneNode] cluster identifiers across active nodes."""
         return GeneNode.ID.extract_array(self.active_node_types)
 
     @property
@@ -617,14 +627,14 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
 
     @property
     def edge_orientations(self) -> Types.UInt8Array:
-        r"""1D `uint8` array of [`IntergenicOrientation`][baclib.seq.genome.IntergenicOrientation] codes across active CSR edges."""
+        r"""[`IntergenicOrientation`][baclib.seq.genome.IntergenicOrientation] codes across active [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) edges."""
         et = self.active_edge_types
         s, t = GeneEdge.SRC_3P.extract_array(et), GeneEdge.TGT_3P.extract_array(et)
         return ((np.uint32(1) - (s ^ t)) * (np.uint32(2) - s)).astype(np.uint8)
 
     @property
     def is_sense_edges(self) -> Types.BoolArray:
-        r"""Boolean mask of active edges representing $5' \to 3'$ codirectional transcription (`SRC_3P = 1, TGT_3P = 0`)."""
+        r"""Boolean mask of active edges representing $5' \to 3'$ codirectional transcription (`GeneEdge.SRC_3P` set, `GeneEdge.TGT_3P` clear)."""
         et = self.active_edge_types
         return (GeneEdge.SRC_3P.extract_array(et) != np.uint32(0)) & (GeneEdge.TGT_3P.extract_array(et) == np.uint32(0))
 
@@ -635,12 +645,12 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
 
     @property
     def edge_frame_deltas(self) -> Types.UInt8Array:
-        r"""1D `uint8` array of [`GeneEdge.FRAME_DELTA`][baclib.seq.genome.GeneEdge] phase offsets (`0, 1, 2`, or `3` opposite-strand)."""
+        r"""[`GeneEdge.FRAME_DELTA`][baclib.seq.genome.GeneEdge] phase offsets (0, 1, 2, or 3 for opposite-strand)."""
         return GeneEdge.FRAME_DELTA.extract_array(self.active_edge_types).astype(np.uint8)
 
     @property
     def edge_gaps(self) -> Types.Int32Array:
-        r"""1D `int32` array of signed intergenic gaps in base pairs (negative for overlaps) across active edges."""
+        r"""Signed intergenic gaps in base pairs (negative for overlaps) across active edges."""
         et = self.active_edge_types
         dist = GeneEdge.DISTANCE.extract_array(et).astype(np.int32)
         return np.where(GeneEdge.IS_OVERLAP.extract_array(et) != np.uint32(0), -dist, dist)
@@ -677,17 +687,17 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
     def with_ids(self, ids: Iterable[int] | np.ndarray[Any, Any] | Any, *, assign_singletons: bool = True) -> Self:
         r"""Return a copy with 17-bit [`GeneNode.ID`][baclib.seq.genome.GeneNode] cluster labels populated on active vertices.
 
-        Accepts either raw integer IDs (clamped to `[0, GeneNode.MAX_ID]`) or a
+        Accepts either raw integer IDs (clamped to 0 through `GeneNode.MAX_ID`) or a
         [`Clusters`][baclib.math.clustering.Clusters] partition (detected via its `.cluster_ids`
-        attribute), shifting non-negative cluster IDs by `+1` so `0` stays reserved for
-        unlabeled nodes and optionally assigning distinct sequential IDs to `-1` singletons.
+        attribute), shifting non-negative cluster IDs by +1 so 0 stays reserved for unlabeled
+        nodes and optionally assigning distinct sequential IDs to -1 singletons.
 
         Args:
             ids: Sequence/array of `total_nodes` integers or a
                 [`Clusters`][baclib.math.clustering.Clusters] partition aligned with active nodes.
-            assign_singletons: Only used when `ids` is a `Clusters` object; if `True`, assign
-                unique sequential IDs above `max(cluster_ids) + 1` to unassigned `-1` nodes
-                instead of leaving them at `0`.
+            assign_singletons: Used when `ids` is a `Clusters` object; if `True`, assign unique
+                sequential IDs above `max(cluster_ids) + 1` to unassigned -1 nodes instead of
+                leaving them at 0.
 
         Returns:
             A new [`Genomes`][baclib.seq.genome.Genomes] batch with updated `GeneNode.ID` bits.
@@ -724,11 +734,11 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
         return self._with_active_node_types(new_nt)
 
     def with_split_nodes(self, nodes: Types.BoolArray | Sequence[bool] | Sequence[int] | np.ndarray[Any, Any]) -> Self:
-        r"""Return a copy marking specified active vertices with `GeneNode.IS_SPLIT = 1`.
+        r"""Return a copy marking specified active vertices with `GeneNode.IS_SPLIT` set.
 
         Args:
-            nodes: Either a 1D boolean mask of length `self.total_nodes` or an integer array /
-                sequence of 0-based active vertex indices to flag as split.
+            nodes: Boolean mask of length `self.total_nodes` or 0-based active vertex indices to
+                flag as split.
 
         Returns:
             A new [`Genomes`][baclib.seq.genome.Genomes] batch with `IS_SPLIT` set on the
@@ -736,7 +746,7 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
 
         Raises:
             ValueError: If a boolean mask's length differs from `self.total_nodes`.
-            IndexError: If any integer vertex index falls outside `[0, self.total_nodes)`.
+            IndexError: If any integer vertex index is out of bounds for `self.total_nodes`.
         """
         n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
         if (nv := n_e - n_s) <= 0:
@@ -754,7 +764,7 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
         return self._with_active_node_types(new_nt)
 
     def sense_edges(self) -> Self:
-        r"""Retain only $5' \to 3'$ codirectional transcriptional CSR arcs (`SRC_3P = 1, TGT_3P = 0`).
+        r"""Retain only $5' \to 3'$ codirectional transcriptional [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) arcs (`GeneEdge.SRC_3P` set, `GeneEdge.TGT_3P` clear).
 
         Useful for walking bacterial operons and co-transcribed gene clusters in strict
         transcriptional order across both forward-strand and reverse-strand contigs.
@@ -766,7 +776,7 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
         return self if (len(self) == 0 or self.total_nodes == 0) else self.filter_edges(self.is_sense_edges)
 
     def intra_contig_edges(self) -> Self:
-        r"""Retain only intra-contig synteny CSR arcs (`IS_CROSS_CONTIG = 0`).
+        r"""Retain only intra-contig synteny [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) arcs (`GeneEdge.IS_CROSS_CONTIG` clear).
 
         Drops assembly-bridged cross-contig edges created by
         [`Assemblies.to_genomes`][baclib.seq.assembly.Assemblies.to_genomes] while keeping all
@@ -1061,24 +1071,25 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
     ) -> Self:
         r"""Construct a [`Genomes`][baclib.seq.genome.Genomes] synteny batch directly from [`Features`][baclib.seq.models.Features].
 
-        Filters features by `key` (defaulting to `FeatureKey.CDS`) and automatically infers
-        missing `is_partial`, `is_frameshifted`, `is_split`, and `is_pseudo` vertex flags from
-        standard GenBank/GFF3 qualifiers (`partial`, `ribosomal_slippage`, `frameshift`,
-        `split`, `pseudo`, `pseudogene`, and case-insensitive `note`/`Note` text containing
-        `frameshift` or `incomplete`).
+        Filters features by `key` and infers missing `is_partial`, `is_frameshifted`, `is_split`,
+        and `is_pseudo` vertex flags from standard [GenBank](https://www.ncbi.nlm.nih.gov/genbank/)
+        and [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)
+        qualifiers (partial, ribosomal_slippage, frameshift, split, pseudo, pseudogene, and
+        case-insensitive note/Note text containing frameshift or incomplete).
 
         Args:
             features: Source [`Features`][baclib.seq.models.Features] batch.
-            key: Optional [`FeatureKey`][baclib.seq.models.FeatureKey] filter; pass `None` to
-                retain all feature keys (e.g., CDS + rRNA + tRNA + regulatory motifs).
-            is_partial: Optional per-feature boolean partial flags overriding qualifier inference.
-            is_frameshifted: Optional per-feature frameshift flags overriding inference.
-            is_split: Optional per-feature split-gene flags overriding inference.
-            is_pseudo: Optional per-feature pseudogene flags overriding inference.
-            **kwargs: Additional linear-input options forwarded to the CSR builder, including
-                `contig_indices`, `contig_offsets`, `genome_offsets`, `circular`,
-                `contig_lengths`, `seqs`, `names`, `lengths_bp`, `record_circular`, `ids`, and
-                `expand_twins`.
+            key: [`FeatureKey`][baclib.seq.models.FeatureKey] filter (`None` retains all feature
+                keys such as CDS, rRNA, tRNA, and regulatory motifs).
+            is_partial: Per-feature partial flags overriding qualifier inference.
+            is_frameshifted: Per-feature frameshift flags overriding inference.
+            is_split: Per-feature split-gene flags overriding inference.
+            is_pseudo: Per-feature pseudogene flags overriding inference.
+            **kwargs: Additional linear-input options forwarded to the
+                [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+                builder, including `contig_indices`, `contig_offsets`, `genome_offsets`,
+                `circular`, `contig_lengths`, `seqs`, `names`, `lengths_bp`, `record_circular`,
+                `ids`, and `expand_twins`.
 
         Returns:
             A CSR [`Genomes`][baclib.seq.genome.Genomes] batch with sorted node-aligned
@@ -1174,24 +1185,26 @@ class AnnotatedSeq(View["AnnotatedSeqs"]):
 class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
     r"""Ragged Structure-of-Arrays (SoA) batch pairing genomic [`Seqs`][baclib.seq.models.Seqs], circularity flags, and [`Features`][baclib.seq.models.Features].
 
-    Serves as the primary in-memory representation of annotated microbial replicons parsed from
-    GenBank or GFF3 files. Feature intervals $[s, e)$ on circular sequences (`circular[i] == True`)
-    may span the linear coordinate origin with $0 \le s < L < e$; both
+    In-memory representation of annotated microbial replicons parsed from
+    [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) or
+    [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) files.
+    Feature intervals $[s, e)$ on circular sequences (`circular[i] == True`) may span the linear
+    coordinate origin with $0 \le s < L < e$; both
     [`translate`][baclib.seq.genome.AnnotatedSeqs.translate] and
-    [`to_genomes`][baclib.seq.genome.AnnotatedSeqs.to_genomes] extract wrapped nucleotide
-    slices modulo $L$ transparently on either strand.
+    [`to_genomes`][baclib.seq.genome.AnnotatedSeqs.to_genomes] extract wrapped nucleotide slices
+    modulo $L$ on either strand.
 
     Attributes:
-        ID_QUALIFIER_PRIORITY: Qualifier key lookup order (`locus_tag`, `gene`, `ID`,
-            `protein_id`) used to name extracted feature sequences in `to_genomes`.
-        PROT_ID_PRIORITY: Qualifier key lookup order (`protein_id`, `locus_tag`, `gene`, `ID`)
-            used to name translated proteins in `translate`.
+        ID_QUALIFIER_PRIORITY: Qualifier key lookup order (locus_tag, gene, ID, protein_id) used
+            to name extracted feature sequences in `to_genomes`.
+        PROT_ID_PRIORITY: Qualifier key lookup order (protein_id, locus_tag, gene, ID) used to
+            name translated proteins in `translate`.
         seqs: Underlying nucleotide [`Seqs`][baclib.seq.models.Seqs] batch of replicons/contigs.
-        circular: 1D boolean array marking circular replicons (`len(circular) == len(seqs)`).
+        circular: Boolean mask marking circular replicons (`len(circular) == len(seqs)`).
         features: Flat [`Features`][baclib.seq.models.Features] batch concatenated across all
             records.
-        offsets: 1D `int32` start offsets per sequence into `features`.
-        lengths: 1D `int32` feature counts per sequence.
+        offsets: Start offsets per sequence into `features`.
+        lengths: Feature counts per sequence.
 
     Examples:
         Pair a circular plasmid with CDS annotations, translate it, and compile a synteny graph:
@@ -1243,11 +1256,10 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
 
         Args:
             seqs: Nucleotide replicon or contig sequences.
-            features_list: Optional sequence of length `len(seqs)` giving one
+            features_list: Sequence of length `len(seqs)` giving one
                 [`Features`][baclib.seq.models.Features] batch per record (`None` attaches zero
                 features to every sequence).
-            circular: Scalar boolean or length-`len(seqs)` boolean sequence marking closed
-                circular replicons.
+            circular: Flag or per-record boolean sequence marking closed circular replicons.
 
         Returns:
             A contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
@@ -1285,7 +1297,7 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         shifts = np.zeros(len(feats), dtype=np.uint8)
         if len(feats) == 0:
             return shifts
-        cs_q = cls._first_qualifier_indices(feats, (b"codon_start",))
+        cs_q = feats._first_qualifier_indices((b"codon_start",))
         if len(cs_locs := np.flatnonzero(cs_q >= 0)) > 0:
             parsed = cls._parse_uint_qualifiers(feats.qualifiers, cs_q[cs_locs])
             if np.any(valid := (parsed == 2) | (parsed == 3)):
@@ -1328,27 +1340,8 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         return active_feats, rec_idx, pseudo_all, c_offs
 
     @staticmethod
-    def _first_qualifier_indices(feats: Features, priority: tuple[bytes, ...]) -> Types.Int32Array:
-        m = len(feats)
-        chosen = np.full(m, -1, dtype=np.int32)
-        s, e = feats.active_bounds if m > 0 else (0, 0)
-        if m == 0 or s >= e or len(feats.qualifiers) == 0:
-            return chosen
-        quals = feats.qualifiers
-        q_keys, non_empty = quals.keys[s:e], quals.lengths[s:e] > 0
-        f_idx = RaggedBatch.expand_offsets_u32(feats.offsets, feats.lengths)
-        for tag in priority:
-            hits = np.flatnonzero((q_keys == tag) & non_empty)
-            if len(hits) > 0:
-                u_f, first_pos = np.unique(f_idx[hits], return_index=True)
-                unset = chosen[u_f] < 0
-                if np.any(unset):
-                    chosen[u_f[unset]] = s + hits[first_pos[unset]]
-        return chosen
-
-    @staticmethod
     def _parse_uint_qualifiers(quals: Qualifiers, q_idx: Types.Int32Array) -> Types.Int32Array:
-        r"""Vectorized ASCII non-negative integer parser over `quals` at `q_idx` (`-1` when malformed)."""
+        r"""Vectorized ASCII non-negative integer parser over `quals` at `q_idx` (-1 when malformed)."""
         k = len(q_idx)
         if k == 0 or len(quals.values) == 0:
             return np.full(k, -1, dtype=np.int32)
@@ -1369,7 +1362,7 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
     ) -> Types.BytesArray:
         if (m := len(feats)) == 0:
             return Types.EMPTY_BYTES
-        chosen_q = self._first_qualifier_indices(feats, priority)
+        chosen_q = feats._first_qualifier_indices(priority)
         has_q = chosen_q >= 0
         quals = feats.qualifiers
         if np.all(has_q):
@@ -1425,34 +1418,37 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         conceptual_pseudo: bool = True,
         code: GeneticCode | None = None,
     ) -> Seqs:
-        r"""Extract or translate `CDS` protein sequences across all annotated records.
+        r"""Extract or translate CDS protein sequences across all annotated records.
 
-        Follows GenBank/INSDC semantics in priority order:
+        Follows [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) /
+        [INSDC](https://www.insdc.org/) semantics in priority order:
 
-        1. If a CDS carries a `/translation` qualifier, emits that amino-acid sequence verbatim.
+        1. If a CDS carries a /translation qualifier, emits that amino-acid sequence verbatim.
         2. Otherwise extracts the CDS DNA interval (wrapping modulo $L$ for origin-spanning
-           circular coordinates and applying `/codon_start` phase shifts `2` or `3`) and
-           translates it using `code` or the per-feature `/transl_table` qualifier (`1`, `4`,
-           or default `11`).
-        3. Pseudogenes and frameshifted CDSs lacking `/translation` undergo readthrough
-           translation (internal stop codons mapped to `X`, terminal stop stripped) when
+           circular coordinates and applying /codon_start phase shifts 2 or 3) and translates it
+           using `code` or the per-feature /transl_table qualifier
+           ([NCBI genetic code tables](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+           1, 4, or default 11).
+        3. Pseudogenes and frameshifted CDSs lacking /translation undergo readthrough translation
+           (internal stop codons mapped to X, terminal stop stripped) when
            `conceptual_pseudo=True`, or emit zero-length placeholders when `False`.
 
         Args:
-            include_pseudo: Whether to include `CDS` features flagged as pseudogenes.
+            include_pseudo: Whether to include CDS features flagged as pseudogenes.
             conceptual_pseudo: If `True`, conceptually translate pseudogenes lacking a
-                `/translation` qualifier with internal stops masked as `X`; if `False`, emit
-                empty sequences for those records.
+                /translation qualifier with internal stops masked as X; if `False`, emit empty
+                sequences for those records.
             code: Explicit [`GeneticCode`][baclib.seq.alphabet.GeneticCode] overriding
-                per-feature `/transl_table` qualifiers (`None` dispatches per feature with
+                per-feature /transl_table qualifiers (`None` dispatches per feature with
                 bacterial table 11 default).
 
         Returns:
             A [`Seqs`][baclib.seq.models.Seqs] batch of protein sequences named via
-            `PROT_ID_PRIORITY` (falling back to `<seq_id>_<0001>` when qualifiers are absent).
+            `PROT_ID_PRIORITY` (falling back to sequence ID plus a 4-digit index when qualifiers
+            are absent).
 
         Examples:
-            Honor `codon_start=2` phase shift when translating an incomplete CDS:
+            Honor codon_start 2 phase shift when translating an incomplete CDS:
 
             ```python
             from baclib.interval import Interval, Strand
@@ -1480,7 +1476,7 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         ids = self._resolve_feature_ids(feats, rec_idx, self.PROT_ID_PRIORITY)
         _, fs_mask, _, _ = Genomes._infer_feature_flags(feats)
         quals = feats.qualifiers
-        tr_q = self._first_qualifier_indices(feats, (b"translation",))
+        tr_q = feats._first_qualifier_indices((b"translation",))
         has_tr = tr_q >= 0
         fb_mask = ~has_tr & (~pseudo_mask | bool(conceptual_pseudo))
 
@@ -1525,7 +1521,7 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
                 tbl_ids = np.full(len(fb_arr), code.table_id, dtype=np.int32)
             else:
                 tbl_ids = np.full(len(fb_arr), 11, dtype=np.int32)
-                tt_q = self._first_qualifier_indices(feats, (b"transl_table",))[fb_arr]
+                tt_q = feats._first_qualifier_indices((b"transl_table",))[fb_arr]
                 tt_locs = np.flatnonzero(tt_q >= 0)
                 if len(tt_locs) > 0:
                     parsed_tt = self._parse_uint_qualifiers(quals, tt_q[tt_locs])
@@ -1564,7 +1560,7 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         genome_offsets: Sequence[int] | np.ndarray[Any, Any] | None = None,
         expand_twins: bool = True,
     ) -> Genomes:
-        r"""Compile annotated replicons into a CSR [`Genomes`][baclib.seq.genome.Genomes] synteny graph batch.
+        r"""Compile annotated replicons into a [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) [`Genomes`][baclib.seq.genome.Genomes] synteny graph batch.
 
         Selects features matching `key`, extracts strand-corrected (and circularly wrapped)
         nucleotide sequences named via `ID_QUALIFIER_PRIORITY`, infers partial/frameshift/
@@ -1572,22 +1568,21 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         origin-wrap synteny edges.
 
         Args:
-            key: Optional [`FeatureKey`][baclib.seq.models.FeatureKey] filter (defaults to
-                `FeatureKey.CDS`; pass `None` to retain all feature types such as `rRNA`,
-                `tRNA`, and `CDS` together).
+            key: [`FeatureKey`][baclib.seq.models.FeatureKey] filter (`None` retains all feature
+                types such as rRNA, tRNA, and CDS together).
             include_pseudo: Whether to include features annotated as pseudogenes.
             per_record: If `True` (and `genome_offsets` is `None`), create one
                 [`Genome`][baclib.seq.genome.Genome] graph per sequence record; if `False`,
                 combine all records as contigs of a single multi-contig genome.
-            ids: Optional integer array or [`Clusters`][baclib.math.clustering.Clusters]
-                populating [`GeneNode.ID`][baclib.seq.genome.GeneNode] cluster labels.
-            genome_offsets: Optional explicit `uint32` feature offsets partitioning records
-                into custom multi-contig genomes.
+            ids: Integer sequence or [`Clusters`][baclib.math.clustering.Clusters] populating
+                [`GeneNode.ID`][baclib.seq.genome.GeneNode] cluster labels.
+            genome_offsets: Explicit feature offsets partitioning records into custom multi-contig
+                genomes.
             expand_twins: If `True`, store symmetric reverse-complement twin synteny arcs.
 
         Returns:
-            A CSR [`Genomes`][baclib.seq.genome.Genomes] batch carrying node-aligned
-            `features`, `intervals`, `seqs`, and circular/linear synteny edges.
+            A CSR [`Genomes`][baclib.seq.genome.Genomes] batch carrying node-aligned `features`,
+            `intervals`, `seqs`, and circular/linear synteny edges.
 
         Examples:
             Extract both CDS and tRNA features from a linear contig into one `Genome`:

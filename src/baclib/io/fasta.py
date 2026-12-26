@@ -1,34 +1,33 @@
-r"""Rust SIMD multi-FASTA reader (`FastaReader`) and parallel batch writer (`FastaWriter`).
+r"""[Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) multi-[FASTA](https://en.wikipedia.org/wiki/FASTA_format) reader (`FastaReader`) and parallel batch writer (`FastaWriter`).
 
 Multi-FASTA files (`.fa`, `.fna`, `.faa`, `.ffn`, `.fas`, `.fasta`, plain or compressed with
 `.gz`, `.bz2`, `.xz`, or seekable `.zst`) are the primary interchange format for bacterial
-chromosomes, plasmids, draft contigs, and predicted proteomes. Parsing large RefSeq or
-pangenome FASTA collections line-by-line in pure Python allocates millions of temporary string
-objects and bottlenecks on line-wrap stripping.
+chromosomes, plasmids, draft contigs, and predicted proteomes. Parsing large
+[RefSeq](https://www.ncbi.nlm.nih.gov/refseq/) or pangenome FASTA collections line-by-line in
+Python allocates millions of temporary string objects and bottlenecks on line-wrap stripping.
 
-This module implements vectorized Rust SIMD FASTA I/O directly into Structure-of-Arrays
-[`Seqs`][baclib.seq.models.Seqs] `RaggedBatch` containers:
+This module parses and formats FASTA streams directly into [`Seqs`][baclib.seq.models.Seqs]
+batches:
 
-- **SIMD boundary & whitespace scanning**: `bl_fasta_parse` locates `\n>` record boundaries
-  and strips intra-sequence whitespace (`\n`, `\r`, spaces, tabs) using AVX2/NEON vector
-  lanes while optionally folding lowercase ASCII bases or residues to uppercase directly into
-  one contiguous `uint8` `seqs` tape paired with `int32` `offsets`/`lengths` and fixed-width
-  `|S` `ids`.
+- **SIMD boundary & whitespace scanning**: Locates `b"\n>"` record boundaries and strips
+  intra-sequence whitespace (newlines, carriage returns, spaces, and tabs) using vector lanes
+  while optionally folding lowercase ASCII letters to uppercase directly into one contiguous
+  sequence byte tape paired with offset/length arrays and fixed-width byte IDs.
 - **Zero-copy bulk load vs. bounded streaming**: On an unread regular file,
-  [`FastaReader.load`][baclib.io.fasta.FastaReader.load] maps uncompressed files with OS
-  `mmap` (or parallel-decompresses seekable `.zst` files via
+  [`FastaReader.load`][baclib.io.fasta.FastaReader.load] memory-maps uncompressed files with
+  `mmap` (or decompresses seekable `.zst` files in parallel via
   [`SeekableZstd.decompress_file`][baclib.io.zstd.SeekableZstd.decompress_file]) and parses in
   a single parallel SIMD pass. For multi-gigabyte cohorts exceeding RAM,
   [`FastaReader.iter_batches`][baclib.io.fasta.FastaReader.iter_batches] splits records safely
-  at `\n>` boundaries in $O(\text{chunk\_size} + \text{batch\_size})$ memory.
-- **Zero-copy parallel batch formatting**: [`FastaWriter`][baclib.io.fasta.FastaWriter]
-  formats entire `Seqs` batches directly from their contiguous `uint8` buffer in Rust into a
-  zero-copy `BlBuf` output view, supporting optional monotonic 0-based numeric headers
-  (`use_indices=True`).
+  at `b"\n>"` boundaries in $O(\text{chunk\_size} + \text{batch\_size})$ memory.
+- **Parallel batch formatting**: [`FastaWriter`][baclib.io.fasta.FastaWriter] formats entire
+  `Seqs` batches directly from their contiguous sequence buffer in Rust into a zero-copy output
+  view, supporting monotonic 0-based numeric headers (`use_indices=True`).
 
 Examples:
-    Write bacterial gene sequences to a Seekable Zstandard multi-FASTA file, load them back
-    into `Seqs` with Rust SIMD parsing, and stream them in fixed-size batches:
+    Write bacterial gene sequences to a seekable [Zstandard](https://facebook.github.io/zstd/)
+    multi-FASTA file, load them back into `Seqs` with Rust SIMD parsing, and stream them in
+    fixed-size batches:
 
     ```python
     from pathlib import Path
@@ -70,12 +69,11 @@ class _BaseFastaIO:
 
 
 class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
-    r"""Stateful multi-FASTA stream iterator and parallel Rust SIMD `Seqs` batch loader.
+    r"""Stateful multi-[FASTA](https://en.wikipedia.org/wiki/FASTA_format) stream iterator and parallel [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) `Seqs` batch loader.
 
-    Automatically strips an optional UTF-8 BOM (`\xef\xbb\xbf`) and leading whitespace,
-    handles LF (`\n`) and CRLF (`\r\n`) wrapped sequence lines of arbitrary width, and packs
-    parsed records directly into contiguous [`Seqs`][baclib.seq.models.Seqs] batches via
-    AVX2/NEON SIMD kernels (`NativeIO.fasta_parse`).
+    Strips an optional UTF-8 BOM and leading whitespace, handles LF and CRLF wrapped sequence
+    lines of arbitrary width, and packs parsed records directly into contiguous
+    [`Seqs`][baclib.seq.models.Seqs] batches in Rust.
 
     Supports scalar iteration (`for seq in reader`), bounded-memory batch streaming
     ([`iter_batches`][baclib.io.fasta.FastaReader.iter_batches]), zero-copy `mmap` bulk
@@ -92,17 +90,17 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
         uppercase: bool = True,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        """Initialize the stateful FASTA stream reader.
+        """Initialize the stateful [FASTA](https://en.wikipedia.org/wiki/FASTA_format) stream reader.
 
         Args:
             handle: Open readable binary stream positioned at the start of FASTA data.
-            truncate_id: If `True` (default), strip header descriptions at the first ASCII
-                space or tab so `>NC_000913.3 chromosome` yields `b"NC_000913.3"`. If `False`,
-                retain the full header line (minus leading `>` and trailing newline).
-            uppercase: If `True` (default), fold lowercase ASCII sequence bytes (`a-z`) to
-                uppercase (`A-Z`) via SIMD during parsing.
-            chunk_size: Raw read buffer size in bytes for chunked streaming iteration (default
-                4 MiB).
+            truncate_id: Strip header descriptions at the first ASCII space or tab so
+                `b">NC_000913.3 chromosome"` yields `b"NC_000913.3"`; when `False`, retain
+                the full header line (minus leading `>` and trailing newline).
+            uppercase: Fold lowercase ASCII sequence bytes (a-z) to uppercase (A-Z) via
+                [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) during
+                parsing.
+            chunk_size: Raw read buffer size in bytes for chunked streaming iteration.
         """
         self._truncate_id = truncate_id
         self._uppercase = uppercase
@@ -114,7 +112,7 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Return `True` if `peek` (after optional UTF-8 BOM and whitespace) begins with `'>'`.
+        r"""Return `True` if `peek` (after optional UTF-8 BOM and whitespace) begins with `b">"`.
 
         Args:
             peek: Uncompressed leading byte slice from a candidate stream.
@@ -176,19 +174,20 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
         return None
 
     def iter_batches(self, batch_size: int = 4096) -> Iterator[Seqs]:
-        r"""Stream Rust SIMD [`Seqs`][baclib.seq.models.Seqs] batches of up to `batch_size` records.
+        r"""Stream [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [`Seqs`][baclib.seq.models.Seqs] batches of up to `batch_size` records.
 
-        Reads binary chunks of size `chunk_size`, splits strictly on complete `\n>` record
+        Reads binary chunks of size `chunk_size`, splits strictly on complete `b"\n>"` record
         boundaries, parses each chunk in Rust SIMD, and re-packs slices to yield exact
         `batch_size`-record batches (with a possibly smaller final batch) in
         $O(\text{chunk\_size} + \text{batch\_size})$ memory.
 
         Args:
-            batch_size: Maximum number of sequences per yielded `Seqs` batch (default `4096`;
-                must be `>= 1`).
+            batch_size: Maximum number of sequences per yielded `Seqs` batch (must be at
+                least 1).
 
         Yields:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] batches of length `<= batch_size`.
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] batches of at most `batch_size`
+            records.
 
         Raises:
             ValueError: If `batch_size < 1`.
@@ -243,7 +242,7 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
             yield acc[0] if len(acc) == 1 else Seqs.concat(acc)
 
     def _iter_records(self) -> Iterator[Seq]:
-        """Stateful generator yielding `Seq` records across chunk boundaries via Rust SIMD chunk parsing."""
+        """Yield `Seq` records across chunk boundaries via [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) chunk parsing."""
         while (batch := self._pull_chunk_batch()) is not None:
             n = len(batch)
             for i in range(n):
@@ -259,22 +258,20 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
         uppercase: bool = True,
         limit: int | None = None,
     ) -> Seqs:
-        r"""Parse an in-memory FASTA byte buffer into a contiguous `Seqs` batch via Rust SIMD.
+        r"""Parse an in-memory [FASTA](https://en.wikipedia.org/wiki/FASTA_format) byte buffer into a contiguous `Seqs` batch via [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data).
 
-        Avoids copying `raw` by viewing the PEP 688 buffer directly as `uint8` and invoking the
-        AVX2/NEON multi-FASTA parser (`NativeIO.fasta_parse`). Strips optional UTF-8 BOM and
-        leading whitespace before scanning.
+        Views `raw` without copying through the buffer protocol, strips any leading UTF-8 BOM
+        and whitespace, and parses records directly in Rust.
 
         Args:
-            raw: Uncompressed PEP 688 byte buffer (`bytes`, `bytearray`, `memoryview`, `mmap`,
-                or Rust `BlBuf`) containing FASTA records.
-            truncate_id: If `True` (default), stop each record ID at the first space or tab.
-            uppercase: If `True` (default), uppercase ASCII sequence letters via SIMD.
-            limit: Optional maximum number of records to parse (`<= 0` returns `Seqs.empty()`).
+            raw: Uncompressed byte buffer containing FASTA records.
+            truncate_id: Stop each record ID at the first space or tab.
+            uppercase: Uppercase ASCII sequence letters via SIMD.
+            limit: Maximum number of records to parse (`limit <= 0` returns `Seqs.empty()`).
 
         Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] `RaggedBatch` containing parsed IDs
-            and unwrapped sequence bytes.
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch containing parsed IDs and
+            unwrapped sequence bytes.
 
         Examples:
             ```python
@@ -312,13 +309,14 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
         r"""Load up to `limit` records (or all remaining records) as a contiguous `Seqs` batch.
 
         When called on an unread reader with `limit=None`, uses the zero-copy bulk fast path
-        (OS `mmap` for plain regular files, Rayon-parallel decompression for seekable `.zst`
-        files, or direct `Buffer` reuse from `from_bytes()`) to parse the entire payload in a
-        single parallel Rust SIMD pass.
+        (OS `mmap` for plain regular files, [Rayon](https://github.com/rayon-rs/rayon)-parallel
+        decompression for seekable `.zst` files, or direct `Buffer` reuse from `from_bytes()`)
+        to parse the entire payload in a single parallel [Rust](https://www.rust-lang.org/)
+        [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) pass.
 
         Args:
-            limit: Optional maximum number of records to load. When `None`, loads all remaining
-                records until EOF; when `<= 0`, returns `Seqs.empty()`.
+            limit: Maximum number of records to load (`None` loads until EOF; `limit <= 0`
+                returns `Seqs.empty()`).
 
         Returns:
             Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of loaded sequences.
@@ -350,13 +348,12 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
 
 
 class FastaWriter(_BaseFastaIO, BaseWriter[Seq, Seqs]):
-    r"""Parallel Rust SIMD multi-FASTA stream writer and `Seqs` batch serializer.
+    r"""Parallel [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) multi-[FASTA](https://en.wikipedia.org/wiki/FASTA_format) stream writer and `Seqs` batch serializer.
 
-    Formats full [`Seqs`][baclib.seq.models.Seqs] batches directly from their contiguous
-    `uint8` sequence tape and `|S` identifier buffer in Rust (`NativeIO.fasta_format_batch`),
-    returning a zero-copy `BlBuf` view to write straight to the output stream without
-    per-record Python allocations. Supports optional monotonic 0-based numeric headers via
-    `use_indices=True`.
+    Formats [`Seqs`][baclib.seq.models.Seqs] batches directly from their contiguous sequence
+    and identifier buffers in Rust, returning a zero-copy output buffer written straight to the
+    stream without per-record Python allocations. Supports monotonic 0-based numeric headers
+    via `use_indices=True`.
 
     Examples:
         Serialize a `Seqs` batch using either original sequence identifiers or sequential
@@ -380,19 +377,19 @@ class FastaWriter(_BaseFastaIO, BaseWriter[Seq, Seqs]):
         *,
         use_indices: bool = False,
     ) -> None:
-        """Initialize the stateful FASTA writer.
+        """Initialize the stateful [FASTA](https://en.wikipedia.org/wiki/FASTA_format) writer.
 
         Args:
             handle: Open writable binary stream receiving serialized FASTA bytes.
-            use_indices: If `True`, emit sequential 0-based integer headers (`>0`, `>1`, ...)
-                across all `write()` calls instead of record `ids`.
+            use_indices: Emit sequential 0-based integer headers (`b">0"`, `b">1"`, ...) across
+                all `write()` calls instead of record `ids`.
         """
         super().__init__(handle)
         self._use_indices = use_indices
         self._record_index = 0
 
     def _format_scalar(self, item: Seq) -> bytes:
-        """Format a single `Seq` as a FASTA entry."""
+        """Format a single `Seq` as a [FASTA](https://en.wikipedia.org/wiki/FASTA_format) entry."""
         if self._use_indices:
             idx = self._record_index
             self._record_index += 1
@@ -421,10 +418,10 @@ class FastaWriter(_BaseFastaIO, BaseWriter[Seq, Seqs]):
         )
 
     def _format_batch(self, batch: Seqs) -> bytes:
-        """Format a `Seqs` batch directly from its contiguous `uint8` buffer via Rust SIMD."""
+        """Format a `Seqs` batch directly from its contiguous byte buffer via [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)."""
         out = self._format_batch_impl(batch, as_buffer=False)
         return out if isinstance(out, bytes) else bytes(out)
 
     def _format_batch_buffer(self, batch: Seqs) -> Buffer:
-        """Format a `Seqs` batch as a zero-copy Rust `BlBuf` view."""
+        """Format a `Seqs` batch as a zero-copy [Rust](https://www.rust-lang.org/) buffer view."""
         return self._format_batch_impl(batch, as_buffer=True)

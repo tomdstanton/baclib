@@ -1,39 +1,22 @@
-r"""Biological sequence substitution matrices and Rust SIMD-accelerated ungapped and CIGAR scoring engines.
+r"""Biological sequence substitution matrices and Rust SIMD ungapped and CIGAR scoring engines.
 
-This module provides [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix], an immutable
-Structure-of-Arrays (SoA) scoring primitive backed by a cache-resident $256 \times 256$ `int8` ASCII
-lookup table (`lut`). Storing case-insensitive ASCII pairs directly in a 64 KiB table eliminates
-per-residue alphabet translation branches inside Rust SIMD scoring loops, ungapped diagonal
-prefiltering, and parallel CIGAR evaluation.
+Provides [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix], an immutable scoring
+primitive backed by a cache-resident $256 \times 256$ ASCII lookup table (`lut`). Storing
+case-insensitive ASCII pairs directly in a 64 KiB table avoids per-residue alphabet translation
+branches inside [Rust](https://www.rust-lang.org/)
+[SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) scoring loops, ungapped
+diagonal prefiltering, and parallel
+[CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) evaluation.
 
-In microbial genomics, substitution matrices quantify evolutionary conservation across divergent
-protein families (e.g., scoring `recA` or `dnaA` orthologs with `BLOSUM62`), score nucleotide
-variants across bacterial replicons such as `NC_000913.3`, and project log-odds models onto reduced
-alphabets (such as `Alphabet.MMSEQS`) for sensitive k-mer prefiltering.
-
-Mathematical model:
-    Each entry of a log-odds substitution matrix encodes the ratio between homologous residue pair
-    frequencies $p_{ab}$ and independent background frequencies $q_a q_b$:
-
-    $$
-    S_{ab} = \operatorname{round}\!\left(\frac{1}{\lambda} \ln \frac{p_{ab}}{q_a q_b}\right)
-    $$
-
-    Under the Karlin-Altschul extreme-value theory for local alignments, a raw alignment score $S$
-    transforms into a scale-free bitscore $B$ and an expect value $E$ over query length $m$ and
-    database length $N$:
-
-    $$
-    B = \max\!\left(0,\; \frac{\lambda S - \ln K}{\ln 2}\right), \qquad E = m N K e^{-\lambda S}
-    $$
-
-    Gapped CIGAR evaluation supports both single-affine penalties $g(\ell) = o + e \cdot \ell$ and
-    dual-affine (piecewise-linear concave) penalties
-    $g_2(\ell) = \min(o_1 + e_1 \ell,\; o_2 + e_2 \ell)$ to avoid over-penalizing large
-    mobile-element or IS-element insertions.
+Log-odds substitution entries quantify residue-pair enrichment across divergent protein families
+(such as recA or dnaA orthologs under [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM)) and
+nucleotide replicons such as NC_000913.3, and project onto reduced alphabets (such as
+`Alphabet.MMSEQS`) for sensitive [k-mer](https://en.wikipedia.org/wiki/K-mer) prefiltering. Raw
+local alignment scores convert into Karlin-Altschul bitscores and expect values ($E$-values), while
+gapped CIGAR scoring supports both single-affine and dual-affine piecewise-linear gap penalties.
 
 Examples:
-    Score a conserved protein fragment with `BLOSUM62`, convert raw scores to Karlin-Altschul
+    Score a conserved protein fragment with BLOSUM62, convert raw scores to Karlin-Altschul
     statistics, and project the matrix onto a reduced seeding alphabet:
 
     ```python
@@ -73,40 +56,38 @@ from baclib.types import Types
 
 
 class SubstitutionMatrix(Struct, eq=False):
-    r"""Immutable biological substitution matrix with a precomputed $256 \times 256$ `int8` ASCII lookup table.
+    r"""Immutable biological substitution matrix with a precomputed $256 \times 256$ ASCII lookup table.
 
-    Constructing a `SubstitutionMatrix` expands the $K \times K$ canonical `scores` matrix into a
-    case-insensitive, read-only $(256, 256)$ `int8` ASCII lookup table (`lut`) honoring alphabet
-    aliases, wildcard bytes (`X`/`N`), and stop codons (`*` on non-canonical alphabets). It also
-    recovers the matrix's implied residue background distribution $p_a$ and homologous joint
-    distribution $q_{ab} = p_a p_b e^{\lambda S_{ab}}$ by solving
-    $\sum_{b} p_b e^{\lambda S_{ab}} = 1$, caching both alongside the Karlin-Altschul statistical
-    parameters.
-
-    Built-in singletons include `SubstitutionMatrix.BLOSUM62` (protein alignments over
-    `Alphabet.AMINO`) and `SubstitutionMatrix.DNA` ($+2/-3$ nucleotide alignments over
-    `Alphabet.DNA`).
+    Expands the $K \times K$ canonical `scores` matrix into a case-insensitive, read-only
+    $256 \times 256$ ASCII lookup table (`lut`) honoring alphabet aliases, wildcard bytes (X/N),
+    and stop codons (* on non-canonical alphabets). Also recovers the matrix's implied residue
+    background $p_a$ and homologous joint distribution $q_{ab} = p_a p_b e^{\lambda S_{ab}}$ by
+    solving $\sum_{b} p_b e^{\lambda S_{ab}} = 1$, caching both alongside the Karlin-Altschul
+    statistical parameters.
 
     Attributes:
         alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] defining symbol order,
             aliases, wildcard bytes, and complementation semantics.
-        scores: Square `(K, K)` `int8` substitution score matrix indexed by `alphabet.symbols`.
-        unknown_score: Score assigned to pairs involving the alphabet wildcard byte (`X` or `N`).
-        stop_score: Score assigned to pairs involving a stop byte (`*`) and a valid residue on
-            non-canonical alphabets (`*` vs `*` scores `+1`).
-        default_score: Sentinel `int8` score filling unmapped ASCII byte pairs in `lut`.
+        scores: Square $K \times K$ substitution score matrix indexed by `alphabet.symbols`.
+        unknown_score: Score assigned to pairs involving the alphabet wildcard byte (X or N).
+        stop_score: Score assigned to pairs involving a stop byte (*) and a valid residue on
+            non-canonical alphabets (* vs. * scores +1).
+        default_score: Sentinel score filling unmapped ASCII byte pairs in `lut`.
         lambda_: Karlin-Altschul scale parameter $\lambda$ in nats per raw score unit.
         k: Karlin-Altschul search-space scaling constant $K$.
         ln_k: Cached natural logarithm $\ln K$ computed during initialization.
-        lut: Read-only `(256, 256)` `int8` ASCII lookup table passed directly to Rust SIMD kernels.
-        background: Cached implied 1D `(K,)` `float32` equilibrium residue frequencies $p_a$.
-        conditional: Cached `(K, K)` `float32` row-normalized transition probabilities
+        lut: Read-only $256 \times 256$ ASCII lookup table passed to
+            [Rust](https://www.rust-lang.org/)
+            [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) kernels.
+        background: Cached implied equilibrium residue frequencies $p_a$.
+        conditional: Cached row-normalized transition probabilities
             $Q_{b,a} = P(a \mid b) = q_{ba} / \sum_{a'} q_{ba'}$.
-        karlin_stats: Packed 3-element `float32` vector `[1 / lambda_, lambda_, k]` for C-ABI FFI.
+        karlin_stats: Packed 3-element vector $(1 / \lambda, \lambda, K)$ for C-ABI FFI.
         LN_2: Natural logarithm of 2 ($\ln 2 \approx 0.693147$), used for nat-to-bit conversion.
-        BLOSUM62: Predefined Henikoff & Henikoff BLOSUM62 protein matrix (`lambda_=0.267`,
-            `k=0.041`).
-        DNA: Predefined nucleotide matrix (`match=2`, `mismatch=-3`, `lambda_=0.625`, `k=0.41`).
+        BLOSUM62: Predefined Henikoff & Henikoff [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM)
+            protein matrix over `Alphabet.AMINO` ($\lambda = 0.267, K = 0.041$).
+        DNA: Predefined nucleotide matrix over `Alphabet.DNA` (+2 match, -3 mismatch,
+            $\lambda = 0.625, K = 0.41$).
 
     References:
         - Henikoff, S., & Henikoff, J. G. (1992). Amino acid substitution matrices from protein
@@ -119,7 +100,7 @@ class SubstitutionMatrix(Struct, eq=False):
           902-911.
 
     Examples:
-        Construct a custom DNA transition/match scoring matrix and inspect its cached statistics:
+        Construct a custom DNA match/mismatch scoring matrix and inspect its cached statistics:
 
         ```python
         from baclib.seq.align.score import SubstitutionMatrix
@@ -201,26 +182,26 @@ class SubstitutionMatrix(Struct, eq=False):
         *,
         expected_len: int | None = None,
     ) -> tuple[Types.UInt32Array, Types.UInt32Array]:
-        r"""Normalize and bounds-check `(query_indices, target_indices)` into contiguous `uint32` arrays.
+        r"""Normalize and bounds-check `(query_indices, target_indices)` into contiguous index arrays.
 
         Delegates to [`Cigars.validate_pairs`][baclib.seq.align.cigar.Cigars.validate_pairs] so
         all alignment engines share identical pair-broadcasting and out-of-bounds validation rules.
 
         Args:
-            query_indices: Optional 1D query index sequence. When omitted, defaults to
-                `0..n-1` matching `expected_len`, `len(target_indices)`, or `n_queries`.
-            target_indices: Optional 1D target index sequence. When omitted, defaults to
-                `0..n-1` matching `expected_len`, `len(query_indices)`, or `n_targets`.
+            query_indices: Query index sequence; inferred from `expected_len`,
+                `len(target_indices)`, or `n_queries` when `None`.
+            target_indices: Target index sequence; inferred from `expected_len`,
+                `len(query_indices)`, or `n_targets` when `None`.
             n_queries: Total number of available query records.
             n_targets: Total number of available target records.
-            expected_len: Optional required pair count (e.g., `len(cigars)`).
+            expected_len: Required pair count (for example, `len(cigars)`) when specified.
 
         Returns:
-            Pair of equal-length, C-contiguous 1D `uint32` arrays `(q_indices, t_indices)`.
+            Pair of equal-length, C-contiguous index arrays `(q_indices, t_indices)`.
 
         Raises:
-            ValueError: If array lengths are mismatched or any index exceeds `[0, n_queries)` or
-                `[0, n_targets)`.
+            ValueError: If array lengths are mismatched or any index falls outside
+                $[0, n_{\mathrm{queries}})$ or $[0, n_{\mathrm{targets}})$.
         """
         return Cigars.validate_pairs(
             query_indices,
@@ -245,16 +226,15 @@ class SubstitutionMatrix(Struct, eq=False):
         r"""Construct a uniform match/mismatch `SubstitutionMatrix` over `alphabet`.
 
         Builds a $K \times K$ symmetric matrix with `match` on the main diagonal and `mismatch` on
-        all off-diagonal entries, suitable for nucleotide alignment of bacterial chromosomes,
-        plasmids, and amplicons.
+        all off-diagonal entries, suitable for nucleotide alignment of chromosomes, plasmids, and
+        amplicons.
 
         Args:
-            alphabet: Target [`Alphabet`][baclib.seq.alphabet.Alphabet] (defaults to
-                `Alphabet.DNA`).
-            match: Positive `int8` reward for identical canonical symbols.
-            mismatch: Negative `int8` penalty for differing canonical symbols.
+            alphabet: Target [`Alphabet`][baclib.seq.alphabet.Alphabet].
+            match: Positive reward for identical canonical symbols.
+            mismatch: Negative penalty for differing canonical symbols.
             unknown_score: Score assigned when either symbol is the alphabet wildcard byte.
-            default_score: Fallback `int8` score for unmapped ASCII bytes in `lut`.
+            default_score: Fallback score for unmapped ASCII bytes in `lut`.
             lambda_: Karlin-Altschul $\lambda$ scale parameter in nats.
             k: Karlin-Altschul $K$ search-space parameter.
 
@@ -298,25 +278,19 @@ class SubstitutionMatrix(Struct, eq=False):
     ) -> float | np.ndarray[tuple[int], np.dtype[np.float32]]:
         r"""Convert raw alignment score(s) to Karlin-Altschul bitscores.
 
-        Evaluates the normalized, database-size-independent bitscore:
-
-        $$
-        B(S) = \begin{cases}
-            \max\!\left(0,\; \dfrac{\lambda S - \ln K}{\ln 2}\right) & \text{if } S > 0, \\
-            0 & \text{if } S \le 0.
-        \end{cases}
-        $$
-
-        Runs in $O(1)$ for scalars and $O(N)$ vectorized over 1D arrays.
+        Evaluates the normalized, database-size-independent bitscore
+        $B(S) = \max(0, (\lambda S - \ln K) / \ln 2)$ for $S > 0$ and 0 for $S \le 0$. Runs in
+        $O(1)$ for scalars and $O(N)$ vectorized over [NumPy](https://numpy.org/) arrays.
 
         Args:
-            scores: Raw alignment score scalar or 1D NumPy numeric array.
+            scores: Raw alignment score scalar or NumPy numeric array.
 
         Returns:
-            Scalar `float` bitscore when `scores` is scalar, or a 1D `float32` array of bitscores.
+            Scalar bitscore when `scores` is scalar, or an array of bitscores.
 
         Examples:
-            Compare raw `BLOSUM62` scores against normalized bitscores:
+            Compare raw [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM) scores against normalized
+            bitscores:
 
             ```python
             import numpy as np
@@ -354,15 +328,9 @@ class SubstitutionMatrix(Struct, eq=False):
         r"""Compute Karlin-Altschul expect values ($E$-values) for local alignment scores.
 
         Estimates the expected number of chance local alignments achieving score $\ge S$ in a
-        search space of size $m \cdot N$:
-
-        $$
-        E(S) = \max(1, m) \cdot \max(1, N) \cdot K e^{-\lambda S}
-        $$
-
-        Log-space exponents are clamped to $[-700, 700]$ to prevent IEEE-754 overflow or underflow
-        when evaluating extreme hits in large microbial proteome databases. Runs in $O(1)$ for
-        scalars and $O(n)$ for NumPy arrays.
+        search space of size $m \cdot N$ as $E(S) = \max(1, m) \cdot \max(1, N) \cdot K e^{-\lambda S}$.
+        Log-space exponents are clamped to $[-700, 700]$ to prevent IEEE-754 overflow or underflow.
+        Runs in $O(1)$ for scalars and $O(n)$ for [NumPy](https://numpy.org/) arrays.
 
         Args:
             scores: Raw alignment score scalar or NumPy array.
@@ -371,11 +339,12 @@ class SubstitutionMatrix(Struct, eq=False):
             db_total_length: Total target database length $N$ in residues or base pairs.
 
         Returns:
-            Scalar `float` $E$-value when both `scores` and `query_lengths` are scalar, or a
-            `float64` NumPy array of broadcast $E$-values.
+            Scalar $E$-value when both `scores` and `query_lengths` are scalar, or a NumPy array of
+            broadcast $E$-values.
 
         Examples:
-            Verify exponential $E$-value decay across increasing `BLOSUM62` scores:
+            Verify exponential $E$-value decay across increasing
+            [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM) scores:
 
             ```python
             import numpy as np
@@ -464,9 +433,8 @@ class SubstitutionMatrix(Struct, eq=False):
         profile builders for substitution-matrix pseudocount mixing.
 
         Returns:
-            Two-tuple `(background, conditional)` containing a read-only `(K,)` `float32`
-            background frequency array and a read-only `(K, K)` `float32` conditional probability
-            matrix.
+            Two-tuple `(background, conditional)` containing the read-only equilibrium frequency
+            vector and $K \times K$ conditional probability matrix.
         """
         return self.background, self.conditional
 
@@ -497,26 +465,21 @@ class SubstitutionMatrix(Struct, eq=False):
     def project_alphabet(self, target_alphabet: Alphabet) -> SubstitutionMatrix:
         r"""Project this substitution matrix onto `target_alphabet` via Yu-Altschul joint marginalization.
 
-        Marginalizes the parent matrix's implied background $p_a$ and homologous joint distribution
-        $q_{ab} = p_a p_b \exp(\lambda S_{ab})$ over the equivalence classes of `target_alphabet`:
-
-        $$
-        P_I = \sum_{a \in I} p_a, \qquad Q_{IJ} = \sum_{a \in I, b \in J} q_{ab}, \qquad
-        S'_{IJ} = \operatorname{round}\!\left(\frac{1}{\lambda} \ln \frac{Q_{IJ}}{P_I P_J}\right)
-        $$
-
-        Then re-calibrates the ungapped Karlin-Altschul scale $\lambda'$ by bisection on
-        $\sum_{I,J} P_I P_J e^{\lambda' S'_{IJ}} = 1$. Because `SubstitutionMatrix.lut` expands
+        Marginalizes the implied background $p_a$ and homologous joint distribution
+        $q_{ab} = p_a p_b e^{\lambda S_{ab}}$ over the equivalence classes of `target_alphabet` to
+        form reduced log-odds scores $S'_{IJ} = \operatorname{round}(\lambda^{-1} \ln(Q_{IJ} / (P_I P_J)))$
+        (Yu & Altschul, 2005), then re-calibrates the ungapped Karlin-Altschul scale $\lambda'$ by
+        bisection on $\sum_{I,J} P_I P_J e^{\lambda' S'_{IJ}} = 1$. Because `lut` expands
         `target_alphabet.aliases`, the projected matrix scores both raw parent-alphabet `Seqs` and
-        pre-collapsed reduced `Seqs` (such as `Alphabet.MMSEQS` 13-letter amino classes)
-        identically. Runs in $O(K^3 + K'^2)$ time.
+        pre-collapsed reduced `Seqs` (such as `Alphabet.MMSEQS`) identically. Runs in
+        $O(K^3 + K'^2)$ time.
 
         Args:
             target_alphabet: Target [`Alphabet`][baclib.seq.alphabet.Alphabet] defining the reduced
                 or subset equivalence classes.
 
         Returns:
-            New `SubstitutionMatrix` over `target_alphabet` with marginalized `int8` scores and
+            New `SubstitutionMatrix` over `target_alphabet` with marginalized scores and
             re-calibrated `lambda_`.
 
         Raises:
@@ -528,7 +491,7 @@ class SubstitutionMatrix(Struct, eq=False):
               *Bioinformatics*, 21(7), 902-911.
 
         Examples:
-            Project `BLOSUM62` onto the 13-class `MMSEQS` reduced amino-acid alphabet:
+            Project [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM) onto `Alphabet.MMSEQS`:
 
             ```python
             from baclib.seq.align.score import SubstitutionMatrix
@@ -597,15 +560,16 @@ class SubstitutionMatrix(Struct, eq=False):
     def self_scores(self, seqs: Seqs) -> Types.Int32Array:
         r"""Compute exact ungapped self-alignment scores across a `Seqs` batch.
 
-        Evaluates $S(u, u) = \sum_{i=0}^{L-1} M[u_i, u_i]$ in parallel via Rust SIMD over `self.lut`,
-        used for self-normalized score ratios (such as bitscore ratio / sequence similarity graphs)
-        in $O\!\left(\sum_j L_j\right)$ time.
+        Evaluates $S(u, u) = \sum_{i=0}^{L-1} M[u_i, u_i]$ in parallel via
+        [Rust](https://www.rust-lang.org/)
+        [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) over `self.lut`,
+        used for self-normalized score ratios in $O\!\left(\sum_j L_j\right)$ time.
 
         Args:
             seqs: Input [`Seqs`][baclib.seq.models.Seqs] batch to score against itself.
 
         Returns:
-            1D `int32` array of length `len(seqs)` containing each sequence's self-alignment score.
+            Self-alignment score per sequence, aligned with `seqs`.
 
         Examples:
             Compute self-scores for two bacterial gene fragments:
@@ -644,17 +608,16 @@ class SubstitutionMatrix(Struct, eq=False):
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
             targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            query_indices: 1D array of query sequence indices.
-            target_indices: 1D array of target sequence indices (same length as `query_indices`).
-            diagonals: 1D array of initial diagonal offsets $d = q - t$.
+            query_indices: Query sequence indices.
+            target_indices: Target sequence indices (same length as `query_indices`).
+            diagonals: Initial diagonal offsets $d = q - t$.
             window: Half-width $w \ge 0$ of neighboring diagonals to test around each initial
-                diagonal (`0` evaluates only the exact supplied diagonal).
-            min_span: Minimum overlap length in residues/bp required along a diagonal before
+                diagonal (0 evaluates only the exact supplied diagonal).
+            min_span: Minimum overlap length in residues or bp required along a diagonal before
                 evaluating its ungapped score (clamped to $\min(L_q, L_t)$).
 
         Returns:
-            Two-tuple `(best_scores, best_diagonals)` of 1D `int32` arrays aligned with the input
-            pairs.
+            Two-tuple `(best_scores, best_diagonals)` aligned with the input pairs.
 
         Examples:
             Refine an off-by-1 diagonal offset back onto the true ungapped match diagonal:
@@ -748,39 +711,33 @@ class SubstitutionMatrix(Struct, eq=False):
     ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
         r"""Score a [`Cigars`][baclib.seq.align.cigar.Cigars] batch against `(queries, targets)` in parallel.
 
-        Walks each packed CIGAR against its corresponding query/target slice (reverse-complementing
-        the query slice automatically whenever `query_intervals.strands[i] < 0`), summing residue
-        substitution scores via `self.lut` and subtracting affine indel penalties:
-
-        $$
-        g(\ell) = \begin{cases}
-            o + e \cdot \ell & \text{if } o_2, e_2 \text{ are omitted,} \\
-            \min(o + e \cdot \ell,\; o_2 + e_2 \cdot \ell) & \text{if } o_2, e_2 \text{ are set.}
-        \end{cases}
-        $$
-
-        Dual-affine penalties ($o_2 > o,\; e_2 < e$) enable piecewise-linear concave scoring of
-        large bacterial structural indels such as IS-element insertions alongside small frameshift
-        indels. Runs in parallel in $O\!\left(\sum_i L_i\right)$ time.
+        Walks each packed [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
+        against its query/target slice (reverse-complementing the query slice when
+        `query_intervals.strands[i] < 0`), summing residue substitution scores via `self.lut` and
+        subtracting single-affine ($o + e \cdot \ell$) or dual-affine
+        ($\min(o + e \cdot \ell, o_2 + e_2 \cdot \ell)$) indel penalties when `gap_open2` and
+        `gap_extend2` are supplied. Dual-affine penalties ($o_2 > o, e_2 < e$) provide
+        piecewise-linear concave scoring across both small frameshift indels and larger structural
+        insertions. Runs in parallel in $O\!\left(\sum_i L_i\right)$ time.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
             targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
             cigars: [`Cigars`][baclib.seq.align.cigar.Cigars] batch to evaluate.
-            query_intervals: Optional aligned query intervals (defaults to full query spans on
-                `Strand.FORWARD` / `Strand.UNSTRANDED`). Negative strands reverse-complement the
-                query slice before scoring.
-            target_intervals: Optional aligned target intervals (defaults to full target spans).
-            query_indices: Optional query sequence indices for each CIGAR (defaults to `0..n-1`).
-            target_indices: Optional target sequence indices for each CIGAR (defaults to `0..n-1`).
+            query_intervals: Aligned query intervals; spans full queries when `None`. Negative
+                strands reverse-complement the query slice before scoring.
+            target_intervals: Aligned target intervals; spans full targets when `None`.
+            query_indices: Query sequence indices for each CIGAR; 0 to `len(cigars) - 1` when
+                `None`.
+            target_indices: Target sequence indices for each CIGAR; 0 to `len(cigars) - 1` when
+                `None`.
             gap_open: Primary affine gap opening penalty $o$.
-            gap_extend: Primary affine gap extension penalty $e$ per residue/base.
-            gap_open2: Optional secondary gap opening penalty $o_2$ for dual-affine scoring.
-            gap_extend2: Optional secondary gap extension penalty $e_2$ for dual-affine scoring.
+            gap_extend: Primary affine gap extension penalty $e$ per residue or base.
+            gap_open2: Secondary gap opening penalty $o_2$ for dual-affine scoring.
+            gap_extend2: Secondary gap extension penalty $e_2$ for dual-affine scoring.
 
         Returns:
-            Four-tuple `(scores, matches, mismatches, gaps)` of 1D `int32` arrays aligned with
-            `cigars`.
+            Four-tuple `(scores, matches, mismatches, gaps)` aligned with `cigars`.
 
         Raises:
             ValueError: If interval or index lengths disagree with `len(cigars)`, indices are out
@@ -838,31 +795,33 @@ class SubstitutionMatrix(Struct, eq=False):
         query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
         target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
     ) -> Cigars:
-        r"""Expand collapsed `M` operations into lossless coalesced `=` / `X` operations.
+        r"""Expand collapsed `CigarOp.M` operations into coalesced `CigarOp.EQ` / `CigarOp.X` runs.
 
-        Replaces generic alignment-match (`M`) runs with exact match (`=`) and mismatch (`X`) runs
-        using a SIMD longest-common-prefix kernel over `self.lut`, coalescing adjacent identical
-        operations. Runs in parallel in $O\!\left(\sum_i L_i\right)$ time.
+        Replaces generic alignment-match (M) steps with exact match (=) and mismatch (X) runs using
+        a [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+        longest-common-prefix kernel over `self.lut`, coalescing adjacent identical operations. Runs
+        in parallel in $O\!\left(\sum_i L_i\right)$ time.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
             targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            cigars: Input [`Cigars`][baclib.seq.align.cigar.Cigars] batch containing `M` runs.
-            query_intervals: Optional aligned query intervals (defaults to full query spans).
-            target_intervals: Optional aligned target intervals (defaults to full target spans).
-            query_indices: Optional query sequence indices (defaults to `0..n-1`).
-            target_indices: Optional target sequence indices (defaults to `0..n-1`).
+            cigars: Input [`Cigars`][baclib.seq.align.cigar.Cigars] batch containing M runs.
+            query_intervals: Aligned query intervals; spans full queries when `None`.
+            target_intervals: Aligned target intervals; spans full targets when `None`.
+            query_indices: Query sequence indices; 0 to `len(cigars) - 1` when `None`.
+            target_indices: Target sequence indices; 0 to `len(cigars) - 1` when `None`.
 
         Returns:
-            New [`Cigars`][baclib.seq.align.cigar.Cigars] batch with every `M` operation resolved
-            into exact `=` and `X` steps.
+            New [`Cigars`][baclib.seq.align.cigar.Cigars] batch with every M operation resolved
+            into exact = and X steps.
 
         Raises:
             ValueError: If interval or index lengths disagree with `len(cigars)`, indices are out
                 of bounds, or a reverse-strand interval is used with a non-complementable alphabet.
 
         Examples:
-            Convert a classic `8M` CIGAR into an extended `=`/`X` CIGAR exposing a point mutation:
+            Convert a classic `b"8M"` [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
+            into an extended =/X CIGAR exposing a point mutation:
 
             ```python
             from baclib.seq.align.cigar import Cigars
@@ -888,17 +847,17 @@ class SubstitutionMatrix(Struct, eq=False):
 
         Normalizes `self.scores` into a symmetric correlation matrix
         $R_{ab} = S_{ab} / \sqrt{S_{aa} S_{bb}}$, extracts the top $k$ positive eigendirections
-        $L = U_{:,:k} \Lambda_{:k}^{1/2}$, and optionally applies orthogonal Kaiser varimax rotation
-        so each axis aligns cleanly with interpretable amino-acid properties (e.g., hydrophobicity,
-        charge, aromaticity) for signal processing and ML featurization of microbial proteins.
-        Each scale's sign is oriented so its largest-magnitude loading is positive. Runs in
-        $O(K^3)$ time.
+        $L = U_{:,:k} \Lambda_{:k}^{1/2}$, and optionally applies orthogonal Kaiser
+        [varimax rotation](https://en.wikipedia.org/wiki/Varimax_rotation) so each axis aligns with
+        interpretable amino-acid properties (such as hydrophobicity, charge, and aromaticity). Each
+        scale's sign is oriented so its largest-magnitude loading is positive. Runs in $O(K^3)$
+        time.
 
         Args:
             k: Maximum number of positive-eigenvalue axes to return (clamped to the number of
                 eigenvalues $> 10^{-8}$).
-            varimax: If `True`, apply Kaiser varimax orthogonal rotation to produce sparse,
-                interpretable loadings sorted by descending explained variance.
+            varimax: If `True`, apply Kaiser varimax orthogonal rotation to produce sparse loadings
+                sorted by descending explained variance.
 
         Returns:
             Tuple of at most `k` [`ResidueScale`][baclib.seq.alphabet.ResidueScale] objects ordered
@@ -912,7 +871,8 @@ class SubstitutionMatrix(Struct, eq=False):
               sequence metric problem. *PNAS*, 102(18), 6395-6400.
 
         Examples:
-            Extract 5 varimax-rotated physicochemical axes from `BLOSUM62`:
+            Extract 5 varimax-rotated physicochemical axes from
+            [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM):
 
             ```python
             from baclib.seq.align.score import SubstitutionMatrix

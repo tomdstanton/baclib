@@ -1,36 +1,43 @@
 r"""Pre-indexed seed-chain-extend read mapping (`MapIndex`, `MapIndexer`, `ReadMapper`) and structural completeness batches.
 
-Provides a `BWA-MEM` / `strobealign` / `minimap2`-style coordinate read mapper over pre-indexed
-bacterial references (`MapIndex`), combining:
+Provides a [BWA-MEM](https://github.com/lh3/bwa) / [strobealign](https://github.com/ksahlin/strobealign) /
+[Minimap2](https://github.com/lh3/minimap2)-style coordinate read mapper over pre-indexed
+references (`MapIndex`), combining:
 
-1. **Reusable `.bacz`-persistent target index (`MapIndex` + `MapIndexer`)**: Bundles reference
-   nucleotide [`Seqs`][baclib.seq.models.Seqs], colored positional
-   [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] (serving both Stage 1
-   [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner] and Stage 3 coordinate mapping), exact
-   seeder configuration, pre-sorted target lookup tables (0 ms startup radix-sort on `.bacz` reload),
-   repetitive-seed `max_occurrences` thresholds, and a cached `NtHash2.DNA`
-   [`BloomFilter`][baclib.hashing.BloomFilter] for [`FastqReader`][baclib.io.fastq.FastqReader]
-   pre-sieving.
-2. **Fused parallel read mapping pipeline (`ReadMapper` -> `ReadMappings`)**: Composes
-   [`Chainer`][baclib.seq.align.chaining.Chainer] and optional
-   [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] directly as child `Pipeline` tools
-   while running seed lookup, collinear DP chaining, batch-wide paired-end insert-size $(\mu, \sigma)$
-   calibration, joint concordant pair scoring, SIMD Smith-Waterman mate rescue (`block-aligner`),
-   split-read supplementary detection, optional `WFA2`/`block-aligner` base-level extension, and
-   multi-mapper softmax posterior weights in one fused Rust kernel (`bl_map_reads`).
-3. **Structural completeness & anomaly primitives**:
-   - [`ReadMappings.deconvolve`][baclib.seq.align.mapper.ReadMappings.deconvolve] and
-     [`reweight`][baclib.seq.align.mapper.ReadMappings.reweight]: EM abundance deconvolution over
-     multi-mapping templates so conserved genes (`rmlA`, `galF`) retain full posterior coverage on
-     active loci (`KL1`, `KL2`, `OCL1`).
-   - [`PairMatchBase.interval_coverage`][baclib.seq.align.base.PairMatchBase.interval_coverage]:
-     Posterior-weighted fractional interval depth and breadth with paired-end overlap deduplication
-     returning [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages].
-   - [`ReadMappings.junction_support`][baclib.seq.align.mapper.ReadMappings.junction_support]:
-     Physical gene-boundary bridging support from spanning reads and concordant read pairs.
-   - [`ReadMappings.breakpoints`][baclib.seq.align.mapper.ReadMappings.breakpoints]:
-     Soft-clip and split-read structural breakpoint clustering for insertions, truncations, and
-     recombination junctions.
+- **Reusable `.bacz`-persistent target index (`MapIndex` + `MapIndexer`)**: Bundles reference
+  nucleotide [`Seqs`][baclib.seq.models.Seqs], colored positional
+  [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] (serving both
+  [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner] and coordinate mapping), seeder
+  configuration, pre-sorted target lookup tables (zero startup radix-sort on `.bacz` reload),
+  repetitive-seed `max_occurrences` thresholds, and a cached `NtHash2.DNA`
+  [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter)
+  ([`BloomFilter`][baclib.hashing.BloomFilter]) for [`FastqReader`][baclib.io.fastq.FastqReader]
+  pre-sieving.
+- **Fused parallel read mapping pipeline (`ReadMapper` -> `ReadMappings`)**: Composes
+  [`Chainer`][baclib.seq.align.chaining.Chainer] and optional
+  [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] as child `Pipeline` tools while
+  running seed lookup, collinear DP chaining, batch-wide paired-end insert-size $(\mu, \sigma)$
+  calibration, joint concordant pair scoring,
+  [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+  [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) mate rescue
+  ([block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner)), split-read supplementary
+  detection, optional [WFA2](https://github.com/smarco/WFA2-lib)/block-aligner base-level
+  extension, and multi-mapper softmax posterior weights in one fused
+  [Rust](https://www.rust-lang.org/) kernel.
+- **Structural completeness and anomaly primitives**:
+  - [`ReadMappings.deconvolve`][baclib.seq.align.mapper.ReadMappings.deconvolve] and
+    [`reweight`][baclib.seq.align.mapper.ReadMappings.reweight]:
+    [EM](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm) abundance
+    deconvolution over multi-mapping templates so shared genes (rmlA, galF) retain posterior
+    coverage on active loci (KL1, KL2, OCL1).
+  - [`PairMatchBase.interval_coverage`][baclib.seq.align.base.PairMatchBase.interval_coverage]:
+    Posterior-weighted fractional interval depth and breadth with paired-end overlap deduplication
+    returning [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages].
+  - [`ReadMappings.junction_support`][baclib.seq.align.mapper.ReadMappings.junction_support]:
+    Physical gene-boundary bridging support from spanning reads and concordant read pairs.
+  - [`ReadMappings.breakpoints`][baclib.seq.align.mapper.ReadMappings.breakpoints]: Soft-clip and
+    split-read structural breakpoint clustering for insertions, truncations, and recombination
+    junctions.
 
 Examples:
     Build a pre-sorted `MapIndex` for a reference locus, map a short read, and inspect weighted coverage:
@@ -94,13 +101,18 @@ from baclib.types import Types
 class MappingInfo(BitPacked, total_bits=16):
     r"""16-bit bit-packed mapping provenance flags stored per record in [`ReadMappings.infos`][baclib.seq.align.mapper.ReadMappings].
 
-    Layout (`uint16`, synchronized with `rust/src/seq/align/mapper.rs`):
-        - Bit `0` (`IS_PRIMARY`): Primary placement for this read/template (`1`) vs. secondary/supplementary (`0`).
-        - Bit `1` (`IS_SUPPLEMENTARY`): Chimeric split-read alignment spanning a disjoint query segment (`1`).
-        - Bit `2` (`IS_PROPER_PAIR`): Paired-end concordant strand orientation and insert size (`1`).
-        - Bit `3` (`IS_MATE_RESCUED`): Alignment recovered via SIMD Smith-Waterman mate rescue (`1`).
-        - Bit `4` (`IS_MATE_MAPPED`): Partner mate also produced at least one mapping (`1`).
-        - Bits `5..6` (`MATE`): [`ReadMate`][baclib.seq.reads.ReadMate] role (`0=UNPAIRED`, `1=R1`, `2=R2`).
+    Bit layout is synchronized with `rust/src/seq/align/mapper.rs`.
+
+    Attributes:
+        IS_PRIMARY: Bit 0; primary placement for this read/template vs. secondary or supplementary.
+        IS_SUPPLEMENTARY: Bit 1; chimeric split-read alignment spanning a disjoint query segment.
+        IS_PROPER_PAIR: Bit 2; paired-end concordant strand orientation and insert size.
+        IS_MATE_RESCUED: Bit 3; alignment recovered via
+            [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+            [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) mate
+            rescue.
+        IS_MATE_MAPPED: Bit 4; partner mate also produced at least one mapping.
+        MATE: Bits 5 to 6; [`ReadMate`][baclib.seq.reads.ReadMate] role (`UNPAIRED`, `R1`, or `R2`).
     """
 
     __slots__ = ()
@@ -150,7 +162,7 @@ class MappingInfo(BitPacked, total_bits=16):
 
     @property
     def is_mate_rescued(self) -> bool:
-        r"""Whether this alignment was recovered by SIMD Smith-Waterman mate rescue."""
+        r"""Whether this alignment was recovered by [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) mate rescue."""
         return bool(MappingInfo.IS_MATE_RESCUED.extract(self))
 
     @property
@@ -182,24 +194,24 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
     r"""Pre-indexed, `.bacz`-persistent reference container bundling target sequences, colored seeds, and sorted lookup tables.
 
     Each row represents one reference sequence in `targets`, paired 1-to-1 with its positional
-    [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] and optional contig-level `color_ids`
+    [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] and contig-level `color_ids`
     ([`ColoredBase`][baclib.coloring.ColoredBase]). Pre-sorted target seed tables
-    (`sorted_hashes`, `sorted_target_indices`, `sorted_positions`, `sorted_strands`) and exact
-    seeder parameters (`config`) are stored as `_shared_fields`, so reloading a `.bacz` index
-    requires zero startup radix-sorting and guarantees query seeding matches the index exactly.
+    (`sorted_hashes`, `sorted_target_indices`, `sorted_positions`, `sorted_strands`) and seeder
+    parameters (`config`) are stored as `_shared_fields`, so reloading a `.bacz` index requires no
+    startup radix-sorting and ensures query seeding matches the index.
 
     Attributes:
         targets: Reference nucleotide [`Seqs`][baclib.seq.models.Seqs] batch.
         seeds: Positional [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] batch aligned 1-to-1
             with `targets` (directly usable with [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner]).
-        color_ids: 1D `uint32` contig-level color indices into `color_sets`.
+        color_ids: Contig-level color indices into `color_sets`.
         color_sets: Shared [`ColorSets`][baclib.coloring.ColorSets] for target contig grouping.
-        config: Shared 9-element `int32` seeder descriptor
-            `[seeder_kind, hasher_code, k, w, s, w_min, w_max, canonical_flag, max_occ]`.
-        sorted_hashes: Shared hash-sorted 1D `uint64` seed lookup table.
-        sorted_target_indices: Shared 1D `uint32` target sequence indices aligned with `sorted_hashes`.
-        sorted_positions: Shared 1D `uint32` 0-based target coordinates aligned with `sorted_hashes`.
-        sorted_strands: Shared 1D `int8` target seed strand signs aligned with `sorted_hashes`.
+        config: Shared 9-element seeder descriptor storing seeder kind, hasher code, $k$, $w$, $s$,
+            $w_{\min}$, $w_{\max}$, canonical flag, and `max_occurrences`.
+        sorted_hashes: Shared hash-sorted seed lookup table.
+        sorted_target_indices: Shared target sequence indices aligned with `sorted_hashes`.
+        sorted_positions: Shared 0-based target coordinates aligned with `sorted_hashes`.
+        sorted_strands: Shared target seed strand signs aligned with `sorted_hashes`.
     """
 
     SEEDER_MINIMIZER: ClassVar[int] = 0
@@ -270,7 +282,7 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
 
     @property
     def seeder_kind(self) -> int:
-        r"""Integer seeder kind (`SEEDER_MINIMIZER`, `SEEDER_SYNCMER`, or `SEEDER_RANDSTROBE`)."""
+        r"""Seeder kind (`SEEDER_MINIMIZER`, `SEEDER_SYNCMER`, or `SEEDER_RANDSTROBE`)."""
         return int(self.config[0]) if len(self.config) == 9 else 0
 
     @property
@@ -285,7 +297,7 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
 
     @property
     def max_occurrences(self) -> int:
-        r"""Repetitive-seed occurrence cap (`0` disables filtering)."""
+        r"""Repetitive-seed occurrence cap (0 disables filtering)."""
         return int(self.config[8]) if len(self.config) == 9 else 0
 
     @staticmethod
@@ -331,7 +343,7 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
         return q_seeds, None
 
     def bloom_filter(self, *, fpr: float = 0.01) -> BloomFilter:
-        r"""Build and cache an `NtHash2.DNA`-compatible [`BloomFilter`][baclib.hashing.BloomFilter] for FASTQ pre-sieving.
+        r"""Build and cache an `NtHash2.DNA`-compatible [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) for FASTQ pre-sieving.
 
         For canonical `NtHash2.DNA` minimizer indices, inserts `self.sorted_hashes` directly. For
         non-canonical syncmer, randstrobe, or integer-hashed indices, extracts canonical
@@ -339,7 +351,7 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
         retains full recall.
 
         Args:
-            fpr: Target false-positive probability in `(0.0, 1.0)` (default `0.01`, cached).
+            fpr: Target false-positive probability in (0, 1); cached at the default rate.
 
         Returns:
             Cache-blocked [`BloomFilter`][baclib.hashing.BloomFilter] over reference $k$-mer hashes.
@@ -359,27 +371,23 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
 
 
 class MapIndexer(Pipeline[Seqs, MapIndex]):
-    r"""Reference indexing pipeline (`Pipeline[Seqs, MapIndex]`) composing a `SeederBase` and optional `SeedColorer`.
+    r"""Reference indexing pipeline composing a `SeederBase` and optional `SeedColorer`.
 
-    Extracts target seeds via `seeder` (defaulting to canonical `NtHash2.DNA` minimizers with
-    `k=21, w=11`), optionally compiles seed-level color sets via `colorer` so one `.bacz` index
-    serves both [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner] and
+    Extracts target seeds via `seeder`, optionally compiles seed-level color sets via `colorer` so
+    one `.bacz` index serves both [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner] and
     [`ReadMapper`][baclib.seq.align.mapper.ReadMapper], radix-sorts the target lookup table once,
-    and computes a default repetitive-seed `max_occurrences` threshold.
+    and computes a repetitive-seed `max_occurrences` threshold.
 
     Attributes:
         seeder: Positional [`SeederBase`][baclib.seq.kmers.seeds.SeederBase] extractor
-            (`MinimizerSeeder`, `SyncmerSeeder`, or `RandstrobeSeeder`; defaults to
-            `MinimizerSeeder(k=21, w=11, canonical=True, hasher=NtHash2.DNA)`).
-        colorer: Optional [`SeedColorer`][baclib.seq.kmers.seeds.SeedColorer] populating
-            [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] (defaults to `SeedColorer()`,
-            automatically populating `names=targets.ids` when `colorer.names` is empty; pass `None`
-            to skip seed coloring).
-        max_occurrences: Maximum target occurrences permitted per seed hash (`0` auto-computes the
-            `1 - occ_frac` quantile floored at `500` so conserved multi-locus alleles like `rmlA`
-            remain indexed).
-        occ_frac: Top fraction of repetitive unique hashes filtered when `max_occurrences == 0`
-            (default `1e-4`).
+            (`MinimizerSeeder`, `SyncmerSeeder`, or `RandstrobeSeeder`).
+        colorer: [`SeedColorer`][baclib.seq.kmers.seeds.SeedColorer] populating
+            [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] (fills `names=targets.ids` when
+            empty; pass `None` to skip seed coloring).
+        max_occurrences: Maximum target occurrences permitted per seed hash; 0 auto-computes the
+            $1 - \mathrm{occ\_frac}$ quantile floored at 500 so shared multi-locus alleles such as
+            rmlA remain indexed.
+        occ_frac: Top fraction of repetitive unique hashes filtered when `max_occurrences == 0`.
     """
 
     _AUTO_MAX_OCC_FLOOR: ClassVar[int] = 500
@@ -430,10 +438,10 @@ class MapIndexer(Pipeline[Seqs, MapIndex]):
         r"""Build a pre-sorted, `.bacz`-ready [`MapIndex`][baclib.seq.align.mapper.MapIndex] from reference `targets`.
 
         Args:
-            targets: Reference nucleotide [`Seqs`][baclib.seq.models.Seqs] batch (such as `KL1`,
-                `KL2`, `OCL1`, or chromosome `NC_000913.3`).
-            color_ids: Optional per-contig `uint32` color IDs referencing `color_sets`.
-            color_sets: Optional shared [`ColorSets`][baclib.coloring.ColorSets] for target contigs.
+            targets: Reference nucleotide [`Seqs`][baclib.seq.models.Seqs] batch (such as KL1, KL2,
+                OCL1, or NC_000913.3).
+            color_ids: Per-contig color IDs referencing `color_sets`.
+            color_sets: Shared [`ColorSets`][baclib.coloring.ColorSets] for target contigs.
 
         Returns:
             Pre-sorted [`MapIndex`][baclib.seq.align.mapper.MapIndex] ready for
@@ -518,7 +526,7 @@ class JunctionSupport(View["JunctionSupports"]):
 
 
 class JunctionSupports(Batch[JunctionSupport]):
-    r"""Structure-of-Arrays batch of physical gene-junction bridging read and template counts."""
+    r"""Batch of physical gene-junction bridging read and template counts."""
 
     target_indices: Types.UInt32Array
     left_intervals: Intervals
@@ -567,7 +575,7 @@ class Breakpoint(View["Breakpoints"]):
 
 
 class Breakpoints(Batch[Breakpoint], LocusBase):
-    r"""Structure-of-Arrays batch of clustered soft-clip and split-read structural breakpoints."""
+    r"""Batch of clustered soft-clip and split-read structural breakpoints."""
 
     _input_index_fields: ClassVar[tuple[str, ...]] = ("target_indices",)
     _seq_index_field: ClassVar[str | None] = "target_indices"
@@ -584,7 +592,7 @@ class Breakpoints(Batch[Breakpoint], LocusBase):
 
     @property
     def intervals(self) -> Intervals:
-        r"""Synthesized unstranded 1-bp target [`Intervals`][baclib.interval.Intervals] (`[pos, pos + 1)`)."""
+        r"""Synthesized unstranded 1-bp target [`Intervals`][baclib.interval.Intervals] from `positions` to `positions + 1`."""
         return Intervals.unstranded(self.positions, self.positions + 1)
 
 
@@ -652,7 +660,7 @@ class ReadMapping(View["ReadMappings"]):
 
 
 class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
-    r"""Relational Structure-of-Arrays batch combining genomic read mapping provenance and base-level alignment.
+    r"""Batch combining genomic read mapping provenance and base-level alignment.
 
     Composes [`MappedBase`][baclib.seq.align.base.MappedBase] (locus placement, `mapq`, primary /
     supplementary / proper-pair flags, `pair_ids`, signed `template_lengths`, soft-clip overhangs,
@@ -696,27 +704,27 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
 
     @property
     def is_primary(self) -> Types.BoolArray:
-        r"""1D boolean mask selecting primary placements."""
+        r"""Mask selecting primary placements."""
         return MappingInfo.IS_PRIMARY.extract_array(self.infos).astype(np.bool_, copy=False)
 
     @property
     def is_supplementary(self) -> Types.BoolArray:
-        r"""1D boolean mask selecting chimeric split-read supplementary placements."""
+        r"""Mask selecting chimeric split-read supplementary placements."""
         return MappingInfo.IS_SUPPLEMENTARY.extract_array(self.infos).astype(np.bool_, copy=False)
 
     @property
     def is_proper_pair(self) -> Types.BoolArray:
-        r"""1D boolean mask selecting concordant paired-end placements."""
+        r"""Mask selecting concordant paired-end placements."""
         return MappingInfo.IS_PROPER_PAIR.extract_array(self.infos).astype(np.bool_, copy=False)
 
     @property
     def is_mate_rescued(self) -> Types.BoolArray:
-        r"""1D boolean mask selecting alignments recovered via SIMD Smith-Waterman mate rescue."""
+        r"""Mask selecting alignments recovered via [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) mate rescue."""
         return MappingInfo.IS_MATE_RESCUED.extract_array(self.infos).astype(np.bool_, copy=False)
 
     @property
     def is_mate_mapped(self) -> Types.BoolArray:
-        r"""1D boolean mask selecting mappings whose partner mate also mapped."""
+        r"""Mask selecting mappings whose partner mate also mapped."""
         return MappingInfo.IS_MATE_MAPPED.extract_array(self.infos).astype(np.bool_, copy=False)
 
     def proper_pairs(self) -> Self:
@@ -728,11 +736,12 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
         return self[self.is_supplementary]
 
     def sam_cigars(self) -> Cigars:
-        r"""Synthesize SAM-convention [`Cigars`][baclib.seq.align.cigar.Cigars] prepending/appending `CigarOp.S` clips.
+        r"""Synthesize SAM-convention [`Cigars`][baclib.seq.align.cigar.Cigars] prepending and appending `CigarOp.S` clips.
 
-        `self.cigars` follows PAF/Pileup convention spanning only `[q_start, q_end)` without `S`
-        operations; this method prepends `clip_lefts[i]S` and appends `clip_rights[i]S` in target
-        orientation whenever soft-clipping is present.
+        `self.cigars` follows PAF/pileup convention spanning only the aligned query span without
+        soft-clip operations; this method prepends `clip_lefts` and appends `clip_rights` as
+        `CigarOp.S` [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) steps
+        in target orientation whenever soft-clipping is present.
 
         Returns:
             New [`Cigars`][baclib.seq.align.cigar.Cigars] batch including explicit leading and
@@ -768,7 +777,7 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
         return Cigars(ops=flat, offsets=Cigars.lengths_to_offsets(lens), lengths=lens)
 
     def _template_keys(self) -> Types.Int64Array:
-        r"""1D `int64` template identifier per mapping (`pair_id` for pairs, `-(query_index + 1)` for singletons)."""
+        r"""Template identifier per mapping (`pair_id` for pairs, `-(query_index + 1)` for singletons)."""
         return np.where(
             self.pair_ids >= 0,
             self.pair_ids.astype(np.int64),
@@ -778,13 +787,14 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
     def reweight(self, target_priors: Types.Float64Array | Types.Float32Array | Sequence[float]) -> Self:
         r"""Re-weight multi-mapper alignments by target abundance priors $\pi_t$ and re-normalize per template.
 
-        Computes $w'_{r,a} \propto w_{r,a} \cdot \pi_{\text{target}[a]}$ normalized across each
+        Computes $w'_{r,a} \propto w_{r,a} \cdot \pi_{\mathrm{target}[a]}$ normalized across each
         template's non-supplementary placements (supplementary segments inherit their template's
-        primary target weight), allowing conserved shared genes (`rmlA`, `galF`) to receive full
-        posterior weight on active deconvolved loci.
+        primary target weight), allowing shared genes (rmlA, galF) to receive posterior weight on
+        active deconvolved loci.
 
         Args:
-            target_priors: 1D non-negative prior abundance vector of length `>= max(target_indices) + 1`.
+            target_priors: Non-negative prior abundance vector of length exceeding
+                `max(target_indices)`.
 
         Returns:
             New `ReadMappings` batch with updated posterior `weights`.
@@ -856,20 +866,22 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
         r"""Estimate exposure-normalized target abundances over multi-mapping templates and re-weight `self`.
 
         Constructs the sparse `(n_templates, n_targets)` likelihood matrix from non-supplementary
-        mappings (collapsing concordant mate pairs into a single template row), fits a fixed-reference
+        mappings (collapsing concordant mate pairs into one template row), fits a fixed-reference
         [`DirichletModel`][baclib.math.decomposition.DirichletModel] with `exposures=target_lengths`,
         and re-weights alignments using the deconvolved exposure-normalized rates `res.rates`.
 
         Args:
             n_targets: Total number of reference targets $T$.
-            target_lengths: Optional 1D target effective lengths for exposure-normalized inference.
-            prior: Symmetric Dirichlet concentration parameter $\alpha > 0$ (default `1.0`).
-            solver: Inference method, `"em"` (SQUAREM EM, default) or `"vb"` (sparse Variational Bayes).
-            max_iter: Maximum solver iterations (default `200`).
-            tol: Relative abundance convergence tolerance (default `1e-7`).
+            target_lengths: Target effective lengths for exposure-normalized inference.
+            prior: Symmetric Dirichlet concentration parameter $\alpha > 0$.
+            solver: Inference method selecting SQUAREM
+                [EM](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm) or
+                sparse variational Bayes.
+            max_iter: Maximum solver iterations.
+            tol: Relative abundance convergence tolerance.
             min_weight: Post-convergence block-local floor zeroing negligible non-essential targets.
-            min_llr: Optional minimum log-likelihood (or ELBO) drop for backward mosaic pruning.
-            bic_prune: If `True`, prune weakly supported targets by block-local $\Delta\text{BIC}$.
+            min_llr: Minimum log-likelihood (or ELBO) drop for backward mosaic pruning.
+            bic_prune: If `True`, prune weakly supported targets by block-local $\Delta\mathrm{BIC}$.
 
         Returns:
             Two-tuple `(reweighted_mappings, deconvolution_result)`.
@@ -942,16 +954,16 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
     ) -> JunctionSupports:
         r"""Count physical single-read and paired-end templates bridging `(left_intervals, right_intervals)`.
 
-        Measures physical molecular linkage across adjacent gene or cassette boundaries (such as
-        `galF`-`wzy` or `wzx`-`rmlA`) by counting both spanning individual alignments and concordant
-        proper-pair template spans overlapping both intervals by at least `min_anchor_bp`,
-        deduplicated per template.
+        Measures physical linkage across adjacent gene or cassette boundaries (such as galF-wzy or
+        wzx-rmlA) by counting both spanning individual alignments and concordant proper-pair
+        template spans overlapping both intervals by at least `min_anchor_bp`, deduplicated per
+        template.
 
         Args:
             left_intervals: Upstream [`Intervals`][baclib.interval.Intervals] of each junction.
             right_intervals: Downstream [`Intervals`][baclib.interval.Intervals] paired 1-to-1 with
                 `left_intervals`.
-            target_indices: Optional 1D `uint32` target index per junction (defaults to all `0`).
+            target_indices: Target index per junction; 0 for all junctions when `None`.
             min_anchor_bp: Minimum overlap in base pairs required on both left and right sides.
             min_mapq: Inclusive minimum `mapq` required for a mapping to contribute support.
 
@@ -991,12 +1003,13 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
         r"""Cluster soft-clip (`clip_lefts`/`clip_rights`) and split-read structural breakpoints per target.
 
         Identifies target coordinates where aligned reads terminate abruptly with unaligned query
-        overhangs `>= min_clip_len` (balanced left+right clusters flag insertion target-site
-        duplications; unilateral clusters flag truncations or chimeric locus boundaries).
+        overhangs of at least `min_clip_len` bases (balanced left+right clusters flag insertion
+        target-site duplications; unilateral clusters flag truncations or chimeric locus
+        boundaries).
 
         Args:
-            targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch or 1D `int32` target lengths.
-            min_clip_len: Minimum soft-clip overhang length in base pairs (default `12`).
+            targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch or target sequence lengths.
+            min_clip_len: Minimum soft-clip overhang length in base pairs.
             min_support: Minimum total left+right clipped read count required to emit a breakpoint.
             merge_window: Maximum base-pair spacing between clipped endpoints merged into one peak.
             min_mapq: Inclusive minimum `mapq` required for clipped alignments to vote.
@@ -1018,44 +1031,42 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
 
 # Fused Read Mapper Pipeline -------------------------------------------------------------------------------------------
 class ReadMapper(Pipeline[tuple[Seqs, MapIndex], ReadMappings]):
-    r"""Pre-indexed coordinate read mapping pipeline (`Pipeline[tuple[Seqs, MapIndex], ReadMappings]`).
+    r"""Pre-indexed coordinate read mapping pipeline.
 
-    Composes [`Chainer`][baclib.seq.align.chaining.Chainer] and an optional
-    [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] directly as child `Pipeline`
-    tools while seeding incoming queries with `index.seeder` so queries always match the pre-built
-    [`MapIndex`][baclib.seq.align.mapper.MapIndex]. All stages execute inside one fused
-    Rayon-parallel Rust kernel (`bl_map_reads`) covering single-end reads, paired-end
-    [`Reads`][baclib.seq.reads.Reads] (automatic insert-size calibration, concordant pair scoring,
-    signed `template_lengths`, and SIMD SW mate rescue), and long reads. Bind a reference index via
-    `mapper.bind_targets(index)` to stream chunked FASTQ files out-of-core or save to `.bacz`.
+    Composes [`Chainer`][baclib.seq.align.chaining.Chainer] and optional
+    [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] as child `Pipeline` tools while
+    seeding incoming queries with `index.seeder` so queries match the pre-built
+    [`MapIndex`][baclib.seq.align.mapper.MapIndex]. All stages run inside one fused
+    [Rayon](https://github.com/rayon-rs/rayon)-parallel [Rust](https://www.rust-lang.org/) kernel
+    covering single-end reads, paired-end [`Reads`][baclib.seq.reads.Reads] (insert-size
+    calibration, concordant pair scoring, signed `template_lengths`, and
+    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+    [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) mate rescue),
+    and long reads. Bind a reference index via `mapper.bind_targets(index)` to stream chunked FASTQ
+    files out-of-core or save to `.bacz`.
 
     Attributes:
-        chainer: [`Chainer`][baclib.seq.align.chaining.Chainer] controlling collinear anchor DP
-            (`max_dist_x`, `max_dist_y`, `max_band`, `min_cnt`, `min_score`, `gap_scale`,
-            `max_skip`, `mask_level`; defaults to `Chainer()`, handling both short and long reads).
-        aligner: Optional [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] governing
-            base-level DP extension (`matrix`, `gap_open`, `gap_extend`, `block_size`, `z_drop`,
-            `emit_cigar`, `both_strands`). Defaults to DNA affine alignment with `emit_cigar=True`
-            and `both_strands=True`. Pass `aligner=PairwiseAligner(..., emit_cigar=False)` for
-            base-level DP edit/score verification without CIGAR storage, or `aligner=None` for fast
-            chain-level coordinate mapping without base-level DP.
-        min_aln_score: Minimum base-level alignment score required when `aligner is not None`
-            (default `30`).
-        max_occurrences: Optional query-time override for repetitive-seed filtering (`None` uses
-            `index.max_occurrences`).
-        both_strands: Optional strand-search override (`None` inherits `aligner.both_strands` when
-            `aligner is not None`, else `True`).
-        max_secondary: Maximum secondary multi-mappings retained per read/template (`0` keeps only
-            primary hits; default `5`).
+        chainer: [`Chainer`][baclib.seq.align.chaining.Chainer] controlling collinear anchor DP.
+        aligner: [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] governing
+            base-level DP extension; pass `PairwiseAligner(..., emit_cigar=False)` for DP edit
+            verification without [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
+            storage, or `None` for chain-level coordinate mapping without base-level DP.
+        min_aln_score: Minimum base-level alignment score required when `aligner is not None`.
+        max_occurrences: Query-time override for repetitive-seed filtering; inherits
+            `index.max_occurrences` when `None`.
+        both_strands: Strand-search override; inherits `aligner.both_strands` when `aligner` is set
+            or `True` otherwise when `None`.
+        max_secondary: Maximum secondary multi-mappings retained per read/template (0 keeps only
+            primary hits).
         secondary_ratio: Minimum score fraction relative to the primary hit required to retain
-            secondary multi-mappings (default `0.8`).
+            secondary multi-mappings.
         softmax_temp: Temperature $T > 0$ converting score gaps into posterior softmax weights.
-        min_insert: Minimum concordant paired-end fragment span in base pairs (default `0`).
-        max_insert: Maximum concordant paired-end fragment span in base pairs (default `1000`).
-        mate_rescue: When `True` (default) and `aligner is not None`, rescue an unmapped mate via
-            SIMD Smith-Waterman inside the expected insert window of a confidently mapped partner.
-        rescue_min_mapq: Minimum anchor `mapq` required to trigger SIMD SW mate rescue (default `10`).
-        split_reads: When `True` (default), emit non-overlapping chimeric split segments tagged
+        min_insert: Minimum concordant paired-end fragment span in base pairs.
+        max_insert: Maximum concordant paired-end fragment span in base pairs.
+        mate_rescue: When `True` and `aligner is not None`, rescue an unmapped mate via SIMD
+            Smith-Waterman inside the expected insert window of a confidently mapped partner.
+        rescue_min_mapq: Minimum anchor `mapq` required to trigger SIMD Smith-Waterman mate rescue.
+        split_reads: When `True`, emit non-overlapping chimeric split segments tagged
             `MappingInfo.IS_SUPPLEMENTARY`.
     """
 
@@ -1086,8 +1097,11 @@ class ReadMapper(Pipeline[tuple[Seqs, MapIndex], ReadMappings]):
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads]
-                batch (paired `Reads` automatically enable insert-size calibration, concordant pair
-                scoring, signed `template_lengths`, and SIMD SW mate rescue).
+                batch (paired `Reads` enable insert-size calibration, concordant pair scoring,
+                signed `template_lengths`, and
+                [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+                [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm)
+                mate rescue).
             index: Pre-indexed [`MapIndex`][baclib.seq.align.mapper.MapIndex] built by
                 [`MapIndexer`][baclib.seq.align.mapper.MapIndexer].
 

@@ -1,31 +1,33 @@
-r"""FASTQ (`.fq`, `.fastq`, `.gz`, `.zst`) streaming readers, paired-end lockstep loaders, Bloom sieves, and writers.
+r"""[FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) (`.fq`, `.fastq`, `.gz`, `.zst`) streaming readers, paired-end lockstep loaders, [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieves, and writers.
 
 FASTQ is the standard sequencing read format for short-read and long-read microbial genomics, pairing
-each nucleotide sequence with per-base Phred quality scores in a 4-line record layout (`@header`,
-sequence, `+`, ASCII quality).
+each nucleotide sequence with per-base [Phred quality scores](https://en.wikipedia.org/wiki/Phred_quality_score)
+in a 4-line record layout (`@header`, sequence, `+`, ASCII quality).
 
 Encoding & streaming architecture:
     - **Phred quality encoding**: ASCII quality characters $c$ are decoded as
-      $Q = \operatorname{ord}(c) - \text{offset}$ into `uint8` Phred scores ($Q \in [0, 93]$)
-      stored in [`Reads`][baclib.seq.reads.Reads] (default `phred_offset=33`; legacy `64` also
+      $Q = \operatorname{ord}(c) - \text{offset}$ into Phred scores ($Q \in [0, 93]$)
+      stored in [`Reads`][baclib.seq.reads.Reads] (`phred_offset=33`; legacy offset 64 also
       supported). On write, scores are re-encoded as $\min(Q + \text{offset}, 126)$.
-    - **Unified single-end, interleaved, and paired-end (`R1` + `R2`) loading**:
+    - **Unified single-end, interleaved, and paired-end (R1 + R2) loading**:
       [`FastqReader`][baclib.io.fastq.FastqReader] reads single-end files (`from_file`), interleaved
       paired-end files (`interleaved=True`), and lockstep dual-file pairs (`from_paired(r1, r2)`),
       stamping [`ReadInfo`][baclib.seq.reads.ReadInfo] metadata (`ReadMate`, `PairOrientation`,
       `ReadChemistry`, `IS_LONG`, `RUN_ID`, and adjacent `PAIR_TAG`), validating mate synchronization
-      in Rust, and stripping trailing `/1` and `/2` suffixes when `truncate_id=True`.
-    - **Integrated Rust `BloomFilter` read sieving**: Passing `bloom=` to `FastqReader` evaluates
-      rolling `NtHash2` $k$-mers directly inside Rust so non-matching reads or pairs are discarded
-      before allocating Python or NumPy buffers. In paired mode, `pair_mode="any"` (default) keeps
-      both mates in lockstep whenever either `R1` or `R2` hits the filter (`OR`-gated), while
-      `pair_mode="both"` requires both mates to hit (`AND`-gated).
-    - **Compression & fallback**: Plain, `.gz`/BGZF, `.bz2`, `.xz`, and Seekable `.zst` inputs are
+      in [Rust](https://www.rust-lang.org/), and stripping trailing `/1` and `/2` suffixes when
+      `truncate_id=True`.
+    - **Integrated Rust Bloom filter read sieving**: Passing `bloom` to `FastqReader` evaluates
+      rolling [`NtHash2`][baclib.seq.hashing.NtHash2] $k$-mers directly inside Rust so non-matching
+      reads or pairs are discarded before allocating Python or [NumPy](https://numpy.org/) buffers.
+      In paired mode, `pair_mode="any"` keeps both mates in lockstep whenever either R1 or R2 hits
+      the filter (OR-gated), while `pair_mode="both"` requires both mates to hit (AND-gated).
+    - **Compression & fallback**: Plain, `.gz`/[BGZF](https://samtools.github.io/hts-specs/SAMv1.pdf),
+      `.bz2`, `.xz`, and seekable [Zstandard](https://facebook.github.io/zstd/) (`.zst`) inputs are
       handled transparently, with automatic fallback for wrapped multi-line FASTQ records.
 
 Examples:
     Round-trip sequencing reads through `FastqWriter` and `FastqReader` and verify Phred-33
-    decoding (`I` = ASCII 73 $\to Q = 40$, `#` = ASCII 35 $\to Q = 2$):
+    decoding (`b"I"` = ASCII 73 $\to Q = 40$, `b"#"` = ASCII 35 $\to Q = 2$):
 
     ```python
     from baclib.io.fastq import FastqReader, FastqWriter
@@ -63,24 +65,23 @@ from baclib.types import Types
 
 
 class _BaseFastqIO:
-    """Shared `BioFormat.FASTQ` format binding for FASTQ readers and writers."""
+    """Shared `BioFormat.FASTQ` format binding for [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) readers and writers."""
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.FASTQ
     __slots__ = ()
 
 
 class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
-    r"""Streaming single-end, interleaved, and paired-end FASTQ reader with Rust SIMD Bloom sieving.
+    r"""Streaming single-end, interleaved, and paired-end [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) reader with [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieving.
 
-    Parses standard 4-line FASTQ records into contiguous Structure-of-Arrays
-    [`Reads`][baclib.seq.reads.Reads] batches (or scalar [`Read`][baclib.seq.reads.Read] cursors)
-    via Rust SIMD kernels, automatically falling back to a line-buffered parser for wrapped
-    multi-line records.
+    Parses standard 4-line FASTQ records into contiguous [`Reads`][baclib.seq.reads.Reads]
+    batches (or scalar [`Read`][baclib.seq.reads.Read] cursors) via Rust SIMD kernels,
+    falling back to a line-buffered parser for wrapped multi-line records.
 
     Use [`from_file`][baclib.io.fastq.FastqReader.from_file],
     [`from_paired`][baclib.io.fastq.FastqReader.from_paired], or
     [`from_bytes`][baclib.io.base.BaseReader.from_bytes] for streaming or one-shot loading, and
-    pass `bloom=` to screen out off-target reads or pairs inside Rust before materialization.
+    pass `bloom` to screen out off-target reads or pairs inside Rust before materialization.
 
     Examples:
         Recruit paired templates where either mate matches a 7-mer `BloomFilter`:
@@ -158,31 +159,34 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         phred_offset: int = 33,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        r"""Initialize the stateful single-end, interleaved, or dual-stream paired FASTQ reader.
+        r"""Initialize the stateful single-end, interleaved, or dual-stream paired [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) reader.
 
         Args:
-            handle: Open binary stream yielding uncompressed FASTQ bytes (`R1` in dual-stream mode).
-            handle_r2: Optional second binary stream for lockstep `R2` reads.
-            interleaved: When `True`, interpret `handle` as interleaved `[R1_0, R2_0, ...]` pairs.
-            validate_mates: When `True` (default), verify mate counts and mate IDs in paired mode.
-            orientation: Expected library pair orientation stamped on paired reads (`FR`, `RF`, `FF`).
-            chemistry: Sequencing chemistry enum stamped in `ReadInfo`.
+            handle: Open binary stream yielding uncompressed FASTQ bytes (R1 in dual-stream mode).
+            handle_r2: Second binary stream for lockstep R2 reads.
+            interleaved: Interpret `handle` as interleaved R1/R2 pairs.
+            validate_mates: Verify mate counts and mate IDs in paired mode.
+            orientation: Expected library pair orientation stamped on paired reads.
+            chemistry: Sequencing chemistry stamped in `ReadInfo`.
             is_long: Explicit long-read flag (`None` derives from `chemistry.is_long_default`).
-            run_name: Optional run/lane provenance label stored in `Reads.run_names`.
-            bloom: Optional [`BloomFilter`][baclib.hashing.BloomFilter] for in-Rust rolling $k$-mer sieving.
-            hasher: Rolling sequence hasher matching `bloom` (defaults to `NtHash2.DNA`).
-            k: $k$-mer length used for Bloom probing (defaults to `31`).
-            canonical: Whether to probe canonical $k$-mers against `bloom` (defaults to `True`).
-            min_hits: Minimum matching $k$-mers required per read (or per matching mate; defaults to `1`).
-            pair_mode: Paired Bloom gate: `"any"` (`hit(R1) || hit(R2)`, default) or `"both"` (`hit(R1) && hit(R2)`).
-            truncate_id: When `True`, keep only the first whitespace-delimited header token (and strip
+            run_name: Run or lane provenance label stored in `Reads.run_names`.
+            bloom: [`BloomFilter`][baclib.hashing.BloomFilter] for in-[Rust](https://www.rust-lang.org/)
+                rolling $k$-mer [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieving.
+            hasher: Rolling sequence hasher matching `bloom`.
+            k: $k$-mer length used for Bloom filter probing.
+            canonical: Whether to probe canonical $k$-mers against `bloom`.
+            min_hits: Minimum matching $k$-mers required per read (or per matching mate).
+            pair_mode: Paired gating rule; `"any"` retains a pair when either mate hits `bloom`,
+                while `"both"` requires both mates to hit.
+            truncate_id: Keep only the first whitespace-delimited header token (and strip
                 trailing `/1` or `/2` in paired mode).
-            uppercase: When `True`, normalize lowercase ASCII bases to uppercase.
-            phred_offset: ASCII offset subtracted from quality bytes (`33` or `64`).
+            uppercase: Normalize lowercase ASCII bases to uppercase.
+            phred_offset: ASCII [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) offset
+                subtracted from quality bytes (33 or 64).
             chunk_size: Incremental streaming buffer size in bytes.
 
         Raises:
-            ValueError: If `phred_offset`, `pair_mode`, `interleaved` + `handle_r2`, or Bloom $k$-mer
+            ValueError: If `phred_offset`, `pair_mode`, `interleaved` with `handle_r2`, or $k$-mer
                 parameters are invalid.
         """
         if phred_offset not in (33, 64):
@@ -225,11 +229,11 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
 
     @property
     def is_paired(self) -> bool:
-        r"""Whether this reader yields lockstep paired `[R1, R2]` reads."""
+        r"""Whether this reader yields lockstep paired R1/R2 reads."""
         return self._handle_r2 is not None or self._interleaved
 
     def close(self) -> None:
-        r"""Release any memory-mapped view and close both primary and optional `R2` streams."""
+        r"""Release any memory-mapped view and close both primary and optional R2 streams."""
         try:
             super().close()
         finally:
@@ -238,7 +242,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes match FASTQ record structure."""
+        r"""Check whether leading uncompressed bytes match [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) record structure."""
         s = peek.lstrip(b" \t\r\n")
         if not s.startswith(b"@"):
             return False
@@ -271,7 +275,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
 
     @classmethod
     def from_file(cls, filepath: str | Path, **kwargs: Any) -> Self:
-        r"""Open a plain or compressed FASTQ file for single-end or interleaved reading and optional Bloom sieving."""
+        r"""Open a plain or compressed [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) file for single-end or interleaved reading and optional [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieving."""
         inst = super().from_file(filepath, **kwargs)
         inst._source_path = cls._is_native_gz_or_plain_path(filepath)
         return inst
@@ -286,11 +290,13 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
         **kwargs: Any,
     ) -> Self:
-        r"""Open lockstep `R1` and `R2` FASTQ files, buffers, or streams as a single paired `FastqReader`.
+        r"""Open lockstep R1 and R2 [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) files, buffers, or streams as a single paired `FastqReader`.
 
-        Supports plain, `.gz`/BGZF, `.bz2`, `.xz`, and Seekable `.zst` sources, optional in-Rust
-        OR/AND-gated `BloomFilter` sieving (`bloom=`, `pair_mode="any"|"both"`), mate-ID validation
-        (`validate_mates=True`), and streaming directly into `Tool.stream(reader)` pipelines.
+        Supports plain, `.gz`/[BGZF](https://samtools.github.io/hts-specs/SAMv1.pdf), `.bz2`,
+        `.xz`, and seekable `.zst` sources, in-[Rust](https://www.rust-lang.org/) OR/AND-gated
+        [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieving (`bloom`, `pair_mode`),
+        mate-ID validation (`validate_mates`), and streaming directly into `Tool.stream(reader)`
+        pipelines.
         """
         h1, p1 = cls._open_source_handle(r1)
         try:
@@ -686,7 +692,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         min_hits: int = 1,
         pair_mode: PairSieveMode = "any",
     ) -> Reads:
-        r"""Parse an in-memory FASTQ byte buffer into a contiguous `Reads` batch."""
+        r"""Parse an in-memory [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) byte buffer into a contiguous [`Reads`][baclib.seq.reads.Reads] batch."""
         if phred_offset not in (33, 64):
             raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
         rn = Reads._coerce_run_names(run_name)
@@ -837,7 +843,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                 self._refill_one()
 
     def iter_batches(self, batch_size: int = 4096) -> Iterator[Reads]:
-        r"""Stream contiguous `Reads` batches of up to `batch_size` records (pair-aligned in paired mode)."""
+        r"""Stream contiguous [`Reads`][baclib.seq.reads.Reads] batches of up to `batch_size` records (pair-aligned in paired mode)."""
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
         target = ((int(batch_size) + 1) & ~1) if self.is_paired else int(batch_size)
@@ -884,7 +890,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                 yield batch[i]
 
     def load(self, limit: int | None = None, *, max_bases: int | None = None) -> Reads:
-        r"""Load reads from the stream into a contiguous `Reads` batch with optional `limit` / `max_bases` caps."""
+        r"""Load reads from the stream into a contiguous [`Reads`][baclib.seq.reads.Reads] batch with optional `limit` and `max_bases` caps."""
         if (limit is not None and limit <= 0) or (max_bases is not None and max_bases <= 0):
             return Reads.empty().replace(run_names=self._run_names)
         is_fresh = not self._eof and not self._buf and not self._buf2 and self._rem is None and not self._stream_started
@@ -961,13 +967,14 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
 
 
 class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
-    r"""Parallel Rust SIMD FASTQ 4-line stream writer and single/paired-file batch serializer.
+    r"""Parallel [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) 4-line stream writer and single/paired-file batch serializer.
 
-    Serializes both [`Reads`][baclib.seq.reads.Reads] (encoding per-base `uint8` Phred scores
-    as ASCII $\min(Q + \text{offset}, 126)$) and plain [`Seqs`][baclib.seq.models.Seqs]
-    (synthesizing uniform quality lines using `default_qual`). Use
+    Serializes both [`Reads`][baclib.seq.reads.Reads] (encoding per-base
+    [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) scores as ASCII
+    $\min(Q + \text{offset}, 126)$) and plain [`Seqs`][baclib.seq.models.Seqs] (synthesizing
+    uniform quality lines using `default_qual`). Use
     [`to_paired_files`][baclib.io.fastq.FastqWriter.to_paired_files] to split a paired or hybrid
-    `Reads` batch into synchronized `R1`, `R2`, and optional unpaired FASTQ outputs.
+    `Reads` batch into synchronized R1, R2, and optional unpaired FASTQ outputs.
     """
 
     __slots__ = ("_phred_offset", "_default_qual", "_use_indices", "_record_index")
@@ -980,6 +987,18 @@ class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
         default_qual: int = 40,
         use_indices: bool = False,
     ) -> None:
+        r"""Initialize the stateful [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) stream writer.
+
+        Args:
+            handle: Open writable binary stream for formatted FASTQ output.
+            phred_offset: ASCII [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality
+                offset (33 or 64).
+            default_qual: Fallback Phred quality score (0 to 93) used when serializing plain `Seqs`.
+            use_indices: Emit sequential 0-based numeric headers instead of record `ids`.
+
+        Raises:
+            ValueError: If `phred_offset` is not 33 or 64.
+        """
         if phred_offset not in (33, 64):
             raise ValueError(f"phred_offset must be 33 or 64, got {phred_offset}.")
         super().__init__(handle)
@@ -1048,17 +1067,18 @@ class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
         phred_offset: int = 33,
         default_qual: int = 40,
     ) -> None:
-        r"""Write intact paired mates of `reads` into synchronized `R1` and `R2` FASTQ outputs.
+        r"""Write intact paired mates of `reads` into synchronized R1 and R2 [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) outputs.
 
         Args:
             reads: Input [`Reads`][baclib.seq.reads.Reads] batch containing paired (and optionally
                 unpaired or orphaned) records.
-            r1_dest: Output path or writable binary stream for `R1` mates.
-            r2_dest: Output path or writable binary stream for `R2` mates.
-            unpaired_dest: Optional output path or stream receiving unpaired, long, or orphaned reads.
-            compression: Optional explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`).
-            phred_offset: ASCII Phred quality offset (`33` or `64`).
-            default_qual: Fallback Phred quality score (`0..93`).
+            r1_dest: Output destination for R1 mates.
+            r2_dest: Output destination for R2 mates.
+            unpaired_dest: Output destination receiving unpaired, long, or orphaned reads.
+            compression: Explicit compression codec override (inferred from path suffix when `None`).
+            phred_offset: ASCII [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality
+                offset (33 or 64).
+            default_qual: Fallback Phred quality score (0 to 93).
         """
         cls._write_dest(
             reads.r1, r1_dest, compression=compression, phred_offset=phred_offset, default_qual=default_qual

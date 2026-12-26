@@ -1,8 +1,9 @@
-r"""HMMER3 ASCII Plan7 Profile-HMM (`.hmm`) streaming readers and writers for `HmmProfiles`.
+r"""[HMMER](http://hmmer.org/) 3 ASCII Plan7 profile-HMM (`.hmm`) streaming readers and writers for `HmmProfiles`.
 
 HMMER3/f ASCII `.hmm` files are the standard profile hidden Markov model distribution format
-used by Pfam (e.g., `PF00005`), TIGRFAMs, and NCBIFAMs for sensitive protein domain
-annotation across microbial proteomes. Both [`HmmReader`][baclib.io.hmm.HmmReader] and
+used by [Pfam](https://www.ebi.ac.uk/interpro/) (PF00005) and
+[NCBIFAMs](https://www.ncbi.nlm.nih.gov/genome/annotation_prok/evidence/) for sensitive protein
+domain annotation across microbial proteomes. Both [`HmmReader`][baclib.io.hmm.HmmReader] and
 [`HmmWriter`][baclib.io.hmm.HmmWriter] delegate parsing and formatting to vendored HMMER 3.4
 Plan7 routines via [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles].
 
@@ -11,10 +12,10 @@ Encoding & calibration conventions:
       insert emissions, and the 7 Plan7 state transitions
       ($m \to m, m \to i, m \to d, i \to m, i \to i, d \to m, d \to d$) are stored as
       negative natural logarithms $v = -\ln P$ (with `*` denoting $P = 0$, i.e., $+\infty$).
-      [`HmmReader`][baclib.io.hmm.HmmReader] converts each entry back to `float32`
-      probabilities $P = e^{-v}$ in `HmmProfiles.match_emissions`, `insert_emissions`, and
-      `transitions`; [`HmmWriter`][baclib.io.hmm.HmmWriter] converts probabilities back to
-      $-\ln P$ ASCII tables.
+      [`HmmReader`][baclib.io.hmm.HmmReader] converts each entry back to probabilities
+      $P = e^{-v}$ in `HmmProfiles.match_emissions`, `insert_emissions`, and `transitions`;
+      [`HmmWriter`][baclib.io.hmm.HmmWriter] converts probabilities back to $-\ln P$ ASCII
+      tables.
     - **Automatic E-value calibration**: [`HmmWriter`][baclib.io.hmm.HmmWriter] calls
       `batch.calibrated()` before formatting so emitted `.hmm` profiles always carry valid
       `STATS LOCAL` MSV, Viterbi, and Forward null-model parameters compatible with `hmmsearch`.
@@ -56,13 +57,12 @@ from baclib.seq.align.hmm import HmmProfile, HmmProfiles
 
 
 class HmmReader(BaseReader[HmmProfile, HmmProfiles]):
-    r"""Streaming and batch HMMER3/f `.hmm` reader producing `HmmProfiles`.
+    r"""Streaming and batch [HMMER](http://hmmer.org/) 3 `.hmm` reader producing `HmmProfiles`.
 
     Parses single- or multi-model `//`-delimited amino-acid HMMER3 ASCII files using vendored
     HMMER 3.4 ([`HmmProfiles.from_p7hmm`][baclib.seq.align.hmm.HmmProfiles.from_p7hmm]),
     converting ASCII negative natural-log tables ($v = -\ln P$, `*` for $P = 0$) into
-    `float32` probabilities $P = e^{-v}$ alongside `STATS LOCAL` E-value calibration
-    parameters.
+    probabilities $P = e^{-v}$ alongside `STATS LOCAL` E-value calibration parameters.
 
     Examples:
         Stream two concatenated HMMER3 profiles record-by-record:
@@ -89,13 +89,13 @@ class HmmReader(BaseReader[HmmProfile, HmmProfiles]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes start with a `HMMER3/` ASCII header.
+        r"""Check whether leading uncompressed bytes start with an [HMMER](http://hmmer.org/) `b"HMMER3/"` ASCII header.
 
         Args:
             peek: Leading uncompressed byte slice sampled from the input stream.
 
         Returns:
-            `True` when `peek` (after leading ASCII whitespace) begins with `HMMER3/`.
+            `True` when `peek` (after leading ASCII whitespace) begins with `b"HMMER3/"`.
         """
         return peek.lstrip(b" \t\r\n").startswith(b"HMMER3/")
 
@@ -119,20 +119,19 @@ class HmmReader(BaseReader[HmmProfile, HmmProfiles]):
 
     @classmethod
     def parse_bytes(cls, raw: Buffer, *, limit: int | None = None) -> HmmProfiles:
-        r"""Parse an in-memory HMMER3 `.hmm` byte buffer into an `HmmProfiles` batch.
+        r"""Parse an in-memory [HMMER](http://hmmer.org/) 3 `.hmm` byte buffer into an `HmmProfiles` batch.
 
-        Converts $-\ln P$ emission and transition tables into `float32` probabilities in
+        Converts $-\ln P$ emission and transition tables into probabilities in
         [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles]. When `limit` is provided, only the
         first `limit` `//`-terminated models are sliced and parsed.
 
         Args:
             raw: Uncompressed HMMER3/f ASCII `.hmm` byte buffer containing one or more
                 amino-acid Plan7 profiles.
-            limit: Maximum number of HMM profiles to parse, or `None` to parse all models.
+            limit: Maximum number of HMM profiles to parse (`None` parses all models).
 
         Returns:
-            Contiguous [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] Structure-of-Arrays
-            batch.
+            Contiguous [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch.
 
         Raises:
             ValueError: If `raw` contains invalid, truncated, or non-amino-acid HMMER3 data.
@@ -187,10 +186,10 @@ class HmmReader(BaseReader[HmmProfile, HmmProfiles]):
             yield from HmmProfiles.from_p7hmm(tail)
 
     def load(self, limit: int | None = None) -> HmmProfiles:
-        r"""Load the `.hmm` stream into a contiguous `HmmProfiles` batch.
+        r"""Load the [HMMER](http://hmmer.org/) `.hmm` stream into a contiguous `HmmProfiles` batch.
 
         Args:
-            limit: Maximum number of HMM profiles to load, or `None` for all remaining models.
+            limit: Maximum number of HMM profiles to load (`None` loads all remaining models).
 
         Returns:
             Contiguous [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch.
@@ -207,11 +206,11 @@ class HmmReader(BaseReader[HmmProfile, HmmProfiles]):
 
 
 class HmmWriter(BaseWriter[HmmProfile, HmmProfiles]):
-    r"""HMMER3/f `[3.4]` ASCII `.hmm` stream writer and `HmmProfiles` serializer.
+    r"""[HMMER](http://hmmer.org/) 3.4 ASCII `.hmm` stream writer and `HmmProfiles` serializer.
 
     Ensures input profiles are E-value calibrated via `batch.calibrated()` and formats
-    `float32` emission and transition probability arrays back into HMMER3/f negative
-    natural-log ($-\ln P$) ASCII tables terminated by `//`.
+    emission and transition probability arrays back into HMMER3/f negative natural-log
+    ($-\ln P$) ASCII tables terminated by `//`.
 
     Examples:
         Write a calibrated `HmmProfiles` batch to bytes and verify its header format:

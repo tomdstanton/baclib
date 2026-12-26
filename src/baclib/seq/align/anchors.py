@@ -1,35 +1,23 @@
-r"""Alignment anchor Structure-of-Arrays (SoA) batch containers (`Anchor`, `Anchors`) and Rust SIMD `AnchorFinder` engine.
+r"""Alignment anchor containers (`Anchor`, `Anchors`) and Rust SIMD `AnchorFinder` engine.
 
-This module bridges k-mer seeding ([`Seeds`][baclib.seq.kmers.seeds.Seeds]) and exact match
-indexes ([`ExactMatches`][baclib.suffix.ExactMatches]) with downstream collinear chaining
-([`Chainer`][baclib.seq.align.chaining.Chainer]) and guided sequence alignment
+Bridges [k-mer](https://en.wikipedia.org/wiki/K-mer) seeding ([`Seeds`][baclib.seq.kmers.seeds.Seeds])
+and exact-match indexes ([`ExactMatches`][baclib.suffix.ExactMatches]) with collinear chaining
+([`Chainer`][baclib.seq.align.chaining.Chainer]) and guided alignment
 ([`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner],
-[`ProfileAligner`][baclib.seq.align.profile.ProfileAligner]).
+[`ProfileAligner`][baclib.seq.align.profile.ProfileAligner]) via parallel
+[Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+seed joins.
 
-In microbial genomics, seed-hit joins rapidly locate homologous contigs, plasmids, and operons
-across thousands of genomes while filtering out high-copy repetitive elements, such as multi-copy
-16S/23S rRNA loci and IS-elements, via target-frequency caps (`max_occurrences`), optional
-Bloom-filter pre-screening, and ungapped diagonal prefiltering.
-
-Seed-hit join and modal diagonal model:
-    Every exact 64-bit hash match between a query seed $(q_i, p_q, s_q)$ and a target seed
-    $(t_i, p_t, s_t)$ induces a candidate anchor $(q_i, t_i, p_q^{\mathrm{ori}}, p_t, k, \sigma)$
-    with relative strand $\sigma = s_q \cdot s_t \in \{+1, -1\}$ and oriented query coordinate:
-
-    $$
-    p_q^{\mathrm{ori}} = \begin{cases}
-        p_q & \text{if } \sigma = +1, \\
-        L_q - (p_q + k) & \text{if } \sigma = -1,
-    \end{cases}
-    \qquad
-    d = p_q^{\mathrm{ori}} - p_t
-    $$
-
-    In `AGGREGATE` and `TOP` modes, hits for each `(query, target, strand)` group are clustered
-    across diagonals within tolerance $|d_a - d_b| \le \Delta_{\mathrm{tol}}$
-    (`MODAL_DIAG_TOL = 16`), selecting the modal diagonal (or highest ungapped substitution score
-    when sequences are supplied). High-frequency repeat hashes whose target posting list exceeds
-    `max_occurrences` are discarded in $O(1)$ before hit enumeration.
+Each 64-bit hash match between a query seed and target seed emits a candidate anchor on relative
+strand $\sigma \in \{+1, -1\}$ with oriented query coordinate ($q_{\mathrm{pos}} = L_q - (p_q + k)$
+on the reverse strand) and diagonal offset $d = q_{\mathrm{pos}} - t_{\mathrm{pos}}$. High-copy
+repeats (such as multi-copy 16S/23S rRNA loci and IS-elements) exceeding `max_occurrences` are
+skipped in $O(1)$ before hit enumeration, with optional
+[Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) pre-screening and
+[MMseqs2](https://github.com/soedinglab/MMseqs2)-style ungapped diagonal prefiltering (Steinegger &
+Söding, 2017; [Minimap2](https://github.com/lh3/minimap2), Li, 2018). In aggregate and top modes,
+hits within diagonal tolerance `MODAL_DIAG_TOL` (16) are clustered to select the modal or
+highest-scoring ungapped diagonal.
 
 References:
     - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching for
@@ -126,22 +114,22 @@ class Anchor(View):
 
 
 class Anchors(Batch[Anchor], PairMatchBase):
-    r"""Pure Structure-of-Arrays (SoA) batch container for alignment anchors.
+    r"""Batch container for alignment anchors.
 
     Stores candidate seed hits or aggregated modal diagonals in parallel contiguous arrays. Query
-    coordinates (`q_pos`) are always oriented $5' \to 3'$ on the matched `strand` so that every
-    anchor satisfies the diagonal invariant $d = \text{offset} = q_{\mathrm{pos}} - t_{\mathrm{pos}}$
+    coordinates (`q_pos`) are always oriented $5' \to 3'$ on the matched `strand` so every anchor
+    satisfies the diagonal invariant $d = \mathrm{offset} = q_{\mathrm{pos}} - t_{\mathrm{pos}}$
     regardless of strand.
 
     Attributes:
-        query_indices: 1D `uint32` index of the matched query sequence per anchor.
-        target_indices: 1D `uint32` index of the matched target sequence per anchor.
-        scores: 1D `uint32` anchor weight (seed vote count, ungapped score, or match span).
-        offsets: 1D `int32` diagonal offset $d = q_{\mathrm{pos}} - t_{\mathrm{pos}}$ per anchor.
-        q_pos: 1D `int32` anchor start coordinate in $5' \to 3'$ oriented query space.
-        t_pos: 1D `int32` anchor start coordinate in forward target space.
-        spans: 1D `uint16` seed or exact-match span length $k \in [1, 65\,535]$.
-        strands: 1D `int8` relative strand orientation (`+1` forward, `-1` reverse, `0` unstranded).
+        query_indices: Index of the matched query sequence per anchor.
+        target_indices: Index of the matched target sequence per anchor.
+        scores: Anchor weight (seed vote count, ungapped score, or match span).
+        offsets: Diagonal offset $d = q_{\mathrm{pos}} - t_{\mathrm{pos}}$ per anchor.
+        q_pos: Anchor start coordinate in $5' \to 3'$ oriented query space.
+        t_pos: Anchor start coordinate in forward target space.
+        spans: Seed or exact-match span length $k \in [1, 65\,535]$.
+        strands: Relative strand orientation (+1 forward, -1 reverse, 0 unstranded).
 
     Examples:
         Construct an `Anchors` batch and retain the highest-scoring hit per query:
@@ -184,13 +172,13 @@ class Anchors(Batch[Anchor], PairMatchBase):
 
     @property
     def query_intervals(self) -> Intervals:
-        r"""Stranded 0-based [`Intervals`][baclib.interval.Intervals] spanning `[q_pos, q_pos + spans)` in oriented query space."""
+        r"""Stranded 0-based [`Intervals`][baclib.interval.Intervals] from `q_pos` to `q_pos + spans` in oriented query space."""
         sp = self.spans.astype(np.int32)
         return Intervals(self.q_pos, self.q_pos + sp, self.strands)
 
     @property
     def target_intervals(self) -> Intervals:
-        r"""Forward-strand 0-based [`Intervals`][baclib.interval.Intervals] spanning `[t_pos, t_pos + spans)` on targets."""
+        r"""Forward-strand 0-based [`Intervals`][baclib.interval.Intervals] from `t_pos` to `t_pos + spans` on targets."""
         sp = self.spans.astype(np.int32)
         return Intervals(self.t_pos, self.t_pos + sp, np.ones(len(self), dtype=np.int8))
 
@@ -204,18 +192,18 @@ class Anchors(Batch[Anchor], PairMatchBase):
     ) -> Self:
         r"""Convert [`ExactMatches`][baclib.suffix.ExactMatches] into chaining-ready [`Anchors`][baclib.seq.align.anchors.Anchors].
 
-        Translates variable-length suffix-array exact matches (such as MUMs or MEMs across whole
-        bacterial chromosomes) into `uint16`-span anchors. Matches longer than `max_span` (capped
-        at `65_535`) are tiled into consecutive collinear sub-anchors so chaining weights remain
-        exact. Reverse-strand matches are re-oriented into $5' \to 3'$ query space via
-        $q_{\mathrm{ori}} = L_q - (q_{\mathrm{start}} + \ell)$. Runs in $O(n_{\text{tiles}})$
+        Translates variable-length suffix-array exact matches (such as MUMs or MEMs) into 16-bit
+        span anchors. Matches longer than `max_span` (capped at 65,535) are tiled into consecutive
+        collinear sub-anchors so chaining weights remain exact. Reverse-strand matches are
+        re-oriented into $5' \to 3'$ query space via
+        $q_{\mathrm{ori}} = L_q - (q_{\mathrm{start}} + \ell)$. Runs in $O(n_{\mathrm{tiles}})$
         time.
 
         Args:
             matches: Input [`ExactMatches`][baclib.suffix.ExactMatches] batch.
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] or 1D sequence length array. Required
-                whenever `matches` contains any reverse-strand (`strand < 0`) entries.
-            max_span: Maximum `uint16` span per emitted anchor tile (clamped to `[1, 65_535]`).
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] or sequence lengths; required whenever
+                `matches` contains reverse-strand entries.
+            max_span: Maximum span per emitted anchor tile (clamped to [1, 65,535]).
 
         Returns:
             [`Anchors`][baclib.seq.align.anchors.Anchors] batch ready for
@@ -305,41 +293,41 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
     r"""Seed-to-anchor relational join, ungapped diagonal prefiltering, and diagonal refinement engine.
 
     Joins query [`Seeds`][baclib.seq.kmers.seeds.Seeds] against a sorted target seed index via
-    parallel Rust binary range searches (`O(M_q \log M_t + H \log H)` where $M_q, M_t$ are seed
-    counts and $H$ is the number of surviving seed hits). Supports high-frequency repeat masking
-    (`max_occurrences`), optional Bloom-filter rejection (`use_bloom_filter`), single-pass
-    canonical both-strand matching (`both_strands`), inline MMseqs2-style ungapped diagonal
-    prefiltering (`min_ungapped_score`), and local diagonal refinement (`window`).
+    parallel [Rust](https://www.rust-lang.org/) binary range searches
+    ($O(M_q \log M_t + H \log H)$ for $M_q, M_t$ seeds and $H$ surviving hits). Supports
+    high-frequency repeat masking (`max_occurrences`), optional
+    [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) rejection (`use_bloom_filter`),
+    single-pass canonical both-strand matching (`both_strands`), inline
+    [MMseqs2](https://github.com/soedinglab/MMseqs2)-style ungapped diagonal prefiltering
+    (`min_ungapped_score`), and local diagonal refinement (`window`).
 
     Attributes:
         MODAL_DIAG_TOL: Diagonal clustering half-width ($\Delta_{\mathrm{tol}} = 16$) used when
-            accumulating modal diagonal votes in `TOP` and `AGGREGATE` modes.
-        k: Seed k-mer span length recorded on emitted anchors and used for reverse-strand
+            accumulating modal diagonal votes in aggregate and top modes.
+        k: Seed $k$-mer span length recorded on emitted anchors and used for reverse-strand
             coordinate orientation ($q_{\mathrm{ori}} = L_q - (p_q + k)$).
         min_score: Minimum seed vote count required to emit an anchor.
         min_ungapped_score: Minimum ungapped diagonal substitution score (scored via `matrix.lut`
             when `queries` and `targets` are supplied) required to retain a candidate pair.
         min_coverage: Minimum fraction of a query's seeds that must hit a target diagonal in
-            `[0.0, 1.0]`.
+            [0, 1].
         upper_triangle: If `True`, emit only pairs with `query_index < target_index` during
-            all-vs-all self-comparisons (e.g., sequence clustering or duplicate removal).
-        mode: Aggregation mode (`"aggregate"` one modal diagonal per `(query, target, strand)`
-            pair, `"top"` single best diagonal per query, or `"all"` every unaggregated seed hit;
-            `AnchorFinder.Mode`). Use `"all"` before
-            [`Chainer`][baclib.seq.align.chaining.Chainer].
+            all-vs-all self-comparisons.
+        mode: Hit aggregation mode selecting modal diagonal per `(query, target, strand)` pair,
+            single top hit per query, or every unaggregated seed hit (use `mode="all"` before
+            [`Chainer`][baclib.seq.align.chaining.Chainer]).
         matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] used for ungapped
             diagonal prefiltering and [`refine`][baclib.seq.align.anchors.AnchorFinder.refine].
         window: Local diagonal refinement half-width applied automatically after search when
-            `window > 0`, `queries`/`targets` are supplied, and `mode != 'all'`.
+            `window > 0`, `queries` and `targets` are supplied, and `mode != "all"`.
         max_occurrences: Repeat-masking threshold; target hashes occurring more than
-            `max_occurrences` times are skipped (`0` disables filtering). Useful for suppressing
-            multi-copy rRNA operons and IS-elements.
+            `max_occurrences` times are skipped (0 disables filtering).
         min_self_shift: Minimum diagonal shift $|q - t|$ required for self-hits during
-            self-searches (`0` disables self-diagonal exclusion).
+            self-searches (0 disables self-diagonal exclusion).
         use_bloom_filter: If `True`, pre-screen query hashes through the target `Seeds` Bloom
-            filter before binary search to accelerate low-hit-rate database queries.
-        both_strands: If `True`, match both forward (`+1`) and reverse-complement (`-1`) strands
-            for complement-capable alphabets (single-pass when both seed batches are canonical).
+            filter before binary search.
+        both_strands: If `True`, match both forward (+1) and reverse-complement (-1) strands for
+            complement-capable alphabets (single-pass when both seed batches are canonical).
 
     References:
         - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching
@@ -489,29 +477,29 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
     ) -> Anchors:
         r"""Join `query_seeds` against `target_seeds` to extract [`Anchors`][baclib.seq.align.anchors.Anchors].
 
-        When `target_seeds` is omitted, executes an all-vs-all self-join of `query_seeds` against
-        itself (honoring `upper_triangle` and `min_self_shift`). When `both_strands=True` and both
-        seed batches were built with `canonical=True`, forward and reverse-complement hits are
-        resolved in a single pass inside Rust; otherwise, reverse-complement seeds are searched in
-        a second pass and merged.
+        When `target_seeds` is `None`, runs an all-vs-all self-join of `query_seeds` against itself
+        (honoring `upper_triangle` and `min_self_shift`). When `both_strands=True` and both seed
+        batches were built with `canonical=True`, forward and reverse-complement hits resolve in a
+        single pass in [Rust](https://www.rust-lang.org/); otherwise reverse-complement seeds are
+        searched in a second pass and merged.
 
         Args:
             query_seeds: Query [`Seeds`][baclib.seq.kmers.seeds.Seeds] batch.
-            target_seeds: Optional target [`Seeds`][baclib.seq.kmers.seeds.Seeds] batch (defaults
-                to `query_seeds` for self-comparison).
-            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch required for inline
-                ungapped diagonal scoring, `window > 0` refinement, or canonical `both_strands`
-                coordinate orientation.
-            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] batch paired with `queries`
-                for ungapped scoring and refinement.
-            rc_query_seeds: Optional precomputed reverse-complement query seeds (avoids re-seeding
-                reverse-complemented queries when calling repeatedly, e.g., in
+            target_seeds: Target [`Seeds`][baclib.seq.kmers.seeds.Seeds] batch; reuses
+                `query_seeds` for self-comparison when `None`.
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch required for inline ungapped
+                diagonal scoring, `window > 0` refinement, or canonical `both_strands` coordinate
+                orientation.
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch paired with `queries` for
+                ungapped scoring and refinement.
+            rc_query_seeds: Precomputed reverse-complement query seeds to avoid re-seeding across
+                repeated calls (for example, in
                 [`ProfileAligner.search`][baclib.seq.align.profile.ProfileAligner.search]).
 
         Returns:
             [`Anchors`][baclib.seq.align.anchors.Anchors] batch sorted by
             `(query_index, target_index, -strand, t_pos, q_pos)` (or one top hit per query when
-            `mode='top'`).
+            `mode="top"`).
 
         Raises:
             ValueError: If `both_strands=True` (or `rc_query_seeds` is given) with a
@@ -605,19 +593,20 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
     ) -> Anchors:
         r"""Refine anchor diagonal `offsets` by local ungapped scanning around each seed diagonal.
 
-        Evaluates `[offset - w, offset + w]` via
+        Evaluates diagonals in $[\mathrm{offset} - w, \mathrm{offset} + w]$ via
         [`SubstitutionMatrix.score_diagonals`][baclib.seq.align.score.SubstitutionMatrix.score_diagonals]
-        (automatically reverse-complementing `queries` for `-1` strand anchors) and replaces each
-        anchor's `offset` with the highest-scoring neighboring diagonal.
+        (reverse-complementing `queries` for reverse-strand anchors) and replaces each anchor's
+        `offset` with the highest-scoring neighboring diagonal.
 
         Args:
             anchors: Input [`Anchors`][baclib.seq.align.anchors.Anchors] batch to refine.
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
             targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            window: Half-width $w$ of neighboring diagonals to test (defaults to `self.window` when
-                positive, else `MODAL_DIAG_TOL = 16`). Values `<= 0` return `anchors` unchanged.
-            matrix: Optional [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix]
-                override (defaults to `self.matrix`).
+            window: Half-width $w$ of neighboring diagonals to test; uses `self.window` when
+                positive or `MODAL_DIAG_TOL` (16) when `None`. Non-positive values return `anchors`
+                unchanged.
+            matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] override;
+                uses `self.matrix` when `None`.
             _already_oriented: Internal flag indicating `queries` is already reverse-complemented
                 for reverse-strand anchors.
 

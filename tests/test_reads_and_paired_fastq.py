@@ -7,8 +7,9 @@ import pytest
 
 from baclib.coloring import EquivalenceClasses
 from baclib.hashing import BloomFilter
+from baclib.io.bacz import BaczWriter
 from baclib.io.fastq import FastqReader, FastqWriter
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.store import BatchStore
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder, Pseudoaligner, SeedColorer
@@ -64,7 +65,7 @@ def test_read_info_packing_orphan_clearing_multi_run_and_bacz_store(tmp_path: Pa
 
     # .bacz BatchStore round-trip across an odd row_group_size splitting a pair across row groups
     store_path = tmp_path / "hybrid_reads.bacz"
-    with BatchWriter(store_path, Reads, row_group_size=3, compress=True) as writer:
+    with BaczWriter(store_path, Reads, row_group_size=3, compress=True) as writer:
         writer.write(sample)
     with BatchStore.open(store_path, Reads) as store:
         reloaded = store[:]

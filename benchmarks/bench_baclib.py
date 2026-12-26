@@ -1,4 +1,4 @@
-r"""`pytest-benchmark` regression suite, zero-copy footprint audit, and `docs/assets/benchmarks/summary.json` exporter for `baclib`."""
+r"""[pytest-benchmark](https://pytest-benchmark.readthedocs.io/) regression suite, zero-copy footprint audit, and `docs/assets/benchmarks/summary.json` exporter for baclib."""
 
 import argparse
 import json
@@ -18,8 +18,9 @@ from baclib.graph.clustering import LeidenClusterer, MarkovClusterer
 from baclib.graph.matching import SparseFAQ
 from baclib.graph.models import Graphs
 from baclib.interval import Interval, Intervals, Strand
+from baclib.io.bacz import BaczWriter
 from baclib.io.bed import BedWriter
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.store import BatchStore
 from baclib.math.sparse import CSRMatrix
 from baclib.phylo.inference import UPGMA
 from baclib.phylo.models import DistanceMatrices
@@ -43,7 +44,7 @@ BENCHMARK_SUMMARY_PATH = Path(__file__).resolve().parents[1] / "docs" / "assets"
 
 @dataclass(frozen=True, slots=True)
 class BenchmarkCase:
-    """Immutable specification of a single `pytest-benchmark` kernel case."""
+    """Immutable specification of a single pytest-benchmark kernel case."""
 
     case_id: str
     name: str
@@ -57,7 +58,7 @@ class BenchmarkCase:
 
 @dataclass(frozen=True, slots=True)
 class BenchmarkMetric:
-    """Immutable statistical summary extracted from `pytest-benchmark` JSON output."""
+    """Immutable statistical summary extracted from pytest-benchmark JSON output."""
 
     case: BenchmarkCase
     median_ms: float
@@ -71,7 +72,7 @@ class BenchmarkMetric:
 
 @dataclass(frozen=True, slots=True)
 class ArchitectureFootprint:
-    """Memory, immutability, and read-only SoA audit entry for a core `baclib` class."""
+    """Memory, immutability, and read-only SoA audit entry for a core baclib class."""
 
     struct_name: str
     module_name: str
@@ -96,7 +97,7 @@ class BenchmarkReport:
 
 
 class BenchmarkSuite:
-    """Canonical registry of `baclib` benchmarks, footprint audits, and summary JSON serialization."""
+    """Canonical registry of baclib benchmarks, footprint audits, and summary JSON serialization."""
 
     CASES: ClassVar[tuple[BenchmarkCase, ...]] = (
         BenchmarkCase(
@@ -144,7 +145,7 @@ class BenchmarkSuite:
             name="MotifScanner (SimdLut16 + TFM-PVALUE)",
             short_name="MotifScanner (TFM-PVALUE)",
             category="Alignment & HMM",
-            description="Two-strand `SimdLut16` PWM scan across 10 motifs x 250 kb DNA replicon (2.5 motif-Mb).",
+            description="Two-strand SimdLut16 PWM scan across 10 motifs x 250 kb DNA replicon (2.5 motif-Mb).",
             work_units=2.5,
             unit_label="motif-Mb/s",
             max_median_ms=250.0,
@@ -154,7 +155,7 @@ class BenchmarkSuite:
             name="PairwiseAligner (block-aligner SIMD)",
             short_name="PairwiseAligner (block-aligner)",
             category="Alignment & HMM",
-            description="Adaptive SIMD `block-aligner` with CIGAR traceback on 100 x 500 bp DNA pairs (~5% divergence).",
+            description="Adaptive SIMD block-aligner with CIGAR traceback on 100 x 500 bp DNA pairs (~5% divergence).",
             work_units=100.0,
             unit_label="pairs/s",
             max_median_ms=250.0,
@@ -164,7 +165,7 @@ class BenchmarkSuite:
             name="PairwiseAligner (WFA2 Exact)",
             short_name="PairwiseAligner (WFA2 Exact)",
             category="Alignment & HMM",
-            description="Exact gap-affine wavefront alignment (`WFA2`) with CIGAR traceback on 500 x 500 bp DNA pairs (~5% divergence).",
+            description="Exact gap-affine wavefront alignment (WFA2) with CIGAR traceback on 500 x 500 bp DNA pairs (~5% divergence).",
             work_units=500.0,
             unit_label="pairs/s",
             max_median_ms=250.0,
@@ -174,7 +175,7 @@ class BenchmarkSuite:
             name="PairwiseAligner.search (Farrar SIMD)",
             short_name="PairwiseAligner.search (Farrar)",
             category="Alignment & HMM",
-            description="Striped SIMD `BLOSUM62` database search across 10 x 500 proteins (300 aa, 0.45 Gcells).",
+            description="Striped SIMD BLOSUM62 database search across 10 x 500 proteins (300 aa, 0.45 Gcells).",
             work_units=0.45,
             unit_label="GCUPS",
             max_median_ms=250.0,
@@ -184,7 +185,7 @@ class BenchmarkSuite:
             name="HmmAligner (HMMER 3.4 SIMD)",
             short_name="HmmAligner (HMMER 3.4)",
             category="Alignment & HMM",
-            description="Full `MSV -> Bias -> Viterbi -> Forward -> Domaindef` cascade across 4 HMMs x 250 proteins (250 aa).",
+            description="Full MSV -> Bias -> Viterbi -> Forward -> Domaindef cascade across 4 HMMs x 250 proteins (250 aa).",
             work_units=1000.0,
             unit_label="cmp/s",
             max_median_ms=350.0,
@@ -194,7 +195,7 @@ class BenchmarkSuite:
             name="GeneFinder (Prodigal v2.6.3 Meta)",
             short_name="GeneFinder (Prodigal Meta)",
             category="Gene & Genome",
-            description="Vendored `Prodigal v2.6.3` SIMD metagenomic ORF prediction across 4 x 25 kb contigs (100 kb).",
+            description="Vendored Prodigal v2.6.3 SIMD metagenomic ORF prediction across 4 x 25 kb contigs (100 kb).",
             work_units=0.1,
             unit_label="Mb/s",
             max_median_ms=350.0,
@@ -254,7 +255,7 @@ class BenchmarkSuite:
             name="Seekable Zstd .bacz Store Round-Trip",
             short_name="Seekable .bacz Store",
             category="Columnar & Bio I/O",
-            description="Write 1,000 x 1 kb `Seqs` (1 Mb, 4 Row Groups) via `BatchWriter`, open `BatchStore`, project `lengths`, and slice `store[500:520]`.",
+            description="Write 1,000 x 1 kb `Seqs` (1 Mb, 4 Row Groups) via `BaczWriter`, open `BatchStore`, project `lengths`, and slice `store[500:520]`.",
             work_units=1.0,
             unit_label="Mb/s",
             max_median_ms=250.0,
@@ -318,7 +319,7 @@ class BenchmarkSuite:
 
     @classmethod
     def collect_architecture_footprints(cls) -> tuple[ArchitectureFootprint, ...]:
-        """Audit representative `baclib` `Struct`, `Batch`, `View`, and `Tool` objects."""
+        """Audit representative baclib `Struct`, `Batch`, `View`, and `Tool` objects."""
         seqs = Seqs.from_parts([b"NC_000913.3_dnaA"], [b"ATGTCACTTTCG"])
         reads = Reads.from_seqs(seqs, default_qual=40)
         ivs = Intervals(
@@ -340,11 +341,11 @@ class BenchmarkSuite:
                 seqs,
                 "baclib.seq.models",
                 "SoA Batch / Matrix",
-                "Ragged SoA sequence tape (`uint8`) with read-only NumPy buffers",
+                "Ragged SoA sequence tape with read-only NumPy buffers",
             ),
             (
                 reads,
-                "baclib.seq.models",
+                "baclib.seq.reads",
                 "SoA Batch / Matrix",
                 "Ragged SoA sequencing reads pairing base tape with Phred qualities",
             ),
@@ -377,7 +378,7 @@ class BenchmarkSuite:
                 MinimizerSeeder(),
                 "baclib.seq.kmers.seeds",
                 "Tool / Pipeline Engine",
-                "Stateless `simd-minimizers` positional seed extractor `Tool`",
+                "Stateless simd-minimizers positional seed extractor `Tool`",
             ),
             (
                 FracMinHashSketcher(),
@@ -389,7 +390,7 @@ class BenchmarkSuite:
                 PairwiseAligner(),
                 "baclib.seq.align.pairwise",
                 "Tool / Pipeline Engine",
-                "Stateless SIMD `block-aligner` / `WFA2` / Farrar aligner `Tool`",
+                "Stateless SIMD block-aligner / WFA2 / Farrar aligner `Tool`",
             ),
             (
                 HmmAligner(),
@@ -419,7 +420,7 @@ class BenchmarkSuite:
                 UPGMA(),
                 "baclib.phylo.inference",
                 "Tool / Pipeline Engine",
-                "Stateless `kodama` $O(N^2)$ hierarchical tree inference `Tool`",
+                "Stateless kodama $O(N^2)$ hierarchical tree inference `Tool`",
             ),
         )
 
@@ -699,7 +700,7 @@ class TestBaclibBenchmarks:
         store_path = tmp_path / "bench_cohort.bacz"
 
         def _run() -> int:
-            with BatchWriter(store_path, Seqs, row_group_size=250) as writer:
+            with BaczWriter(store_path, Seqs, row_group_size=250) as writer:
                 writer.write(seqs)
             with BatchStore.open(store_path, Seqs) as store:
                 lens = store.read_column("lengths")

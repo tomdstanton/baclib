@@ -1,18 +1,22 @@
-r"""Sequence clustering pipelines bridging seeding, k-mer sketching, pairwise alignment, and CSR graph partitioning.
+r"""Sequence clustering pipelines bridging seeding, [k-mer](https://en.wikipedia.org/wiki/K-mer) sketching, pairwise alignment, and graph partitioning.
 
-Large-scale microbial genomics requires clustering sequences across multiple resolution
-regimes: dereplicating thousands of bacterial assemblies at species-level ANI ($\ge 95\%$),
-grouping millions of predicted prokaryotic CDSs into pangenome gene families, and removing
-near-identical sequence redundancy in the style of CD-HIT, MMseqs2, and Linclust.
+Microbial genomics spans multiple clustering regimes: dereplicating bacterial assemblies at
+species-level ANI ($\ge 95\%$), grouping predicted prokaryotic CDSs into pangenome gene families,
+and removing near-identical redundancy in the style of
+[CD-HIT](https://sites.google.com/view/cd-hit) and
+[MMseqs2](https://github.com/soedinglab/MMseqs2) (including Linclust).
 
-This module composes `baclib`'s sequence representations ([`SeederBase`][baclib.seq.kmers.seeds.SeederBase],
+This module composes baclib sequence representations
+([`SeederBase`][baclib.seq.kmers.seeds.SeederBase],
 [`SketcherBase`][baclib.seq.kmers.sketches.SketcherBase],
 [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder],
 [`Chainer`][baclib.seq.align.chaining.Chainer],
-[`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner]) with CSR graph community
-detection ([`GraphClusterer`][baclib.graph.clustering.GraphClusterer], defaulting to
+[`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner]) with
+[Compressed Sparse Row (CSR)](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+graph community detection ([`GraphClusterer`][baclib.graph.clustering.GraphClusterer],
+defaulting to the [Leiden algorithm](https://en.wikipedia.org/wiki/Leiden_algorithm) via
 [`LeidenClusterer`][baclib.graph.clustering.LeidenClusterer]) and longest-first greedy
-representative clustering (`greedy=True`) inside a unified [`Pipeline`][baclib.pipeline.Pipeline]:
+representative clustering (`greedy=True`) inside a [`Pipeline`][baclib.pipeline.Pipeline]:
 
 - [`SketcherClusterer`][baclib.seq.clustering.SketcherClusterer]: Alignment-free k-mer sketch
   clustering via an $O(\text{hits})$ radix-sorted inverted index.
@@ -20,14 +24,15 @@ representative clustering (`greedy=True`) inside a unified [`Pipeline`][baclib.p
   clustering over minimizers, syncmers, or randstrobes (with optional diagonal ungapped
   scoring).
 - [`AlignerClusterer`][baclib.seq.clustering.AlignerClusterer]: Cascaded prefilter
-  (`sketcher` or `seeder`/`anchor_finder`/`chainer`) $\to$ SIMD base-level pairwise alignment
-  verification $\to$ graph partitioning or fused parallel Rust longest-first greedy cover.
+  (`sketcher` or `seeder`/`anchor_finder`/`chainer`),
+  [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) base-level pairwise
+  alignment verification, and graph partitioning or a fused parallel
+  [Rust](https://www.rust-lang.org/) longest-first greedy cover.
 
 Mathematical Model:
     Given aligned query/target spans $a_q, a_t$ and sequence lengths $\ell_q, \ell_t$ with
     fractional coverages $c_q = a_q / \ell_q$ and $c_t = a_t / \ell_t$, the four CD-HIT /
-    MMseqs2 `SeqClusterer.CoverageMode`
-    criteria evaluate:
+    MMseqs2 `SeqClusterer.CoverageMode` criteria evaluate:
 
     - `"bidirectional"`: $\min(c_q, c_t) \ge c_{\min}$ (length prefilter:
       $\min(\ell_q, \ell_t) / \max(\ell_q, \ell_t) \ge c_{\min}$).
@@ -36,19 +41,18 @@ Mathematical Model:
     - `"unidirectional"`: $\max(c_q, c_t) \ge c_{\min}$.
 
     For verified alignments with $m$ matches, $\text{mm}$ mismatches, $g$ gap columns, raw
-    score $S$, and Karlin–Altschul parameters $(\lambda, \ln K)$, edge weights are computed
-    under `AlignerClusterer.Metric` as identity
-    $I = \frac{m}{m + \text{mm} + g}$, bitscore $S' = \frac{\lambda S - \ln K}{\ln 2}$, raw
-    score $S$, or symmetric self-normalized score $S_{\text{norm}} = \frac{2 S}{S_{qq} + S_{tt}}
-    \in [0, 1]$, then quantized to 31-bit integer CSR weights via
-    $\operatorname{clip}(\lfloor w \cdot \text{weight\_scale} + 0.5 \rfloor, 1, 2^{31} - 1)$.
+    score $S$, and Karlin-Altschul parameters $(\lambda, \ln K)$, edge weights are computed
+    under `AlignerClusterer.Metric` as identity $I = m / (m + \text{mm} + g)$, bitscore
+    $S' = (\lambda S - \ln K) / \ln 2$, raw score $S$, or self-normalized score
+    $S_{\text{norm}} = 2 S / (S_{qq} + S_{tt}) \in [0, 1]$, then quantized to 31-bit integer
+    CSR weights via $\operatorname{clip}(\lfloor w \cdot \text{weight\_scale} + 0.5 \rfloor, 1, 2^{31} - 1)$.
 
 References:
     - Li, W., & Godzik, A. (2006). Cd-hit: a fast program for clustering and comparing large
-      sets of protein or nucleotide sequences. *Bioinformatics*, 22(13), 1658–1659.
+      sets of protein or nucleotide sequences. *Bioinformatics*, 22(13), 1658-1659.
     - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence
       searching for the analysis of massive data sets. *Nature Biotechnology*, 35(11),
-      1026–1028.
+      1026-1028.
     - Steinegger, M., & Söding, J. (2018). Clustering huge protein sequence sets in linear
       time. *Nature Communications*, 9, 2542.
     - Traag, V. A., Waltman, L., & van Eck, N. J. (2019). From Louvain to Leiden:
@@ -114,20 +118,21 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
     [`AlignerClusterer`][baclib.seq.clustering.AlignerClusterer]) implement sparse similarity
     discovery via [`build_graph`][baclib.seq.clustering.SeqClusterer.build_graph] and
     [`build_matrix`][baclib.seq.clustering.SeqClusterer.build_matrix], while this base class
-    orchestrates top-`max_neighbors` row pruning and partitioning via either a
+    handles top-`max_neighbors` row pruning and partitioning via either a
     [`GraphClusterer`][baclib.graph.clustering.GraphClusterer] or longest-first greedy cover.
 
     Attributes:
         streamable: Always `False` because clustering requires global access to all sequences.
-        graph_clusterer: CSR graph partitioning engine used when `greedy=False` (defaults to
-            [`LeidenClusterer`][baclib.graph.clustering.LeidenClusterer]; set to `None` to fall
-            back to greedy cover).
-        greedy: If `True`, run longest-first greedy representative clustering (CD-HIT /
-            Linclust style) instead of community detection on the similarity graph.
-        max_neighbors: Optional cap ($> 0$) keeping at most the `max_neighbors` highest-weight
-            off-diagonal neighbors per sequence (`0` disables pruning).
-        weight_scale: Positive float multiplier mapping continuous similarity weights into
-            quantized 31-bit CSR integer edge weights (defaults to `1000.0`).
+        graph_clusterer: [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+            graph partitioning engine used when `greedy=False` (`None` falls back to greedy cover).
+        greedy: If `True`, run longest-first greedy representative clustering
+            ([CD-HIT](https://sites.google.com/view/cd-hit) /
+            [MMseqs2](https://github.com/soedinglab/MMseqs2) Linclust style) instead of community
+            detection on the similarity graph.
+        max_neighbors: Cap ($> 0$) keeping at most this many highest-weight off-diagonal
+            neighbors per sequence (0 disables pruning).
+        weight_scale: Positive multiplier mapping continuous similarity weights into quantized
+            31-bit CSR integer edge weights.
     """
 
     type CoverageMode = Literal["bidirectional", "shorter", "longer", "unidirectional"]
@@ -215,7 +220,7 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
         *,
         include_diagonal: bool = True,
     ) -> CSRMatrix:
-        r"""Construct a sparse `float64` similarity [`CSRMatrix`][baclib.math.sparse.CSRMatrix] for `queries`.
+        r"""Construct a sparse similarity [`CSRMatrix`][baclib.math.sparse.CSRMatrix] for `queries`.
 
         When `targets is None` (self-search), returns a square `(len(queries), len(queries))`
         matrix with symmetric off-diagonal entries, optional `max_neighbors` row pruning on
@@ -225,14 +230,14 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] defining matrix rows.
-            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] defining matrix columns
-                (`None` performs symmetric all-versus-all self-search).
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] defining matrix columns (`None`
+                performs symmetric all-versus-all self-search).
             include_diagonal: If `True` during self-search, populate the main diagonal with
                 each sequence's metric-specific self-similarity.
 
         Returns:
-            A sparse `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of surviving
-            pairwise similarity scores.
+            A sparse [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of surviving pairwise similarity
+            scores.
         """
         ...
 
@@ -276,7 +281,7 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
 
         Returns:
             A [`Clusters`][baclib.math.clustering.Clusters] partition indexing every input
-            sequence in `0..len(seqs) - 1`.
+            sequence in 0 to `len(seqs) - 1`.
         """
         n = len(seqs)
         if n == 0:
@@ -304,31 +309,29 @@ class SeederClusterer(SeqClusterer):
     Extracts positional seeds with `seeder`, discovers diagonal-aggregated candidate pairs via
     [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder], filters by `min_shared_seeds`,
     `min_similarity`, and length-ratio coverage, and clusters the resulting sparse graph
-    without running full gapped dynamic programming. Well suited for ultra-fast pre-clustering
-    of redundant bacterial CDSs, contigs, or long reads.
+    without running full gapped dynamic programming. Useful for fast pre-clustering of
+    redundant bacterial CDSs, contigs, or long reads.
 
     Attributes:
-        seeder: Positional [`SeederBase`][baclib.seq.kmers.seeds.SeederBase] extractor
-            (defaults to `MinimizerSeeder()`).
-        anchor_finder: Optional custom [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder]
-            template (scoring matrix and diagonal window are inherited when provided; `None`
-            constructs a default aggregate finder matching `seeder.k`).
-        metric: `SeederClusterer.Metric` governing
-            similarity thresholding and graph/matrix edge weights (defaults to
-            `"max_containment"`). Let $c$ denote the co-linear shared-seed count on the best
-            diagonal between sequences $u$ and $v$ having $|S_u|$ and $|S_v|$ extracted seeds:
+        seeder: Positional [`SeederBase`][baclib.seq.kmers.seeds.SeederBase] extractor.
+        anchor_finder: Custom [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder] template
+            (scoring matrix and diagonal window are inherited when provided; `None` constructs a
+            default aggregate finder matching `seeder.k`).
+        metric: Similarity metric governing thresholding and graph/matrix edge weights. Let $c$
+            denote the co-linear shared-seed count on the best diagonal between sequences $u$ and
+            $v$ having $|S_u|$ and $|S_v|$ extracted seeds:
 
             - `"shared_seeds"`: Raw shared seed count $c$.
             - `"max_containment"`: Overlap-normalized seed containment
               $\min(1,\, c / \min(|S_u|, |S_v|))$.
-            - `"jaccard"`: Seed Jaccard index $\min(1,\, c / (|S_u| + |S_v| - c))$.
+            - `"jaccard"`: Seed [Jaccard index](https://en.wikipedia.org/wiki/Jaccard_index)
+              $\min(1,\, c / (|S_u| + |S_v| - c))$.
             - `"ungapped_score"`: Maximum diagonal ungapped substitution score evaluated via
               `AnchorFinder.matrix.score_diagonals`.
         min_shared_seeds: Minimum co-linear shared seeds required per candidate pair ($\ge 1$).
-        min_similarity: Minimum metric value required to retain an edge ($\ge 0.0$).
-        min_coverage: Minimum sequence length-ratio coverage in `[0.0, 1.0]` (defaults to `0.8`).
-        coverage_mode: `SeqClusterer.CoverageMode`
-            controlling how sequence length ratios are tested (defaults to `"bidirectional"`).
+        min_similarity: Minimum metric value required to retain an edge ($\ge 0$).
+        min_coverage: Minimum sequence length-ratio coverage in [0, 1].
+        coverage_mode: Length-ratio test mode (`SeqClusterer.CoverageMode`).
 
     Examples:
         Cluster closely related DNA loci using canonical minimizers:
@@ -462,20 +465,20 @@ class SeederClusterer(SeqClusterer):
         *,
         include_diagonal: bool = True,
     ) -> CSRMatrix:
-        r"""Build a sparse `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from shared seeds (self or cross-search).
+        r"""Build a sparse [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from shared seeds (self or cross-search).
 
-        During self-search with `include_diagonal=True`, diagonal entries are `1.0` for
+        During self-search with `include_diagonal=True`, diagonal entries are 1.0 for
         `"max_containment"`/`"jaccard"` (when `seed_count > 0`), raw seed counts for
         `"shared_seeds"`, or substitution self-scores for `"ungapped_score"`.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] defining rows.
-            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] defining columns (`None`
-                for symmetric self-search).
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] defining columns (`None` for
+                symmetric self-search).
             include_diagonal: Whether to populate diagonal entries on self-search.
 
         Returns:
-            A sparse `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of seed similarities.
+            A sparse [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of seed similarities.
         """
         is_self = targets is None
         eff_targets = queries if is_self else targets
@@ -563,30 +566,26 @@ class SeederClusterer(SeqClusterer):
 
 # 2. SketcherClusterer -------------------------------------------------------------------------------------------------
 class SketcherClusterer(SeqClusterer):
-    r"""Coordinate-free k-mer sketch sequence clusterer (`FracMinHashSketcher` or `MinHashSketcher`).
+    r"""Coordinate-free [k-mer](https://en.wikipedia.org/wiki/K-mer) sketch sequence clusterer (`FracMinHashSketcher` or `MinHashSketcher`).
 
-    Sketches every sequence in parallel, queries the radix-sorted inverted index via
+    Sketches every sequence in parallel with [MinHash](https://en.wikipedia.org/wiki/MinHash) /
+    FracMinHash, queries the radix-sorted inverted index via
     [`Sketches.filter_pairs`][baclib.seq.kmers.sketches.Sketches.filter_pairs] in $O(\text{hits})$
-    time, applies optional length-ratio coverage filtering, and partitions the sparse graph.
-    Ideal for rapid species-level ANI dereplication ($\widehat{\text{ANI}} \ge 0.95$) across
-    whole microbial genomes, plasmids, or metagenome-assembled genomes (MAGs).
+    time, applies optional length-ratio coverage filtering, and partitions the sparse graph for
+    species-level ANI dereplication ($\widehat{\text{ANI}} \ge 0.95$) across microbial genomes,
+    plasmids, or metagenome-assembled genomes (MAGs).
 
     Note:
-        `metric` must be a similarity metric (`"ani"`, `"jaccard"`, `"min_containment"`,
-        `"max_containment"`, or `"asymmetric_containment"`); `"mash_distance"` is rejected,
-        use `"ani"` with `min_similarity = 1 - max_distance`.
+        `metric` must be a similarity metric (`"mash_distance"` is rejected; use `"ani"` with
+        `min_similarity = 1 - max_distance`).
 
     Attributes:
-        sketcher: Coordinate-free [`SketcherBase`][baclib.seq.kmers.sketches.SketcherBase]
-            engine (defaults to `FracMinHashSketcher()`).
-        metric: `Sketches.SimilarityMetric`
-            evaluated per pair (defaults to `"ani"`).
-        min_similarity: Minimum similarity in `[0.0, 1.0]` required to keep an edge (defaults
-            to `0.9`).
-        min_shared: Minimum shared sketch hashes required per pair ($\ge 1$; defaults to `1`).
-        min_coverage: Minimum sequence length-ratio coverage in `[0.0, 1.0]` (defaults to `0.0`).
-        coverage_mode: `SeqClusterer.CoverageMode`
-            governing length filtering (defaults to `"bidirectional"`).
+        sketcher: Coordinate-free [`SketcherBase`][baclib.seq.kmers.sketches.SketcherBase] engine.
+        metric: Similarity metric evaluated per pair (`Sketches.SimilarityMetric`).
+        min_similarity: Minimum similarity in [0, 1] required to keep an edge.
+        min_shared: Minimum shared sketch hashes required per pair ($\ge 1$).
+        min_coverage: Minimum sequence length-ratio coverage in [0, 1].
+        coverage_mode: Length-filtering mode (`SeqClusterer.CoverageMode`).
 
     Examples:
         Dereplicate synthetic chromosomes at 95% ANI using FracMinHash sketches:
@@ -631,7 +630,7 @@ class SketcherClusterer(SeqClusterer):
         Sketches._resolve_metric(self.metric, allow_distance=False)
 
     def build_graph(self, seqs: Seqs, /) -> Graphs[Any]:
-        r"""Build a 1-graph undirected similarity [`Graphs`][baclib.graph.models.Graphs] batch from k-mer sketches.
+        r"""Build a 1-graph undirected similarity [`Graphs`][baclib.graph.models.Graphs] batch from [k-mer](https://en.wikipedia.org/wiki/K-mer) sketches.
 
         Args:
             seqs: Input [`Seqs`][baclib.seq.models.Seqs] batch.
@@ -664,17 +663,17 @@ class SketcherClusterer(SeqClusterer):
         *,
         include_diagonal: bool = True,
     ) -> CSRMatrix:
-        r"""Build a sparse `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from k-mer sketches (self or cross-search).
+        r"""Build a sparse [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from [k-mer](https://en.wikipedia.org/wiki/K-mer) sketches (self or cross-search).
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] defining rows.
-            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] defining columns (`None`
-                for symmetric self-search).
-            include_diagonal: If `True` on self-search, set diagonal entries to `1.0` for
-                non-empty sketches and `0.0` for empty sketches.
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] defining columns (`None` for
+                symmetric self-search).
+            include_diagonal: If `True` on self-search, set diagonal entries to 1.0 for
+                non-empty sketches and 0.0 for empty sketches.
 
         Returns:
-            A sparse `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of sketch similarities.
+            A sparse [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of sketch similarities.
         """
         is_self = targets is None
         eff_targets = queries if is_self else targets
@@ -712,67 +711,68 @@ class SketcherClusterer(SeqClusterer):
 
 # 3. AlignerClusterer --------------------------------------------------------------------------------------------------
 class AlignerClusterer(SeqClusterer):
-    r"""Cascaded base-level pairwise alignment sequence clusterer (MMseqs2 / CD-HIT style).
+    r"""Cascaded base-level pairwise alignment sequence clusterer ([MMseqs2](https://github.com/soedinglab/MMseqs2) / [CD-HIT](https://sites.google.com/view/cd-hit) style).
 
-    Verifies candidate sequence pairs with exact SIMD dynamic-programming alignment
-    ([`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner]) using one of three
-    candidate-generation regimes:
+    Verifies candidate sequence pairs with exact
+    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) dynamic-programming
+    alignment ([`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner]) using one of
+    three candidate-generation regimes:
 
-    1. **Sketch prefilter** (`sketcher` set): Discovers candidate pairs via `MAX_CONTAINMENT`
-       sketch filtering before alignment.
-    2. **Seed / anchor / chain prefilter** (`seeder`, `anchor_finder`, or `chainer` set):
-       Extracts positional seeds and diagonal anchors (optionally chaining with `chainer`) to
-       guide banded alignment, mirroring MMseqs2/Linclust cascaded prefiltering.
-    3. **All-pairs fallback** (none set): Evaluates all length-compatible pairs directly for
-       exact clustering on small gene families.
+    - **Sketch prefilter** (`sketcher` set): Discovers candidate pairs via `"max_containment"`
+      sketch filtering before alignment.
+    - **Seed / anchor / chain prefilter** (`seeder`, `anchor_finder`, or `chainer` set):
+      Extracts positional seeds and diagonal anchors (optionally chaining with `chainer`) to
+      guide banded alignment, mirroring MMseqs2/Linclust cascaded prefiltering.
+    - **All-pairs fallback** (none set): Evaluates all length-compatible pairs directly for
+      exact clustering on small gene families.
 
     When `greedy=True` (and `chainer is None`), bypasses full graph materialization and runs
-    a fused parallel Rust longest-first greedy representative kernel (`bl_align_greedy_cluster`)
-    that skips alignments against already-covered sequences.
+    a fused parallel [Rust](https://www.rust-lang.org/) longest-first greedy representative
+    kernel that skips alignments against already-covered sequences.
 
     Note:
         `sketcher` and `seeder`/`anchor_finder`/`chainer` are mutually exclusive; configuring
         both raises `ValueError`.
 
     Attributes:
-        sketcher: Optional coordinate-free [`SketcherBase`][baclib.seq.kmers.sketches.SketcherBase]
+        sketcher: Coordinate-free [`SketcherBase`][baclib.seq.kmers.sketches.SketcherBase]
             prefilter (mutually exclusive with `seeder`/`anchor_finder`/`chainer`).
-        seeder: Optional positional [`SeederBase`][baclib.seq.kmers.seeds.SeederBase] prefilter.
-        anchor_finder: Optional [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder] prefilter.
-        chainer: Optional [`Chainer`][baclib.seq.align.chaining.Chainer] for chain-guided
-            alignment (`PairwiseAligner.align_chains`).
+        seeder: Positional [`SeederBase`][baclib.seq.kmers.seeds.SeederBase] prefilter.
+        anchor_finder: [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder] prefilter.
+        chainer: [`Chainer`][baclib.seq.align.chaining.Chainer] for chain-guided alignment
+            (`PairwiseAligner.align_chains`).
         aligner: Pairwise DP [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner]
-            scoring candidate pairs (defaults to `PairwiseAligner()`).
-        metric: `AlignerClusterer.Metric` stored
-            as graph and matrix edge weights (defaults to `"identity"`):
+            scoring candidate pairs.
+        metric: Edge-weight metric (`AlignerClusterer.Metric`):
 
             - `"identity"`: Fractional alignment identity $I = m / (m + \text{mm} + g) \in [0, 1]$.
-            - `"bitscore"`: Karlin–Altschul bitscore $S' = \max(0,\, (\lambda S - \ln K) / \ln 2)$.
+            - `"bitscore"`: Karlin-Altschul bitscore $S' = \max(0,\, (\lambda S - \ln K) / \ln 2)$.
             - `"score"`: Raw integer alignment substitution score $S$.
             - `"normalized_score"`: Self-score normalized similarity $2 S / (S_{qq} + S_{tt}) \in [0, 1]$.
-        min_identity: Minimum fractional alignment identity $I \in [0.0, 1.0]$ (defaults to `0.9`).
-        min_coverage: Minimum aligned-span coverage $c_{\min} \in [0.0, 1.0]$ (defaults to `0.8`).
-        coverage_mode: `SeqClusterer.CoverageMode`
-            applied to aligned spans and length prefilters (defaults to `"bidirectional"`).
-        min_score: Minimum raw integer alignment score required to keep an edge (defaults to `0`).
-        min_bitscore: Minimum Karlin–Altschul bitscore required to keep an edge (defaults to `0.0`).
+        min_identity: Minimum fractional alignment identity $I \in [0, 1]$.
+        min_coverage: Minimum aligned-span coverage $c_{\min} \in [0, 1]$.
+        coverage_mode: Coverage mode (`SeqClusterer.CoverageMode`) applied to aligned spans and
+            length prefilters.
+        min_score: Minimum raw integer alignment score required to keep an edge.
+        min_bitscore: Minimum Karlin-Altschul bitscore required to keep an edge.
         min_prefilter_similarity: Minimum `"max_containment"` similarity threshold when
-            `sketcher` prefiltering is enabled (defaults to `0.0`).
+            `sketcher` prefiltering is enabled.
         min_prefilter_shared: Minimum shared sketch hashes or seed hits required to pass
-            prefiltering ($\ge 1$; defaults to `1`).
+            prefiltering ($\ge 1$).
 
     References:
         - Li, W., & Godzik, A. (2006). Cd-hit: a fast program for clustering and comparing large
-          sets of protein or nucleotide sequences. *Bioinformatics*, 22(13), 1658–1659.
+          sets of protein or nucleotide sequences. *Bioinformatics*, 22(13), 1658-1659.
         - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence
           searching for the analysis of massive data sets. *Nature Biotechnology*, 35(11),
-          1026–1028.
+          1026-1028.
         - Steinegger, M., & Söding, J. (2018). Clustering huge protein sequence sets in linear
           time. *Nature Communications*, 9, 2542.
 
     Examples:
-        Cluster protein alleles via seed prefiltering followed by BLOSUM62 alignment and
-        export a self-normalized similarity matrix:
+        Cluster protein alleles via seed prefiltering followed by
+        [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM) alignment and export a self-normalized
+        similarity matrix:
 
         ```python
         from baclib.seq.align.pairwise import PairwiseAligner
@@ -1032,21 +1032,21 @@ class AlignerClusterer(SeqClusterer):
         *,
         include_diagonal: bool = True,
     ) -> CSRMatrix:
-        r"""Build a sparse `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from verified pairwise alignments (self or cross-search).
+        r"""Build a sparse [`CSRMatrix`][baclib.math.sparse.CSRMatrix] from verified pairwise alignments (self or cross-search).
 
-        During self-search with `include_diagonal=True`, diagonal entries are `1.0` for
+        During self-search with `include_diagonal=True`, diagonal entries are 1.0 for
         `"identity"` / `"normalized_score"` (for non-empty / positive-self-score sequences), raw
         self-alignment scores for `"score"`, or self-bitscores for `"bitscore"`.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] defining rows.
-            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] defining columns (`None`
-                for symmetric all-versus-all self-search).
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] defining columns (`None` for
+                symmetric all-versus-all self-search).
             include_diagonal: Whether to populate diagonal entries on self-search.
 
         Returns:
-            A sparse `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of alignment scores
-            passing all configured identity, coverage, score, and bitscore cutoffs.
+            A sparse [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of alignment scores passing all
+            configured identity, coverage, score, and bitscore cutoffs.
         """
         is_self = targets is None
         eff_targets = queries if is_self else targets
@@ -1107,7 +1107,7 @@ class AlignerClusterer(SeqClusterer):
         return self._finalize_similarity_matrix(n_q, n_t, rows, cols, vals, is_self=is_self, diag=diag)
 
     def _cluster_greedy(self, seqs: Seqs) -> Clusters:
-        r"""Fused parallel Rust CD-HIT / MMseqs2 longest-first greedy clustering."""
+        r"""Fused parallel [Rust](https://www.rust-lang.org/) [CD-HIT](https://sites.google.com/view/cd-hit) / [MMseqs2](https://github.com/soedinglab/MMseqs2) longest-first greedy clustering."""
         n = len(seqs)
         if n == 0:
             return Clusters.empty()

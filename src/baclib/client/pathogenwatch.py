@@ -1,17 +1,16 @@
-"""Binary-first genomic surveillance collection REST API client and SoA metadata models.
+"""[Pathogenwatch](https://pathogen.watch/) REST API client and collection metadata models.
 
 Provides [`PathogenwatchClient`][baclib.client.pathogenwatch.PathogenwatchClient],
 [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections], and
 [`PathogenwatchCollectionBundle`][baclib.client.pathogenwatch.PathogenwatchCollectionBundle]
-for programmatic retrieval of genome collections, paginated assembly record lists, typing
-analysis CSV exports (such as ST/cgMLST/typing jobs), isolate metadata tables, pairwise
-genomic distance matrices, and Newick trees from `https://pathogen.watch/api`.
+for retrieving genome collections, paginated assembly record lists, typing analysis CSV exports,
+isolate metadata tables, pairwise genomic distance matrices, and Newick trees.
 
 Authentication requires a non-empty `api_key` (or `PW_API_KEY` / `PATHOGENWATCH_API_KEY`
 environment variable), sent via the `X-API-Key` HTTP header.
 
 Examples:
-    Pack collection JSON records offline into a `PathogenwatchCollections` SoA batch:
+    Pack collection JSON records offline into `PathogenwatchCollections`:
 
     ```python
     from baclib.client.pathogenwatch import PathogenwatchCollectionBundle, PathogenwatchCollections
@@ -69,20 +68,20 @@ from baclib.types import Types
 
 
 class PathogenwatchCollection(View["PathogenwatchCollections"]):
-    """Zero-copy scalar cursor for a genome collection in [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections].
+    """Row view for a [Pathogenwatch](https://pathogen.watch/) collection in [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections].
 
     Attributes:
-        uuid: Collection UUID bytes.
-        name: Human-readable collection title bytes.
-        description: Optional collection description text bytes.
-        size: Number of genome assemblies in the collection (`-1` if unreported).
-        organism_id: Numeric NCBI Taxonomy ID associated with the collection (`0` if absent).
-        organism_name: Organism name bytes reported or resolved for the collection.
-        owner: Ownership scope or owner identifier bytes (e.g. `b"me"`, `b"shared"`).
-        access: Access visibility level bytes (e.g. `b"PUBLIC"`, `b"PRIVATE"`).
+        uuid: Collection UUID.
+        name: Human-readable collection title.
+        description: Collection description text.
+        size: Number of genome assemblies in the collection (-1 if unreported).
+        organism_id: Numeric NCBI Taxonomy ID associated with the collection (0 if absent).
+        organism_name: Organism name reported or resolved for the collection.
+        owner: Ownership scope or owner identifier (for example me or shared).
+        access: Access visibility level (for example PUBLIC or PRIVATE).
         binned: Whether the collection has been moved to the archive/bin.
         showcase: Whether the collection is flagged as a featured showcase collection.
-        created_at: ISO-8601 creation timestamp bytes.
+        created_at: ISO-8601 creation timestamp.
     """
 
     __slots__ = ()
@@ -130,20 +129,20 @@ class PathogenwatchCollection(View["PathogenwatchCollections"]):
 
 
 class PathogenwatchCollections(Batch[PathogenwatchCollection], KeyedBase):
-    """Contiguous Structure-of-Arrays (SoA) batch of genome collection metadata records.
+    """Columnar batch of [Pathogenwatch](https://pathogen.watch/) genome collection metadata records.
 
     Attributes:
-        uuids: 1D fixed-width byte array of collection UUIDs.
-        names: 1D fixed-width byte array of collection names.
-        descriptions: 1D fixed-width byte array of collection descriptions.
-        sizes: 1D `int32` array of assembly counts (`-1` when unavailable).
-        organism_ids: 1D `int32` array of numeric taxon identifiers.
-        organism_names: 1D fixed-width byte array of taxon names.
-        owners: 1D fixed-width byte array of collection ownership scopes (`b"me"`, `b"shared"`).
-        access_levels: 1D fixed-width byte array of visibility labels (`b"PUBLIC"`, `b"PRIVATE"`).
-        binned: 1D boolean array flagging archived/binned collections.
-        showcase: 1D boolean array flagging featured showcase collections.
-        created_at: 1D fixed-width byte array of ISO-8601 creation timestamps.
+        uuids: Collection UUIDs.
+        names: Collection names.
+        descriptions: Collection descriptions.
+        sizes: Assembly counts (-1 when unavailable).
+        organism_ids: Numeric taxon identifiers.
+        organism_names: Taxon names.
+        owners: Collection ownership scopes (for example me or shared).
+        access_levels: Visibility labels (for example PUBLIC or PRIVATE).
+        binned: Flags indicating archived/binned collections.
+        showcase: Flags indicating featured showcase collections.
+        created_at: ISO-8601 creation timestamps.
     """
 
     _key_field: ClassVar[str] = "uuids"
@@ -165,22 +164,20 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection], KeyedBase):
         items: Iterable[dict[str, Any]],
         organism_names: Mapping[int, str | bytes] | None = None,
     ) -> Self:
-        """Pack collection JSON dictionaries into a `PathogenwatchCollections` SoA batch.
+        """Pack [Pathogenwatch](https://pathogen.watch/) collection JSON dictionaries into `PathogenwatchCollections`.
 
-        Normalizes payloads from `collections/list`, `collections/binned`, `collections/recent`,
-        and `collections/details`, resolving assembly counts from `size`, `genomeCount`,
-        `genome_count`, or `len(genomeIds)`, and resolving organism names from `organismName`,
-        `supportedOrganism.name`, or an optional `organism_names` lookup mapping. Records missing
-        a non-empty `uuid` are skipped.
+        Normalizes payloads from the list, binned, recent, and details endpoints, resolving
+        assembly counts from `size`, `genomeCount`, `genome_count`, or `len(genomeIds)` and
+        organism names from `organismName`, `supportedOrganism.name`, or `organism_names`.
+        Records missing a non-empty `uuid` are skipped.
 
         Args:
-            items: Iterable of JSON collection metadata dictionaries.
-            organism_names: Optional mapping of numeric `organism_id` to taxon name (`str` or
-                `bytes`), used when collection rows omit inline organism names (as in
-                `collections/list`).
+            items: Collection metadata JSON dictionaries.
+            organism_names: Lookup mapping from numeric `organism_id` to taxon name used when
+                collection rows omit inline organism names.
 
         Returns:
-            Contiguous [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
+            [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
             batch.
 
         Examples:
@@ -276,23 +273,23 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection], KeyedBase):
 
 
 class PathogenwatchCollectionBundle(Struct):
-    """Immutable binary-serializable bundle of downloaded collection exports.
+    """Immutable bundle of downloaded [Pathogenwatch](https://pathogen.watch/) collection exports.
 
-    Consolidates collection metadata, raw JSON payloads, typing analysis CSVs, isolate
-    metadata CSV, pairwise distance matrix CSV, and an optional fallback Newick tree into a
-    single [`Struct`][baclib.struct.Struct] suitable for caching or downstream parsing.
+    Consolidates collection metadata, raw JSON payloads, typing analysis CSVs, isolate metadata
+    CSV, pairwise distance matrix CSV, and an optional fallback Newick tree into a single
+    [`Struct`][baclib.struct.Struct] suitable for caching or downstream parsing.
 
     Attributes:
-        uuid: Collection UUID bytes.
-        name: Resolved dataset display name bytes.
+        uuid: Collection UUID.
+        name: Resolved dataset display name.
         collections: Single-row [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
             summary for the downloaded collection.
-        details_json: Compact UTF-8 JSON bytes returned by `collections/details`.
+        details_json: Compact UTF-8 JSON bytes returned by the collection details endpoint.
         records_json: Compact UTF-8 JSON bytes of the paginated genome records list.
-        analyses: Tuple of `(analysis_name_ascii, csv_bytes)` pairs for requested typing exports.
-        metadata_csv: Raw CSV bytes downloaded from `downloads/metadata`, or `b""`.
-        matrix_csv: Raw CSV bytes downloaded from `downloads/matrix/{type}`, or `b""`.
-        fallback_newick: First tree's Newick string bytes extracted from collection details when
+        analyses: `(analysis_name, csv_bytes)` pairs for requested typing exports.
+        metadata_csv: Raw CSV bytes downloaded from the metadata export endpoint, or `b""`.
+        matrix_csv: Raw CSV bytes downloaded from the distance matrix export endpoint, or `b""`.
+        fallback_newick: First tree's Newick string extracted from collection details when
             present, or `b""`.
     """
 
@@ -308,14 +305,13 @@ class PathogenwatchCollectionBundle(Struct):
 
 
 class PathogenwatchClient(Client):
-    """Authenticated binary-first client for the genomic collection REST API.
+    """Authenticated HTTP client for the [Pathogenwatch](https://pathogen.watch/) REST API.
 
-    Attaches the required `api_key` (falling back to `PW_API_KEY` or `PATHOGENWATCH_API_KEY`)
-    via the `X-API-Key` HTTP header and normalizes `base_url` so paths resolve cleanly under
-    `/api`.
+    Attaches `api_key` (falling back to `PW_API_KEY` or `PATHOGENWATCH_API_KEY`) via the
+    `X-API-Key` HTTP header and normalizes `base_url` to end in `/api`.
 
     Attributes:
-        DEFAULT_BASE_URL: Default REST API base URL (`https://pathogen.watch/api`).
+        DEFAULT_BASE_URL: Default Pathogenwatch REST API root URL.
 
     Examples:
         <!-- live-network -->
@@ -388,21 +384,20 @@ class PathogenwatchClient(Client):
         binned: bool | None = False,
         limit: int | None = None,
     ) -> PathogenwatchCollections:
-        """List genome collections visible to the authenticated API key.
+        """List [Pathogenwatch](https://pathogen.watch/) genome collections visible to the API key.
 
-        Resolves missing inline taxon names from `organisms/supported` concurrently on the
-        first call and caches the lookup table on the client instance.
+        Resolves missing inline taxon names from `organisms/supported` concurrently on the first
+        call and caches the lookup table on the client instance.
 
         Args:
-            owner: Optional ownership filter (`"me"`, `"shared"`, or `"me,shared"`).
-            organism_id: Optional numeric NCBI Taxonomy ID filter (`organismId`).
-            binned: Archive selection mode. `False` (default) queries active collections via
-                `collections/list`, `True` queries archived collections via `collections/binned`,
-                and `None` merges both endpoints concurrently.
-            limit: Optional maximum number of collections returned.
+            owner: Ownership filter (`"me"`, `"shared"`, or `"me,shared"`).
+            organism_id: Numeric NCBI Taxonomy ID filter (`organismId`).
+            binned: Archive filter: `False` queries active collections, `True` queries archived
+                collections, and `None` merges both concurrently.
+            limit: Maximum number of collections returned.
 
         Returns:
-            Contiguous [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
+            [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
             batch.
         """
         owner_str = self._to_str(owner).strip() if owner is not None else None
@@ -465,14 +460,14 @@ class PathogenwatchClient(Client):
         return batch
 
     def get_collection(self, uuid: str | bytes) -> dict[str, Any]:
-        """Fetch full collection metadata, available typing download jobs, and tree records.
+        """Fetch full [Pathogenwatch](https://pathogen.watch/) collection metadata, download jobs, and tree records.
 
         Args:
-            uuid: Target collection UUID string or bytes.
+            uuid: Target collection UUID.
 
         Returns:
-            Parsed JSON dictionary from `collections/details`, or `{}` if the payload is not a
-            JSON object.
+            Parsed JSON dictionary from collection details, or `{}` if the payload is not a JSON
+            object.
         """
         res = self.get_json("collections/details", params={"uuid": self._to_str(uuid)})
         return res if isinstance(res, dict) else {}
@@ -484,21 +479,21 @@ class PathogenwatchClient(Client):
         page: int = 1,
         all_pages: bool = True,
     ) -> list[dict[str, Any]]:
-        """Fetch paginated genome assembly and typing records for a collection.
+        """Fetch paginated genome assembly and typing records for a [Pathogenwatch](https://pathogen.watch/) collection.
 
-        Reports incremental page-level progress to the active
-        [`ProgressReporter`][baclib.client.progress.ProgressReporter] when paginating through
+        Reports page-level progress to the active
+        [`ProgressReporter`][baclib.client.progress.ProgressReporter] when paginating across
         multiple pages.
 
         Args:
-            uuid: Target collection UUID string or bytes.
-            share_id: Optional collection share token passed as `shareId`.
-            page: 1-based starting page index (defaults to `1`).
+            uuid: Target collection UUID.
+            share_id: Collection share token passed as `shareId`.
+            page: 1-based starting page index.
             all_pages: If `True`, keep fetching pages while `hasMore` is truthy; otherwise fetch
                 only `page`.
 
         Returns:
-            List of raw JSON genome record dictionaries.
+            Raw JSON genome record dictionaries.
         """
         all_records: list[dict[str, Any]] = []
         current_page = page
@@ -534,14 +529,14 @@ class PathogenwatchClient(Client):
         uuid: str | bytes,
         matrix_type: str | bytes = "difference",
     ) -> bytes:
-        """Download the pairwise genomic distance matrix CSV bytes for a collection.
+        """Download the pairwise genomic distance matrix CSV for a [Pathogenwatch](https://pathogen.watch/) collection.
 
         Args:
-            uuid: Target collection UUID string or bytes.
+            uuid: Target collection UUID.
             matrix_type: Distance matrix variant slug (for example `"difference"` or `"cgmlst"`).
 
         Returns:
-            Raw CSV payload bytes from `downloads/matrix/{matrix_type}`.
+            Raw CSV payload bytes.
         """
         m_type = self._to_str(matrix_type)
         return self.get_bytes(f"downloads/matrix/{m_type}", params={"uuid": self._to_str(uuid)})
@@ -554,27 +549,27 @@ class PathogenwatchClient(Client):
         genome_ids: Sequence[str | bytes] | None = None,
         prefix: str | bytes | None = None,
     ) -> bytes:
-        """Download a discrete typing analysis CSV export for a collection.
+        """Download a typing analysis CSV export for a [Pathogenwatch](https://pathogen.watch/) collection.
 
-        Resolves the server-side `job` identifier automatically from
+        Resolves the server-side `job` identifier automatically via
         [`get_collection`][baclib.client.pathogenwatch.PathogenwatchClient.get_collection] when
-        `job` is omitted.
+        `job` is `None`.
 
         Args:
-            uuid: Target collection UUID string or bytes.
-            download_type: Analysis export slug (case-insensitive, matched against the
-                collection's `downloads` list).
-            job: Optional explicit job identifier bypassing a `collections/details` lookup.
-            genome_ids: Optional explicit sequence of genome IDs to export; defaults to all
-                genomes in the collection.
-            prefix: Optional filename prefix forwarded as the `prefix` query parameter.
+            uuid: Target collection UUID.
+            download_type: Case-insensitive analysis export slug matched against the collection's
+                `downloads` list.
+            job: Explicit job identifier bypassing a collection details lookup.
+            genome_ids: Subset of genome IDs to export; uses all genomes in the collection when
+                `None`.
+            prefix: Export filename prefix forwarded as the `prefix` query parameter.
 
         Returns:
             Raw analysis CSV payload bytes.
 
         Raises:
             ValueError: If `download_type` is not listed in the collection's available downloads
-                or if no genome IDs exist for the collection.
+                or no genome IDs exist for the collection.
         """
         uuid_str = self._to_str(uuid)
         dtype_str = self._to_str(download_type).lower()
@@ -635,16 +630,16 @@ class PathogenwatchClient(Client):
         genome_ids: Sequence[str | bytes] | None = None,
         prefix: str | bytes | None = None,
     ) -> bytes:
-        """Download isolate metadata CSV bytes for a collection.
+        """Download isolate metadata CSV bytes for a [Pathogenwatch](https://pathogen.watch/) collection.
 
         Args:
-            uuid: Target collection UUID string or bytes.
-            genome_ids: Optional explicit sequence of genome IDs; fetches all collection genome
-                IDs when `None`.
-            prefix: Optional export prefix forwarded as the `prefix` query parameter.
+            uuid: Target collection UUID.
+            genome_ids: Subset of genome IDs to export; fetches all collection genome IDs when
+                `None`.
+            prefix: Export prefix forwarded as the `prefix` query parameter.
 
         Returns:
-            Raw metadata CSV payload bytes from `downloads/metadata`.
+            Raw metadata CSV payload bytes.
 
         Raises:
             ValueError: If the collection contains no genome IDs.
@@ -663,7 +658,7 @@ class PathogenwatchClient(Client):
         analysis_types: Sequence[str | bytes] | str | bytes | None = None,
         prefix: str | bytes | None = None,
     ) -> PathogenwatchCollectionBundle:
-        """Concurrently download collection metadata, typing analyses, and distance matrix in memory.
+        """Concurrently download [Pathogenwatch](https://pathogen.watch/) collection metadata, typing analyses, and distance matrix.
 
         Fetches collection details and paginated genome IDs concurrently, then dispatches
         requested typing analysis CSVs, isolate metadata CSV, and pairwise distance matrix
@@ -671,18 +666,18 @@ class PathogenwatchClient(Client):
         [`ProgressReporter`][baclib.client.progress.ProgressReporter].
 
         Args:
-            uuid: Target collection UUID string or bytes.
+            uuid: Target collection UUID.
             with_distances: If `True`, download the pairwise distance matrix CSV.
             with_metadata: If `True`, download the isolate metadata CSV.
             matrix_type: Distance matrix slug passed to
                 [`download_distance_matrix`][baclib.client.pathogenwatch.PathogenwatchClient.download_distance_matrix].
-            dataset_name: Optional override for the bundle's `name` field.
+            dataset_name: Override for the bundle's `name` field.
             strict_distances: If `True`, re-raise distance matrix download failures; if `False`,
                 fall back to `fallback_newick` (emitting a `RuntimeWarning` when no tree is
                 available).
-            analysis_types: Optional single analysis slug or sequence of analysis slugs to export
-                (only slugs present in the collection's `downloads` manifest are requested).
-            prefix: Optional export prefix forwarded to CSV download endpoints.
+            analysis_types: Analysis slug or slugs to export (only slugs listed in the
+                collection's `downloads` manifest are requested).
+            prefix: Export prefix forwarded to CSV download endpoints.
 
         Returns:
             Populated [`PathogenwatchCollectionBundle`][baclib.client.pathogenwatch.PathogenwatchCollectionBundle].

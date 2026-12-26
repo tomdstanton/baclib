@@ -1,20 +1,18 @@
-r"""Binary-first streaming and batch client for the UniProt REST API (`uniprotkb`, `uniref`, `uniparc`).
+r"""Streaming and batch client for the [UniProt](https://www.uniprot.org/) REST API.
 
-Queries the public UniProt REST service (`https://rest.uniprot.org`) for curated Swiss-Prot
-and TrEMBL prokaryotic protein entries (`P0A7V0`, `dnaA`, `recA`), UniRef sequence clusters,
-and UniParc archive entries.
+Queries the public UniProt REST service for curated Swiss-Prot and TrEMBL prokaryotic protein
+entries (P0A7V0, dnaA, recA), UniRef sequence clusters, and UniParc archive entries.
 
-[`UniProtClient`][baclib.client.uniprot.UniProtClient] automatically selects `/<db>/search`
-when `limit <= 500` for fast server-side caps and `/<db>/stream` for larger or unbounded
-queries. FASTA streams feed directly into [`FastaReader`][baclib.io.fasta.FastaReader] in
-$O(1)$ memory, while TSV metadata payloads are parsed directly from UTF-8 bytes into
-contiguous [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] SoA batches without
-intermediate Python string decoding.
+[`UniProtClient`][baclib.client.uniprot.UniProtClient] selects the search endpoint when
+`limit <= 500` for fast server-side caps and switches to the stream endpoint for larger or
+unbounded queries. [FASTA](https://en.wikipedia.org/wiki/FASTA_format) streams feed directly
+into [`FastaReader`][baclib.io.fasta.FastaReader] in constant memory, while TSV metadata
+payloads parse directly from UTF-8 bytes into [`UniProtEntries`][baclib.client.uniprot.UniProtEntries].
 
-No API key is required. Default pacing uses `polite_delay=0.05` s and `max_concurrency=4`.
+No API key is required.
 
 Examples:
-    Parse a UniProt TSV response buffer offline into a `UniProtEntries` batch:
+    Parse a UniProt TSV response buffer offline into `UniProtEntries`:
 
     ```python
     from baclib.client.uniprot import UniProtEntries
@@ -59,17 +57,17 @@ from baclib.types import Types
 
 
 class UniProtEntry(View["UniProtEntries"]):
-    """Zero-copy scalar cursor for a UniProt record in [`UniProtEntries`][baclib.client.uniprot.UniProtEntries].
+    """Row view for a [UniProt](https://www.uniprot.org/) record in [`UniProtEntries`][baclib.client.uniprot.UniProtEntries].
 
     Attributes:
-        accession: Primary accession (`P0A7V0`, `UniRef90_*`, or `UPI*`).
-        id: Entry name or cluster identifier (e.g. `b"RS2_ECOLI"`).
-        protein_name: Recommended protein or cluster name bytes.
-        gene_names: Space-delimited deduplicated gene symbol tokens.
-        organism_name: Source organism name bytes.
-        organism_id: First NCBI Taxonomy ID associated with the entry (`0` if absent).
+        accession: Primary accession (for example P0A7V0, UniRef90 cluster ID, or UniParc UPI).
+        id: Entry name or cluster identifier (for example RS2_ECOLI).
+        protein_name: Recommended protein or cluster name.
+        gene_names: Space-delimited deduplicated gene symbols.
+        organism_name: Source organism name.
+        organism_id: First NCBI Taxonomy ID associated with the entry (0 if absent).
         length: Amino-acid sequence length in residues.
-        reviewed: `True` for curated Swiss-Prot entries, `False` for TrEMBL/unreviewed entries.
+        reviewed: `True` for curated Swiss-Prot entries, `False` for TrEMBL or unreviewed entries.
         is_fragment: Whether the entry is annotated as a sequence fragment.
     """
 
@@ -121,28 +119,28 @@ class UniProtEntry(View["UniProtEntries"]):
 
     @property
     def record(self) -> Seq:
-        """Zero-copy [`Seq`][baclib.seq.models.Seq] view for this entry."""
+        """[`Seq`][baclib.seq.models.Seq] view for this entry."""
         return self._batch.sequences[self._index]
 
     @property
     def seq(self) -> Types.UInt8Array:
-        """Zero-copy 1D `uint8` sequence array view."""
+        """Zero-copy ASCII sequence array view."""
         return self._batch.sequences[self._index].seq
 
 
 class UniProtEntries(Batch[UniProtEntry], KeyedBase):
-    """Contiguous Structure-of-Arrays (SoA) batch of UniProt metadata with embedded sequences.
+    """Columnar batch of [UniProt](https://www.uniprot.org/) metadata with embedded sequences.
 
     Attributes:
-        accessions: 1D fixed-width byte array of primary accessions.
-        ids: 1D fixed-width byte array of entry/cluster identifiers.
-        protein_names: 1D fixed-width byte array of protein/cluster descriptions.
-        gene_names: 1D fixed-width byte array of space-separated gene names.
-        organism_names: 1D fixed-width byte array of organism names.
-        organism_ids: 1D `int32` array of primary NCBI Taxonomy IDs.
-        lengths: 1D `int32` array of residue lengths.
-        reviewed: 1D boolean array flagging Swiss-Prot reviewed records.
-        is_fragment: 1D boolean array flagging partial/fragment entries.
+        accessions: Primary accessions.
+        ids: Entry or cluster identifiers.
+        protein_names: Protein or cluster descriptions.
+        gene_names: Space-separated gene names.
+        organism_names: Organism names.
+        organism_ids: Primary NCBI Taxonomy IDs.
+        lengths: Residue lengths.
+        reviewed: Flags indicating Swiss-Prot reviewed records.
+        is_fragment: Flags indicating partial or fragment entries.
         sequences: Embedded [`Seqs`][baclib.seq.models.Seqs] batch aligned 1-to-1 by row index.
     """
 
@@ -165,18 +163,19 @@ class UniProtEntries(Batch[UniProtEntry], KeyedBase):
 
     @classmethod
     def from_tsv_bytes(cls, raw: bytes, *, limit: int | None = None) -> Self:
-        r"""Parse a UniProt `format=tsv` byte buffer directly into a `UniProtEntries` batch.
+        r"""Parse a [UniProt](https://www.uniprot.org/) TSV byte buffer directly into `UniProtEntries`.
 
-        Maps standard column headers across `uniprotkb`, `uniref`, and `uniparc` TSV exports,
-        uppercases embedded sequences, and avoids decoding into Python `str` objects.
+        Maps standard column headers across UniProtKB, UniRef, and UniParc TSV exports,
+        uppercases embedded sequences, and parses directly from bytes without intermediate Python
+        string decoding.
 
         Args:
             raw: Raw tab-delimited response bytes including the header row.
-            limit: Optional maximum number of data rows to parse.
+            limit: Maximum number of data rows to parse.
 
         Returns:
-            Contiguous [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] batch (empty
-            when `raw` contains fewer than two lines or `limit <= 0`).
+            [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] batch (empty when `raw`
+            contains fewer than two lines or `limit <= 0`).
 
         Examples:
             ```python
@@ -295,19 +294,18 @@ class UniProtEntries(Batch[UniProtEntry], KeyedBase):
 
 
 class UniProtClient(Client):
-    """Binary-first streaming and batch HTTP client for the UniProt REST API.
+    """Streaming and batch HTTP client for the [UniProt](https://www.uniprot.org/) REST API.
 
-    Targets `uniprotkb`, `uniref`, and `uniparc` endpoints at `https://rest.uniprot.org`.
-    Uses `/<database>/search?size=limit` when `limit <= 500` for bounded low-latency queries
-    and switches automatically to `/<database>/stream` when `limit > 500` or `limit is None`,
-    feeding raw binary streams straight into [`FastaReader`][baclib.io.fasta.FastaReader] and
+    Targets UniProtKB, UniRef, and UniParc endpoints. Uses the search endpoint when
+    `limit <= 500` for bounded low-latency queries and switches to the stream endpoint when
+    `limit > 500` or `limit is None`, feeding raw binary streams directly into
+    [`FastaReader`][baclib.io.fasta.FastaReader] and
     [`UniProtEntries.from_tsv_bytes`][baclib.client.uniprot.UniProtEntries.from_tsv_bytes].
 
     Attributes:
-        DEFAULT_BASE_URL: Default UniProt REST API root URL (`https://rest.uniprot.org`).
-        DEFAULT_TSV_FIELDS: Mapping from database slug (`"uniprotkb"`, `"uniref"`, `"uniparc"`)
-            to the default comma-separated `fields` list requested by
-            [`search_entries`][baclib.client.uniprot.UniProtClient.search_entries].
+        DEFAULT_BASE_URL: Default UniProt REST API root URL.
+        DEFAULT_TSV_FIELDS: Mapping from database slug to the default comma-separated `fields`
+            list requested by [`search_entries`][baclib.client.uniprot.UniProtClient.search_entries].
 
     Examples:
         <!-- live-network -->
@@ -358,7 +356,7 @@ class UniProtClient(Client):
         database: Database,
         include_fragments: bool,
     ) -> str:
-        """Normalize a UniProt query string/bytes, appending `AND fragment:false` for `uniprotkb` when requested."""
+        """Normalize a [UniProt](https://www.uniprot.org/) query, appending `AND fragment:false` for UniProtKB when requested."""
         if not (q := cls._to_str(query).strip()):
             raise ValueError("UniProt query must not be empty.")
         if database == "uniprotkb" and not include_fragments and "fragment:" not in q.lower():
@@ -375,7 +373,7 @@ class UniProtClient(Client):
         compressed: bool,
         include_isoform: bool = False,
     ) -> tuple[str, dict[str, str]]:
-        """Resolve the optimal endpoint (`search` vs `stream`) and query parameters for FASTA retrieval."""
+        """Resolve the search or stream endpoint and query parameters for [FASTA](https://en.wikipedia.org/wiki/FASTA_format) retrieval."""
         formatted_query = self._format_query(query, database, include_fragments)
         use_search = limit is not None and 0 < limit <= self._MAX_SEARCH_SIZE
         endpoint = f"{database}/search" if use_search else f"{database}/stream"
@@ -413,23 +411,22 @@ class UniProtClient(Client):
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Iterator[Seq]:
-        """Stream matching UniProt protein sequences in constant memory.
+        """Stream matching [UniProt](https://www.uniprot.org/) protein sequences in constant memory.
 
-        Streams FASTA bytes through [`Client.stream_reader`][baclib.client.base.Client.stream_reader]
-        and [`FastaReader`][baclib.io.fasta.FastaReader], transparently handling gzip responses
-        when `compressed=True`.
+        Streams [FASTA](https://en.wikipedia.org/wiki/FASTA_format) bytes through
+        [`Client.stream_reader`][baclib.client.base.Client.stream_reader] and
+        [`FastaReader`][baclib.io.fasta.FastaReader], decompressing gzip responses when
+        `compressed=True`.
 
         Args:
-            query: UniProt query expression (e.g. `"gene:dnaA AND reviewed:true"`).
-            database: Target UniProt database (`"uniprotkb"`, `"uniref"`, or `"uniparc"`).
-            limit: Optional maximum number of [`Seq`][baclib.seq.models.Seq] records to yield.
-            include_fragments: If `False` (default) and `database == "uniprotkb"`, automatically
-                appends `AND fragment:false` unless `query` already filters on `fragment:`.
-            compressed: If `True`, request gzip-compressed FASTA (`compressed=true`) and
-                decompress on the fly.
-            include_isoform: If `True` on `uniprotkb`, include splice/isoform sequences.
-            truncate_id: If `True`, store only the first whitespace-delimited FASTA header token
-                as `id`.
+            query: UniProt query expression (for example `"gene:dnaA AND reviewed:true"`).
+            database: Target UniProt database.
+            limit: Maximum number of [`Seq`][baclib.seq.models.Seq] records to yield.
+            include_fragments: If `False` on UniProtKB, appends `AND fragment:false` unless
+                `query` already filters on `fragment:`.
+            compressed: If `True`, request gzip-compressed FASTA and decompress on the fly.
+            include_isoform: If `True` on UniProtKB, include splice and isoform sequences.
+            truncate_id: If `True`, keep only the first whitespace-delimited FASTA header token.
             uppercase: If `True`, normalize residue bytes to ASCII uppercase.
 
         Yields:
@@ -484,22 +481,20 @@ class UniProtClient(Client):
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Seqs:
-        """Search UniProt protein sequences by query expression into a contiguous `Seqs` batch.
+        """Search [UniProt](https://www.uniprot.org/) protein [FASTA](https://en.wikipedia.org/wiki/FASTA_format) sequences into `Seqs`.
 
         Args:
-            query: UniProt query expression (string or UTF-8 bytes).
-            database: Target UniProt database (`"uniprotkb"`, `"uniref"`, or `"uniparc"`).
-            limit: Optional maximum number of sequences to retrieve (defaults to `200`; `None`
-                streams all matches).
-            include_fragments: If `False` on `uniprotkb`, excludes annotated fragments.
-            compressed: If `True`, request gzip-compressed responses from UniProt.
-            include_isoform: If `True` on `uniprotkb`, include isoform sequences.
+            query: UniProt query expression.
+            database: Target UniProt database.
+            limit: Maximum number of sequences to retrieve (`None` streams all matches).
+            include_fragments: If `False` on UniProtKB, excludes annotated fragments.
+            compressed: If `True`, request gzip-compressed responses.
+            include_isoform: If `True` on UniProtKB, include isoform sequences.
             truncate_id: If `True`, truncate FASTA headers at the first whitespace character.
             uppercase: If `True`, convert residue bytes to ASCII uppercase.
 
         Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] SoA batch (empty when `limit <= 0` or
-            no records match).
+            [`Seqs`][baclib.seq.models.Seqs] batch (empty when `limit <= 0` or no records match).
 
         Raises:
             ValueError: If `query` is empty or whitespace-only.
@@ -549,24 +544,22 @@ class UniProtClient(Client):
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Seqs:
-        """Batch-fetch UniProt FASTA sequences by accession into a contiguous `Seqs` batch.
+        """Batch-fetch [UniProt](https://www.uniprot.org/) [FASTA](https://en.wikipedia.org/wiki/FASTA_format) sequences by accession into `Seqs`.
 
-        Deduplicates accessions and queries chunks of 100 using `OR`-joined accession predicates
-        (`accession:` for `uniprotkb`, `id:` for `uniref`, `upi:` for `uniparc`), retaining
-        fragments (`include_fragments=True`).
+        Deduplicates accessions and queries chunks of 100 using OR-joined accession predicates,
+        retaining fragments so explicitly requested accessions are not dropped.
 
         Args:
-            accessions: Single accession, sequence of accessions, or 1D `BytesArray`.
-            database: Target UniProt database (`"uniprotkb"`, `"uniref"`, or `"uniparc"`).
-            allow_missing: If `False` (default), raise `KeyError` when any accession is absent
-                from the response; if `True`, silently skip missing accessions.
-            compressed: If `True`, request gzip-compressed responses from UniProt.
-            include_isoform: If `True` on `uniprotkb`, include isoform sequences.
+            accessions: One or more accessions.
+            database: Target UniProt database.
+            allow_missing: If `True`, skip missing accessions instead of raising `KeyError`.
+            compressed: If `True`, request gzip-compressed responses.
+            include_isoform: If `True` on UniProtKB, include isoform sequences.
             truncate_id: If `True`, truncate FASTA headers at the first whitespace character.
             uppercase: If `True`, convert residue bytes to ASCII uppercase.
 
         Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] SoA batch.
+            [`Seqs`][baclib.seq.models.Seqs] batch.
 
         Raises:
             KeyError: If any accession is missing while `allow_missing=False`.
@@ -618,20 +611,19 @@ class UniProtClient(Client):
         compressed: bool = False,
         fields: Sequence[str | bytes] | None = None,
     ) -> UniProtEntries:
-        """Search UniProt metadata records via binary `format=tsv` into `UniProtEntries`.
+        """Search [UniProt](https://www.uniprot.org/) metadata records via TSV into `UniProtEntries`.
 
         Args:
-            query: UniProt query expression (string or UTF-8 bytes).
-            database: Target UniProt database (`"uniprotkb"`, `"uniref"`, or `"uniparc"`).
-            limit: Maximum number of records to return (defaults to `25`).
-            include_fragments: If `False` on `uniprotkb`, appends `AND fragment:false`.
+            query: UniProt query expression.
+            database: Target UniProt database.
+            limit: Maximum number of records to return.
+            include_fragments: If `False` on UniProtKB, appends `AND fragment:false`.
             compressed: If `True`, request gzip-compressed TSV payloads.
-            fields: Optional sequence of UniProt return-field names overriding
-                `DEFAULT_TSV_FIELDS[database]`.
+            fields: UniProt return-field names overriding `DEFAULT_TSV_FIELDS[database]`.
 
         Returns:
-            Contiguous [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] batch containing
-            both metadata columns and embedded [`Seqs`][baclib.seq.models.Seqs].
+            [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] batch containing metadata
+            columns and embedded [`Seqs`][baclib.seq.models.Seqs].
 
         Raises:
             ValueError: If `query` is empty or whitespace-only.
@@ -673,19 +665,16 @@ class UniProtClient(Client):
         fields: Sequence[str | bytes] | None = None,
         allow_missing: bool = False,
     ) -> UniProtEntries:
-        """Batch-fetch UniProt entries by accession into a single `UniProtEntries` batch.
+        """Batch-fetch [UniProt](https://www.uniprot.org/) entries by accession into `UniProtEntries`.
 
-        Deduplicates accessions and queries them in chunks of 100 using `OR`-joined accession
-        predicates (`accession:` for `uniprotkb`, `id:` for `uniref`, `upi:` for `uniparc`),
-        retaining fragments (`include_fragments=True`) so explicitly requested accessions are
-        never silently dropped.
+        Deduplicates accessions and queries chunks of 100 using OR-joined accession predicates,
+        retaining fragments so explicitly requested accessions are never silently dropped.
 
         Args:
-            accessions: Single accession, sequence of accessions, or 1D `BytesArray`.
-            database: Target UniProt database (`"uniprotkb"`, `"uniref"`, or `"uniparc"`).
-            fields: Optional sequence of UniProt TSV return-field names.
-            allow_missing: If `False` (default), raise `KeyError` when any accession is absent
-                from the response; if `True`, silently skip missing accessions.
+            accessions: One or more accessions.
+            database: Target UniProt database.
+            fields: UniProt TSV return-field names overriding `DEFAULT_TSV_FIELDS[database]`.
+            allow_missing: If `True`, skip missing accessions instead of raising `KeyError`.
 
         Returns:
             Concatenated [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] batch.

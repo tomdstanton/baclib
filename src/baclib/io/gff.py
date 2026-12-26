@@ -1,22 +1,22 @@
-r"""GFF3 genomic annotation streaming readers and writers for `Features` and `AnnotatedSeqs`.
+r"""[GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) genomic annotation streaming readers and writers for `Features` and `AnnotatedSeqs`.
 
 Generic Feature Format Version 3 (GFF3) is the standard 9-column tab-delimited annotation
-format emitted by microbial genome annotators (e.g., Prokka, Bakta, NCBI PGAP) to store
-genes, CDSs, rRNAs, tRNAs, and regulatory elements alongside optional `##FASTA` replicon
-sequences.
+format emitted by microbial genome annotators to store genes, CDSs, rRNAs, tRNAs, and
+regulatory elements alongside optional `##FASTA`
+([FASTA](https://en.wikipedia.org/wiki/FASTA_format)) replicon sequences.
 
 Coordinate, strand & attribute conventions:
-    - **1-based closed $\leftrightarrow$ 0-based half-open**: GFF3 columns 4–5 use **1-based
+    - **1-based closed $\leftrightarrow$ 0-based half-open**: GFF3 columns 4-5 use **1-based
       closed** intervals $[s_1, e_1]$. [`GffReader`][baclib.io.gff.GffReader] converts every
-      record into `baclib`'s **0-based half-open** representation $[s_1 - 1, e_1)$, and
+      record into baclib's **0-based half-open** representation $[s_1 - 1, e_1)$, and
       [`GffWriter`][baclib.io.gff.GffWriter] converts back via $[s_0 + 1, e_0]$. Circular
       origin-wrapping intervals retain `end > seq_len`.
-    - **Strand mapping**: GFF3 column 7 maps `+` $\to$ `+1` (`Strand.FORWARD`), `-` $\to$ `-1`
-      (`Strand.REVERSE`), and `.` or `?` $\to$ `0` (`Strand.UNSTRANDED`).
+    - **Strand mapping**: GFF3 column 7 maps `+` $\to$ +1 (`Strand.FORWARD`), `-` $\to$ -1
+      (`Strand.REVERSE`), and `.` or `?` $\to$ 0 (`Strand.UNSTRANDED`).
     - **URL percent-unescaping**: Column-9 `key=value` attributes (`ID`, `Parent`, `locus_tag`,
       `gene`, `product`, `Is_circular`) are split on `;` and comma-separated multi-values, with
-      RFC 3986 percent-escapes (`%3B`, `%3D`, `%2C`, `%25`) decoded into raw bytes on read and
-      re-escaped on write.
+      [RFC 3986](https://datatracker.ietf.org/doc/html/rfc3986) percent-escapes (`%3B`, `%3D`,
+      `%2C`, `%25`) decoded into raw bytes on read and re-escaped on write.
     - **Multi-contig & circular metadata**: `##sequence-region` directives, `Is_circular=true`
       attributes on `region` features, and embedded `##FASTA` blocks are combined by
       [`GffReader.parse_bytes`][baclib.io.gff.GffReader.parse_bytes] into a multi-contig
@@ -62,14 +62,14 @@ from baclib.seq.models import Feature, Features, Seqs
 
 
 class _BaseGff:
-    r"""Shared GFF3 format tag for `GffReader` and `GffWriter`."""
+    r"""Shared [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) format tag for `GffReader` and `GffWriter`."""
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.GFF
     __slots__ = ()
 
 
 class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
-    r"""Rust-accelerated GFF3 reader producing multi-contig `AnnotatedSeqs` or flat `Features`.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) reader producing multi-contig `AnnotatedSeqs` or flat `Features`.
 
     Supports two complementary access patterns:
 
@@ -84,9 +84,9 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
       into contig-agnostic [`Features`][baclib.seq.models.Features] batches, stopping at any
       `##FASTA` trailer.
 
-    All coordinates are converted from 1-based closed `[start, end]` to `baclib` 0-based
-    half-open `[start - 1, end)`, and RFC 3986 percent-escapes in column-9 attributes are
-    decoded automatically.
+    All coordinates are converted from 1-based closed [start, end] to baclib 0-based
+    half-open [start - 1, end), and [RFC 3986](https://datatracker.ietf.org/doc/html/rfc3986)
+    percent-escapes in column-9 attributes are decoded automatically.
 
     Examples:
         Parse flat features from a GFF3 snippet without an embedded `##FASTA` section:
@@ -116,15 +116,13 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         uppercase: bool = True,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        r"""Initialize the stateful GFF3 stream reader.
+        r"""Initialize the stateful [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream reader.
 
         Args:
             handle: Open binary stream yielding uncompressed GFF3 bytes.
-            seqs: Optional external [`Seqs`][baclib.seq.models.Seqs] batch paired by contig ID
-                when the GFF3 file omits a `##FASTA` section (or to supply sequences ahead of
-                `##FASTA`).
-            uppercase: When `True`, normalize embedded `##FASTA` nucleotide sequences to
-                uppercase.
+            seqs: External [`Seqs`][baclib.seq.models.Seqs] batch paired by contig ID when the
+                GFF3 file omits a `##FASTA` section (or to supply sequences ahead of `##FASTA`).
+            uppercase: Normalize embedded `##FASTA` nucleotide sequences to uppercase.
             chunk_size: Read buffer size in bytes for incremental streaming chunks.
         """
         self._seqs = seqs
@@ -137,14 +135,15 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes match GFF3 header or 9-column syntax.
+        r"""Check whether leading uncompressed bytes match [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) header or 9-column syntax.
 
         Args:
             peek: Leading uncompressed byte slice sampled from the input stream.
 
         Returns:
-            `True` when `peek` starts with `##gff-version` / `#!gff` or its first non-comment
-            data row has 9 tab-separated columns with integer coordinates and a valid strand.
+            `True` when `peek` starts with `b"##gff-version"` or `b"#!gff"` or its first
+            non-comment data row has 9 tab-separated columns with integer coordinates and a
+            valid strand.
         """
         s = peek.lstrip(b" \t\r\n")
         if s.startswith((b"##gff-version", b"#!gff")):
@@ -163,15 +162,15 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
 
     @classmethod
     def parse_features(cls, raw: Buffer, *, limit: int | None = None) -> Features:
-        r"""Parse an in-memory GFF3 byte buffer into a flat contig-agnostic `Features` batch.
+        r"""Parse an in-memory [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) byte buffer into a flat contig-agnostic `Features` batch.
 
-        Converts 1-based closed `[start, end]` coordinates to 0-based half-open
-        `[start - 1, end)`, decodes URL percent-escaped column-9 attributes, and stops if a
-        `##FASTA` directive is reached.
+        Converts 1-based closed [start, end] coordinates to 0-based half-open [start - 1, end),
+        decodes URL percent-escaped column-9 attributes, and stops if a `##FASTA` directive is
+        reached.
 
         Args:
             raw: Uncompressed GFF3 byte buffer.
-            limit: Maximum number of feature rows to parse, or `None` to parse all rows.
+            limit: Maximum number of feature rows to parse (`None` parses all rows).
 
         Returns:
             Contiguous [`Features`][baclib.seq.models.Features] batch (empty when `raw` has no
@@ -211,17 +210,17 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         uppercase: bool = True,
         limit: int | None = None,
     ) -> AnnotatedSeqs:
-        r"""Parse multi-contig GFF3 bytes into an `AnnotatedSeqs` batch.
+        r"""Parse multi-contig [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) bytes into an `AnnotatedSeqs` batch.
 
         Groups feature rows by `seqid`, reads `##sequence-region` bounds and `Is_circular=true`
         flags, and associates nucleotide sequences from an embedded `##FASTA` section or the
-        optional `seqs` argument.
+        `seqs` argument.
 
         Args:
             raw: Uncompressed GFF3 byte buffer (with or without a trailing `##FASTA` block).
-            seqs: Optional external [`Seqs`][baclib.seq.models.Seqs] batch matched by contig ID.
-            uppercase: When `True`, normalize embedded `##FASTA` sequences to uppercase.
-            limit: Maximum number of annotated contigs to return, or `None` for all contigs.
+            seqs: External [`Seqs`][baclib.seq.models.Seqs] batch matched by contig ID.
+            uppercase: Normalize embedded `##FASTA` sequences to uppercase.
+            limit: Maximum number of annotated contigs to return (`None` returns all contigs).
 
         Returns:
             Multi-contig [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch with 0-based
@@ -291,13 +290,13 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         return None
 
     def iter_feature_batches(self, batch_size: int = 4096) -> Iterator[Features]:
-        r"""Stream flat contig-agnostic `Features` batches of up to `batch_size` rows.
+        r"""Stream flat contig-agnostic [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) `Features` batches of up to `batch_size` rows.
 
         Reads the stream incrementally without materializing an entire multi-contig genome in
         memory, halting cleanly at any `##FASTA` section boundary.
 
         Args:
-            batch_size: Maximum number of feature rows yielded per batch (must be `>= 1`).
+            batch_size: Maximum number of feature rows yielded per batch (must be at least 1).
 
         Yields:
             Contiguous [`Features`][baclib.seq.models.Features] batches of up to `batch_size`
@@ -361,11 +360,11 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
             yield acc[0] if len(acc) == 1 else Features.concat(acc)
 
     def load_features(self, limit: int | None = None) -> Features:
-        r"""Load flat contig-agnostic GFF3 features into a single `Features` batch.
+        r"""Load flat contig-agnostic [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) features into a single `Features` batch.
 
         Args:
-            limit: Maximum number of feature rows to load, or `None` to load all remaining
-                feature rows before EOF or `##FASTA`.
+            limit: Maximum number of feature rows to load (`None` loads all remaining feature
+                rows before EOF or `##FASTA`).
 
         Returns:
             Contiguous [`Features`][baclib.seq.models.Features] batch.
@@ -391,14 +390,14 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         return parts[0] if len(parts) == 1 else Features.concat(parts)
 
     def _iter_records(self) -> Iterator[AnnotatedSeq]:
-        r"""Yield per-contig `AnnotatedSeq` records parsed from the GFF3 stream."""
+        r"""Yield per-contig `AnnotatedSeq` records parsed from the [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream."""
         yield from self.parse_bytes(self._read_all_bytes(), seqs=self._seqs, uppercase=self._uppercase)
 
     def load(self, limit: int | None = None) -> AnnotatedSeqs:
-        r"""Load the GFF3 stream into a multi-contig `AnnotatedSeqs` batch.
+        r"""Load the [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream into a multi-contig `AnnotatedSeqs` batch.
 
         Args:
-            limit: Maximum number of annotated contigs to load, or `None` for all contigs.
+            limit: Maximum number of annotated contigs to load (`None` loads all contigs).
 
         Returns:
             Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
@@ -411,10 +410,10 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
 
 
 class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
-    r"""Rust-accelerated binary GFF3 stream writer for `AnnotatedSeqs` and `Features`.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated binary [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream writer for `AnnotatedSeqs` and `Features`.
 
-    Converts `baclib` 0-based half-open intervals `[start, end)` back into standard GFF3
-    1-based closed `[start + 1, end]` coordinates, encodes strands as `+`/`-`/`.`, and
+    Converts baclib 0-based half-open intervals [start, end) back into standard GFF3
+    1-based closed [start + 1, end] coordinates, encodes strands as `+`/`-`/`.`, and
     percent-escapes reserved column-9 characters (`;`, `=`, `,`, `%`).
 
     Accepts both multi-contig [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] (optionally
@@ -439,7 +438,9 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
         ```
     """
 
-    type Writable = AnnotatedSeq | AnnotatedSeqs | Feature | Features | Iterable[AnnotatedSeq] | Iterable[Feature]
+    type Writable = (
+        AnnotatedSeq | AnnotatedSeqs | Feature | Features | Iterable[AnnotatedSeq | AnnotatedSeqs | Feature | Features]
+    )
 
     __slots__ = (
         "_seqid",
@@ -463,23 +464,22 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
         score: bytes | str | float | None = None,
         phase: bytes | str | int | None = None,
     ) -> None:
-        r"""Initialize the stateful GFF3 stream writer.
+        r"""Initialize the stateful [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream writer.
 
         Args:
             handle: Open writable binary stream for formatted GFF3 output.
-            seqid: Default column-1 sequence identifier used when writing flat
+            seqid: Fallback column-1 sequence identifier used when writing flat
                 [`Features`][baclib.seq.models.Features] (ignored for
                 [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs], which carry per-contig IDs).
-            source: Column-2 annotation source token (e.g., `b"baclib"` or `b"."`).
-            include_header: When `True`, emit `##gff-version 3\n` once before the first record.
-            include_fasta: When `True`, append a `##FASTA` block containing contig sequences
-                when writing `AnnotatedSeq` / `AnnotatedSeqs`.
-            emit_region_features: When `True`, emit explicit `region` feature rows for every
-                contig (circular contigs always emit `Is_circular=true` metadata).
-            score: Optional column-6 score override for flat `Features` writes (`float` formatted
-                to two decimals, raw ASCII `bytes`/`str`, or `None` to use qualifier/`.` defaults).
-            phase: Optional column-8 CDS frame phase override (`0`, `1`, `2`, raw `bytes`/`str`,
-                or `None` to infer/default).
+            source: Column-2 annotation source token (for example, `b"baclib"` or `b"."`).
+            include_header: Emit `b"##gff-version 3\n"` once before the first record.
+            include_fasta: Append a `##FASTA` block containing contig sequences when writing
+                `AnnotatedSeq` or `AnnotatedSeqs`.
+            emit_region_features: Emit explicit `region` feature rows for every contig
+                (circular contigs always emit `Is_circular=true` metadata).
+            score: Column-6 score override for flat `Features` writes (floats are formatted to
+                two decimals; `None` uses qualifier or `.` defaults).
+            phase: Column-8 CDS frame phase override (0, 1, or 2; `None` infers or uses `.`).
         """
         super().__init__(handle)
         self._seqid = self._norm_bytes(seqid) or b"contig_1"
@@ -559,15 +559,15 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
         include_fasta: bool | None = None,
         emit_region_features: bool | None = None,
     ) -> int:
-        r"""Write an `AnnotatedSeq` or `AnnotatedSeqs` batch to the underlying GFF3 stream.
+        r"""Write an `AnnotatedSeq` or `AnnotatedSeqs` batch to the underlying [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream.
 
         Args:
             data: Single [`AnnotatedSeq`][baclib.seq.genome.AnnotatedSeq] or multi-contig
                 [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch to serialize.
-            include_fasta: Optional per-call override for appending the `##FASTA` sequence
-                section (`None` inherits the writer's `include_fasta` setting).
-            emit_region_features: Optional per-call override for emitting per-contig `region`
-                rows (`None` inherits the writer's `emit_region_features` setting).
+            include_fasta: Per-call override for appending the `##FASTA` sequence section
+                (`None` inherits the writer setting).
+            emit_region_features: Per-call override for emitting per-contig `region` rows
+                (`None` inherits the writer setting).
 
         Returns:
             Number of bytes written to the underlying binary stream.
@@ -605,13 +605,10 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
         return self._handle.write(payload) if memoryview(payload).nbytes > 0 else 0
 
     def write(self, data: Writable) -> int:
-        r"""Write annotated contigs or flat features to the GFF3 stream.
+        r"""Write annotated contigs or flat features to the [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream.
 
         Args:
-            data: [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs],
-                [`AnnotatedSeq`][baclib.seq.genome.AnnotatedSeq],
-                [`Features`][baclib.seq.models.Features], [`Feature`][baclib.seq.models.Feature],
-                or an iterable of `AnnotatedSeq` / `Feature` views.
+            data: Annotated contigs, flat features, or an iterable of them.
 
         Returns:
             Number of bytes written to the underlying binary stream.
@@ -622,14 +619,29 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
             return self._write_features_batch(data)
         if isinstance(data, Feature):
             return self._write_features_batch(data.to_batch())
-        items = list(data)
-        if not items:
+        it = iter(data)
+        first = next(it, None)
+        if first is None:
             if not self._wrote_header:
                 self._wrote_header = True
                 if hdr := self._header():
                     return self._handle.write(hdr)
             return 0
-        if isinstance(items[0], AnnotatedSeq):
+        if isinstance(first, Features):
+            total = self._write_features_batch(first)
+            for chunk in it:
+                total += self.write(chunk)
+            return total
+        if isinstance(first, AnnotatedSeqs):
+            if not self._include_fasta:
+                total = self.write_annotated(first)
+                for chunk in it:
+                    total += self.write(chunk)
+                return total
+            batches = [first, *(cast(AnnotatedSeqs, c) for c in it)]
+            return self.write_annotated(AnnotatedSeqs.concat(batches))
+        items = [first, *it]
+        if isinstance(first, AnnotatedSeq):
             return self.write_annotated(AnnotatedSeqs.from_list(cast(list[AnnotatedSeq], items)))
         return self._write_features_batch(Features.from_list(cast(list[Feature], items)))
 
@@ -643,18 +655,18 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
         include_fasta: bool = True,
         emit_region_features: bool = False,
     ) -> bytes:
-        r"""Format an `AnnotatedSeq` or `AnnotatedSeqs` batch directly into GFF3 bytes.
+        r"""Format an `AnnotatedSeq` or `AnnotatedSeqs` batch directly into [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) bytes.
 
         Args:
             data: Single [`AnnotatedSeq`][baclib.seq.genome.AnnotatedSeq] or
                 [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
-            source: Column-2 annotation source token (defaults to `b"."`).
-            include_header: When `True`, prepend `##gff-version 3\n`.
-            include_fasta: When `True`, append a `##FASTA` block with replicon sequences.
-            emit_region_features: When `True`, emit `region` landmark rows for every contig.
+            source: Column-2 annotation source token.
+            include_header: Prepend `b"##gff-version 3\n"`.
+            include_fasta: Append a `##FASTA` block with replicon sequences.
+            emit_region_features: Emit `region` landmark rows for every contig.
 
         Returns:
-            Encoded GFF3 payload as `bytes`.
+            Encoded GFF3 payload.
 
         Examples:
             Format a circular annotated replicon into GFF3 bytes:

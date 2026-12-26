@@ -7,13 +7,17 @@ icon: lucide/chart-bar
 
 # Performance & Architecture Benchmarks
 
-`baclib` stores genomic sequences, intervals, graphs, sketches, alignments, and matrices in
-immutable, read-only **Structure-of-Arrays (SoA)** NumPy buffers managed by
-[`Struct`][baclib.struct.Struct] and [`RaggedBatch`][baclib.struct.RaggedBatch], borrowing them
-zero-copy across a C-ABI boundary into compiled Rust SIMD (`baclib-core`) and vendored C kernels
-(`HMMER 3.4`, `Prodigal v2.6.3`, `WFA2`) scheduled over a `rayon` work-stealing thread pool.
-All timings come from `pytest-benchmark` (`benchmarks/bench_baclib.py`), and every chart and table
-below is built from `docs/assets/benchmarks/summary.json`.
+baclib stores genomic sequences, intervals, graphs, sketches, alignments, and matrices in
+immutable, read-only [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA)
+[NumPy](https://numpy.org/) buffers managed by [`Struct`][baclib.struct.Struct] and
+[`RaggedBatch`][baclib.struct.RaggedBatch], borrowing them zero-copy across a C-ABI boundary
+into compiled [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+(`baclib_core`) and vendored C kernels ([HMMER](http://hmmer.org/) 3.4,
+[Prodigal](https://github.com/hyattpd/Prodigal) v2.6.3, [WFA2](https://github.com/smarco/WFA2-lib))
+scheduled over a [Rayon](https://github.com/rayon-rs/rayon) work-stealing thread pool.
+All timings come from [pytest-benchmark](https://pytest-benchmark.readthedocs.io/)
+(`benchmarks/bench_baclib.py`), and every interactive [xy](https://github.com/reflex-dev/xy)
+chart and table below is built from `docs/assets/benchmarks/summary.json`.
 
 ```python exec="on" session="benchmarks"
 import sys
@@ -31,16 +35,16 @@ print(BenchmarkCharts.environment_admonition_md())
 ```mermaid
 flowchart LR
     A["Python SoA Batch (Read-Only C-Contiguous NumPy)"] --> B["Zero-Copy C-ABI Borrow (BlSeqsView / BlRaggedView / BlCsrView)"]
-    B --> C["baclib-core Rust SIMD & Rayon Pool (AVX2 / NEON)"]
+    B --> C["baclib_core Rust SIMD & Rayon Pool (AVX2 / NEON)"]
     C --> D["PEP 688 BlBuf Transfer (Zero-Copy NumPy Output Batch)"]
 ```
 
 ## Kernel Throughput & Latency Benchmarks
 
-Kernels span nearly three orders of magnitude — from sub-millisecond sparse graph matching and SoA
-cursor sweeps to multi-megabase motif scanning and full dynamic-programming alignment — so latency is
-split into sub-10 ms and ≥10 ms panels for clear linear comparison. Hover over any bar to inspect
-exact values; click legend entries to show or hide subsystem categories.
+Kernels span nearly three orders of magnitude, from sub-millisecond sparse graph matching and SoA
+cursor sweeps to multi-megabase motif scanning and full dynamic-programming alignment, so latency is
+split into sub-10 ms and >=10 ms panels for clear linear comparison. Hover over any bar to inspect
+exact values, or click legend entries to show or hide subsystem categories.
 
 ```python exec="on" html="1" session="benchmarks"
 print(BenchmarkCharts.fast_kernels_html(include_bundle=True))
@@ -56,7 +60,7 @@ print(BenchmarkCharts.kernel_table_md())
 
 ## Zero-Copy Struct & View Footprint Audit
 
-Every container, cursor, and stateless engine in `baclib` uses `__slots__` and frozen immutability
+Every container, cursor, and stateless engine in baclib uses `__slots__` and frozen immutability
 to eliminate per-instance `__dict__` overhead, while locking every NumPy array field to
 C-contiguous, read-only memory (`writeable = False`) for safe zero-copy Rust FFI. Wrapper sizes
 remain constant $O(1)$ bytes regardless of backing sequence, graph, or matrix size.
@@ -71,7 +75,7 @@ print(BenchmarkCharts.footprint_table_md())
 
 ## Running & Updating Benchmarks
 
-Run the `pytest-benchmark` regression gate on demand, pin thread counts via `BACLIB_THREADS`,
+Run the pytest-benchmark regression gate on demand, pin thread counts via `BACLIB_THREADS`,
 refresh your local baseline, or regenerate `docs/assets/benchmarks/summary.json`:
 
 ```bash

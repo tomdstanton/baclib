@@ -1,21 +1,25 @@
-r"""Pairwise mApping Format (`PAF`) streaming readers and writers for `PairwiseAlignments`.
+r"""Pairwise mApping Format ([PAF](https://github.com/lh3/miniasm/blob/master/PAF.md)) streaming readers and writers for `PairwiseAlignments`.
 
-PAF is the 12-column tab-delimited alignment format popularized by `minimap2` for long-read
-mapping, bacterial whole-genome synteny, and contig-to-reference comparisons, with optional
-SAM-style auxiliary tags (`cg:Z:`, `NM:i:`, `AS:i:`).
+PAF is the 12-column tab-delimited alignment format popularized by
+[Minimap2](https://github.com/lh3/minimap2) for long-read mapping, bacterial whole-genome
+synteny, and contig-to-reference comparisons, with optional
+[SAM](https://samtools.github.io/hts-specs/SAMv1.pdf)-style auxiliary tags (`cg:Z:`, `NM:i:`,
+`AS:i:`).
 
 Coordinate, strand & tag conventions:
-    - **Native 0-based half-open intervals**: Both query `[qstart, qend)` (columns 3–4) and
-      target `[tstart, tend)` (columns 8–9) coordinates are 0-based half-open in PAF and map
+    - **Native 0-based half-open intervals**: Both query [qstart, qend) (columns 3-4) and
+      target [tstart, tend) (columns 8-9) coordinates are 0-based half-open in PAF and map
       directly into [`Intervals`][baclib.interval.Intervals] without offset conversion.
-    - **Relative strand**: Column 5 (`+` $\to$ `+1`, `-` $\to$ `-1`) is stored on
+    - **Relative strand**: Column 5 (`+` $\to$ +1, `-` $\to$ -1) is stored on
       `PairwiseAlignments.query_intervals.strands`; `target_intervals.strands` is always
-      [`Strand.FORWARD`][baclib.interval.Strand] (`+1`).
+      [`Strand.FORWARD`][baclib.interval.Strand] (+1).
     - **Auxiliary tags & gap inference**: [`PafReader`][baclib.io.paf.PafReader] parses
       `cg:Z:` into packed [`Cigars`][baclib.seq.align.cigar.Cigars], `NM:i:` as edit distance,
       and `AS:i:` as alignment score (falling back to column 10 `nmatch` when `AS:i:` is
-      absent). Gap counts are computed from CIGAR operations when available or geometrically
-      from alignment block length and spans (`max(0, 2 * alen - q_span - t_span)`).
+      absent). Gap counts are computed from
+      [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) operations when
+      available or geometrically from alignment block length and spans
+      (`max(0, 2 * alen - q_span - t_span)`).
     - **Round-trip fidelity**: [`PafWriter`][baclib.io.paf.PafWriter] writes all 12 core
       columns and, when `emit_tags=True`, appends `NM:i:`, `AS:i:`, and `cg:Z:` (for records
       with CIGARs).
@@ -70,18 +74,18 @@ from baclib.types import Types
 
 
 class _BasePaf:
-    r"""Shared `PAF` format constants."""
+    r"""Shared [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) format constants."""
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.PAF
     __slots__ = ()
 
 
 class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
-    r"""Streaming and batch `PAF` (`minimap2`) reader producing `PairwiseAlignments`.
+    r"""Streaming and batch [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) ([Minimap2](https://github.com/lh3/minimap2)) reader producing `PairwiseAlignments`.
 
     Parses 12-column PAF records and optional `cg:Z:`, `NM:i:`, and `AS:i:` tags into
-    Structure-of-Arrays [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]
-    batches with native 0-based half-open query and target intervals.
+    [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batches with native
+    0-based half-open query and target intervals.
 
     When `queries` and/or `targets` [`Seqs`][baclib.seq.models.Seqs] batches are supplied,
     sequence names in columns 1 and 6 are resolved directly to their integer row indices;
@@ -89,7 +93,8 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
     alignments via [`parse_with_names`][baclib.io.paf.PafReader.parse_with_names].
 
     Examples:
-        Parse a raw PAF line with a reverse-strand alignment and `cg:Z:` CIGAR tag:
+        Parse a raw PAF line with a reverse-strand alignment and `cg:Z:`
+        [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) tag:
 
         ```python
         from baclib.interval import Strand
@@ -114,14 +119,14 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         targets: Seqs[Any] | None = None,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        r"""Initialize the stateful PAF stream reader.
+        r"""Initialize the stateful [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) stream reader.
 
         Args:
             handle: Open binary stream yielding uncompressed PAF bytes.
-            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch used to map
-                column-1 query names to `query_indices`.
-            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] batch used to map
-                column-6 target names to `target_indices`.
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch used to map column-1 query
+                names to `query_indices`.
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch used to map column-6 target
+                names to `target_indices`.
             chunk_size: Read buffer size in bytes for streaming chunk reads.
         """
         self._queries = queries
@@ -130,15 +135,15 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes match the 12-column PAF grammar.
+        r"""Check whether leading uncompressed bytes match the 12-column [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) grammar.
 
         Args:
             peek: Leading uncompressed byte slice sampled from the input stream.
 
         Returns:
             `True` when non-comment lines have at least 12 tab-separated fields, valid `+`/`-`
-            strand in column 5, ordered 0-based bounds (`0 <= start <= end <= len`), `MAPQ` in
-            `0..255`, and well-formed `TAG:TYPE:VALUE` optional columns.
+            strand in column 5, ordered 0-based bounds (`0 <= start <= end <= len`), MAPQ in
+            0 to 255, and well-formed `TAG:TYPE:VALUE` optional columns.
         """
         checked = 0
         for raw_ln in peek[:8192].splitlines()[:32]:
@@ -182,15 +187,15 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         targets: Seqs[Any] | None = None,
         limit: int | None = None,
     ) -> tuple[PairwiseAlignments, Types.BytesArray, Types.Int32Array, Types.BytesArray, Types.Int32Array]:
-        r"""Parse PAF bytes into alignments alongside query and target name/length tables.
+        r"""Parse [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) bytes into alignments alongside query and target name/length tables.
 
         Args:
             raw: Uncompressed PAF byte buffer.
-            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch used to resolve
-                column-1 names to integer `query_indices` (auto-discovered when `None`).
-            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] batch used to resolve
-                column-6 names to integer `target_indices` (auto-discovered when `None`).
-            limit: Maximum number of PAF rows to parse, or `None` to parse all rows.
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch used to resolve column-1
+                names to integer `query_indices` (auto-discovered when `None`).
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch used to resolve column-6
+                names to integer `target_indices` (auto-discovered when `None`).
+            limit: Maximum number of PAF rows to parse (`None` parses all rows).
 
         Returns:
             5-tuple `(alignments, query_ids, query_lengths, target_ids, target_lengths)` where
@@ -417,19 +422,19 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         targets: Seqs[Any] | None = None,
         limit: int | None = None,
     ) -> PairwiseAlignments:
-        r"""Parse an in-memory PAF byte buffer into a `PairwiseAlignments` batch.
+        r"""Parse an in-memory [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) byte buffer into a `PairwiseAlignments` batch.
 
         Args:
             raw: Uncompressed PAF byte buffer.
-            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch for `query_indices`
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch for `query_indices`
                 resolution.
-            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] batch for `target_indices`
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch for `target_indices`
                 resolution.
-            limit: Maximum number of alignment records to parse, or `None` for all records.
+            limit: Maximum number of alignment records to parse (`None` parses all records).
 
         Returns:
             Contiguous [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]
-            Structure-of-Arrays batch.
+            batch.
 
         Raises:
             ValueError: If a non-comment PAF line contains fewer than 12 tab-separated columns.
@@ -458,10 +463,10 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
             yield from self.parse_bytes(block, queries=self._queries, targets=self._targets)
 
     def load(self, limit: int | None = None) -> PairwiseAlignments:
-        r"""Load the PAF stream into a contiguous `PairwiseAlignments` batch.
+        r"""Load the [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) stream into a contiguous `PairwiseAlignments` batch.
 
         Args:
-            limit: Maximum number of alignment records to load, or `None` for all records.
+            limit: Maximum number of alignment records to load (`None` loads all records).
 
         Returns:
             Contiguous [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]
@@ -475,17 +480,18 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
 
 
 class PafWriter(_BasePaf, TsvWriter[Any, Batch[Any]]):
-    r"""Rust-accelerated `PAF` writer subclassing `TsvWriter` for `PairMatchBase` mappings and alignments.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) writer subclassing `TsvWriter` for `PairMatchBase` mappings and alignments.
 
     Accepts [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments],
     [`ReadMappings`][baclib.seq.align.mapper.ReadMappings],
     [`Chains`][baclib.seq.align.chaining.Chains], and
     [`HmmHits`][baclib.seq.align.hmm.HmmHits] batches directly. Emits 0-based half-open query and
-    target intervals through `bl_tsv_format_batch`, computes relative strand as `-` when query and
-    target strand signs differ (`+` otherwise), and resolves sequence names and lengths from
-    `queries`/`targets` or explicit `query_ids`/`target_ids` arrays (falling back to `q{i}`/`t{i}`
-    and alignment end coordinates when omitted). Optional trailing `cg:Z:` tags omit both separator
-    and payload on coordinate-only mappings or records without a CIGAR string.
+    target intervals through the parallel TSV formatter, computes relative strand as `-` when
+    query and target strand signs differ (`+` otherwise), and resolves sequence names and lengths
+    from `queries`/`targets` or explicit `query_ids`/`target_ids` arrays (falling back to
+    `q{i}`/`t{i}` and alignment end coordinates when omitted). Optional trailing `cg:Z:` tags
+    omit both separator and payload on coordinate-only mappings or records without a
+    [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) string.
 
     Attributes:
         CORE_COLUMNS: Canonical 12-column PAF core schema (`qname` through `mapq`).
@@ -555,25 +561,24 @@ class PafWriter(_BasePaf, TsvWriter[Any, Batch[Any]]):
         sep: bytes | str = b"\t",
         na_rep: bytes | str = b"*",
     ) -> None:
-        r"""Initialize the stateful PAF stream writer.
+        r"""Initialize the stateful [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) stream writer.
 
         Args:
             handle: Open writable binary stream for formatted PAF output.
-            queries: Optional query [`Seqs`][baclib.seq.models.Seqs] batch supplying query
-                names and sequence lengths (takes precedence over `query_ids`/`query_lengths`).
-            targets: Optional target [`Seqs`][baclib.seq.models.Seqs] batch supplying target
-                names and sequence lengths (takes precedence over `target_ids`/`target_lengths`).
-            query_ids: Optional fallback sequence of query identifiers indexed by `query_indices`.
-            query_lengths: Optional fallback sequence of full query lengths (defaults to `qend`).
-            target_ids: Optional fallback sequence of target identifiers indexed by `target_indices`.
-            target_lengths: Optional fallback sequence of full target lengths (defaults to `tend`).
-            emit_tags: When `True`, append `NM:i:`, `AS:i:`, and (when available) `cg:Z:` tags
-                after column 12; when `False`, emit only the 12 core PAF columns.
-            columns: Optional ordered subset of PAF column names to emit.
-            header: When `True`, emit a delimited header row before PAF records (defaults to
-                `False` per standard PAF specification).
-            sep: Column delimiter bytes or UTF-8 string (defaults to `b"\t"`).
-            na_rep: Missing-value placeholder token (defaults to `b"*"`).
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch supplying query names and
+                sequence lengths (takes precedence over `query_ids`/`query_lengths`).
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch supplying target names and
+                sequence lengths (takes precedence over `target_ids`/`target_lengths`).
+            query_ids: Fallback sequence of query identifiers indexed by `query_indices`.
+            query_lengths: Fallback sequence of full query lengths (`qend` is used when omitted).
+            target_ids: Fallback sequence of target identifiers indexed by `target_indices`.
+            target_lengths: Fallback sequence of full target lengths (`tend` is used when omitted).
+            emit_tags: Append `NM:i:`, `AS:i:`, and (when available) `cg:Z:` tags after column
+                12; when `False`, emit only the 12 core PAF columns.
+            columns: Ordered subset of PAF column names to emit.
+            header: Emit a delimited header row before PAF records.
+            sep: Column delimiter.
+            na_rep: Missing-value placeholder token.
         """
         self._q_ids: Types.BytesArray | None = (
             queries.ids

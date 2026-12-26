@@ -1,38 +1,34 @@
-r"""Unsupervised prokaryotic gene prediction containers and parallel SIMD Prodigal v2.6.3 engine.
+r"""Unsupervised prokaryotic gene prediction containers and parallel [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Prodigal](https://github.com/hyattpd/Prodigal) v2.6.3 engine.
 
-Bacterial and archaeal genomes exhibit ~85–90% coding density, polycistronic operons with frequent
-short same-strand gene overlaps, alternative start codons (`ATG`, `GTG`, `TTG`), and upstream
-Shine-Dalgarno ribosome-binding site (RBS) motifs (`AGGAGG` variants) located 4–15 bp upstream of
-translation initiation. This module wraps a SIMD-accelerated, Rayon-parallelized Rust/C engine
-implementing the Prodigal v2.6.3 two-pass unsupervised dynamic programming algorithm (Hyatt et al.,
-2010), exposing zero-copy SoA [`Gene`][baclib.seq.gene.Gene] / [`Genes`][baclib.seq.gene.Genes]
-containers, serializable [`TrainingInfo`][baclib.seq.gene.TrainingInfo] models, and the composable
+Bacterial and archaeal genomes exhibit ~85-90% coding density, polycistronic operons with short
+same-strand gene overlaps, alternative start codons (ATG, GTG, TTG), and upstream
+[Shine-Dalgarno](https://en.wikipedia.org/wiki/Shine%E2%80%93Dalgarno_sequence) ribosome-binding
+site (RBS) motifs (AGGAGG variants) located 4-15 bp upstream of translation initiation. This module
+wraps a SIMD-accelerated, [Rayon](https://github.com/rayon-rs/rayon)-parallelized
+[Rust](https://www.rust-lang.org/)/C implementation of the Prodigal v2.6.3 two-pass unsupervised
+[dynamic programming](https://en.wikipedia.org/wiki/Dynamic_programming) algorithm (Hyatt et al.,
+2010), exposing zero-copy SoA [`Gene`][baclib.seq.gene.Gene] and [`Genes`][baclib.seq.gene.Genes]
+containers, serializable [`TrainingInfo`][baclib.seq.gene.TrainingInfo] models, and the
 [`GeneFinder`][baclib.seq.gene.GeneFinder] tool.
 
-Algorithmic overview:
+Single-genome algorithm stages:
     1. **Dicodon hexamer coding potential**: Trains a 4,096-entry in-frame hexamer (dicodon)
-       log-likelihood table from GC-frame-biased long ORFs, scoring candidate coding spans via
+       log-likelihood table from GC-frame-biased long
+       [ORFs](https://en.wikipedia.org/wiki/Open_reading_frame) to score candidate coding spans.
+    2. **Translation initiation scoring**: Estimates genome-specific start-codon priors (ATG, GTG,
+       TTG), upstream base composition, and either a 28-bin Shine-Dalgarno RBS motif model or an
+       unsupervised non-SD upstream motif model (`force_nonsd=True`), combining coding and weighted
+       initiation log-odds scores.
+    3. **Global dynamic programming**: Finds the maximum-scoring chain of non-conflicting genes
+       across both strands in $O(L)$ per contig (permitting operon-style same-strand overlaps up to
+       `max_overlap` bp) and unwraps circular replicons (`circular=True`) so origin-spanning genes
+       (such as oriC-adjacent loci) are called without contig-edge truncation.
 
-       $$
-       S_{\mathrm{cod}}(i, j) = \sum_{t} \ln \frac{P_{\mathrm{cod}}(h_t)}{P_{\mathrm{bg}}(h_t)}
-       $$
-
-    2. **Translation initiation scoring**: Estimates genome-specific start-codon priors (`ATG`,
-       `GTG`, `TTG`), upstream base composition, and either a 28-bin Shine-Dalgarno RBS motif model
-       or an unsupervised non-SD upstream motif model (`force_nonsd=True`), combining coding and
-       initiation scores as
-
-       $$
-       S_{\mathrm{total}}(i, j) = S_{\mathrm{cod}}(i, j) + w_{\mathrm{start}} \cdot \bigl(S_{\mathrm{type}}(i) + S_{\mathrm{RBS}}(i) + S_{\mathrm{ups}}(i)\bigr)
-       $$
-
-    3. **Global dynamic programming**: Finds the maximum-scoring chain of non-conflicting genes across
-       both strands in $O(L)$ per contig (permitting operon-style same-strand overlaps up to
-       `max_overlap` bp) and natively unwraps circular chromosomes/plasmids (`circular=True`) so
-       origin-spanning genes (`oriC`) are called without contig-edge truncation.
-    4. **Metagenomic mode (`meta=True`)**: Evaluates 50 pre-trained bacterial and archaeal profiles
-       spanning diverse GC compositions and both NCBI Translation Table 11 and Table 4, choosing the
-       highest-scoring model per contig so short fragments and mixed metagenomes run streamably.
+In metagenomic mode (`meta=True`), the engine evaluates 50 pre-trained bacterial and archaeal
+profiles spanning diverse GC compositions and both
+[NCBI genetic code tables](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+11 and 4, selecting the highest-scoring model per contig so short fragments and mixed metagenomes
+can run in streaming batches.
 
 References:
     - Hyatt, D., Chen, G.-L., LoCascio, P. F., Land, M. L., Larimer, F. W., & Hauser, L. J. (2010).
@@ -80,10 +76,12 @@ from baclib.types import Types
 
 
 class Gene(Orf["Genes"]):
-    r"""Immutable zero-copy scalar cursor over a single predicted coding gene in [`Genes`][baclib.seq.gene.Genes].
+    r"""Zero-copy scalar cursor over a single predicted coding gene in [`Genes`][baclib.seq.gene.Genes].
 
-    Extends [`Orf`][baclib.seq.orf.Orf] with Prodigal's per-gene total log-odds `score` and the
-    NCBI `translation_table` (`1`, `4`, or `11`) selected for this call.
+    Extends [`Orf`][baclib.seq.orf.Orf] with [Prodigal](https://github.com/hyattpd/Prodigal) total
+    log-odds `score` and the selected
+    [NCBI translation table](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+    (`translation_table`).
     """
 
     __slots__ = ()
@@ -117,19 +115,20 @@ class Gene(Orf["Genes"]):
 class Genes(Orfs[Gene]):
     r"""Structure-of-Arrays (SoA) batch container for predicted prokaryotic coding genes.
 
-    Subclasses [`Orfs`][baclib.seq.orf.Orfs] with per-gene Prodigal log-odds `scores` and per-gene
-    NCBI `translation_tables`, enabling mixed Table 11 (standard bacterial/archaeal) and Table 4
-    (Mollicutes) metagenomic predictions to coexist in one zero-copy batch and translate cleanly via
-    grouped per-table dispatch.
+    Subclasses [`Orfs`][baclib.seq.orf.Orfs] with per-gene
+    [Prodigal](https://github.com/hyattpd/Prodigal) log-odds `scores` and per-gene
+    [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+    `translation_tables`, supporting mixed Table 11 and Table 4 metagenomic batches with grouped
+    per-table translation dispatch.
 
     Attributes:
-        scores: 1D `float32` array of Prodigal total coding + initiation log-odds scores per gene.
-        translation_tables: 1D `uint8` array of NCBI translation table IDs (`1`, `4`, or `11`)
-            assigned to each predicted gene.
+        scores: Per-gene Prodigal total coding and initiation log-odds scores.
+        translation_tables: Per-gene NCBI translation table IDs.
 
     Examples:
-        Export predicted bacterial genes to GFF3-ready `CDS` [`Features`][baclib.seq.models.Features]
-        carrying `ID`, `score`, and Prodigal `partial` qualifiers:
+        Export predicted bacterial genes to [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)-ready
+        CDS [`Features`][baclib.seq.models.Features] with `b"ID"`, `b"score"`, and `b"partial"`
+        qualifiers:
 
         ```python
         from baclib.seq.gene import GeneFinder
@@ -169,21 +168,21 @@ class Genes(Orfs[Gene]):
     ) -> Seqs:
         r"""Translate predicted gene sequences into protein [`Seqs`][baclib.seq.models.Seqs] in parallel.
 
-        When `code is None`, automatically inspects `self.translation_tables`: if all genes share one
-        NCBI table (`1`, `4`, or `11`), dispatches directly under that table; if a metagenomic batch
-        mixes tables (e.g., Table 11 bacteria alongside Table 4 Mollicutes), groups genes by table,
-        translates each subset under its assigned [`GeneticCode`][baclib.seq.alphabet.GeneticCode],
-        and reassembles the ragged protein tape in original row order.
+        When `code` is `None`, dispatches genes under their assigned
+        [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+        in `self.translation_tables`. Mixed-table metagenomic batches are grouped by table,
+        translated under each [`GeneticCode`][baclib.seq.alphabet.GeneticCode], and reassembled in
+        original row order.
 
         Args:
-            code: Optional explicit [`GeneticCode`][baclib.seq.alphabet.GeneticCode] overriding
-                per-gene `self.translation_tables`. Defaults to `None`.
-            to_stop: If `True`, terminate translation before the first stop codon (`*`). Defaults to `True`.
+            code: Explicit [`GeneticCode`][baclib.seq.alphabet.GeneticCode] overriding per-gene
+                `self.translation_tables`.
+            to_stop: If `True`, terminate translation before the first stop codon (*).
             init_met: If `True`, rewrite N-terminal residues of 5'-complete alternative start codons
-                (`GTG`, `TTG`, etc.) to `M`. Defaults to `True`.
+                (such as GTG and TTG) to M.
 
         Returns:
-            Translated protein [`Seqs`][baclib.seq.models.Seqs] batch aligned 1-to-1 with `self`.
+            Translated protein [`Seqs`][baclib.seq.models.Seqs] aligned 1-to-1 with `self`.
         """
         if code is not None or len(self) == 0:
             return super().translate(code=code, to_stop=to_stop, init_met=init_met)
@@ -224,19 +223,20 @@ class Genes(Orfs[Gene]):
         return Seqs(ids=self.seqs.ids, seqs=out_buf, offsets=new_offs, lengths=new_lens)
 
     def to_features(self, *, prefix: bytes = b"cds") -> Features:
-        r"""Convert `Genes` into a [`Features`][baclib.seq.models.Features] batch of `CDS` annotations.
+        r"""Convert `Genes` into a [`Features`][baclib.seq.models.Features] batch of CDS annotations.
 
-        Attaches `ID` and 2-decimal `score` qualifiers to every gene, plus Prodigal's 2-bit `partial`
-        qualifier (`01` for 3'-partial, `10` for 5'-partial, `11` for both ends partial) whenever
-        `is_partial` is `True`.
+        Attaches `b"ID"` and 2-decimal `b"score"` qualifiers to every gene, plus the 2-bit
+        [Prodigal](https://github.com/hyattpd/Prodigal) `b"partial"` qualifier (`b"01"` for
+        3'-partial, `b"10"` for 5'-partial, `b"11"` for both ends partial) whenever `is_partial` is
+        `True`.
 
         Args:
-            prefix: Byte prefix for synthesized fallback `ID` qualifiers (`{prefix}_00001`, ...)
-                when `self.seqs.ids` contains empty entries. Defaults to `b"cds"`.
+            prefix: Byte prefix for synthesized fallback `b"ID"` qualifiers when `self.seqs.ids`
+                contains empty entries.
 
         Returns:
-            [`Features`][baclib.seq.models.Features] batch of `FeatureKey.CDS` records aligned 1-to-1
-            with `self`.
+            [`Features`][baclib.seq.models.Features] batch of `FeatureKey.CDS` records aligned
+            1-to-1 with `self`.
         """
         if (n := len(self)) == 0:
             return Features.empty()
@@ -291,21 +291,23 @@ class Genes(Orfs[Gene]):
 
 
 class TrainingInfo(Struct):
-    r"""Immutable single-genome Prodigal training profile serializable via `.save()` / `TrainingInfo.load()`.
+    r"""Immutable single-genome [Prodigal](https://github.com/hyattpd/Prodigal) training profile serializable via `.save()` and `TrainingInfo.load()`.
 
     Captures Prodigal's learned 4,096-entry dicodon hexamer log-likelihood table, start-codon usage
-    priors, upstream base composition, and Shine-Dalgarno / non-SD initiation motif weights from
-    [`GeneFinder.train`][baclib.seq.gene.GeneFinder.train]. Reusing one `TrainingInfo` trained on a
-    reference assembly (e.g., `NC_000913.3` / `K-12`) across a cohort of conspecific bacterial
-    isolates ensures consistent gene calls while bypassing repeated training passes.
+    priors, upstream base composition, and
+    [Shine-Dalgarno](https://en.wikipedia.org/wiki/Shine%E2%80%93Dalgarno_sequence) or non-SD
+    initiation motif weights from [`GeneFinder.train`][baclib.seq.gene.GeneFinder.train]. Reusing
+    one profile trained on a reference assembly (such as NC_000913.3) across conspecific isolates
+    produces consistent gene calls without repeated training passes.
 
     Attributes:
-        translation_table: NCBI genetic code translation table (`1` or `11`).
-        gc: Fractional GC content in `[0.0, 1.0]` measured across the training sequence batch.
-        uses_sd: Whether the learned initiation model uses canonical Shine-Dalgarno RBS motifs.
-        start_weight: Initiation-score weight $w_{\mathrm{start}}$ applied during training.
+        translation_table: [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+            translation table identifier.
+        gc: Fractional GC content in [0.0, 1.0] measured across the training batch.
+        uses_sd: Whether the learned initiation model uses Shine-Dalgarno RBS motifs.
+        start_weight: Initiation-score weight applied during training.
         force_nonsd: Whether non-SD upstream motif discovery was forced during training.
-        weights: Raw read-only `uint8` binary snapshot of Prodigal's `struct _training` parameters.
+        weights: Read-only binary snapshot of Prodigal's serialized training parameters.
     """
 
     translation_table: int
@@ -319,7 +321,7 @@ class TrainingInfo(Struct):
         r"""Validate `translation_table` and ensure `weights` is non-empty.
 
         Raises:
-            ValueError: If `translation_table` is not `1` or `11`, or if `weights` is empty.
+            ValueError: If `translation_table` is unsupported or `weights` is empty.
         """
         if self.translation_table not in (1, 11):
             raise ValueError(f"translation_table must be 1 or 11, got {self.translation_table}.")
@@ -328,36 +330,34 @@ class TrainingInfo(Struct):
 
 
 class GeneFinder(Tool[Seqs, Genes]):
-    r"""Parallel SIMD-accelerated prokaryotic gene caller powered by Prodigal v2.6.3.
+    r"""Parallel [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) prokaryotic gene caller implementing [Prodigal](https://github.com/hyattpd/Prodigal) v2.6.3.
 
     Predicts protein-coding genes across bacterial and archaeal chromosomes, plasmids, draft
     assemblies, and metagenomic contigs using unsupervised dicodon hexamer log-likelihood scoring,
-    Shine-Dalgarno (or non-SD) RBS motif recognition, start-codon usage priors (`ATG`/`GTG`/`TTG`),
-    and $O(L)$ global dynamic programming parallelized across Rayon threads. Composes directly with
-    [`Translator`][baclib.seq.orf.Translator] via `GeneFinder(meta=True) | Translator()`.
+    [Shine-Dalgarno](https://en.wikipedia.org/wiki/Shine%E2%80%93Dalgarno_sequence) (or non-SD) RBS
+    motif recognition, start-codon usage priors (ATG, GTG, TTG), and $O(L)$ global dynamic
+    programming parallelized across [Rayon](https://github.com/rayon-rs/rayon) threads. Composes
+    with [`Translator`][baclib.seq.orf.Translator] via `GeneFinder(meta=True) | Translator()`.
 
     Attributes:
-        meta: If `True`, evaluate 50 pre-trained metagenomic profiles (covering Table 11 and Table 4)
-            per contig instead of single-genome unsupervised training. Defaults to `False`.
-        closed: If `True`, treat linear contig boundaries as closed so partial genes cannot run off
-            contig ends. Defaults to `False`.
-        mask: If `True`, prevent predicted genes from spanning runs of `N` bases of length
-            `>= min_mask`. Defaults to `False`.
-        min_mask: Minimum consecutive `N`-run length in bp masked when `mask=True` (`>= 1`).
-            Defaults to `50`.
-        min_gene: Minimum complete gene length in nucleotides (`>= 3`). Defaults to `90`.
-        min_edge_gene: Minimum partial gene length in nucleotides at contig edges (`>= 3`).
-            Defaults to `60`.
+        meta: If `True`, evaluate 50 pre-trained metagenomic profiles (covering Table 11 and
+            Table 4) per contig instead of single-genome unsupervised training.
+        closed: If `True`, disallow partial genes running off linear contig ends.
+        mask: If `True`, prevent predicted genes from spanning runs of N bases of length at least
+            `min_mask`.
+        min_mask: Minimum consecutive N-run length in bp masked when `mask=True` (at least 1).
+        min_gene: Minimum complete gene length in nucleotides (at least 3).
+        min_edge_gene: Minimum partial gene length in nucleotides at contig edges (at least 3).
         max_overlap: Maximum permitted same-strand overlap in nucleotides between adjacent operon
-            genes (`>= 0`). Defaults to `60`.
+            genes (non-negative).
         min_train_length: Minimum total input bases required for single-genome training before
-            automatically falling back to `meta=True` (`0` disables auto-fallback). Defaults to `0`.
-        translation_table: NCBI genetic code table (`1` or `11`) used in single-genome mode.
-            Defaults to `11`.
-        force_nonsd: If `True`, bypass the Shine-Dalgarno motif heuristic and force generic upstream
-            motif discovery during single-genome training. Defaults to `False`.
-        start_weight: Weight $w_{\mathrm{start}} > 0$ scaling translation initiation scores relative
-            to dicodon coding scores. Defaults to `4.35`.
+            falling back to `meta=True` (0 disables auto-fallback).
+        translation_table: [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+            table used in single-genome mode.
+        force_nonsd: If `True`, bypass the Shine-Dalgarno heuristic and force generic upstream
+            motif discovery during single-genome training.
+        start_weight: Positive weight scaling translation initiation scores relative to dicodon
+            coding scores.
 
     References:
         - Hyatt, D., Chen, G.-L., LoCascio, P. F., Land, M. L., Larimer, F. W., & Hauser, L. J.
@@ -395,11 +395,11 @@ class GeneFinder(Tool[Seqs, Genes]):
     start_weight: float = 4.35
 
     def __post_init__(self) -> None:
-        r"""Validate Prodigal gene-calling configuration bounds.
+        r"""Validate gene-calling configuration bounds.
 
         Raises:
-            ValueError: If `translation_table` is not `1`/`11`, lengths/overlaps are out of bounds,
-                or `start_weight <= 0`.
+            ValueError: If `translation_table` is unsupported, lengths or overlaps are out of
+                bounds, or `start_weight <= 0`.
         """
         if self.translation_table not in (1, 11):
             raise ValueError(f"translation_table must be 1 or 11, got {self.translation_table}.")
@@ -418,7 +418,7 @@ class GeneFinder(Tool[Seqs, Genes]):
 
     @property
     def is_streamable(self) -> bool:
-        r"""`True` in metagenomic mode (`meta=True`); single-genome de novo training requires the full genome batch."""
+        r"""Whether the finder can stream chunks (`True` when `meta=True`; single-genome training requires the full batch)."""
         return bool(self.meta)
 
     def train(
@@ -427,24 +427,23 @@ class GeneFinder(Tool[Seqs, Genes]):
         *,
         circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
     ) -> TrainingInfo:
-        r"""Train an immutable single-genome Prodigal `TrainingInfo` model on `seqs`.
+        r"""Train an immutable single-genome [Prodigal](https://github.com/hyattpd/Prodigal) `TrainingInfo` model on `seqs`.
 
-        Concatenates training contigs with 12-bp `TTAATTAATTAA` stop-in-all-frames linkers (up to
+        Concatenates training contigs with 12 bp TTAATTAATTAA stop-in-all-frames linkers (up to
         32 Mbp, unwrapping circular replicons when flagged) and runs Prodigal's unsupervised dicodon
         and RBS/start-codon expectation pass. Requires at least `max(2500, self.min_train_length)` bp
-        of input sequence (`>= 20 kb` is recommended for stable hexamer statistics).
+        of input sequence (at least 20 kb is recommended for stable hexamer statistics).
 
         Args:
             seqs: Reference genome [`Seqs`][baclib.seq.models.Seqs] batch for unsupervised training.
-            circular: Scalar boolean or per-contig boolean sequence flagging circular replicons.
-                Defaults to `False`.
+            circular: Whether contigs are circular replicons (scalar or per-contig mask).
 
         Returns:
-            Trained [`TrainingInfo`][baclib.seq.gene.TrainingInfo] snapshot ready to pass into
-            [`__call__`][baclib.seq.gene.GeneFinder.__call__] or persist via `.save()`.
+            Trained [`TrainingInfo`][baclib.seq.gene.TrainingInfo] snapshot ready for
+            [`__call__`][baclib.seq.gene.GeneFinder.__call__] or `.save()`.
 
         Raises:
-            RuntimeError: If called on a `GeneFinder` configured with `meta=True`.
+            RuntimeError: If called when `meta=True`.
             ValueError: If `circular` length mismatches `len(seqs)`, total sequence length falls
                 below `max(2500, self.min_train_length)` bp, or training fails to converge.
         """
@@ -490,31 +489,30 @@ class GeneFinder(Tool[Seqs, Genes]):
         training_info: TrainingInfo | None = None,
         prefix: bytes = b"cds",
     ) -> Genes:
-        r"""Predict prokaryotic coding genes across `seqs` in parallel via SIMD Prodigal dynamic programming.
+        r"""Predict prokaryotic coding genes across `seqs` in parallel via [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Prodigal](https://github.com/hyattpd/Prodigal) dynamic programming.
 
-        Executes in $O(\sum_i L_i / P)$ parallel time across Rayon workers. In single-genome mode
-        (`meta=False` and `training_info=None`), first trains a genome-specific model across `seqs`
-        (automatically falling back to `meta=True` when `min_train_length > 0` and total input length
-        is shorter than `min_train_length`). When `circular=True` (or `circular[i]=True`), origin-spanning
-        genes are padded, scored across the junction, and returned with `0 <= start < L < end` and
-        contiguous unwrapped CDS bytes.
+        Runs in $O(\sum_i L_i / P)$ parallel time across [Rayon](https://github.com/rayon-rs/rayon)
+        workers. In single-genome mode (`meta=False` and `training_info=None`), trains a
+        genome-specific model across `seqs`, falling back to `meta=True` when
+        `min_train_length > 0` and total input length is shorter than `min_train_length`. For
+        circular replicons, origin-spanning genes are padded, scored across the junction, and
+        returned with $0 \le \mathrm{start} < L < \mathrm{end}$ and contiguous unwrapped CDS bytes.
 
         Args:
-            seqs: Input [`Seqs`][baclib.seq.models.Seqs] batch of bacterial/archaeal contigs or replicons.
-            circular: Scalar boolean applying to all contigs or a 1D boolean sequence of length
-                `len(seqs)` marking circular chromosomes/plasmids. Defaults to `False`.
-            meta: Optional per-call override for metagenomic mode (`None` uses `self.meta`).
-            training_info: Optional pre-trained [`TrainingInfo`][baclib.seq.gene.TrainingInfo] profile
-                (incompatible with `meta=True`). Defaults to `None`.
-            prefix: Byte prefix for generated gene IDs (`{prefix}_00001`, ...). Defaults to `b"cds"`.
+            seqs: Input [`Seqs`][baclib.seq.models.Seqs] batch of bacterial or archaeal contigs.
+            circular: Whether contigs are circular replicons (scalar or per-contig mask).
+            meta: Per-call override for metagenomic mode (`None` uses `self.meta`).
+            training_info: Pre-trained [`TrainingInfo`][baclib.seq.gene.TrainingInfo] profile
+                (incompatible with `meta=True`).
+            prefix: Byte prefix for generated gene IDs.
 
         Returns:
-            Predicted [`Genes`][baclib.seq.gene.Genes] SoA batch bound to the effective
+            Predicted [`Genes`][baclib.seq.gene.Genes] batch bound to the effective
             [`GeneticCode`][baclib.seq.alphabet.GeneticCode].
 
         Raises:
-            ValueError: If `training_info` is passed while `meta=True`, if `circular` length mismatches
-                `len(seqs)`, or if single-genome training fails to converge on short/low-coding inputs.
+            ValueError: If `training_info` is passed while `meta=True`, if `circular` length
+                mismatches `len(seqs)`, or if single-genome training fails to converge.
         """
         eff_meta = self.meta if meta is None else bool(meta)
         if training_info is not None and eff_meta:

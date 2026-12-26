@@ -1,40 +1,35 @@
-r"""Coordinate-free k-mer sequence sketching engines and pairwise genomic distance estimators.
+r"""Coordinate-free [k-mer](https://en.wikipedia.org/wiki/K-mer) sequence sketching engines and pairwise genomic distance estimators.
 
-Sub-linear sequence sketches compress megabase bacterial chromosomes, plasmids, or whole
-metagenomic assemblies into compact sorted sets of 64-bit $k$-mer hashes, enabling rapid
-all-versus-all species dereplication ($\text{ANI} \ge 95\%$), plasmid containment screening,
-and alignment-free phylogenomics without constructing base-level alignments.
+Sub-linear sequence sketches compress chromosomes, plasmids, or metagenomic assemblies into compact
+sorted sets of 64-bit k-mer hashes for all-versus-all species dereplication (ANI >= 95%), plasmid
+containment screening, and alignment-free phylogenomics without constructing base-level alignments.
 
-This module provides two complementary Rust-parallelized sketching tools built on
-[`Tool`][baclib.pipeline.Tool] and [`RaggedBatch`][baclib.struct.RaggedBatch]:
+This module provides [Rust](https://www.rust-lang.org/)-parallelized sketching and distance tools
+built on [`Tool`][baclib.pipeline.Tool] and [`RaggedBatch`][baclib.struct.RaggedBatch]:
 
 - [`MinHashSketcher`][baclib.seq.kmers.sketches.MinHashSketcher]: Fixed-size bottom-$s$
-  MinHash retaining the $s$ smallest unique $k$-mer hashes (`Mash`-style; Broder 1997;
-  Ondov et al. 2016) with constant memory per replicon.
+  [MinHash](https://en.wikipedia.org/wiki/MinHash) retaining the $s$ smallest unique k-mer hashes
+  ([Mash](https://github.com/marbl/Mash)-style; Broder 1997; Ondov et al. 2016) with constant
+  memory per replicon.
 - [`FracMinHashSketcher`][baclib.seq.kmers.sketches.FracMinHashSketcher]: Scaled fractional
-  MinHash retaining all unique hashes $h \le \lfloor (2^{64} - 1) / c \rfloor$
-  (`sourmash`-style; Irber et al. 2022), giving unbiased containment estimates even between
-  replicons of vastly different lengths (e.g., a $5\text{ kb}$ plasmid inside a $5\text{ Mb}$
+  MinHash retaining unique hashes below $(2^{64} - 1) / c$
+  ([sourmash](https://sourmash.readthedocs.io/)-style; Irber et al. 2022) for unbiased containment
+  estimates between replicons of very different sizes (such as a 5 kb plasmid inside a 5 Mb
   chromosome).
 - [`SketchDistancer`][baclib.seq.kmers.sketches.SketchDistancer]: Converts
-  [`Sketches`][baclib.seq.kmers.sketches.Sketches] directly into dense or sparse radius-capped
-  CSR [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] for phylogenetic pipelines.
+  [`Sketches`][baclib.seq.kmers.sketches.Sketches] into dense or sparse radius-capped
+  [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+  [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] for phylogenetic pipelines.
 
-Mathematical Model:
-    Given two sorted unique hash sets $Q$ and $T$ with intersection size $I = |Q \cap T|$ and
-    union size $U = |Q| + |T| - I$, pairwise similarity and evolutionary mutation estimators are:
-
-    $$\hat{J}(Q, T) = \frac{I}{U}, \qquad \hat{C}(Q, T) = \frac{I}{|Q|}$$
-
-    Under a Poisson nucleotide substitution model with $k$-mer length $k$ (Ondov et al. 2016),
-    the Mash distance $D_{\text{Mash}}$ and estimated Average Nucleotide Identity
-    $\widehat{\text{ANI}}$ are:
-
-    $$D_{\text{Mash}} = \operatorname{clip}\!\left(-\frac{1}{k}\ln\!\left(\frac{2\hat{J}}{1 + \hat{J}}\right),\, 0,\, 1\right), \qquad \widehat{\text{ANI}} = 1 - D_{\text{Mash}}$$
+Pairwise comparisons over sorted unique hash sets compute the
+[Jaccard index](https://en.wikipedia.org/wiki/Jaccard_index), asymmetric query-in-target
+containment, Poisson-model Mash distance clipped to [0, 1], and estimated
+[Average Nucleotide Identity (ANI)](https://en.wikipedia.org/wiki/Average_nucleotide_identity)
+($1 - D_{\mathrm{Mash}}$).
 
 References:
     - Broder, A. Z. (1997). On the resemblance and containment of documents. *Proceedings of
-      Compression and Complexity of Sequences*, 21–29.
+      Compression and Complexity of Sequences*, 21-29.
     - Ondov, B. D., Treangen, T. J., Melsted, P., Mallonee, A. B., Bergman, N. H., Koren, S.,
       & Phillippy, A. M. (2016). Mash: fast genome and metagenome distance estimation using
       MinHash. *Genome Biology*, 17, 132.
@@ -110,7 +105,7 @@ class Sketch[B: Sketches[Any] = Any](View[B]):
 
     @property
     def hashes(self) -> Types.UInt64Array:
-        r"""Zero-copy 1D sorted array view of unique 64-bit sketch hashes."""
+        r"""Zero-copy sorted view of unique 64-bit sketch hashes."""
         off = int(self._batch.offsets[self._index])
         return self._batch.hashes[off : off + int(self._batch.lengths[self._index])]
 
@@ -120,17 +115,17 @@ class Sketch[B: Sketches[Any] = Any](View[B]):
 
 
 class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
-    r"""Ragged Structure-of-Arrays (SoA) batch of sorted, deduplicated 64-bit k-mer hash sketches.
+    r"""Ragged Structure-of-Arrays (SoA) batch of sorted, deduplicated 64-bit [k-mer](https://en.wikipedia.org/wiki/K-mer) hash sketches.
 
-    Stores strictly ascending unique `uint64` hash sets in a single contiguous buffer so
-    Rust kernels compute pairwise intersections in $O(|Q| + |T|)$ linear merge passes and
-    sparse thresholded neighbor discovery in $O(\text{hits})$ time via a parallel
-    radix-sorted inverted index.
+    Stores strictly ascending unique 64-bit hash sets in one contiguous buffer so
+    [Rust](https://www.rust-lang.org/) kernels compute pairwise intersections in $O(|Q| + |T|)$
+    merge passes and sparse thresholded neighbor discovery via a parallel
+    [radix-sorted](https://en.wikipedia.org/wiki/Radix_sort) inverted index.
 
     Attributes:
-        hashes: Flat 1D `uint64` array of strictly ascending unique hashes per sketch.
-        offsets: 1D `int32` start offsets into `hashes` for each sketch.
-        lengths: 1D `int32` hash counts per sketch.
+        hashes: Concatenated strictly ascending unique 64-bit hashes per sketch.
+        offsets: Start offsets into `hashes` for each sketch.
+        lengths: Hash counts per sketch.
 
     Examples:
         Sketch two sequences and inspect Jaccard similarity and asymmetric containment:
@@ -186,18 +181,18 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
         return metric_id
 
     def jaccard(self, other: Sketches | None = None) -> Types.Float64Array[int, int]:
-        r"""Compute the $(N_q, N_t)$ pairwise Jaccard similarity matrix $\hat{J}(Q_i, T_j)$.
+        r"""Compute the pairwise [Jaccard index](https://en.wikipedia.org/wiki/Jaccard_index) matrix.
 
-        Evaluates $\hat{J}(Q_i, T_j) = \frac{|Q_i \cap T_j|}{|Q_i| + |T_j| - |Q_i \cap T_j|}$
-        in parallel across rows via linear sorted-set merge in $O(|Q_i| + |T_j|)$ per pair.
+        Evaluates $|Q_i \cap T_j| / |Q_i \cup T_j|$ in parallel via sorted-set merges in
+        $O(|Q_i| + |T_j|)$ per pair.
 
         Args:
-            other: Optional target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch;
-                when `None`, computes the symmetric all-pairs self-comparison matrix.
+            other: Target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch (`None` computes
+                the symmetric all-pairs self-comparison matrix).
 
         Returns:
-            A 2D `float64` array of shape `(len(self), len(other or self))` with values in
-            `[0.0, 1.0]`.
+            Pairwise Jaccard similarity matrix of shape `(len(self), len(other or self))` in
+            [0.0, 1.0].
         """
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0:
@@ -205,19 +200,19 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
         return NativeSeq.sketch_metrics_matrix(self, target, 1, 1)
 
     def containment(self, other: Sketches | None = None) -> Types.Float64Array[int, int]:
-        r"""Compute the $(N_q, N_t)$ asymmetric query-in-target containment matrix $\hat{C}(Q_i, T_j)$.
+        r"""Compute the asymmetric query-in-target containment matrix $|Q_i \cap T_j| / |Q_i|$.
 
-        Evaluates $\hat{C}(Q_i, T_j) = \frac{|Q_i \cap T_j|}{|Q_i|}$, measuring the fraction
-        of query $k$-mers present in target $T_j$. Ideal for detecting whether a small plasmid
-        or contig is contained inside a larger chromosome or metagenome using FracMinHash.
+        Measures the fraction of query [k-mer](https://en.wikipedia.org/wiki/K-mer) hashes present in
+        each target, useful for detecting plasmid or contig containment inside larger chromosomes
+        with FracMinHash.
 
         Args:
-            other: Optional target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch;
-                defaults to `self`.
+            other: Target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch (`None` compares
+                against `self`).
 
         Returns:
-            A 2D `float64` array of shape `(len(self), len(other or self))` with values in
-            `[0.0, 1.0]` (`0.0` when $|Q_i| = 0$).
+            Containment matrix of shape `(len(self), len(other or self))` in [0.0, 1.0] (0.0 when
+            $|Q_i| = 0$).
         """
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0:
@@ -225,22 +220,18 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
         return NativeSeq.sketch_metrics_matrix(self, target, 1, 5)
 
     def mash_distance(self, other: Sketches | None = None, k: int = 21) -> Types.Float64Array[int, int]:
-        r"""Compute the $(N_q, N_t)$ pairwise Mash evolutionary distance matrix.
+        r"""Compute the pairwise [Mash](https://github.com/marbl/Mash) evolutionary distance matrix.
 
-        Applies the Poisson $k$-mer survival transformation (Ondov et al. 2016):
-
-        $$D_{\text{Mash}}(Q_i, T_j) = \operatorname{clip}\!\left(-\frac{1}{k}\ln\!\left(\frac{2\hat{J}}{1 + \hat{J}}\right),\, 0,\, 1\right)$$
-
-        Disjoint or empty sketch pairs ($\hat{J} = 0$) saturate at `1.0`.
+        Applies the Poisson [k-mer](https://en.wikipedia.org/wiki/K-mer) survival transformation
+        (Ondov et al. 2016) clipped to [0.0, 1.0]. Disjoint or empty sketch pairs saturate at 1.0.
 
         Args:
-            other: Optional target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch;
-                defaults to `self`.
-            k: $k$-mer length used to construct the sketches (must match the sketcher's `k`).
+            other: Target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch (`None` compares
+                against `self`).
+            k: k-mer length matching the sketches.
 
         Returns:
-            A 2D `float64` distance matrix of shape `(len(self), len(other or self))` in
-            `[0.0, 1.0]`.
+            Pairwise Mash distance matrix of shape `(len(self), len(other or self))` in [0.0, 1.0].
 
         References:
             - Ondov, B. D., et al. (2016). Mash: fast genome and metagenome distance estimation
@@ -252,20 +243,18 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
         return NativeSeq.sketch_metrics_matrix(self, target, int(k), 4)
 
     def ani(self, other: Sketches | None = None, k: int = 21) -> Types.Float64Array[int, int]:
-        r"""Compute the $(N_q, N_t)$ pairwise Average Nucleotide Identity ($\widehat{\text{ANI}}$) matrix.
+        r"""Compute the pairwise [Average Nucleotide Identity (ANI)](https://en.wikipedia.org/wiki/Average_nucleotide_identity) matrix.
 
-        Computes $\widehat{\text{ANI}} = 1 - D_{\text{Mash}}$ where $D_{\text{Mash}}$ is the
-        clipped Mash mutation distance. Bacterial conspecific genomes typically exhibit
-        $\widehat{\text{ANI}} \ge 0.95$.
+        Evaluates $1 - D_{\mathrm{Mash}}$ from the clipped [Mash](https://github.com/marbl/Mash)
+        mutation distance. Conspecific bacterial genomes typically exhibit ANI >= 0.95.
 
         Args:
-            other: Optional target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch;
-                defaults to `self`.
-            k: $k$-mer length used to construct the sketches.
+            other: Target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch (`None` compares
+                against `self`).
+            k: k-mer length matching the sketches.
 
         Returns:
-            A 2D `float64` similarity matrix of shape `(len(self), len(other or self))` in
-            `[0.0, 1.0]`.
+            Pairwise ANI matrix of shape `(len(self), len(other or self))` in [0.0, 1.0].
         """
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0:
@@ -282,40 +271,28 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
         k: int = 21,
         upper_triangle: bool = False,
     ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.Float64Array]:
-        r"""Discover sparse sketch pairs exceeding a similarity threshold via a radix-sorted inverted index.
+        r"""Discover sparse sketch pairs exceeding a threshold via a [radix-sorted](https://en.wikipedia.org/wiki/Radix_sort) inverted index.
 
-        Avoids $O(N_q N_t)$ all-pairs scans by indexing target hashes in Rust and accumulating
-        only pairs that share at least `min_shared` hashes, running in $O(\text{hits})$ time
-        for sparse microbial collections.
-
-        Let $I = |Q \cap T|$ denote the shared hash count between query sketch $Q$ and target
-        sketch $T$, and $U = |Q| + |T| - I$ their union size. Supported
-        `Sketches.Metric` values:
-
-        - `"ani"`: Estimated Average Nucleotide Identity $1 - D_{\text{Mash}} \in [0, 1]$.
-        - `"jaccard"`: Symmetric Jaccard index $\hat{J} = I / U \in [0, 1]$.
-        - `"min_containment"`: Symmetric min-containment $I / \max(|Q|, |T|) = \min(\hat{C}(Q, T), \hat{C}(T, Q)) \in [0, 1]$.
-        - `"max_containment"`: Overlap (Szymkiewicz–Simpson) coefficient $I / \min(|Q|, |T|) = \max(\hat{C}(Q, T), \hat{C}(T, Q)) \in [0, 1]$.
-        - `"asymmetric_containment"`: Query-in-target containment $\hat{C}(Q, T) = I / |Q| \in [0, 1]$.
-        - `"mash_distance"`: Clipped Poisson Mash distance
-          $D_{\text{Mash}} = \operatorname{clip}\!\left(-\frac{1}{k}\ln\frac{2\hat{J}}{1+\hat{J}}, 0, 1\right)$.
+        Avoids $O(N_q N_t)$ all-pairs scans by indexing target hashes in
+        [Rust](https://www.rust-lang.org/) and accumulating only pairs sharing at least
+        `min_shared` hashes. Evaluates any similarity or [Mash](https://github.com/marbl/Mash)
+        distance metric in `Sketches.Metric`.
 
         Args:
-            other: Optional target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch;
-                defaults to `self` (self-search).
-            min_containment: Minimum threshold on the selected `metric` (note that for
-                `"mash_distance"`, values above `min_containment` are retained; prefer `"ani"`
-                or `"jaccard"` for similarity cutoffs).
+            other: Target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch (`None` searches
+                `self` against `self`).
+            min_containment: Minimum threshold on the selected `metric` (for `"mash_distance"`,
+                values above `min_containment` are retained; use `"ani"` or `"jaccard"` for
+                similarity cutoffs).
             min_shared: Minimum number of shared hashes $|Q_i \cap T_j|$ required to emit a pair.
-            metric: `Sketches.Metric` evaluated for
-                thresholding and returned as the third array.
-            k: $k$-mer length used when `metric` is `"ani"` or `"mash_distance"`.
-            upper_triangle: If `True`, emit only strictly upper-triangular pairs `i < j`
-                (intended for symmetric self-searches where `other is None`).
+            metric: Metric from `Sketches.Metric` used for thresholding and output values.
+            k: k-mer length used when `metric` is `"ani"` or `"mash_distance"`.
+            upper_triangle: If `True`, emit only strictly upper-triangular pairs `i < j` (intended
+                for symmetric self-searches where `other is None`).
 
         Returns:
-            A 3-tuple `(query_indices, target_indices, values)` of parallel 1D arrays
-            (`uint32`, `uint32`, `float64`) for every pair passing both thresholds.
+            Three-tuple `(query_indices, target_indices, values)` of parallel arrays for every pair
+            passing both thresholds.
 
         Examples:
             Find closely related upper-triangle pairs without building a dense matrix:
@@ -357,23 +334,22 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
 
 # Sketcher Hierarchy ---------------------------------------------------------------------------------------------------
 class SketcherBase(Tool[Seqs, Sketches], ABC):
-    r"""Abstract base class for coordinate-free k-mer sequence sketchers.
+    r"""Abstract base class for coordinate-free [k-mer](https://en.wikipedia.org/wiki/K-mer) sequence sketchers.
 
     Subclasses ([`FracMinHashSketcher`][baclib.seq.kmers.sketches.FracMinHashSketcher] and
-    [`MinHashSketcher`][baclib.seq.kmers.sketches.MinHashSketcher]) implement parallel Rust
-    1-pass $k$-mer hashing in both per-sequence mode (one sketch per record in a single
-    [`Seqs`][baclib.seq.models.Seqs] batch) and per-sample mode (one pooled sketch per
-    assembly/metagenome batch).
+    [`MinHashSketcher`][baclib.seq.kmers.sketches.MinHashSketcher]) run single-pass parallel
+    [Rust](https://www.rust-lang.org/) k-mer hashing in per-sequence mode (one sketch per record)
+    and per-sample mode (one pooled sketch per assembly or metagenome batch).
 
     Attributes:
-        alphabet: Sequence [`Alphabet`][baclib.seq.alphabet.Alphabet] defining valid symbols
-            and reverse-complement mapping (defaults to `Alphabet.DNA`).
-        hasher: Integer mixer class ([`HasherBase`][baclib.hashing.HasherBase], default
-            `SplitMix64`) or rolling sequence hasher ([`SeqHasherBase`][baclib.seq.hashing.SeqHasherBase],
-            e.g., `NtHash2`).
-        k: $k$-mer length in symbols (defaults to `21`).
-        canonical: Whether to hash the canonical (minimum of forward and reverse-complement)
-            $k$-mer; when `None`, defaults to `alphabet.supports_canonical`.
+        alphabet: Sequence [`Alphabet`][baclib.seq.alphabet.Alphabet] defining valid symbols and
+            reverse-complement mapping.
+        hasher: Integer mixer class ([`HasherBase`][baclib.hashing.HasherBase]) or rolling
+            sequence hasher ([`SeqHasherBase`][baclib.seq.hashing.SeqHasherBase], such as
+            `NtHash2`).
+        k: k-mer length in symbols.
+        canonical: Whether to hash canonical reverse-complement-invariant k-mers (`None` uses
+            `alphabet.supports_canonical`).
     """
 
     alphabet: Alphabet = Alphabet.DNA
@@ -454,24 +430,23 @@ class SketcherBase(Tool[Seqs, Sketches], ABC):
 
 
 class FracMinHashSketcher(SketcherBase):
-    r"""Scaled fractional MinHash (`sourmash`-style) sequence sketcher.
+    r"""Scaled fractional [MinHash](https://en.wikipedia.org/wiki/MinHash) ([sourmash](https://sourmash.readthedocs.io/)-style) sequence sketcher.
 
-    Retains every unique 64-bit $k$-mer hash satisfying $h \le \lfloor (2^{64} - 1) / \text{scaled} \rfloor$,
-    sampling approximately a $1 / \text{scaled}$ fraction of the $k$-mer universe in $O(L)$
-    streaming time per sequence. Because the inclusion threshold is independent of genome size,
-    FracMinHash sketches remain directly comparable across replicons of arbitrary size, making
-    them the preferred choice for plasmid-in-chromosome containment, MAG dereplication, and
-    multi-contig bacterial assembly comparisons.
+    Retains every unique 64-bit [k-mer](https://en.wikipedia.org/wiki/K-mer) hash satisfying
+    $h \le \lfloor (2^{64} - 1) / c \rfloor$ where $c$ is `scaled`, sampling approximately a $1/c$
+    fraction of the k-mer universe in $O(L)$ streaming time per sequence. Because the inclusion
+    threshold is independent of genome size, FracMinHash sketches stay directly comparable across
+    replicons of arbitrary length for plasmid-in-chromosome containment, MAG dereplication, and
+    multi-contig assembly comparisons.
 
     Attributes:
-        alphabet: Sequence [`Alphabet`][baclib.seq.alphabet.Alphabet] (defaults to `Alphabet.DNA`).
-        hasher: Integer or rolling sequence hasher (defaults to `SplitMix64`).
-        k: $k$-mer length in symbols (defaults to `21`).
-        scaled: Downsampling denominator $c \ge 1$ (defaults to `100`, retaining ~1% of unique
-            $k$-mers). Larger values shrink sketches at the cost of higher variance on short
-            sequences.
+        alphabet: Sequence [`Alphabet`][baclib.seq.alphabet.Alphabet].
+        hasher: Integer or rolling sequence hasher.
+        k: k-mer length in symbols.
+        scaled: Downsampling denominator $c \ge 1$. Larger values shrink sketches at the cost of
+            higher variance on short sequences.
         canonical: Whether to canonicalize reverse complements (`None` enables canonicalization
-            automatically for DNA/RNA alphabets).
+            automatically for DNA and RNA alphabets).
 
     References:
         - Irber, L., et al. (2022). Lightweight compositional analysis of metagenomes with
@@ -517,26 +492,24 @@ class FracMinHashSketcher(SketcherBase):
 
 
 class MinHashSketcher(SketcherBase):
-    r"""Fixed-size bottom-$s$ MinHash (`Mash`-style) sequence sketcher.
+    r"""Fixed-size bottom-$s$ [MinHash](https://en.wikipedia.org/wiki/MinHash) ([Mash](https://github.com/marbl/Mash)-style) sequence sketcher.
 
-    Streams all valid $k$-mers in $O(L)$ time and maintains a bounded scratch buffer sorted
-    periodically to extract the `num_hashes` smallest unique 64-bit hashes per sequence or
-    sample in $O(L + s \log s)$ time. Fixed sketch cardinality bounds memory and comparison
-    cost regardless of genome length, making bottom-$s$ MinHash well suited to comparing
-    similar-length bacterial chromosomes.
+    Streams all valid [k-mers](https://en.wikipedia.org/wiki/K-mer) in $O(L)$ time and maintains a
+    bounded scratch buffer to extract the `num_hashes` smallest unique 64-bit hashes per sequence
+    or sample in $O(L + s \log s)$ time. Fixed cardinality bounds memory and comparison cost
+    regardless of genome length.
 
     Attributes:
-        alphabet: Sequence [`Alphabet`][baclib.seq.alphabet.Alphabet] (defaults to `Alphabet.DNA`).
-        hasher: Integer or rolling sequence hasher (defaults to `SplitMix64`).
-        k: $k$-mer length in symbols (defaults to `21`).
-        num_hashes: Maximum sketch cardinality $s \ge 1$ retained per sequence or sample
-            (defaults to `1000`).
+        alphabet: Sequence [`Alphabet`][baclib.seq.alphabet.Alphabet].
+        hasher: Integer or rolling sequence hasher.
+        k: k-mer length in symbols.
+        num_hashes: Maximum sketch cardinality $s \ge 1$ retained per sequence or sample.
         canonical: Whether to canonicalize reverse complements (`None` enables canonicalization
-            automatically for DNA/RNA alphabets).
+            automatically for DNA and RNA alphabets).
 
     References:
         - Broder, A. Z. (1997). On the resemblance and containment of documents. *Proceedings
-          of Compression and Complexity of Sequences*, 21–29.
+          of Compression and Complexity of Sequences*, 21-29.
         - Ondov, B. D., et al. (2016). Mash: fast genome and metagenome distance estimation
           using MinHash. *Genome Biology*, 17, 132.
 
@@ -579,30 +552,24 @@ class MinHashSketcher(SketcherBase):
 
 
 class SketchDistancer(Tool[Sketches, DistanceMatrices]):
-    r"""Pairwise sketch-to-CSR [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] engine for phylogenetic pipelines.
+    r"""Pairwise sketch-to-[CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] engine for phylogenetic pipelines.
 
-    Bridges k-mer sketching into phylogenetic tree inference (e.g.,
+    Connects [k-mer](https://en.wikipedia.org/wiki/K-mer) sketching to tree inference (such as
     `FracMinHashSketcher() | SketchDistancer() | NeighborJoining()`). When `max_distance` is
-    `None`, emits a dense all-pairs distance matrix in $O(N^2 \bar{s})$ time. When
-    `max_distance` is set, inverts the Mash distance threshold analytically via
-
-    $$\hat{J}_{\min} = \frac{e^{-k D_{\max}}}{2 - e^{-k D_{\max}}}$$
-
-    (or $1 - D_{\max}$ for similarity metrics) and queries
-    [`Sketches.filter_pairs`][baclib.seq.kmers.sketches.Sketches.filter_pairs] to build a
-    sparse radius-capped CSR distance matrix in $O(\text{hits})$ time.
+    `None`, emits a dense all-pairs distance matrix in $O(N^2 \bar{s})$ time. When `max_distance`
+    is set, analytically converts the [Mash](https://github.com/marbl/Mash) distance or similarity
+    cap into a minimum Jaccard or similarity threshold and queries
+    [`Sketches.filter_pairs`][baclib.seq.kmers.sketches.Sketches.filter_pairs] to build a sparse
+    radius-capped CSR matrix.
 
     Attributes:
         streamable: Always `False` because pairwise distances require the complete sketch batch.
-        metric: `Sketches.Metric` converted to a
-            symmetric non-negative distance (`"mash_distance"` directly; `1 - sim` for similarity
-            metrics; defaults to `"mash_distance"`).
-        k: $k$-mer length matching the input sketches (defaults to `21`).
-        max_distance: Optional maximum distance cap $D_{\max} \ge 0$; when provided, only pairs
-            within `max_distance` sharing at least `min_shared` hashes are stored in sparse CSR
-            form.
-        min_shared: Minimum shared hash count required when `max_distance` is active (defaults
-            to `1`).
+        metric: Metric from `Sketches.Metric` converted to a symmetric non-negative distance
+            (`"mash_distance"` directly; $1 - s$ for similarity metrics).
+        k: k-mer length matching the input sketches.
+        max_distance: Maximum distance cap (non-negative); when set, only pairs within
+            `max_distance` sharing at least `min_shared` hashes are stored in sparse CSR form.
+        min_shared: Minimum shared hash count required when `max_distance` is active (at least 1).
 
     Examples:
         Compose a sketcher and distancer with `|` to build a dense distance matrix:
@@ -726,7 +693,7 @@ class ColoredSketch(Sketch["ColoredSketches"]):
 
     @property
     def color_ids(self) -> Types.UInt32Array:
-        r"""Zero-copy 1D `uint32` view of per-hash row indices into `ColoredSketches.color_sets`."""
+        r"""Zero-copy view of per-hash row indices into `ColoredSketches.color_sets`."""
         off = int(self._batch.offsets[self._index])
         return self._batch.color_ids[off : off + int(self._batch.lengths[self._index])]
 
@@ -734,14 +701,15 @@ class ColoredSketch(Sketch["ColoredSketches"]):
 class ColoredSketches(Sketches[ColoredSketch], ColoredBase):
     r"""Colored [`Sketches`][baclib.seq.kmers.sketches.Sketches] inverted index backed by deduplicated [`ColorSets`][baclib.coloring.ColorSets].
 
-    Pre-indexes `FracMinHash` or `MinHash` target sketches once into a `.bacz`-savable colored
-    index (`isinstance(cs, Sketches) == True`) with lazily cached `(unique_hashes, unique_color_ids)`
-    for rapid containment screening via [`pseudoalign`][baclib.seq.kmers.sketches.ColoredSketches.pseudoalign].
+    Pre-indexes FracMinHash or [MinHash](https://en.wikipedia.org/wiki/MinHash) target sketches
+    once into a `.bacz`-savable colored index (`isinstance(cs, Sketches) == True`) with lazily
+    cached `(unique_hashes, unique_color_ids)` for containment screening via
+    [`pseudoalign`][baclib.seq.kmers.sketches.ColoredSketches.pseudoalign].
 
     Attributes:
-        color_ids: Flat 1D `uint32` array aligned 1-to-1 with `hashes`, indexing rows of `color_sets`.
+        color_ids: Per-hash row indices into `color_sets`, aligned 1-to-1 with `hashes`.
         color_sets: Shared [`ColorSets`][baclib.coloring.ColorSets] mapping each color class to its
-            sorted target sketch indices (`0 .. len(self) - 1`).
+            sorted target sketch indices (0 through `len(self) - 1`).
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("hashes", "color_ids")
@@ -769,11 +737,11 @@ class ColoredSketches(Sketches[ColoredSketch], ColoredBase):
 
         Args:
             sketches: Target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch where record
-                index `i` defines target color `i`.
-            names: Optional target identifiers stored on `color_sets.names`.
+                index $i$ defines target color $i$.
+            names: Target identifiers stored on `color_sets.names`.
 
         Returns:
-            A [`ColoredSketches`][baclib.seq.kmers.sketches.ColoredSketches] batch with eagerly
+            [`ColoredSketches`][baclib.seq.kmers.sketches.ColoredSketches] batch with eagerly
             populated `(unique_hashes, unique_color_ids)` lookup cache.
         """
         n_targets = len(sketches)
@@ -833,10 +801,10 @@ class ColoredSketches(Sketches[ColoredSketch], ColoredBase):
 
         Args:
             queries: Query [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch.
-            min_fraction: Quorum fraction in `[0.0, 1.0]` (`0.0` collects any target with at least
-                one matching hash on queries passing `min_hits`).
-            min_hits: Minimum matching sketch hashes required per query (defaults to `1`).
-            max_targets_per_seed: Optional high-frequency hash cap (`0` disables capping).
+            min_fraction: Quorum fraction in [0.0, 1.0] (0.0 collects any target with at least one
+                matching hash on queries passing `min_hits`).
+            min_hits: Minimum matching sketch hashes required per query (at least 1).
+            max_targets_per_seed: High-frequency hash cap (0 disables capping).
 
         Returns:
             Weighted [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses] across `queries`.
@@ -881,7 +849,7 @@ class SketchColorer(Tool[Sketches, ColoredSketches]):
     r"""Pipeline [`Tool`][baclib.pipeline.Tool] compiling [`Sketches`][baclib.seq.kmers.sketches.Sketches] into [`ColoredSketches`][baclib.seq.kmers.sketches.ColoredSketches].
 
     Attributes:
-        names: Optional fixed-width `BytesArray` naming target colors `0 .. len(sketches) - 1`.
+        names: Target color names aligned to indices 0 through `len(sketches) - 1`.
     """
 
     streamable: ClassVar[bool] = False

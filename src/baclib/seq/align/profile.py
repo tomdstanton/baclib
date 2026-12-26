@@ -1,44 +1,22 @@
-r"""Position-specific `ProfileAligner` (`Profiles` / `Motifs` x `Seqs` via `block-aligner` `AAProfile`) and iterative `search`.
+r"""Position-specific `ProfileAligner` (`Profiles` / `Motifs` vs. `Seqs` via block-aligner) and iterative `search`.
 
-This module provides [`ProfileAligner`][baclib.seq.align.profile.ProfileAligner], a SIMD
-position-specific scoring matrix (PSSM) alignment engine that aligns
-[`Profiles`][baclib.seq.motifs.Profiles] or [`Motifs`][baclib.seq.motifs.Motifs] against target
-[`Seqs`][baclib.seq.models.Seqs] using `block-aligner`'s vectorized `AAProfile` kernel, and
-implements an `MMseqs2`-style iterative profile-enrichment search loop
+Provides [`ProfileAligner`][baclib.seq.align.profile.ProfileAligner], a
+[SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) position-specific scoring
+matrix (PSSM) alignment engine that aligns [`Profiles`][baclib.seq.motifs.Profiles] or
+[`Motifs`][baclib.seq.motifs.Motifs] against target [`Seqs`][baclib.seq.models.Seqs] using
+[block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner) profile kernels, together with
+an [MMseqs2](https://github.com/soedinglab/MMseqs2)-style iterative profile-enrichment search loop
 ([`ProfileAligner.search`][baclib.seq.align.profile.ProfileAligner.search]).
 
-In microbial genomics, position-specific profiles dramatically improve sensitivity in the sequence
-"twilight zone" ($< 25\%$ pairwise identity), uncovering distant orthologs of conserved bacterial
-families, such as ABC transporter ATPases (`PF00005`), glycosyltransferases (`wzy`-associated
-loci), and outer-membrane receptors (`cirA`), by weighting each alignment column according to its
-family-specific evolutionary conservation rather than a single static substitution matrix.
-
-Mathematical model:
-    A profile of length $L_p$ replaces the static residue substitution score $S(q_i, t_j)$ with a
-    column-specific integer log-odds entry $P_{i, a}$ derived from the profile probability
-    $p_{i, a}$ and background $q_a$:
-
-    $$
-    P_{i, a} = \operatorname{round}\!\left(\frac{1}{\lambda_P} \ln \frac{p_{i, a}}{q_a}\right)
-    $$
-
-    Local affine-gap alignment computes the Smith-Waterman-Gotoh recurrence over $P_{i, t_j}$:
-
-    $$
-    H_{i,j} = \max\!\bigl\{0,\; H_{i-1,j-1} + P_{i, t_j},\; E_{i,j},\; F_{i,j}\bigr\}
-    $$
-
-    Raw scores $S$ map to Karlin-Altschul bitscores and expect values using the profile's
-    calibrated $(\lambda_P, K_P)$ parameters:
-
-    $$
-    B = \frac{\lambda_P S - \ln K_P}{\ln 2}, \qquad E = \max(1, L_p) \cdot N \cdot K_P e^{-\lambda_P S}
-    $$
-
-    During iterative `search`, hits surviving $E \le E_{\max}$ are realigned and merged via
-    [`Profiles.from_alignments`][baclib.seq.motifs.Profiles.from_alignments] using substitution-
-    matrix pseudocounts ($\beta = \text{pseudocount\_beta}$) and compositional bias correction
-    (`comp_bias`) to refine the PSSM for the next round.
+Column-specific integer log-odds profiles improve remote homology sensitivity below 25% pairwise
+identity for conserved bacterial families (such as PF00005 ATPases, wzy-associated loci, and cirA
+receptors) by weighting each column according to family-specific conservation rather than a static
+substitution matrix. Local affine-gap alignment runs the
+[Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) recurrence over
+column scores, maps raw scores to Karlin-Altschul bitscores and $E$-values using profile-calibrated
+$(\lambda_P, K_P)$ parameters, and during iterative `search` refines the PSSM via
+[`Profiles.from_alignments`][baclib.seq.motifs.Profiles.from_alignments] using substitution-matrix
+pseudocounts (`pseudocount_beta`) and compositional bias correction (`comp_bias`).
 
 References:
     - Altschul, S. F., Madden, T. L., Schäffer, A. A., et al. (1997). Gapped BLAST and PSI-BLAST:
@@ -90,29 +68,32 @@ from baclib.types import Types
 
 
 class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
-    r"""Position-specific `block-aligner` SIMD PSSM aligner and iterative `MMseqs2`-style profile search engine.
+    r"""Position-specific [block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) PSSM aligner and iterative [MMseqs2](https://github.com/soedinglab/MMseqs2)-style profile search engine.
 
     Aligns position-specific [`Motifs`][baclib.seq.motifs.Motifs] or
     [`Profiles`][baclib.seq.motifs.Profiles] batches against target
-    [`Seqs`][baclib.seq.models.Seqs] in parallel using `block-aligner`'s SIMD `AAProfile` kernel
-    ($O(L_p \cdot B / W_{\text{SIMD}})$ per pair). Binding target databases via `.bind_targets(db)`
-    routes through `_call_bound` to [`search`][baclib.seq.align.profile.ProfileAligner.search].
+    [`Seqs`][baclib.seq.models.Seqs] in parallel using block-aligner SIMD profile kernels
+    ($O(L_p \cdot B / W_{\mathrm{SIMD}})$ per pair). Binding target databases via
+    `.bind_targets(db)` routes through `_call_bound` to
+    [`search`][baclib.seq.align.profile.ProfileAligner.search].
 
     Attributes:
         matrix: Fallback [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] supplying
             unknown-residue scores, pseudocount conditionals, and Karlin-Altschul statistics when
-            aligning plain `Motifs` or seeding `Seqs` queries (defaults to `BLOSUM62`).
-        gap_open: Affine gap opening penalty $o \ge 0$.
-        gap_extend: Affine gap extension penalty $e \ge 1$ per residue/base.
-        k: Band half-width parameter for `BANDED` mode and anchor-guided diagonal corridors
-            (`>= 1`).
-        mode: SIMD DP execution mode (`"block"` adaptive SIMD block-aligner DP or `"banded"`
-            fixed-width banded SIMD DP; `ProfileAligner.Mode`).
-        block_size: Initial adaptive SIMD block size for `'block'` mode (`>= 1`).
+            aligning plain `Motifs` or seeding `Seqs` queries.
+        gap_open: Affine gap opening penalty ($o \ge 0$).
+        gap_extend: Affine gap extension penalty ($e \ge 1$) per residue or base.
+        k: Band half-width for fixed-width banded alignment and anchor-guided diagonal corridors
+            (at least 1).
+        mode: SIMD DP kernel selecting adaptive-band block alignment or fixed-width banded
+            alignment.
+        block_size: Initial adaptive SIMD block size for block alignment (at least 1).
         z_drop: Z-drop termination threshold for guided extension.
-        emit_cigar: Default flag controlling whether packed CIGAR operations are reconstructed.
-        both_strands: Default flag enabling forward and reverse-complement search on
-            complement-capable alphabets (DNA/RNA).
+        emit_cigar: Whether packed
+            [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) operations are
+            reconstructed.
+        both_strands: Enable forward and reverse-complement search on complement-capable alphabets
+            (DNA/RNA).
 
     References:
         - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching
@@ -179,19 +160,19 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
     def bitscores(self, alignments: PairwiseAlignments, queries: Motifs[Any] | None = None) -> Types.Float32Array:
         r"""Compute Karlin-Altschul bitscores $(\lambda S - \ln K) / \ln 2$ for profile alignments.
 
-        Uses the calibrated `(queries.lambda_, queries.karlin_k)` parameters when `queries` is a
+        Uses calibrated `(queries.lambda_, queries.karlin_k)` parameters when `queries` is a
         [`Profiles`][baclib.seq.motifs.Profiles] batch, falling back to `self.matrix` (projected
         onto `queries.alphabet` when provided) otherwise.
 
         Args:
             alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch
                 produced by this aligner.
-            queries: Optional query [`Motifs`][baclib.seq.motifs.Motifs] or
+            queries: Query [`Motifs`][baclib.seq.motifs.Motifs] or
                 [`Profiles`][baclib.seq.motifs.Profiles] batch providing profile-specific
                 Karlin-Altschul constants.
 
         Returns:
-            1D `float32` array of bitscores aligned with `alignments`.
+            Bitscores aligned with `alignments`.
         """
         if len(alignments) == 0:
             return Types.EMPTY_F32
@@ -223,7 +204,7 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
                 $N_{\mathrm{db}} = \sum_j L_{t_j}$.
 
         Returns:
-            1D `float64` array of $E$-values aligned with `alignments`.
+            $E$-values aligned with `alignments`.
         """
         if len(alignments) == 0:
             return Types.EMPTY_F64
@@ -249,23 +230,22 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
         emit_cigar: bool | None = None,
         both_strands: bool | None = None,
     ) -> PairwiseAlignments:
-        r"""Align `queries` (`Motifs` or `Profiles`) against `targets` (`Seqs`) via SIMD `AAProfile`.
+        r"""Align `queries` (`Motifs` or `Profiles`) against `targets` (`Seqs`) via [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) PSSM DP.
 
-        Executes parallel `block-aligner` PSSM alignment over either anchor-guided diagonal
-        corridors (`guide=Anchors`), explicit `(query_indices, target_indices)` pairs, or 1-to-1
-        pairs when indices are omitted.
+        Executes parallel [block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner) PSSM
+        alignment over anchor-guided diagonal corridors (`guide`), explicit
+        `(query_indices, target_indices)` pairs, or 1-to-1 pairs when indices are omitted.
 
         Args:
             queries: Query [`Motifs`][baclib.seq.motifs.Motifs] or
                 [`Profiles`][baclib.seq.motifs.Profiles] batch.
             targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            guide: Optional [`Anchors`][baclib.seq.align.anchors.Anchors] batch providing candidate
-                pairs, diagonal `offsets`, and pre-resolved `strands`.
-            query_indices: Optional 1D query profile indices (only when `guide is None`).
-            target_indices: Optional 1D target sequence indices (only when `guide is None`).
-            emit_cigar: Optional override for `self.emit_cigar`.
-            both_strands: Optional override for `self.both_strands` (ignored when `guide` is
-                provided).
+            guide: [`Anchors`][baclib.seq.align.anchors.Anchors] batch providing candidate pairs,
+                diagonal `offsets`, and pre-resolved `strands`.
+            query_indices: Query profile indices (used when `guide is None`).
+            target_indices: Target sequence indices (used when `guide is None`).
+            emit_cigar: Override for `self.emit_cigar`.
+            both_strands: Override for `self.both_strands` (ignored when `guide` is provided).
 
         Returns:
             [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch of profile-
@@ -380,15 +360,16 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
         comp_bias: bool = True,
         emit_cigar: bool | None = None,
     ) -> PairwiseAlignments:
-        r"""Run `MMseqs2`-style seeded profile search with up to `num_iterations` enrichment passes.
+        r"""Run [MMseqs2](https://github.com/soedinglab/MMseqs2)-style seeded profile search with up to `num_iterations` enrichment passes.
 
-        In each iteration, generates high-scoring neighborhood k-mer seeds from the active
+        Each iteration generates high-scoring neighborhood $k$-mer seeds from the active
         [`Profiles`][baclib.seq.motifs.Profiles] via
-        [`ProfileSeeder`][baclib.seq.kmers.seeds.ProfileSeeder] (defaulting to the 13-class
-        `Alphabet.MMSEQS` reduced amino alphabet for proteins), joins them against indexed target
-        k-mers via [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder], aligns anchored pairs
-        with SIMD `AAProfile`, and filters hits with `score > 0` and $E \le \text{max\_evalue}$.
-        Between iterations, surviving alignments update the PSSM via
+        [`ProfileSeeder`][baclib.seq.kmers.seeds.ProfileSeeder] (using `Alphabet.MMSEQS` for
+        proteins), joins them against indexed target $k$-mers via
+        [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder], aligns anchored pairs with
+        [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) profile DP, and
+        retains hits with `score > 0` and $E \le \mathrm{max\_evalue}$. Between iterations,
+        surviving alignments update the PSSM via
         [`Profiles.from_alignments`][baclib.seq.motifs.Profiles.from_alignments] using
         substitution-matrix pseudocounts (`pseudocount_beta`) and compositional bias correction
         (`comp_bias`).
@@ -397,23 +378,22 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
             queries: Seed [`Seqs`][baclib.seq.models.Seqs], [`Motifs`][baclib.seq.motifs.Motifs],
                 or [`Profiles`][baclib.seq.motifs.Profiles] batch.
             targets: Target sequence database [`Seqs`][baclib.seq.models.Seqs].
-            num_iterations: Number of search-and-enrichment passes (`>= 1`; `1` runs a single
-                profile search without profile updates).
+            num_iterations: Number of search-and-enrichment passes (at least 1; 1 runs a single
+                search without profile updates).
             max_evalue: Maximum Karlin-Altschul $E$-value required to retain a hit and incorporate
                 it into subsequent profile iterations.
-            seed_alphabet: Optional reduced [`Alphabet`][baclib.seq.alphabet.Alphabet] for k-mer
-                seeding (defaults to `Alphabet.MMSEQS` for amino queries, or the query alphabet
-                otherwise).
-            seed_k: Optional seed k-mer length (defaults to `7` for `MMSEQS`, `9` for `DNA`, `6`
-                otherwise).
-            min_seed_score: Optional minimum k-mer neighborhood score threshold for
+            seed_alphabet: Reduced [`Alphabet`][baclib.seq.alphabet.Alphabet] for $k$-mer seeding;
+                uses `Alphabet.MMSEQS` for amino queries or the query alphabet otherwise when
+                `None`.
+            seed_k: Seed $k$-mer length; chosen from the seeding alphabet when `None` (7 for
+                `Alphabet.MMSEQS`, 9 for `Alphabet.DNA`, 6 otherwise).
+            min_seed_score: Minimum $k$-mer neighborhood score threshold for
                 [`ProfileSeeder`][baclib.seq.kmers.seeds.ProfileSeeder].
-            max_kmer_per_pos: Maximum number of high-scoring neighbor k-mers emitted per profile
-                column during seeding.
+            max_kmer_per_pos: Maximum high-scoring neighbor $k$-mers emitted per profile column.
             pseudocount_beta: Pseudocount weight $\beta$ applied during profile construction and
                 iterative enrichment.
             comp_bias: If `True`, apply compositional bias correction to profile column scores.
-            emit_cigar: Optional override for `self.emit_cigar` on the final returned alignments.
+            emit_cigar: Override for `self.emit_cigar` on the final returned alignments.
 
         Returns:
             [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch of surviving

@@ -1,4 +1,4 @@
-r"""Variant Call Format (`VCF` v4.2/v4.3) streaming readers and writers for `Variants`.
+r"""Variant Call Format ([VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) v4.2/v4.3) streaming readers and writers for `Variants`.
 
 Variant Call Format (VCF) is the standard tab-delimited text format for single-nucleotide
 variants (SNPs), short insertions/deletions (indels), and phased haplotypes in bacterial
@@ -10,18 +10,18 @@ Coordinate & allele normalization conventions:
       base on indels. [`VcfReader`][baclib.io.vcf.VcfReader] subtracts 1 (`pos0 = POS - 1`),
       trims shared prefix/suffix bases between `REF` and `ALT`, and left-aligns pure indels
       across tandem repeats whenever reference `seqs` are provided:
-        - SNP `POS=6, REF=C, ALT=T` $\to$ 0-based `position=5`, `ref=b"C"`, `alt=b"T"` (span `[5, 6)`).
+        - SNP `POS=6, REF=C, ALT=T` $\to$ 0-based `position=5`, `ref=b"C"`, `alt=b"T"` (span [5, 6)).
         - Deletion `POS=10, REF=AGT, ALT=A` $\to$ 0-based `position=10`, `ref=b"GT"`, `alt=b""`
-          (span `[10, 12)`).
+          (span [10, 12)).
         - Insertion `POS=14, REF=G, ALT=GAA` $\to$ 0-based `position=14`, `ref=b""`, `alt=b"AA"`
-          (zero-width `[14, 14)`).
+          (zero-width [14, 14)).
     - **Multi-allelic splitting**: Comma-separated `ALT` alleles are expanded into separate
       [`Variant`][baclib.seq.variants.Variant] rows (skipping `*` spanning deletion tokens),
       distributing per-allele `AF` and `AO` (or `AD[1:]`) `INFO` fields alongside `DP` and
       haplotype cluster `HP`.
     - **Re-anchoring on write**: [`VcfWriter`][baclib.io.vcf.VcfWriter] restores 1-based `POS`
       and re-anchors empty `REF` or `ALT` alleles using the preceding base from `seqs` (or
-      trailing base at `position=0`, falling back to `N` when `seqs` is omitted).
+      trailing base at `position=0`, falling back to N when `seqs` is omitted).
 
 Examples:
     Round-trip SNP, deletion, and phased insertion calls against a reference contig:
@@ -63,7 +63,7 @@ from baclib.types import Types
 
 
 class _BaseVcf:
-    r"""Shared `VCF` v4.2/v4.3 header definitions and allele left-normalization."""
+    r"""Shared [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) v4.2/v4.3 header definitions and allele left-normalization."""
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.VCF
     DEFAULT_HEADER: ClassVar[bytes] = (
@@ -84,7 +84,7 @@ class _BaseVcf:
         alt_b: bytes,
         contig_seq: Types.UInt8Array | None = None,
     ) -> tuple[int, bytes, bytes]:
-        r"""Trim VCF anchor bases into 0-based `baclib` `Variants` representation and left-align when `contig_seq` is given."""
+        r"""Trim [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) anchor bases into 0-based baclib `Variants` representation and left-align when `contig_seq` is given."""
         r_len, a_len = len(ref_b), len(alt_b)
         if r_len == a_len:
             if r_len > 1:
@@ -142,12 +142,12 @@ class _BaseVcf:
 
 
 class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
-    r"""Streaming and batch `VCF` (v4.2/v4.3) reader producing `Variants`.
+    r"""Streaming and batch [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) (v4.2/v4.3) reader producing `Variants`.
 
-    Converts 1-based anchored VCF records into `baclib`'s 0-based anchor-free
-    [`Variants`][baclib.seq.variants.Variants] Structure-of-Arrays representation, splits
-    multi-allelic `ALT` rows, extracts `DP`, `AF`, `AO`/`AD`, and `HP` `INFO` tags, and
-    optionally left-aligns indels when reference `seqs` are provided.
+    Converts 1-based anchored VCF records into baclib's 0-based anchor-free
+    [`Variants`][baclib.seq.variants.Variants] representation, splits multi-allelic `ALT`
+    rows, extracts `DP`, `AF`, `AO`/`AD`, and `HP` `INFO` tags, and left-aligns indels when
+    reference `seqs` are provided.
 
     When `seqs` is supplied, `seq_indices` map directly into `seqs.ids`; otherwise, contig
     indices are assigned in `##contig` header and first-seen order (retrievable via
@@ -184,14 +184,15 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
         default_qual: float = 100.0,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        r"""Initialize the stateful VCF stream reader.
+        r"""Initialize the stateful [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) stream reader.
 
         Args:
             handle: Open binary stream yielding uncompressed VCF bytes.
-            seqs: Optional reference [`Seqs`][baclib.seq.models.Seqs] batch used to resolve
-                `#CHROM` names to `seq_indices` and left-align pure indels across repeats.
-            pass_only: When `True`, retain only variants whose `FILTER` column is `PASS` or `.`.
-            default_qual: Fallback Phred quality score assigned when `QUAL` is `.` or empty.
+            seqs: Reference [`Seqs`][baclib.seq.models.Seqs] batch used to resolve `#CHROM`
+                names to `seq_indices` and left-align pure indels across repeats.
+            pass_only: Retain only variants whose `FILTER` column is `PASS` or `.`.
+            default_qual: Fallback [Phred quality score](https://en.wikipedia.org/wiki/Phred_quality_score)
+                assigned when `QUAL` is `.` or empty.
             chunk_size: Read buffer size in bytes for streaming chunk reads.
         """
         self._seqs = seqs
@@ -201,13 +202,13 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes match VCF header or data-row grammar.
+        r"""Check whether leading uncompressed bytes match [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) header or data-row grammar.
 
         Args:
             peek: Leading uncompressed byte slice sampled from the input stream.
 
         Returns:
-            `True` when `peek` starts with `##fileformat=VCF`, contains the `#CHROM` column
+            `True` when `peek` starts with `b"##fileformat=VCF"`, contains the `#CHROM` column
             header, or opens with a valid 8+-column VCF variant line.
         """
         s = peek.lstrip(b" \t\r\n")
@@ -243,7 +244,7 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
         default_qual: float = 100.0,
         limit: int | None = None,
     ) -> tuple[Variants, Types.BytesArray]:
-        r"""Parse VCF bytes into a `(Variants, contig_ids)` pair.
+        r"""Parse [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) bytes into a `(Variants, contig_ids)` pair.
 
         Normalizes 1-based VCF `POS` and anchored alleles into 0-based anchor-free
         [`Variants`][baclib.seq.variants.Variants], splitting multi-allelic rows into separate
@@ -251,18 +252,19 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
 
         Args:
             raw: Uncompressed VCF byte buffer.
-            seqs: Optional reference [`Seqs`][baclib.seq.models.Seqs] batch for contig index
-                resolution and repeat left-alignment of indels.
-            pass_only: When `True`, skip records whose `FILTER` column is neither `PASS` nor `.`.
-            default_qual: Quality score used when `QUAL` is `.` or empty.
-            limit: Maximum number of emitted variant alleles to parse, or `None` for all.
+            seqs: Reference [`Seqs`][baclib.seq.models.Seqs] batch for contig index resolution
+                and repeat left-alignment of indels.
+            pass_only: Skip records whose `FILTER` column is neither `PASS` nor `.`.
+            default_qual: [Phred quality score](https://en.wikipedia.org/wiki/Phred_quality_score)
+                used when `QUAL` is `.` or empty.
+            limit: Maximum number of emitted variant alleles to parse (`None` parses all).
 
         Returns:
             Tuple of the parsed [`Variants`][baclib.seq.variants.Variants] batch and the
             1D byte array of contig identifiers indexed by `Variants.seq_indices`.
 
         Raises:
-            ValueError: If a data line has fewer than 8 tab-separated columns or a `POS < 1`.
+            ValueError: If a data line has fewer than 8 tab-separated columns or `POS < 1`.
 
         Examples:
             Discover contig names automatically from a VCF without supplying reference `seqs`:
@@ -433,18 +435,19 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
         default_qual: float = 100.0,
         limit: int | None = None,
     ) -> Variants:
-        r"""Parse an in-memory VCF byte buffer into a `Variants` batch.
+        r"""Parse an in-memory [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) byte buffer into a `Variants` batch.
 
         Args:
             raw: Uncompressed VCF byte buffer.
-            seqs: Optional reference [`Seqs`][baclib.seq.models.Seqs] batch for contig index
-                mapping and indel left-alignment.
-            pass_only: When `True`, keep only `PASS` / `.` records.
-            default_qual: Fallback Phred quality score when `QUAL` is `.` or empty.
-            limit: Maximum number of emitted variant alleles, or `None` for all.
+            seqs: Reference [`Seqs`][baclib.seq.models.Seqs] batch for contig index mapping and
+                indel left-alignment.
+            pass_only: Keep only `PASS` or `.` records.
+            default_qual: Fallback [Phred quality score](https://en.wikipedia.org/wiki/Phred_quality_score)
+                when `QUAL` is `.` or empty.
+            limit: Maximum number of emitted variant alleles (`None` parses all).
 
         Returns:
-            Contiguous [`Variants`][baclib.seq.variants.Variants] Structure-of-Arrays batch.
+            Contiguous [`Variants`][baclib.seq.variants.Variants] batch.
 
         Raises:
             ValueError: If a VCF record has fewer than 8 columns or `POS < 1`.
@@ -483,10 +486,10 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
             )
 
     def load(self, limit: int | None = None) -> Variants:
-        r"""Load the VCF stream into a contiguous `Variants` batch.
+        r"""Load the [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) stream into a contiguous `Variants` batch.
 
         Args:
-            limit: Maximum number of variant records to load, or `None` for all remaining rows.
+            limit: Maximum number of variant records to load (`None` loads all remaining rows).
 
         Returns:
             Contiguous [`Variants`][baclib.seq.variants.Variants] batch.
@@ -504,13 +507,13 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
 
 
 class VcfWriter(_BaseVcf, TsvWriter[Variant, Variants]):
-    r"""Rust-accelerated `VCF` v4.3 writer subclassing `TsvWriter` for `Variants`.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) v4.3 writer subclassing `TsvWriter` for `Variants`.
 
     Emits VCF v4.3 meta-information headers via `_preamble()` (including
     `##contig=<ID=...,length=...>` when `seqs` is provided), re-anchors anchor-free indels using
     the reference base preceding `position` (or the base following `position=0`, falling back to
-    `N` when `seqs` is absent), converts 0-based coordinates back to 1-based `POS`, and formats
-    all columns through the Rayon-parallel `bl_tsv_format_batch` kernel.
+    N when `seqs` is absent), converts 0-based coordinates back to 1-based `POS`, and formats
+    all columns through the [Rayon](https://github.com/rayon-rs/rayon)-parallel TSV formatter.
 
     Attributes:
         COLUMNS: Canonical 8-column VCF v4.3 table header (`#CHROM`, `POS`, `ID`, `REF`, `ALT`,
@@ -546,22 +549,21 @@ class VcfWriter(_BaseVcf, TsvWriter[Variant, Variants]):
         na_rep: bytes | str = b".",
         float_precision: int = 2,
     ) -> None:
-        r"""Initialize the stateful VCF v4.3 stream writer.
+        r"""Initialize the stateful [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) v4.3 stream writer.
 
         Args:
             handle: Open writable binary stream for formatted VCF output.
-            seqs: Optional reference [`Seqs`][baclib.seq.models.Seqs] batch used to emit
-                `##contig` header lines, map `seq_indices` to `#CHROM`, and supply true
-                reference anchor bases for indels.
-            contig_ids: Optional fallback sequence of contig names used when `seqs` is `None`
-                (defaults to `contig_1`, `contig_2`, ... if neither `seqs` nor `contig_ids` is
-                provided).
-            include_header: When `True`, emit VCF v4.3 meta-headers and the `#CHROM` header row
-                once before the first record.
-            columns: Optional ordered subset of VCF column names to emit.
-            sep: Column delimiter bytes or UTF-8 string (defaults to `b"\t"`).
-            na_rep: Missing-value placeholder token (defaults to `b"."`).
-            float_precision: Decimal precision for `QUAL` formatting (defaults to `2`).
+            seqs: Reference [`Seqs`][baclib.seq.models.Seqs] batch used to emit `##contig`
+                header lines, map `seq_indices` to `#CHROM`, and supply true reference anchor
+                bases for indels.
+            contig_ids: Fallback sequence of contig names used when `seqs` is `None`
+                (`contig_1`, `contig_2`, ... are synthesized if neither is provided).
+            include_header: Emit VCF v4.3 meta-headers and the `#CHROM` header row once before
+                the first record.
+            columns: Ordered subset of VCF column names to emit.
+            sep: Column delimiter.
+            na_rep: Missing-value placeholder token.
+            float_precision: Decimal precision for `QUAL` formatting.
         """
         self._seqs = seqs
         self._contig_ids: Types.BytesArray | None = (

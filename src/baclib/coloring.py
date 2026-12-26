@@ -1,31 +1,29 @@
 r"""Interned colour-set tables (`ColorSets`), reusable `ColoredBase` mixin, and weighted `EquivalenceClasses`.
 
-Across pangenomics, millions of genomic items (k-mer seeds, sketches,
-unitigs, or gene nodes) map onto a much smaller family of $K \ll N$ distinct subsets of
-$C$ discrete reference colours. Storing each unique
-sorted subset once in a contiguous [`RaggedBatch`][baclib.struct.RaggedBatch] table
-([`ColorSets`][baclib.coloring.ColorSets]) and indexing items via compact `uint32`
-`color_ids` eliminates redundant membership storage and turns per-item set operations into
-cache-friendly $O(K + \text{nnz})$ passes.
+Across pangenomics, millions of genomic items ([k-mer](https://en.wikipedia.org/wiki/K-mer) seeds,
+sketches, unitigs, or gene nodes) map onto a much smaller family of $K \ll N$ distinct subsets of
+$C$ discrete reference colours. Storing each unique sorted subset once in a contiguous
+[`RaggedBatch`][baclib.struct.RaggedBatch] table ([`ColorSets`][baclib.coloring.ColorSets]) and
+indexing items via compact `color_ids` avoids redundant membership storage and turns per-item set
+operations into $O(K + \text{nnz})$ passes.
 
 This module provides three composable primitives:
 
 - **[`ColorSets`][baclib.coloring.ColorSets]** / **[`ColorSet`][baclib.coloring.ColorSet]**:
-  deduplicated sorted `int32` color-set rows with optional `names` (`BytesArray`) and
-  zero-copy conversion to binary [`CSRMatrix`][baclib.math.sparse.CSRMatrix] via
-  [`to_csr`][baclib.coloring.ColorSets.to_csr], backed by a flat-arena Rust interner.
+  deduplicated sorted color-set rows with optional `names` and zero-copy conversion to a binary
+  [Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+  [`CSRMatrix`][baclib.math.sparse.CSRMatrix] via [`to_csr`][baclib.coloring.ColorSets.to_csr],
+  backed by a flat-arena [Rust](https://www.rust-lang.org/) interner.
 - **[`ColoredBase`][baclib.coloring.ColoredBase]**:
   zero-slot (`__slots__ = ()`) mixin registering `_shared_fields = ("color_sets",)` across
   `Batch`, `RaggedBatch`, and `Graphs` containers (`ColoredSeeds`, `ColoredSketches`,
-  `Assemblies`, `Genomes`, and custom downstream graphs), exposing unified `.is_colored`,
-  `.num_colors`, `.color_names`, `.active_color_ids`, `.item_colors`, `.color_counts()`,
-  and `.color_matrix()`.
+  `Assemblies`, `Genomes`, and custom downstream graphs), exposing `.is_colored`, `.num_colors`,
+  `.color_names`, `.active_color_ids`, `.item_colors`, `.color_counts()`, and `.color_matrix()`.
 - **[`EquivalenceClasses`][baclib.coloring.EquivalenceClasses]** /
   **[`EquivalenceClass`][baclib.coloring.EquivalenceClass]**:
-  subclass of [`ColorSets`][baclib.coloring.ColorSets] annotating each compatible target
-  color set with an observed read/template multiplicity `counts` (`float64`), supporting
-  streaming chunk reduction via [`merge`][baclib.coloring.EquivalenceClasses.merge] and
-  direct sparse mixture deconvolution via
+  subclass of [`ColorSets`][baclib.coloring.ColorSets] annotating each compatible target color set
+  with an observed read or template multiplicity `counts`, supporting streaming chunk reduction via
+  [`merge`][baclib.coloring.EquivalenceClasses.merge] and sparse mixture deconvolution via
   [`deconvolve`][baclib.coloring.EquivalenceClasses.deconvolve].
 
 Examples:
@@ -64,7 +62,7 @@ from baclib.types import Types
 
 # Color-Set Ragged Container -------------------------------------------------------------------------------------------
 class ColorSet[B: ColorSets[Any] = Any](View[B]):
-    r"""Zero-copy scalar cursor over one sorted `int32` color subset in [`ColorSets`][baclib.coloring.ColorSets]."""
+    r"""Zero-copy scalar cursor over one sorted color subset in [`ColorSets`][baclib.coloring.ColorSets]."""
 
     __slots__ = ()
     _batch: B
@@ -91,7 +89,7 @@ class ColorSet[B: ColorSets[Any] = Any](View[B]):
 
     @property
     def colors(self) -> Types.Int32Array:
-        r"""Zero-copy 1D sorted `int32` slice of color indices in this subset."""
+        r"""Zero-copy sorted slice of color indices in this subset."""
         off = int(self._batch.offsets[self._index])
         return self._batch.colors[off : off + int(self._batch.lengths[self._index])]
 
@@ -101,18 +99,18 @@ class ColorSet[B: ColorSets[Any] = Any](View[B]):
 
 
 class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
-    r"""Ragged Structure-of-Arrays (SoA) table of deduplicated sorted `int32` color subsets.
+    r"""Ragged [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) table of deduplicated sorted color subsets.
 
-    Stores $K$ variable-length sorted color sets contiguously in `colors` (`int32`) indexed by
-    `offsets` and `lengths`, paired with shared 1-element `meta` (`[num_colors]`) and optional
-    fixed-width `names` (`BytesArray`) naming colors `0 .. num_colors - 1`.
+    Stores $K$ variable-length sorted color sets contiguously in `colors` indexed by `offsets` and
+    `lengths`, paired with shared 1-element `meta` (`[num_colors]`) and optional fixed-width
+    `names` naming colors 0 to `num_colors - 1`.
 
     Attributes:
-        colors: Flat 1D `int32` tape of sorted non-negative color IDs per color set.
-        offsets: 1D `int32` start offsets per color set into `colors`.
-        lengths: 1D `int32` cardinalities per color set.
-        meta: Shared 1-element `int32` array storing `[num_colors]`.
-        names: Optional shared fixed-width `BytesArray` of length `0` or `num_colors`.
+        colors: Flat tape of sorted non-negative color IDs across all color sets.
+        offsets: Zero-based start offsets into `colors` for each color set.
+        lengths: Cardinalities of each color set.
+        meta: Shared 1-element array storing `[num_colors]`.
+        names: Optional shared fixed-width byte names of length 0 or `num_colors`.
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("colors",)
@@ -171,13 +169,13 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
 
     @property
     def active_colors(self) -> Types.Int32Array:
-        r"""Active 1D `int32` color tape spanning `self.active_bounds`."""
+        r"""Active color tape spanning `self.active_bounds`."""
         s, e = self.active_bounds
         return self.colors[s:e]
 
     @property
     def indptr(self) -> Types.Int32Array:
-        r"""1D `int32` CSR row-pointer array of length `len(self) + 1` starting at `0`."""
+        r"""[Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) row-pointer array of length `len(self) + 1` starting at 0."""
         if len(self) == 0:
             return Types.ZERO_INDPTR_I32
         out = np.empty(len(self) + 1, dtype=np.int32)
@@ -186,7 +184,7 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
         return out
 
     def with_names(self, names: Sequence[bytes | str] | Types.BytesArray) -> Self:
-        r"""Return a copy attaching fixed-width ASCII/UTF-8 `names` to colors `0 .. num_colors - 1`."""
+        r"""Return a copy attaching fixed-width ASCII/UTF-8 `names` to colors 0 to `num_colors - 1`."""
         arr, eff_nc = self._coerce_names(names, self.num_colors)
         return self.replace(meta=np.array([eff_nc], dtype=np.int32), names=arr)
 
@@ -194,15 +192,15 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
         r"""Convert this color-set table to a `(len(self), num_colors)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
 
         Args:
-            values: Optional 1D `float64` weight array of length `self.total_elements`;
-                defaults to binary indicators (`1.0`).
+            values: Optional weight array of length `self.total_elements`. When `None`, binary
+                indicators (1.0) are used.
 
         Returns:
             Sparse [`CSRMatrix`][baclib.math.sparse.CSRMatrix] whose row $k$ carries the color
             indices of `self[k]`.
 
         Raises:
-            ValueError: If `values` is supplied with length differing from `self.total_elements`.
+            ValueError: If `values` length differs from `self.total_elements`.
         """
         n_rows, n_cols = len(self), self.num_colors
         if n_rows == 0 or n_cols == 0:
@@ -226,11 +224,11 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
         r"""Wrap the row support of a [`CSRMatrix`][baclib.math.sparse.CSRMatrix] as a `ColorSets` batch.
 
         Args:
-            csr: Source [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of shape `(K, C)`.
-            names: Optional color names of length `C`.
+            csr: Source [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of shape $(K, C)$.
+            names: Optional color names of length $C$.
 
         Returns:
-            A [`ColorSets`][baclib.coloring.ColorSets] batch sharing `csr.indices` zero-copy.
+            [`ColorSets`][baclib.coloring.ColorSets] batch sharing `csr.indices` zero-copy.
         """
         arr_names, eff_nc = cls._coerce_names(names, int(csr.n_cols))
         if csr.n_rows == 0:
@@ -253,7 +251,7 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
         num_colors: int | None = None,
         names: Sequence[bytes | str] | Types.BytesArray | None = None,
     ) -> tuple[Types.UInt32Array, ColorSets]:
-        r"""Sort, deduplicate, and intern a sequence of integer color lists in Rust.
+        r"""Sort, deduplicate, and intern a sequence of integer color lists in [Rust](https://www.rust-lang.org/).
 
         Args:
             sets: Per-item color lists (unsorted or duplicate entries are normalized).
@@ -261,8 +259,8 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
             names: Optional color names of length $C$.
 
         Returns:
-            Tuple `(color_ids, color_sets)` where `color_ids` is a `uint32` array of length
-            `len(sets)` indexing rows of deduplicated `color_sets`.
+            Tuple `(color_ids, color_sets)` where `color_ids` has length `len(sets)` indexing rows
+            of deduplicated `color_sets`.
         """
         min_nc = 0 if num_colors is None else max(0, int(num_colors))
         arr_names, min_nc = cls._coerce_names(names, min_nc)
@@ -296,9 +294,9 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
         r"""Intern `(item_id, color_id)` pairs into per-item `color_ids` and deduplicated `ColorSets` in $O(N + M)$ time.
 
         Args:
-            item_ids: 0-based item/node/seed indices.
-            colors: 0-based non-negative color indices paired 1-to-1 with `item_ids`.
-            n_items: Total number of items $N$ (`max(item_ids) + 1` when omitted).
+            item_ids: Zero-based item, node, or seed indices.
+            colors: Zero-based non-negative color indices paired 1-to-1 with `item_ids`.
+            n_items: Total number of items $N$ (`max(item_ids) + 1` when `None`).
             num_colors: Optional minimum total color count $C$.
             names: Optional color names of length $C$.
 
@@ -332,9 +330,9 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
 class ColoredBase:
     r"""Zero-slot (`__slots__ = ()`) mixin equipping `Batch`, `RaggedBatch`, and `Graphs` containers with interned colors.
 
-    Subclasses pair a `uint32` `color_ids` column (stored per record on a `Batch`, per ragged
-    element in `_ragged_fields`, or per graph vertex in `_node_fields`) with a batch-wide
-    shared [`ColorSets`][baclib.coloring.ColorSets] table registered automatically via
+    Subclasses pair a `color_ids` column (per record on a `Batch`, per ragged element in
+    `_ragged_fields`, or per graph vertex in `_node_fields`) with a batch-wide shared
+    [`ColorSets`][baclib.coloring.ColorSets] table registered via
     `_shared_fields = ("color_sets",)`.
     """
 
@@ -343,7 +341,7 @@ class ColoredBase:
 
     @property
     def color_ids(self) -> Types.UInt32Array:
-        r"""1D `uint32` array mapping each item/element/node to a row of `color_sets`."""
+        r"""Per-item indices into rows of `color_sets`."""
         raise NotImplementedError
 
     @property
@@ -363,12 +361,12 @@ class ColoredBase:
 
     @property
     def color_names(self) -> Types.BytesArray:
-        r"""Optional fixed-width `BytesArray` naming colors `0 .. num_colors - 1`."""
+        r"""Optional fixed-width byte names for colors 0 to `num_colors - 1`."""
         return self.color_sets.names
 
     @property
     def active_color_ids(self) -> Types.UInt32Array:
-        r"""Active `uint32` slice of `color_ids` respecting `RaggedBatch.active_bounds` or `Graphs.node_offsets`."""
+        r"""Active slice of `color_ids` respecting `RaggedBatch.active_bounds` or `Graphs.node_offsets`."""
         cids = self.color_ids
         if len(cids) == 0:
             return Types.EMPTY_U32
@@ -393,11 +391,11 @@ class ColoredBase:
     def color_counts(self) -> Types.UInt32Array:
         r"""Count how many active items carry each color $c \in [0, C)$ in $O(N + \text{nnz}_{\text{classes}})$ time.
 
-        Aggregates `active_color_ids` multiplicities across deduplicated color-set classes
-        first so millions of items sharing a few hundred color classes collapse in one pass.
+        Aggregates `active_color_ids` multiplicities across deduplicated color-set classes first so
+        items sharing a color class collapse in one pass.
 
         Returns:
-            1D `uint32` array of length `self.num_colors` (empty when uncolored).
+            Array of length `self.num_colors` giving item counts per color (empty when uncolored).
         """
         if not self.is_colored:
             return Types.EMPTY_U32
@@ -461,17 +459,17 @@ class EquivalenceClass(ColorSet["EquivalenceClasses"]):
 class EquivalenceClasses(ColorSets[EquivalenceClass]):
     r"""Ragged table of deduplicated target compatibility sets paired with observed read/template counts.
 
-    Subclasses [`ColorSets`][baclib.coloring.ColorSets] by adding a per-row `counts` (`float64`)
-    vector and shared `query_meta` (`[n_queries, n_mapped]`). Produced by
+    Subclasses [`ColorSets`][baclib.coloring.ColorSets] by adding a per-row `counts` vector and
+    shared `query_meta` (`[n_queries, n_mapped]`). Produced by
     [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner] and
     [`ColoredSketches.pseudoalign`][baclib.seq.kmers.sketches.ColoredSketches.pseudoalign],
-    coalesced across streamed FASTQ chunks via [`merge`][baclib.coloring.EquivalenceClasses.merge],
-    and deconvolved directly into locus/strain proportions via
-    [`deconvolve`][baclib.coloring.EquivalenceClasses.deconvolve].
+    coalesced across streamed [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) chunks via
+    [`merge`][baclib.coloring.EquivalenceClasses.merge], and deconvolved into locus or strain
+    proportions via [`deconvolve`][baclib.coloring.EquivalenceClasses.deconvolve].
 
     Attributes:
-        counts: 1D `float64` observed query/read multiplicity per equivalence class.
-        query_meta: Shared 2-element `uint64` array storing `[n_queries, n_mapped]`.
+        counts: Observed query or read multiplicity per equivalence class.
+        query_meta: Shared 2-element array storing `[n_queries, n_mapped]`.
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("colors",)
@@ -506,7 +504,7 @@ class EquivalenceClasses(ColorSets[EquivalenceClass]):
 
     @property
     def mapping_rate(self) -> float:
-        r"""Fraction of input queries that mapped (`n_mapped / n_queries`, or `0.0` when empty)."""
+        r"""Fraction of input queries that mapped (`n_mapped / n_queries`, or 0.0 when empty)."""
         return 0.0 if self.n_queries == 0 else float(self.n_mapped) / float(self.n_queries)
 
     @property
@@ -516,14 +514,13 @@ class EquivalenceClasses(ColorSets[EquivalenceClass]):
 
     @classmethod
     def merge(cls, batches: Iterable[Self]) -> Self:
-        r"""Coalesce multiple `EquivalenceClasses` chunks (e.g. from `.stream(...)`) in $O(\text{nnz})$ Rust time.
+        r"""Coalesce multiple `EquivalenceClasses` chunks (for example from `.stream(...)`) in $O(\text{nnz})$ [Rust](https://www.rust-lang.org/) time.
 
         Identical target color subsets across chunks are merged into one row with summed
         `counts`, while `n_queries` and `n_mapped` accumulate across all input chunks.
 
         Args:
-            batches: Iterable of [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses]
-                batches referencing the same target color index.
+            batches: Equivalence-class batches referencing the same target color index.
 
         Returns:
             Single deduplicated [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses]
@@ -582,15 +579,19 @@ class EquivalenceClasses(ColorSets[EquivalenceClass]):
         Args:
             col_weights: Optional positive per-target exposure weights (such as effective locus
                 lengths or indexed seed counts).
-            prior: Symmetric Dirichlet concentration parameter $\alpha > 0$.
-            solver: Inference method, `"em"` (SQUAREM Poisson/Multinomial EM, default) or `"vb"`
-                (sparse Dirichlet Variational Bayes).
-            max_iter: Maximum EM/VB iterations per fit.
+            prior: Symmetric [Dirichlet](https://en.wikipedia.org/wiki/Dirichlet_distribution)
+                concentration parameter $\alpha > 0$.
+            solver: Inference method: SQUAREM
+                [EM](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm) or
+                sparse Dirichlet
+                [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods).
+            max_iter: Maximum solver iterations per fit.
             tol: Convergence tolerance on mixture weights.
             min_weight: Post-convergence sparsity floor zeroing negligible non-essential targets.
             min_llr: Minimum log-likelihood (or ELBO) drop required to keep a non-essential component.
-            bic_prune: When `True`, apply block-local $\Delta\text{BIC}$ backward elimination to prune
-                redundant mosaic components lacking exclusive support.
+            bic_prune: When `True`, apply block-local
+                [BIC](https://en.wikipedia.org/wiki/Bayesian_information_criterion) backward
+                elimination to prune redundant mosaic components lacking exclusive support.
 
         Returns:
             Immutable [`DeconvolutionResult`][baclib.math.decomposition.DeconvolutionResult].

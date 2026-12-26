@@ -1,22 +1,21 @@
 r"""Phylogenetic distance-matrix tree inference (`UPGMA`, `NeighborJoining`) and tree comparison (`RobinsonFoulds`).
 
-This module provides Rayon-parallelized [`Tool`][baclib.pipeline.Tool] engines that
-reconstruct bacterial core-genome, k-mer-sketch, or gene-family phylogenies from
-[`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] and quantify topological
-concordance across [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batches:
+Provides [Rayon](https://github.com/rayon-rs/rayon)-parallelized [`Tool`][baclib.pipeline.Tool]
+engines that reconstruct phylogenies from [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices]
+and measure topological concordance across [`PhyloTrees`][baclib.phylo.models.PhyloTrees]:
 
-- **[`UPGMA`][baclib.phylo.inference.UPGMA]**: Unweighted Pair Group Method with
-  Arithmetic Mean (Sokal & Michener, 1958) constructing molecular-clock ultrametric trees
-  in $O(N^2)$ time per matrix.
-- **[`NeighborJoining`][baclib.phylo.inference.NeighborJoining]**: Saitou–Nei
-  Neighbor-Joining (Saitou & Nei, 1987) reconstructing additive evolutionary trees under
-  unequal branch rates via the $Q$-criterion
-  $Q_{ij} = (n - 2) d_{ij} - \sum_k d_{ik} - \sum_k d_{jk}$ in $O(N^3)$ time per matrix,
-  with optional automatic midpoint rerooting.
-- **[`RobinsonFoulds`][baclib.phylo.inference.RobinsonFoulds]**: $O(N)$ postorder
-  128-bit SplitMix64 Zobrist clade-bipartition hashing (Robinson & Foulds, 1981;
-  Pattengale et al., 2007) computing rooted or unrooted symmetric split differences
-  $d_{\text{RF}}(T_1, T_2) = |B(T_1) \triangle B(T_2)|$ across gene-tree forests and
+- **[`UPGMA`][baclib.phylo.inference.UPGMA]**: [UPGMA](https://en.wikipedia.org/wiki/UPGMA)
+  (Sokal & Michener, 1958) constructing molecular-clock ultrametric trees in $O(N^2)$ time
+  per matrix.
+- **[`NeighborJoining`][baclib.phylo.inference.NeighborJoining]**: Saitou-Nei
+  [Neighbor joining](https://en.wikipedia.org/wiki/Neighbor_joining) (Saitou & Nei, 1987)
+  reconstructing additive evolutionary trees under unequal branch rates in $O(N^3)$ time
+  per matrix, with optional midpoint rerooting.
+- **[`RobinsonFoulds`][baclib.phylo.inference.RobinsonFoulds]**: $O(N)$ postorder 128-bit
+  SplitMix64 [Zobrist](https://en.wikipedia.org/wiki/Zobrist_hashing) clade-bipartition
+  hashing for the [Robinson-Foulds metric](https://en.wikipedia.org/wiki/Robinson%E2%80%93Foulds_metric)
+  (Robinson & Foulds, 1981; Pattengale et al., 2007), computing rooted or unrooted
+  symmetric split differences $|B(T_1) \triangle B(T_2)|$ across gene-tree forests and
   bootstrap replicates.
 
 Examples:
@@ -53,18 +52,18 @@ from baclib.pipeline import Tool
 
 
 class TreeInferrer(Tool[DistanceMatrices, PhyloTrees], ABC):
-    r"""Abstract Rayon-batched distance-matrix phylogenetic inference engine producing [`PhyloTrees`][baclib.phylo.models.PhyloTrees].
+    """Abstract [Rayon](https://github.com/rayon-rs/rayon)-batched distance-matrix phylogenetic inference engine producing [`PhyloTrees`][baclib.phylo.models.PhyloTrees].
 
     Subclasses consume a [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] batch
-    (dense or sparse upper-triangular `float64` pairwise distances) and reconstruct one
+    (dense or sparse upper-triangular pairwise distances) and reconstruct one
     [`PhyloTree`][baclib.phylo.models.PhyloTree] per matrix in parallel, preserving leaf
     `taxon_ids` and `ranks`.
 
     Attributes:
         missing_distance: Optional non-negative fallback distance imputed for structurally
             absent off-diagonal pairs in sparse distance matrices. When `None`, missing
-            pairs default to the maximum observed finite distance in that matrix (or `0.0`
-            if none exist).
+            pairs use the maximum observed finite distance in that matrix (or 0.0 if none
+            exist).
     """
 
     streamable: ClassVar[bool] = True
@@ -91,25 +90,18 @@ class TreeInferrer(Tool[DistanceMatrices, PhyloTrees], ABC):
 
 
 class UPGMA(TreeInferrer):
-    r"""Unweighted Pair Group Method with Arithmetic Mean (UPGMA) ultrametric tree inference engine.
+    r"""[UPGMA](https://en.wikipedia.org/wiki/UPGMA) ultrametric phylogenetic tree inference engine.
 
     Performs agglomerative average-linkage hierarchical clustering (Sokal & Michener,
-    1958) on each $N \times N$ distance matrix in $O(N^2)$ time per matrix. At each merge
-    of the closest clusters $(C_a, C_b)$, creates a parent node $u$ at ultrametric height
-    $h(u) = \max\!\left(\frac{1}{2} d(C_a, C_b),\, h(a),\, h(b)\right)$ with branch
-    lengths $\ell(c) = h(u) - h(c)$ and updates inter-cluster distances by size-weighted
-    arithmetic mean:
-
-    $$d(C_a \cup C_b, C_k) = \frac{|C_a|\, d(C_a, C_k) + |C_b|\, d(C_b, C_k)}{|C_a| + |C_b|}.$$
-
-    Well suited for rapid ultrametric clustering of Mash/ANI genome distances and
-    whole-genome MLST allelic profiles when evolutionary rates are approximately
-    clock-like.
+    1958) on each $N \times N$ distance matrix in $O(N^2)$ time per matrix, merging the
+    closest cluster pair $(C_a, C_b)$ at ultrametric height
+    $\max(\frac{1}{2} d(C_a, C_b), h(a), h(b))$ and updating inter-cluster distances by
+    cluster-size-weighted arithmetic mean.
 
     References:
-        Sokal, R. R., & Michener, C. D. (1958). A statistical method for evaluating
-        systematic relationships. *University of Kansas Science Bulletin*, 38(22),
-        1409–1438.
+        - Sokal, R. R., & Michener, C. D. (1958). A statistical method for evaluating
+          systematic relationships. *University of Kansas Science Bulletin*, 38(22),
+          1409-1438.
 
     Examples:
         ```python
@@ -125,11 +117,13 @@ class UPGMA(TreeInferrer):
     """
 
     def __call__(self, distances: DistanceMatrices, /) -> PhyloTrees:
-        r"""Reconstruct ultrametric [`PhyloTrees`][baclib.phylo.models.PhyloTrees] from `distances` via Rayon-batched UPGMA.
+        r"""Reconstruct ultrametric [`PhyloTrees`][baclib.phylo.models.PhyloTrees] from `distances` via [Rayon](https://github.com/rayon-rs/rayon)-batched [UPGMA](https://en.wikipedia.org/wiki/UPGMA).
 
-        Processes every matrix in `distances` concurrently across Rayon threads,
-        imputing any unobserved sparse pairs using `self.missing_distance` and packing the
-        resulting $2N - 1$ node binary trees into one CSR batch.
+        Processes every matrix in `distances` concurrently across Rayon threads, imputing
+        unobserved sparse pairs using `self.missing_distance` and packing the resulting
+        $2N - 1$ node binary trees into one
+        [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+        batch.
 
         Args:
             distances: Input [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices]
@@ -164,32 +158,22 @@ class UPGMA(TreeInferrer):
 
 
 class NeighborJoining(TreeInferrer):
-    r"""Saitou–Nei Neighbor-Joining additive phylogenetic tree inference engine.
+    r"""Saitou-Nei [Neighbor joining](https://en.wikipedia.org/wiki/Neighbor_joining) additive phylogenetic tree inference engine.
 
     Reconstructs additive evolutionary trees under heterogeneous substitution rates
-    (Saitou & Nei, 1987) in $O(N^3)$ time per $N \times N$ matrix. At each step with $n$
-    active taxa and net divergences $r_i = \sum_{k \neq i} d_{ik}$, selects the pair
-    $(i, j)$ minimizing the $Q$-criterion:
-
-    $$Q_{ij} = (n - 2)\, d_{ij} - r_i - r_j,$$
-
-    joins them under a new ancestor $u$ with non-negative clamped branch lengths and
-    updated additive distances:
-
-    $$\ell_i = \max\!\left(0,\; \frac{1}{2} d_{ij} + \frac{r_i - r_j}{2(n - 2)}\right), \quad \ell_j = \max(0,\, d_{ij} - \ell_i), \quad d_{uk} = \max\!\left(0,\; \frac{1}{2}(d_{ik} + d_{jk} - d_{ij})\right).$$
-
-    When `root_midpoint=True` (default), each inferred tree is automatically midpoint-rooted
-    along its longest patristic diameter. Ideal for core-genome SNP and aligned-gene
-    phylogenies where branch lengths vary across bacterial clades.
+    (Saitou & Nei, 1987) in $O(N^3)$ time per $N \times N$ matrix, iteratively joining the
+    active pair minimizing the Saitou-Nei $Q$-criterion with non-negative clamped branch
+    lengths. When `root_midpoint=True`, each inferred tree is midpoint-rooted along its
+    longest patristic diameter.
 
     Attributes:
         root_midpoint: When `True`, midpoint-root every reconstructed tree with more than
             2 vertices; when `False`, retain the arbitrary final-join root.
 
     References:
-        Saitou, N., & Nei, M. (1987). The neighbor-joining method: a new method for
-        reconstructing phylogenetic trees. *Molecular Biology and Evolution*, 4(4),
-        406–425.
+        - Saitou, N., & Nei, M. (1987). The neighbor-joining method: a new method for
+          reconstructing phylogenetic trees. *Molecular Biology and Evolution*, 4(4),
+          406-425.
 
     Examples:
         ```python
@@ -214,11 +198,12 @@ class NeighborJoining(TreeInferrer):
     root_midpoint: bool = True
 
     def __call__(self, distances: DistanceMatrices, /) -> PhyloTrees:
-        r"""Reconstruct additive [`PhyloTrees`][baclib.phylo.models.PhyloTrees] from `distances` via Rayon-batched Neighbor-Joining.
+        """Reconstruct additive [`PhyloTrees`][baclib.phylo.models.PhyloTrees] from `distances` via [Rayon](https://github.com/rayon-rs/rayon)-batched [Neighbor joining](https://en.wikipedia.org/wiki/Neighbor_joining).
 
-        Reconstructs one additive tree per matrix in `distances` concurrently in Rust,
-        imputing missing sparse pairs from `self.missing_distance` and applying midpoint
-        rerooting when `self.root_midpoint=True`.
+        Reconstructs one additive tree per matrix in `distances` concurrently in
+        [Rust](https://www.rust-lang.org/), imputing missing sparse pairs from
+        `self.missing_distance` and applying midpoint rerooting when
+        `self.root_midpoint=True`.
 
         Args:
             distances: Input [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices]
@@ -254,37 +239,29 @@ class NeighborJoining(TreeInferrer):
 
 
 class RobinsonFoulds(Tool[PhyloTrees, DistanceMatrices]):
-    r"""$O(N)$ 128-bit Zobrist-hashed Robinson–Foulds tree distance engine over [`PhyloTrees`][baclib.phylo.models.PhyloTrees].
+    r"""$O(N)$ 128-bit [Zobrist](https://en.wikipedia.org/wiki/Zobrist_hashing)-hashed [Robinson-Foulds metric](https://en.wikipedia.org/wiki/Robinson%E2%80%93Foulds_metric) engine over [`PhyloTrees`][baclib.phylo.models.PhyloTrees].
 
-    Computes the symmetric clade-bipartition difference between phylogenetic trees
-    restricted to their shared leaf `taxon_ids` (Robinson & Foulds, 1981). Each shared
-    leaf `taxon_id` is assigned an independent 128-bit SplitMix64 Zobrist fingerprint, and
-    every internal clade's bipartition hash is accumulated in a single $O(N)$ postorder
-    XOR sweep (Pattengale et al., 2007), comparing sorted split sets in linear time without
-    materializing bitsets:
-
-    $$d_{\text{RF}}(T_1, T_2) = |B(T_1) \triangle B(T_2)| = |B(T_1)| + |B(T_2)| - 2\,|B(T_1) \cap B(T_2)|.$$
-
-    When `normalize=True`, divides by the total number of non-trivial splits
-    $|B(T_1)| + |B(T_2)|$ so $d_{\text{RF}}^{\text{norm}} \in [0, 1]$. Useful for
-    quantifying gene-tree vs. species-tree discordance (horizontal gene transfer or
-    recombination across loci such as `dnaA`, `recA`, and `wzy`) and comparing bootstrap
-    tree replicates.
+    Computes the symmetric clade-bipartition difference $|B(T_1) \triangle B(T_2)|$
+    between phylogenetic trees restricted to their shared leaf `taxon_ids` (Robinson &
+    Foulds, 1981). Each shared leaf `taxon_id` receives a 128-bit SplitMix64 Zobrist
+    fingerprint, and internal clade hashes are accumulated in a single $O(N)$ postorder
+    XOR sweep (Pattengale et al., 2007) without materializing bitsets. Useful for
+    measuring gene-tree versus species-tree discordance (across loci such as dnaA, recA,
+    and wzy) and comparing bootstrap replicates.
 
     Attributes:
         normalize: When `True`, normalize symmetric differences to $[0, 1]$ by dividing by
-            $|B(T_1)| + |B(T_2)|$ (`0.0` when neither tree has non-trivial splits).
+            $|B(T_1)| + |B(T_2)|$ (0.0 when neither tree has non-trivial splits).
         unrooted: When `True`, canonicalize each split against its complement
             $h \mapsto \min(h,\, h_{\text{all}} \oplus h)$ so distance depends solely on
             unrooted bipartitions; when `False`, compare rooted clades.
 
     References:
-        Robinson, D. F., & Foulds, L. R. (1981). Comparison of phylogenetic trees.
-        *Mathematical Biosciences*, 53(1–2), 131–147.
-
-        Pattengale, N. D., Gottlieb, E. J., & Moret, B. M. E. (2007). Efficiently
-        computing the Robinson–Foulds metric. *Journal of Computational Biology*, 14(6),
-        724–735.
+        - Robinson, D. F., & Foulds, L. R. (1981). Comparison of phylogenetic trees.
+          *Mathematical Biosciences*, 53(1-2), 131-147.
+        - Pattengale, N. D., Gottlieb, E. J., & Moret, B. M. E. (2007). Efficiently
+          computing the Robinson-Foulds metric. *Journal of Computational Biology*, 14(6),
+          724-735.
 
     Examples:
         ```python
@@ -306,7 +283,7 @@ class RobinsonFoulds(Tool[PhyloTrees, DistanceMatrices]):
     unrooted: bool = False
 
     def pair_distance(self, tree_a: PhyloTree, tree_b: PhyloTree) -> float:
-        r"""Compute the scalar Robinson–Foulds distance between `tree_a` and `tree_b`.
+        r"""Compute the scalar [Robinson-Foulds](https://en.wikipedia.org/wiki/Robinson%E2%80%93Foulds_metric) distance between `tree_a` and `tree_b`.
 
         Restricts both trees automatically to their shared leaf `taxon_ids` and evaluates
         rooted or unrooted clade symmetric difference in $O(N \log N)$ time.
@@ -316,8 +293,7 @@ class RobinsonFoulds(Tool[PhyloTrees, DistanceMatrices]):
             tree_b: Second [`PhyloTree`][baclib.phylo.models.PhyloTree] cursor.
 
         Returns:
-            Non-negative `float` Robinson–Foulds distance (in `[0.0, 1.0]` when
-            `self.normalize=True`).
+            Non-negative Robinson-Foulds distance (in $[0, 1]$ when `self.normalize=True`).
         """
         bx, by = tree_a.to_batch(), tree_b.to_batch()
         mat = NativePhylo.robinson_foulds(
@@ -337,17 +313,18 @@ class RobinsonFoulds(Tool[PhyloTrees, DistanceMatrices]):
         return float(mat[0, 0])
 
     def __call__(self, trees: PhyloTrees, /) -> DistanceMatrices:
-        r"""Compute the all-pairs Robinson–Foulds [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] batch across `trees`.
+        r"""Compute the all-pairs [Robinson-Foulds](https://en.wikipedia.org/wiki/Robinson%E2%80%93Foulds_metric) [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] batch across `trees`.
 
-        Evaluates all $\binom{M}{2}$ pairwise Robinson–Foulds distances among $M$ trees
-        in `trees` concurrently across Rayon threads using 128-bit Zobrist split hashes.
+        Evaluates all $\binom{M}{2}$ pairwise Robinson-Foulds distances among $M$ trees
+        in `trees` concurrently across [Rayon](https://github.com/rayon-rs/rayon) threads
+        using 128-bit [Zobrist](https://en.wikipedia.org/wiki/Zobrist_hashing) split hashes.
 
         Args:
             trees: Input [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batch of $M$ trees.
 
         Returns:
             1-matrix [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] batch
-            encoding the symmetric `(M, M)` Robinson–Foulds distance matrix (or
+            encoding the symmetric `(M, M)` Robinson-Foulds distance matrix (or
             `DistanceMatrices.empty()` when `trees` is empty).
 
         Examples:

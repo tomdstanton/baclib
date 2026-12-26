@@ -1,42 +1,30 @@
-r"""Recursive split-rotation (`srol`) rolling hashers for nucleotide and protein sequences.
+r"""Recursive split-rotation rolling hashers for nucleotide and protein sequences.
 
-Fixed bit-packing inside a 64-bit machine word limits 2-bit DNA $k$-mers to $k \le 32$ and 5-bit
-amino-acid $k$-mers to $k \le 12$. This module provides stateless, table-driven rolling hashers
-([`NtHash2`][baclib.seq.hashing.NtHash2] and [`AAHash`][baclib.seq.hashing.AAHash]) that lift that
-limit by evaluating 64-bit cyclic hashes in $O(1)$ amortized bitwise operations per sliding base
-via an L1-resident 256-entry seed lookup table (`seed_lut`).
+Fixed bit-packing inside a 64-bit word limits 2-bit DNA [k-mers](https://en.wikipedia.org/wiki/K-mer)
+to $k \le 32$ and 5-bit amino-acid k-mers to $k \le 12$. This module provides stateless, table-driven
+rolling hashers ([`NtHash2`][baclib.seq.hashing.NtHash2] and [`AAHash`][baclib.seq.hashing.AAHash])
+that lift that limit by evaluating 64-bit cyclic hashes in $O(1)$ amortized bitwise operations per
+sliding symbol via a 256-entry [lookup table](https://en.wikipedia.org/wiki/Lookup_table)
+(`seed_lut`).
 
-In microbial genomics, draft bacterial assemblies consist of unoriented contigs and circular
-chromosomes/plasmids whose genes appear on either strand. Canonical rolling hashing maps any
-$k$-mer $w$ and its reverse complement $\bar{w}$ to the exact same 64-bit digest, enabling
-strand-agnostic MinHash/FracMinHash sketching, Bloom-filter containment queries, and minimizer
-indexing across thousands of assemblies. For protein homology search across divergent bacterial
-genera, multi-level [`AAHash`][baclib.seq.hashing.AAHash] merges evolutionarily conservative
-amino-acid substitutions into shared seed equivalence classes before hashing.
+Canonical nucleotide rolling hashing maps any k-mer and its reverse complement to the same 64-bit
+digest, supporting strand-agnostic [MinHash](https://en.wikipedia.org/wiki/MinHash) and FracMinHash
+sketching, [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) containment queries, and
+minimizer indexing across unoriented contigs. For protein homology search, multi-level
+[`AAHash`][baclib.seq.hashing.AAHash] merges conservative amino-acid substitutions into shared seed
+equivalence classes before hashing.
 
-Mathematical foundation:
-    - **Coprime split-rotation** $\operatorname{srol}_1(x)$ splits a 64-bit word into a 33-bit
-      low lane and a 31-bit high lane and rotates each left by 1 bit independently, yielding period
-      $\operatorname{lcm}(33, 31) = 1023$ without 64-base rotational collisions.
-    - **Forward rolling recurrence** over $k$-mer $S[j \dots j + k - 1]$ with byte seeds $s(\cdot)$:
-
-      $$
-      h_{\mathrm{fwd}}(j) = \operatorname{srol}_1\!\bigl(h_{\mathrm{fwd}}(j - 1)\bigr) \oplus \operatorname{srol}_k\!\bigl(s(S_{j-1})\bigr) \oplus s(S_{j+k-1})
-      $$
-
-    - **Canonical nucleotide hash** (Kazemi et al., 2022) combines forward and reverse-complement
-      rolling hashes via 64-bit modular addition:
-
-      $$
-      h_{\mathrm{can}}(w) = \bigl(h_{\mathrm{fwd}}(w) + h_{\mathrm{rev}}(w)\bigr) \bmod 2^{64}
-      $$
-
-      unlike XOR, modular addition avoids self-cancellation on palindromic restriction-modification
-      recognition sites while remaining strictly invariant to reverse complementation; strand
-      orientation is determined by comparing $h_{\mathrm{fwd}}$ against $h_{\mathrm{rev}}$ (whereas
-      fixed bit-packed integer hashers canonicalize via $h_{\mathrm{can}}(w) = \min(h(w), h(\bar{w}))$).
-    - Wildcard or out-of-alphabet bytes (`N`, `X`, gaps) map to seed `0`, allowing a single-branch
-      zero test in the Rust inner loop to skip ambiguous $k$-mers cleanly.
+Design summary:
+    - **Coprime split-rotation**: Splits a 64-bit word into a 33-bit low lane and a 31-bit high
+      lane and rotates each left by 1 bit independently (period 1023), avoiding 64-base rotational
+      collisions while updating sliding windows in $O(1)$ per step.
+    - **Canonical nucleotide hashing**: Follows [ntHash2](https://github.com/bcgsc/ntHash)
+      (Kazemi et al., 2022) by combining forward and reverse-complement rolling hashes via 64-bit
+      modular addition $(h_{\mathrm{fwd}} + h_{\mathrm{rev}}) \bmod 2^{64}$, avoiding XOR
+      self-cancellation on palindromes while determining strand orientation by comparing
+      $h_{\mathrm{fwd}}$ against $h_{\mathrm{rev}}$.
+    - **Wildcard handling**: Wildcard and out-of-alphabet bytes (N, X, gaps) map to seed 0 so
+      [Rust](https://www.rust-lang.org/) inner loops skip ambiguous k-mers with a single zero check.
 
 Examples:
     Validate rolling hash parameters for long bacterial $k$-mers ($k = 51 > 32$) and inspect
@@ -79,16 +67,17 @@ from baclib.types import Types
 class SeqHasherBase(RollingHasherBase, ABC, eq=False):
     r"""Abstract base class for stateless, table-driven recursive sequence rolling hashers.
 
-    Compiles a subclass's per-symbol 64-bit seeds into read-only 256-entry lookup tables (`seed_lut`
-    and, for complement-capable alphabets, `comp_seed_lut`) via `target_alphabet.build_lut`. Lowercase
-    letters and alphabet aliases (such as `U -> T` in `Alphabet.DNA`) automatically inherit their
-    canonical symbol's seed, while wildcards (`N`, `X`) and non-alphabet bytes map to `0` so Rust
-    rolling-window loops detect invalid symbols with a single zero check in $O(1)$ time.
+    Compiles per-symbol 64-bit seeds into read-only 256-entry
+    [lookup tables](https://en.wikipedia.org/wiki/Lookup_table) (`seed_lut` and, for
+    complement-capable alphabets, `comp_seed_lut`) via `target_alphabet.build_lut`. Lowercase
+    letters and alphabet aliases (such as U to T in `Alphabet.DNA`) inherit their canonical symbol's
+    seed, while wildcards (N, X) and non-alphabet bytes map to 0 so
+    [Rust](https://www.rust-lang.org/) rolling-window loops detect invalid symbols in $O(1)$ time.
 
     Attributes:
-        seed_lut: Read-only 256-entry `uint64` forward seed lookup table (`0` for invalid/wildcard bytes).
-        comp_seed_lut: Read-only 256-entry `uint64` Watson-Crick complement seed lookup table when
-            `target_alphabet.supports_canonical` is `True`, or empty `uint64` array otherwise.
+        seed_lut: Read-only 256-entry forward seed lookup table (0 for invalid or wildcard bytes).
+        comp_seed_lut: Read-only 256-entry Watson-Crick complement seed lookup table when
+            `target_alphabet.supports_canonical` is `True`, or empty otherwise.
     """
 
     seed_lut: Types.UInt64Array = field(init=False, repr=False)
@@ -102,7 +91,7 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
 
     @abstractmethod
     def _build_symbol_seeds(self) -> Types.UInt64Array:
-        r"""Return a 1D `uint64` array of non-zero seeds ordered by `self.target_alphabet.symbols`."""
+        r"""Return non-zero 64-bit seeds ordered by `self.target_alphabet.symbols`."""
         ...
 
     def __post_init__(self) -> None:
@@ -127,18 +116,17 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
 
         Instantiates [`NtHash2`][baclib.seq.hashing.NtHash2] with `alphabet` or other
         [`SeqHasherBase`][baclib.seq.hashing.SeqHasherBase] subclasses when passed as classes, while
-        passing plain integer [`HasherBase`][baclib.hashing.HasherBase] subclasses (such as
-        `SplitMix64` or `Wang64`) through with `seq_hasher=None`.
+        passing integer [`HasherBase`][baclib.hashing.HasherBase] subclasses (such as `SplitMix64`
+        or `Wang64`) through with `seq_hasher=None`.
 
         Args:
-            hasher: Either a [`SeqHasherBase`][baclib.seq.hashing.SeqHasherBase] instance or a
-                [`HasherBase`][baclib.hashing.HasherBase] subclass.
+            hasher: Rolling sequence hasher instance/class or integer hasher subclass.
             alphabet: Target biological [`Alphabet`][baclib.seq.alphabet.Alphabet] used when
                 instantiating `NtHash2`.
 
         Returns:
             Tuple `(seq_hasher, int_hasher_cls)` where `seq_hasher` is a configured `SeqHasherBase`
-            instance (or `None` for integer bit-packed hashers) and `int_hasher_cls` is the concrete
+            instance (or `None` for bit-packed integer hashers) and `int_hasher_cls` is the concrete
             `HasherBase` class.
 
         Raises:
@@ -166,24 +154,24 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
         k: int | None,
         canonical: bool | None = False,
     ) -> tuple[int, bool, SeqHasherBase | None, type[HasherBase]]:
-        r"""Validate and resolve $k$-mer length, strand canonicalization, and hasher configuration.
+        r"""Validate and resolve [k-mer](https://en.wikipedia.org/wiki/K-mer) length, strand canonicalization, and hasher configuration.
 
         Resolves default $k$ (`alphabet.default_k`) and default canonicalization
         (`alphabet.supports_canonical`), verifies that `canonical=True` is only requested on
         complement-capable alphabets, and enforces the 64-bit word capacity bound
-        $k \cdot \lceil \log_2 |\Sigma| \rceil \le 64$ when using non-rolling integer hashers.
+        $k \cdot \lceil \log_2 |\Sigma| \rceil \le 64$ for non-rolling integer hashers.
 
         Args:
             alphabet: Target biological [`Alphabet`][baclib.seq.alphabet.Alphabet].
             hasher: Rolling [`SeqHasherBase`][baclib.seq.hashing.SeqHasherBase] instance/class or
                 integer [`HasherBase`][baclib.hashing.HasherBase] subclass.
-            k: Requested $k$-mer length (`>= 1`), or `None` to adopt `alphabet.default_k`.
-            canonical: Whether to compute strand-agnostic canonical $k$-mer hashes, or `None` to
-                default to `alphabet.supports_canonical`. Defaults to `False`.
+            k: Requested k-mer length (at least 1), or `None` to adopt `alphabet.default_k`.
+            canonical: Whether to compute strand-agnostic canonical k-mer hashes, or `None` to
+                adopt `alphabet.supports_canonical`.
 
         Returns:
-            Four-tuple `(resolved_k, resolved_canonical, seq_hasher, int_hasher_cls)` ready for
-            Rust $k$-mer extraction and sketching kernels.
+            Four-tuple `(resolved_k, resolved_canonical, seq_hasher, int_hasher_cls)` for
+            [Rust](https://www.rust-lang.org/) k-mer extraction and sketching kernels.
 
         Raises:
             ValueError: If `k < 1`, if `canonical=True` on a non-complementary alphabet, or if
@@ -224,7 +212,7 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
 
     @classmethod
     def _kernel(cls, x: np.uint64) -> np.uint64:
-        r"""Stateless 64-bit integer mixer combining 1-bit `(33, 31)` split-rotation with SplitMix64 mixing."""
+        r"""Stateless 64-bit integer mixer combining 1-bit (33, 31) split-rotation with SplitMix64 mixing."""
         return SplitMix64._kernel(cls._srol1_kernel(x))
 
     @classmethod
@@ -235,28 +223,24 @@ class SeqHasherBase(RollingHasherBase, ABC, eq=False):
 
 
 class NtHash2(SeqHasherBase, eq=False):
-    r"""Recursive split-rotation (`srol`) rolling nucleotide hasher (`ntHash2`).
+    r"""Recursive split-rotation rolling nucleotide hasher implementing [ntHash2](https://github.com/bcgsc/ntHash).
 
-    Implements the `ntHash2` 64-bit rolling hash algorithm for 4-base complementary nucleotide
-    alphabets ([`Alphabet.DNA`][baclib.seq.alphabet.Alphabet] and `Alphabet.RNA`). Using coprime
-    `(33, 31)` split-rotations ($\operatorname{lcm}(33, 31) = 1023$) over four fixed 64-bit base
-    seeds (`SEEDS`), it updates forward and reverse-complement hashes in $O(1)$ per nucleotide after
-    $O(k)$ window initialization, and combines strands via modular addition
-    $h_{\mathrm{can}} = (h_{\mathrm{fwd}} + h_{\mathrm{rev}}) \bmod 2^{64}$ to stay invariant under
-    reverse complementation across unoriented bacterial contigs without palindrome cancellation.
-
-    Predefined class singletons:
-        - `NtHash2.DNA`: Configured for `Alphabet.DNA` (with `U` aliased to `T`).
-        - `NtHash2.RNA`: Configured for `Alphabet.RNA` (with `T` aliased to `U`).
+    Evaluates 64-bit rolling hashes over 4-base complementary nucleotide alphabets
+    ([`Alphabet.DNA`][baclib.seq.alphabet.Alphabet] and `Alphabet.RNA`). Using coprime (33, 31)
+    split-rotations (period 1023) over four fixed 64-bit base seeds (`SEEDS`), it updates forward
+    and reverse-complement hashes in $O(1)$ per nucleotide after $O(k)$ initialization and combines
+    strands via 64-bit modular addition $(h_{\mathrm{fwd}} + h_{\mathrm{rev}}) \bmod 2^{64}$ to
+    stay invariant under reverse complementation without palindrome cancellation.
 
     Attributes:
-        alphabet: 4-base complementary nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet]
-            (`Alphabet.DNA` or `Alphabet.RNA`). Defaults to `Alphabet.DNA`.
+        alphabet: 4-base complementary nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
+        DNA: Predefined hasher configured for `Alphabet.DNA` (with U aliased to T).
+        RNA: Predefined hasher configured for `Alphabet.RNA` (with T aliased to U).
 
     References:
         - Kazemi, P., Wong, J., Mohamadi, H., Mohammadi, S., Coombe, L., Warren, R. L., & Birol, I.
           (2022). ntHash2: recursive spaced seed hashing for nucleotide sequences. *Bioinformatics*,
-          38(20), 4812–4813.
+          38(20), 4812-4813.
 
     Examples:
         Verify case-insensitive, alias-aware, and complement-aligned nucleotide seed tables:
@@ -303,30 +287,28 @@ class NtHash2(SeqHasherBase, eq=False):
 
 
 class AAHash(SeqHasherBase, eq=False):
-    r"""Multi-level substitution-aware recursive amino-acid rolling hasher (`aaHash`).
+    r"""Multi-level substitution-aware recursive amino-acid rolling hasher (aaHash).
 
     Extends split-rotation rolling hashing to protein sequences by collapsing biochemically similar
-    amino acids into shared 64-bit seed equivalence classes derived via deterministic complete-linkage
-    clustering of `matrix.scores` (defaulting to BLOSUM62). Across bacterial pan-genomes and divergent
-    orthologous proteins, higher levels trade slight specificity for substantially higher seed recall
-    across conservative amino-acid substitutions while keeping $O(1)$ per-residue rolling evaluation:
+    amino acids into shared 64-bit seed equivalence classes derived via complete-linkage clustering
+    of `matrix.scores` (using [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM) by default). Higher
+    levels trade specificity for higher seed recall across conservative substitutions while keeping
+    $O(1)$ per-residue rolling evaluation:
 
-    - `level=1` (`AAHash.LEVEL1`): Exact identity ,  all 20 canonical amino acids keep distinct seeds.
-    - `level=2` (`AAHash.LEVEL2`): Conservative clusters ,  every pair $(a, b)$ within a cluster
-      satisfies $M_{a,b} \ge 1$ (e.g., `{I, L, V, M}`, `{D, E}`, `{K, R}`, `{F, Y}` under BLOSUM62).
-    - `level=3` (`AAHash.LEVEL3`): Broad physicochemical clusters ,  every pair $(a, b)$ within a
-      cluster satisfies $M_{a,b} \ge 0$.
-
-    Predefined class singletons:
-        - `AAHash.LEVEL1`: Exact 20-residue BLOSUM62 `aaHash`.
-        - `AAHash.LEVEL2`: Conservative BLOSUM62 substitution-tolerant `aaHash`.
-        - `AAHash.LEVEL3`: Broad BLOSUM62 substitution-tolerant `aaHash`.
+    - `level=1` (`AAHash.LEVEL1`): Exact identity; all 20 canonical amino acids keep distinct seeds.
+    - `level=2` (`AAHash.LEVEL2`): Conservative clusters where every intra-cluster pair satisfies
+      $M_{a,b} \ge 1$ (such as I/L/V/M, D/E, K/R, and F/Y under BLOSUM62).
+    - `level=3` (`AAHash.LEVEL3`): Broad physicochemical clusters where every intra-cluster pair
+      satisfies $M_{a,b} \ge 0$.
 
     Attributes:
-        matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] defining the target
-            protein alphabet and pairwise similarity scores used to cluster residues at levels 2 and 3.
-            Defaults to `SubstitutionMatrix.BLOSUM62`.
-        level: Sensitivity tier (`1`, `2`, or `3`). Defaults to `1`.
+        matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] defining the
+            protein alphabet and pairwise similarity scores used to cluster residues at levels 2
+            and 3.
+        level: Sensitivity tier (1, 2, or 3).
+        LEVEL1: Exact 20-residue BLOSUM62 aaHash singleton.
+        LEVEL2: Conservative BLOSUM62 substitution-tolerant aaHash singleton.
+        LEVEL3: Broad BLOSUM62 substitution-tolerant aaHash singleton.
 
     References:
         - Wong, J., Coombe, L., Nikolić, V., Zhang, E., Nip, K. M., Sidhu, P., Warren, R. L., &

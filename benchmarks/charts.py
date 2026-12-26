@@ -1,4 +1,4 @@
-"""Build interactive `xy` charts and Markdown tables from `docs/assets/benchmarks/summary.json`."""
+"""Build interactive [xy](https://github.com/reflex-dev/xy) charts and Markdown tables from `docs/assets/benchmarks/summary.json`."""
 
 import base64
 import html
@@ -14,7 +14,7 @@ import xy
 
 @final
 class BenchmarkCharts:
-    """Interactive WebGL2 `xy` chart and table builders consumed by `docs/benchmarks.md`."""
+    """Interactive WebGL2 [xy](https://github.com/reflex-dev/xy) chart and table builders consumed by `docs/benchmarks.md`."""
 
     SUMMARY_PATH: ClassVar[Path] = (
         Path(__file__).resolve().parents[1] / "docs" / "assets" / "benchmarks" / "summary.json"
@@ -64,7 +64,7 @@ class BenchmarkCharts:
 
     @classmethod
     def runtime_script_html(cls) -> str:
-        """Return card theme styles and an inline script loading the `xy` standalone bundle once."""
+        """Return card theme styles and an inline script loading the [xy](https://github.com/reflex-dev/xy) standalone bundle once."""
         bundle_js = importlib.resources.files("xy").joinpath("static/standalone.js").read_text(encoding="utf-8")
         safe_js = cls._SCRIPT_CLOSE_RE.sub(r"<\\/script", bundle_js)
         return (
@@ -110,15 +110,17 @@ class BenchmarkCharts:
         summary = cls._load_summary(summary_path)
         lines = [
             '!!! info "Benchmark Environment"',
-            f"    - **Runtime**: `{summary['python_version']}`",
-            f"    - **Platform**: `{summary['platform_label']}`",
+            f"    - **Runtime**: {summary['python_version']}",
+            f"    - **Platform**: {summary['platform_label']}",
         ]
         cpu_brand = str(summary.get("cpu_brand", "")).strip()
         if cpu_brand:
-            lines.append(f"    - **CPU**: `{cpu_brand}`")
-        lines.append(f"    - **Threads**: `{summary['threads']}` (`BACLIB_THREADS` / `rayon` pool)")
+            lines.append(f"    - **CPU**: {cpu_brand}")
         lines.append(
-            "    - **Suite**: `benchmarks/bench_baclib.py` (`pytest-benchmark` regression gate via `just bench`)"
+            f"    - **Threads**: {summary['threads']} (`BACLIB_THREADS` / [Rayon](https://github.com/rayon-rs/rayon) pool)"
+        )
+        lines.append(
+            "    - **Suite**: `benchmarks/bench_baclib.py` ([pytest-benchmark](https://pytest-benchmark.readthedocs.io/) regression gate via `just bench`)"
         )
         return "\n".join(lines)
 
@@ -275,13 +277,13 @@ class BenchmarkCharts:
         rows = [
             (
                 f"**{m['name']}**<br><small>{m['description']}</small>",
-                f"`{m['category']}`",
-                f"`{float(m['median_ms']):.2f}`",
-                f"`{float(m.get('iqr_ms', 0.0)):.2f}`",
-                f"`{float(m['p95_ms']):.2f}`",
-                f"`{float(m['min_ms']):.2f}`",
-                f"`{m['throughput_str']}`",
-                f"`<= {float(m['max_median_ms']):.0f}`",
+                str(m["category"]),
+                f"{float(m['median_ms']):.2f}",
+                f"{float(m.get('iqr_ms', 0.0)):.2f}",
+                f"{float(m['p95_ms']):.2f}",
+                f"{float(m['min_ms']):.2f}",
+                str(m["throughput_str"]),
+                f"<= {float(m['max_median_ms']):.0f}",
             )
             for m in metrics
         ]
@@ -307,11 +309,11 @@ class BenchmarkCharts:
         rows = [
             (
                 f"[`{fp['struct_name']}`][{fp['module_name']}.{fp['struct_name']}]",
-                f"`{fp['tier']}`",
-                f"`{int(fp['size_bytes'])}`",
-                "`Yes`" if fp["is_frozen"] else "`No`",
-                "`Yes`" if fp["has_slots"] else "`No`",
-                "`Yes`" if fp["arrays_readonly"] else "`No`",
+                str(fp["tier"]),
+                f"{int(fp['size_bytes'])}",
+                "Yes" if fp["is_frozen"] else "No",
+                "Yes" if fp["has_slots"] else "No",
+                "Yes" if fp["arrays_readonly"] else "No",
                 str(fp["role"]),
             )
             for fp in footprints

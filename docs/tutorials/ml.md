@@ -6,17 +6,17 @@ author: Tom Stanton
 icon: lucide/brain
 ---
 
-`baclib` keeps `numpy` as its only runtime dependency, yet every [`Struct`](../reference/baclib/struct/#baclib.struct.Struct), [`Batch`](../reference/baclib/struct/#baclib.struct.Batch), and [`RaggedBatch`](../reference/baclib/struct/#baclib.struct.RaggedBatch) crosses cleanly into **JAX**, **PyTorch**, and **Apple MLX** via `.to_jax()`, `.to_torch()`, `.to_mlx()`, and `Cls.from_tensors(...)`.
+baclib keeps [NumPy](https://numpy.org/) as its only runtime dependency, yet every [`Struct`](../reference/baclib/struct/#baclib.struct.Struct), [`Batch`](../reference/baclib/struct/#baclib.struct.Batch), and [`RaggedBatch`](../reference/baclib/struct/#baclib.struct.RaggedBatch) crosses cleanly into [JAX](https://docs.jax.dev/), [PyTorch](https://pytorch.org/), and [Apple MLX](https://ml-explore.github.io/mlx/) via `.to_jax()`, `.to_torch()`, `.to_mlx()`, and `Cls.from_tensors(...)`.
 
-## 1. Core Tensor Bridge (`to_jax`, `to_torch`, `to_mlx`, `from_tensors`)
+## Core Tensor Bridge (`to_jax`, `to_torch`, `to_mlx`, `from_tensors`)
 
-Calling `.to_jax()`, `.to_torch()`, or `.to_mlx()` on any `Struct` or `Batch` returns a cached **`NamedTuple` PyTree** mirroring every field (`batch.starts`, `batch.offsets`, `batch.intervals.starts`), while automatically compacting sliced ragged/graph tapes and bridging framework-specific dtypes losslessly:
+Calling `.to_jax()`, `.to_torch()`, or `.to_mlx()` on any `Struct` or `Batch` returns a cached `NamedTuple` PyTree mirroring every field (`batch.starts`, `batch.offsets`, `batch.intervals.starts`), while automatically compacting sliced ragged or graph tapes and bridging framework-specific dtypes losslessly:
 
-- **Fixed-width byte columns (`|S_k`, e.g., `Seqs.ids`)** view zero-copy as `(*shape, k)` `uint8` tensors and reverse back to `|S_k` in `Cls.from_tensors(...)`.
-- **64-bit hashes in 32-bit JAX (`jax_enable_x64=False`)** view zero-copy as `(*shape, 2)` `uint32` words instead of truncating the upper 32 bits.
-- **Unsigned integers in PyTorch** map `uint16 -> int32`, `uint32 -> int64` (ready for indexing and `scatter_add_`), and bit-preserve `uint64` as `int64`, without triggering read-only NumPy warnings.
-- **64-bit floats in Apple MLX** downcast `float64 -> float32` by default for Metal GPU compatibility (pass `device="cpu"` to keep `float64`).
-- **Zero-copy CPU DLPack return:** `Cls.from_tensors(tree)` (and direct `Struct(...)` construction) uses NumPy's built-in `np.from_dlpack` on CPU tensors to wrap read-only memory without copying, falling back automatically to host transfer for GPU/TPU/MPS tensors.
+- **Fixed-width byte columns (such as `Seqs.ids`)** view zero-copy as 8-bit unsigned integer tensors with a trailing width axis and reverse back to fixed-width byte strings in `Cls.from_tensors(...)`.
+- **64-bit hashes in 32-bit JAX (`jax_enable_x64=False`)** view zero-copy as paired 32-bit unsigned integer words instead of truncating the upper 32 bits.
+- **Unsigned integers in PyTorch** widen 16-bit unsigned integers to signed 32-bit, widen 32-bit unsigned integers to signed 64-bit (ready for indexing and `scatter_add_`), and bit-preserve 64-bit unsigned integers as signed 64-bit without triggering read-only NumPy warnings.
+- **64-bit floats in Apple MLX** downcast to 32-bit floats by default for Metal GPU compatibility (pass `device="cpu"` to keep 64-bit precision).
+- **Zero-copy CPU DLPack return:** `Cls.from_tensors(tree)` (and direct `Struct(...)` construction) uses NumPy's built-in `np.from_dlpack` over [DLPack](https://dmlc.github.io/dlpack/latest/) on CPU tensors to wrap read-only memory without copying, falling back automatically to host transfer for GPU, TPU, or MPS tensors.
 
 === "JAX"
 
@@ -82,9 +82,9 @@ Calling `.to_jax()`, `.to_torch()`, or `.to_mlx()` on any `Struct` or `Batch` re
     assert shifted.starts.tolist() == [150, 550]
     ```
 
-## 2. Out-of-Core Sequence Transformer / CNN DataLoader (`Tokenizer` + `BatchStore`)
+## Out-of-Core Sequence Transformer / CNN DataLoader (`Tokenizer` + `BatchStore`)
 
-[`Tokenizer`](../reference/baclib/seq/tokenize/#baclib.seq.tokenize.Tokenizer) runs hardware SIMD (`NEON` / `AVX2`) + Rayon tokenization and right-padding directly into a [`Padded`](../reference/baclib/struct/#baclib.struct.Padded) batch (`values`, `mask`, `lengths`), where `0..19` are canonical amino acids, `20` is `<UNK>`, and `21` is `<PAD>`. Because it is a streamable `Tool`, you can pipe gene prediction, translation, and tokenization straight into a `.bacz` `BatchStore` once and train over it at NVMe speed:
+[`Tokenizer`](../reference/baclib/seq/tokenize/#baclib.seq.tokenize.Tokenizer) runs hardware [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) (`NEON` / `AVX2`) and [Rayon](https://github.com/rayon-rs/rayon) tokenization and right-padding directly into a [`Padded`](../reference/baclib/struct/#baclib.struct.Padded) batch (`values`, `mask`, `lengths`), where 0 through 19 are canonical amino acids, 20 is unknown, and 21 is pad. Because it is a streamable `Tool`, you can pipe gene prediction, translation, and tokenization straight into a `.bacz` `BatchStore` once and train over it at NVMe speed:
 
 ```python
 from baclib.io.auto import BioIO
@@ -159,9 +159,9 @@ store = pipe.to_store(BioIO.iter_batches("metagenome.fna.gz", Seqs, batch_size=2
             reps = forward_pooled(batch.values, batch.mask, batch.lengths)
     ```
 
-## 3. Padding-Free Ragged Strobemer / Syncmer Classifier (`segment_ids`)
+## Padding-Free Ragged Strobemer / Syncmer Classifier (`segment_ids`)
 
-Every `RaggedBatch` exposes a Rust-computed `.segment_ids` property mapping each active tape element to its 0-based record index (`0 .. B - 1`), making padding-free hashed feature bags straightforward across all three backends:
+Every `RaggedBatch` exposes a Rust-computed `.segment_ids` property mapping each active tape element to its 0-based record index (0 to $B - 1$), making padding-free hashed feature bags straightforward across all three backends:
 
 ```python
 import numpy as np
@@ -232,7 +232,7 @@ def pack_seed_bag(seqs: Seqs) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return pooled / mx.maximum(mx.linalg.norm(pooled, axis=-1, keepdims=True), 1e-6)
     ```
 
-## 4. Bidirected Synteny Graph Neural Network on Plasmids (`Genomes` CSR)
+## Bidirected Synteny Graph Neural Network on Plasmids (`Genomes` CSR)
 
 [`Graphs.graph_indices`](../reference/baclib/graph/models/#baclib.graph.models.Graphs.graph_indices), `edge_sources`, and `active_edge_targets` pack a batch of circular plasmid gene-order graphs straight into static GNN tensors:
 
@@ -344,9 +344,9 @@ def pack_genomes_gnn(g: Genomes) -> tuple[np.ndarray, np.ndarray, np.ndarray, np
         return mx.zeros((MAX_G + 1, h.shape[-1]), dtype=h.dtype).at[v_graph].add(h)[:MAX_G]
     ```
 
-## 5. Zero-Reformat Sparse Matrices (`CSRMatrix`)
+## Zero-Reformat Sparse Matrices (`CSRMatrix`)
 
-[`CSRMatrix`](../reference/baclib/math/sparse/#baclib.math.sparse.CSRMatrix) uses standard 3-array CSR layout (`indptr`, `indices`, `values`), so `.to_jax()`, `.to_torch()`, and `.to_mlx()` hand straight into sparse matrix operators:
+[`CSRMatrix`](../reference/baclib/math/sparse/#baclib.math.sparse.CSRMatrix) uses standard 3-array [Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) (CSR) layout (`indptr`, `indices`, `values`), so `.to_jax()`, `.to_torch()`, and `.to_mlx()` hand straight into sparse matrix operators:
 
 === "JAX"
 

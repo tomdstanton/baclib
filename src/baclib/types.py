@@ -1,23 +1,24 @@
-r"""Typed NumPy Structure-of-Arrays (SoA) array aliases, frozen sentinels, and runtime dtype introspection.
+r"""Typed [NumPy](https://numpy.org/) [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) array aliases, frozen sentinels, and runtime dtype introspection.
 
-Every high-throughput container in `baclib` stores genomic coordinates, encoded nucleotide tapes,
-graph topologies, and alignment tables in flat, cache-aligned, C-contiguous, native-endian NumPy
-arrays rather than Python object lists. Representing a bacterial chromosome (`NC_000913.3`) or a
-pan-genome cohort as parallel typed columns eliminates per-record heap indirection, guarantees
-predictable $O(1)$ strided memory access, and enables zero-copy pointer handoff across both the
-Rust SIMD C-ABI (`BlBuf`) and the Apache Arrow C Data Interface.
+Containers in baclib store genomic coordinates (such as NC_000913.3), encoded nucleotide tapes,
+graph topologies, and alignment tables in flat, C-contiguous, native-endian NumPy arrays rather
+than Python object lists, allowing zero-copy pointer handoff across the
+[Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+C ABI (`BlBuf`) and the [Arrow C Data Interface](https://arrow.apache.org/docs/format/CDataInterface.html).
 
 The [`Types`][baclib.types.Types] static namespace defines:
 
-1. **Variadic $N$-D array aliases** (`Types.UInt8Array`, `Types.Int32Array`, `Types.Float64Array[int, int]`,
-   etc.) built with Python 3.14 PEP 695 `TypeAliasType` parameters (`*Shape = *tuple[int]`). When
-   omitted, `*Shape` defaults to rank 1 (`ndim = 1`); passing $k$ dimension tokens encodes rank $k$.
-2. **Immutable empty sentinel arrays** (`Types.EMPTY_U8`, `Types.EMPTY_I32`, `Types.ZERO_INDPTR_U32`,
-   `Types.IDENT_U8`, etc.) pre-locked with `flags.writeable = False` so empty batches and default
-   fields incur zero heap allocation.
-3. **Runtime annotation introspection** via [`Types.extract_array_specs`][baclib.types.Types.extract_array_specs],
-   which [`Struct`][baclib.struct.Struct] calls at class-definition time to synthesize automatic
-   dtype, contiguity, native-endianness, dimensionality, and immutability enforcement.
+- **Variadic $N$-D array aliases** (`Types.UInt8Array`, `Types.Int32Array`,
+  `Types.Float64Array[int, int]`, etc.) built with Python 3.14
+  [PEP 695](https://peps.python.org/pep-0695/) `TypeAliasType` parameters (`*Shape = *tuple[int]`).
+  When omitted, `*Shape` defaults to rank 1 (`ndim = 1`); passing $k$ dimension tokens encodes
+  rank $k$.
+- **Immutable empty sentinel arrays** (`Types.EMPTY_U8`, `Types.EMPTY_I32`,
+  `Types.ZERO_INDPTR_U32`, `Types.IDENT_U8`, etc.) pre-locked with `flags.writeable = False` so
+  empty batches and default fields avoid allocation.
+- **Runtime annotation introspection** via [`Types.extract_array_specs`][baclib.types.Types.extract_array_specs],
+  which [`Struct`][baclib.struct.Struct] calls at class definition time to enforce dtype,
+  contiguity, native endianness, dimensionality, and read-only locking.
 
 Examples:
     Inspect variadic array annotations and reuse frozen sentinel buffers:
@@ -55,46 +56,61 @@ import numpy as np
 
 @final
 class Types:
-    r"""Static namespace of variadic $N$-D NumPy array type aliases, frozen sentinels, and `np.dtype` introspection.
+    r"""Static namespace of variadic $N$-D [NumPy](https://numpy.org/) array type aliases, frozen sentinels, and `np.dtype` introspection.
 
     Use `Types.*Array` annotations directly on all [`Struct`][baclib.struct.Struct],
     [`Batch`][baclib.struct.Batch], and [`RaggedBatch`][baclib.struct.RaggedBatch] fields rather
     than raw `np.ndarray` or module-local aliases. At subclass creation time,
     [`Struct`][baclib.struct.Struct] parses these annotations through
     [`extract_array_specs`][baclib.types.Types.extract_array_specs] to enforce C-contiguity,
-    native byte order (`=` / `|`), exact array rank (`ndim`), and read-only locking
+    native byte order (`"="` or `"|"`), exact rank (`ndim`), and read-only locking
     (`.flags.writeable = False`).
 
     Attributes:
-        Array: Generic $N$-D NumPy array alias parameterized by scalar dtype `D` and variadic `*Shape`.
-        BoolArray: Boolean array alias (`np.bool_`, default 1D).
-        Int8Array: Signed 8-bit integer array alias (`np.int8`, e.g. genomic strand flags `+1`/`-1`/`0`).
-        UInt8Array: Unsigned 8-bit integer array alias (`np.uint8`, e.g. ASCII DNA/protein tapes and Phred scores).
-        Int16Array: Signed 16-bit integer array alias (`np.int16`, e.g. alignment scoring tables).
-        UInt16Array: Unsigned 16-bit integer array alias (`np.uint16`, e.g. compact residue or motif indices).
-        Int32Array: Signed 32-bit integer array alias (`np.int32`, e.g. 0-based genomic coordinates and tape offsets).
-        UInt32Array: Unsigned 32-bit integer array alias (`np.uint32`, e.g. packed bitfield words and record indices).
-        Int64Array: Signed 64-bit integer array alias (`np.int64`, e.g. wide sums and multi-genome offsets).
-        UInt64Array: Unsigned 64-bit integer array alias (`np.uint64`, e.g. 64-bit k-mer hashes and Bloom filter words).
-        Float32Array: Single-precision floating-point array alias (`np.float32`, e.g. HMM scores and 2D coordinates).
-        Float64Array: Double-precision floating-point array alias (`np.float64`, e.g. distance matrices and E-values).
-        BytesArray: Fixed-width ASCII/byte-string array alias (`np.bytes_`, e.g. contig accessions and locus tags).
-        EMPTY_BOOL: Frozen length-0 `bool` sentinel array.
-        EMPTY_I8: Frozen length-0 `int8` sentinel array.
-        EMPTY_U8: Frozen length-0 `uint8` sentinel array.
-        EMPTY_I16: Frozen length-0 `int16` sentinel array.
-        EMPTY_U16: Frozen length-0 `uint16` sentinel array.
-        EMPTY_I32: Frozen length-0 `int32` sentinel array.
-        EMPTY_U32: Frozen length-0 `uint32` sentinel array.
-        EMPTY_I64: Frozen length-0 `int64` sentinel array.
-        EMPTY_U64: Frozen length-0 `uint64` sentinel array.
-        EMPTY_F32: Frozen length-0 `float32` sentinel array.
-        EMPTY_F64: Frozen length-0 `float64` sentinel array.
-        EMPTY_BYTES: Frozen length-0 `|S1` byte-string sentinel array.
-        EMPTY_COORDS_2D: Frozen `(0, 2)` `float32` coordinate sentinel matrix.
-        ZERO_INDPTR_I32: Frozen length-1 `[0]` `int32` CSR pointer sentinel for empty graphs.
-        ZERO_INDPTR_U32: Frozen length-1 `[0]` `uint32` CSR pointer sentinel for empty indices.
-        IDENT_U8: Frozen 256-byte identity lookup table `arange(256, dtype=np.uint8)`.
+        Array: Generic $N$-D NumPy array alias parameterized by scalar dtype `D` and variadic
+            `*Shape`.
+        BoolArray: Boolean array alias.
+        Int8Array: Signed 8-bit integer array alias (for example strand flags +1, -1, 0).
+        UInt8Array: Unsigned 8-bit integer array alias (for example ASCII sequence tapes and
+            [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) scores).
+        Int16Array: Signed 16-bit integer array alias (for example alignment scoring tables).
+        UInt16Array: Unsigned 16-bit integer array alias (for example compact residue or motif
+            indices).
+        Int32Array: Signed 32-bit integer array alias (for example 0-based coordinates and tape
+            offsets).
+        UInt32Array: Unsigned 32-bit integer array alias (for example packed bitfield words and
+            record indices).
+        Int64Array: Signed 64-bit integer array alias (for example wide sums and multi-genome
+            offsets).
+        UInt64Array: Unsigned 64-bit integer array alias (for example 64-bit
+            [k-mer](https://en.wikipedia.org/wiki/K-mer) hashes and
+            [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) words).
+        Float32Array: Single-precision floating-point array alias (for example HMM scores and 2D
+            coordinates).
+        Float64Array: Double-precision floating-point array alias (for example distance matrices
+            and E-values).
+        BytesArray: Fixed-width byte-string array alias (for example contig accessions and locus
+            tags).
+        EMPTY_BOOL: Frozen length-0 boolean sentinel array.
+        EMPTY_I8: Frozen length-0 signed 8-bit sentinel array.
+        EMPTY_U8: Frozen length-0 unsigned 8-bit sentinel array.
+        EMPTY_I16: Frozen length-0 signed 16-bit sentinel array.
+        EMPTY_U16: Frozen length-0 unsigned 16-bit sentinel array.
+        EMPTY_I32: Frozen length-0 signed 32-bit sentinel array.
+        EMPTY_U32: Frozen length-0 unsigned 32-bit sentinel array.
+        EMPTY_I64: Frozen length-0 signed 64-bit sentinel array.
+        EMPTY_U64: Frozen length-0 unsigned 64-bit sentinel array.
+        EMPTY_F32: Frozen length-0 single-precision float sentinel array.
+        EMPTY_F64: Frozen length-0 double-precision float sentinel array.
+        EMPTY_BYTES: Frozen length-0 fixed-width byte-string sentinel array.
+        EMPTY_COORDS_2D: Frozen empty 2D coordinate sentinel matrix of shape (0, 2).
+        ZERO_INDPTR_I32: Frozen length-1 signed 32-bit
+            [Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+            pointer sentinel (`[0]`) for empty graphs.
+        ZERO_INDPTR_U32: Frozen length-1 unsigned 32-bit CSR pointer sentinel (`[0]`) for empty
+            indices.
+        IDENT_U8: Frozen 256-byte identity [lookup table](https://en.wikipedia.org/wiki/Lookup_table)
+            `np.arange(256, dtype=np.uint8)`.
 
     Examples:
         Verify that `Types` is a non-instantiable namespace whose sentinels are read-only:
@@ -248,23 +264,24 @@ class Types:
     ) -> tuple[tuple[np.dtype[Any], ...], int, bool] | None:
         r"""Resolve a type annotation into `(allowed_dtypes, ndim, allow_none)` if it is purely an array or array union.
 
-        Inspects `Types.*Array` PEP 695 aliases, `np.ndarray[Shape, np.dtype[Scalar]]` generics,
-        forward references resolved against `owner_cls`'s defining module, and unions composed
-        solely of equal-rank array types (optionally including `None`). Used by
-        [`Struct`][baclib.struct.Struct] to build automatic C-ABI array normalization tables at
-        class creation time in $O(k)$ time for $k$ union arms.
+        Inspects `Types.*Array` [PEP 695](https://peps.python.org/pep-0695/) aliases,
+        `np.ndarray[Shape, np.dtype[Scalar]]` generics, forward references resolved against
+        `owner_cls`'s defining module, and unions composed solely of equal-rank array types
+        (optionally including `None`). Used by [`Struct`][baclib.struct.Struct] to build C-ABI
+        array normalization tables at class creation time in $O(k)$ time for $k$ union arms.
 
         Args:
-            annotation: Field or parameter type annotation (a `Types.*Array` alias, `np.ndarray`
-                generic, union of array types, `ForwardRef`, or string expression).
+            annotation: Field or parameter type annotation (`Types.*Array`, `np.ndarray` generic,
+                union of array types, `ForwardRef`, or string expression).
             owner_cls: Optional owning class whose module namespace resolves string or `ForwardRef`
                 annotations.
 
         Returns:
             Tuple `(allowed_dtypes, ndim, allow_none)` where `allowed_dtypes` is a non-empty tuple
-            of concrete NumPy `dtype` objects (first entry is the default coercion target), `ndim`
-            is the required tensor rank, and `allow_none` is `True` if `None` is permitted; or
-            `None` if `annotation` is not purely an array specification or mixes incompatible ranks.
+            of concrete [NumPy](https://numpy.org/) `dtype` objects (first entry is the default
+            coercion target), `ndim` is the required rank, and `allow_none` is `True` if `None` is
+            permitted; or `None` if `annotation` is not purely an array specification or mixes
+            incompatible ranks.
 
         Examples:
             Resolve single-dtype, 2D matrix, union, and non-array annotations:

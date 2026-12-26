@@ -1,16 +1,15 @@
-r"""Browser Extensible Data (`BED3`/`BED6+`) streaming readers and writers for `Features` and `Intervals`.
+r"""Browser Extensible Data ([BED](https://samtools.github.io/hts-specs/BEDv1.pdf)) streaming readers and writers for `Features` and `Intervals`.
 
-BED is a compact tab-delimited interval format widely used in microbial genomics for
-genomic islands, prophage coordinates, read-depth windows, repeat masks, and target
-capture regions.
+BED is a compact tab-delimited interval format used in microbial genomics for genomic islands,
+prophage coordinates, read-depth windows, repeat masks, and target capture regions.
 
 Coordinate, strand & qualifier conventions:
-    - **Native 0-based half-open intervals**: BED columns 2–3 (`chromStart`, `chromEnd`) use
-      **0-based half-open** intervals `[chromStart, chromEnd)`, matching `baclib`'s
+    - **Native 0-based half-open intervals**: BED columns 2-3 (`chromStart`, `chromEnd`) use
+      **0-based half-open** intervals [chromStart, chromEnd), matching baclib's
       [`Intervals`][baclib.interval.Intervals] directly with zero coordinate translation.
-    - **Strand column (BED6+)**: Column 6 maps `+` $\to$ `+1` (`Strand.FORWARD`),
-      `-` $\to$ `-1` (`Strand.REVERSE`), and `.` $\to$ `0` (`Strand.UNSTRANDED`); BED3–BED5
-      records without a strand column default to `Strand.UNSTRANDED` (`0`).
+    - **Strand column (BED6+)**: Column 6 maps `+` $\to$ +1 (`Strand.FORWARD`),
+      `-` $\to$ -1 (`Strand.REVERSE`), and `.` $\to$ 0 (`Strand.UNSTRANDED`); BED3-BED5
+      records without a strand column default to `Strand.UNSTRANDED` (0).
     - **Headers & comments**: Lines beginning with `#`, `track`, or `browser` are skipped.
     - **Qualifiers & feature keys**: [`BedReader`][baclib.io.bed.BedReader] stores `chrom`
       (column 1), optional `ID` (column 4), and optional `score` (column 5) in
@@ -69,7 +68,7 @@ from baclib.types import Types
 
 
 class _BaseBed:
-    r"""Shared `BED` format constants and qualifier keys.
+    r"""Shared [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) format constants and qualifier keys.
 
     Attributes:
         CHROM_KEY: Qualifier key storing BED column 1 (`chrom`).
@@ -86,10 +85,10 @@ class _BaseBed:
 
 
 class BedReader(_BaseBed, BaseReader[Feature, Features]):
-    r"""Streaming and batch `BED3`–`BED12` reader producing `Features` or `Intervals`.
+    r"""Streaming and batch [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) (BED3-BED12) reader producing `Features` or `Intervals`.
 
-    Parses native 0-based half-open `[chromStart, chromEnd)` rows while skipping `#` comment
-    lines and UCSC `track` / `browser` directives. Use
+    Parses native 0-based half-open [chromStart, chromEnd) rows while skipping `#` comment
+    lines and [UCSC](https://genome.ucsc.edu/) `track`/`browser` directives. Use
     [`parse_intervals`][baclib.io.bed.BedReader.parse_intervals] to load coordinates directly
     into [`Intervals`][baclib.interval.Intervals], or
     [`parse_with_chroms`][baclib.io.bed.BedReader.parse_with_chroms] /
@@ -119,15 +118,16 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes match the 0-based `BED3`–`BED12` grammar.
+        r"""Check whether leading uncompressed bytes match the 0-based [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) (BED3-BED12) grammar.
 
         Args:
             peek: Leading uncompressed byte slice sampled from the input stream.
 
         Returns:
-            `True` when non-header lines contain 3–12 tab-separated fields with ordered
-            non-negative integer `chromStart <= chromEnd`, valid column-6 strand when present,
-            and do not match GFF3 (9-column) or PAF (12-column) layouts.
+            `True` when non-header lines contain 3 to 12 tab-separated fields with ordered
+            non-negative integer start and end bounds, valid column-6 strand when present,
+            and do not match [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)
+            (9-column) or [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) (12-column) layouts.
         """
         checked = 0
         for raw_ln in peek[:8192].splitlines()[:32]:
@@ -155,11 +155,11 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
 
     @classmethod
     def parse_with_chroms(cls, raw: Buffer, *, limit: int | None = None) -> tuple[Features, Types.BytesArray]:
-        r"""Parse BED bytes into a `(Features, per_feature_chrom_ids)` pair.
+        r"""Parse [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) bytes into a `(Features, per_feature_chrom_ids)` pair.
 
         Args:
-            raw: Uncompressed BED3–BED12 byte buffer.
-            limit: Maximum number of BED rows to parse, or `None` to parse all rows.
+            raw: Uncompressed BED3-BED12 byte buffer.
+            limit: Maximum number of BED rows to parse (`None` parses all rows).
 
         Returns:
             Tuple of the parsed [`Features`][baclib.seq.models.Features] batch (with native
@@ -168,7 +168,7 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
 
         Raises:
             ValueError: If a non-header BED line has fewer than 3 columns or an invalid
-                interval (`chromStart < 0` or `chromEnd < chromStart`).
+                interval (negative start or end before start).
 
         Examples:
             Recover per-feature chromosome IDs alongside parsed `Features`:
@@ -255,14 +255,14 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
 
     @classmethod
     def parse_bytes(cls, raw: Buffer, *, limit: int | None = None) -> Features:
-        r"""Parse an in-memory BED byte buffer into a `Features` batch.
+        r"""Parse an in-memory [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) byte buffer into a `Features` batch.
 
         Args:
-            raw: Uncompressed BED3–BED12 byte buffer.
-            limit: Maximum number of BED records to parse, or `None` to parse all rows.
+            raw: Uncompressed BED3-BED12 byte buffer.
+            limit: Maximum number of BED records to parse (`None` parses all rows).
 
         Returns:
-            Contiguous [`Features`][baclib.seq.models.Features] Structure-of-Arrays batch.
+            Contiguous [`Features`][baclib.seq.models.Features] batch.
 
         Raises:
             ValueError: If a BED line has fewer than 3 columns or invalid interval bounds.
@@ -282,15 +282,15 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
 
     @classmethod
     def parse_intervals(cls, raw: Buffer, *, limit: int | None = None) -> Intervals:
-        r"""Parse an in-memory BED byte buffer directly into `Intervals`.
+        r"""Parse an in-memory [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) byte buffer directly into `Intervals`.
 
         Args:
-            raw: Uncompressed BED3–BED12 byte buffer.
-            limit: Maximum number of intervals to parse, or `None` to parse all rows.
+            raw: Uncompressed BED3-BED12 byte buffer.
+            limit: Maximum number of intervals to parse (`None` parses all rows).
 
         Returns:
             Contiguous 0-based half-open [`Intervals`][baclib.interval.Intervals] batch with
-            strands decoded from column 6 (`0` when absent).
+            strands decoded from column 6 (0 when absent).
 
         Raises:
             ValueError: If a BED line has fewer than 3 columns or invalid interval bounds.
@@ -313,10 +313,10 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
             yield from self.parse_bytes(block)
 
     def load(self, limit: int | None = None) -> Features:
-        r"""Load the BED stream into a contiguous `Features` batch.
+        r"""Load the [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) stream into a contiguous `Features` batch.
 
         Args:
-            limit: Maximum number of feature records to load, or `None` for all remaining rows.
+            limit: Maximum number of feature records to load (`None` loads all remaining rows).
 
         Returns:
             Contiguous [`Features`][baclib.seq.models.Features] batch.
@@ -329,14 +329,14 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
 
 
 class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
-    r"""Rust-accelerated `BED3`/`BED6` writer subclassing `TsvWriter` for `Features` and `Intervals`.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) (BED3/BED6) writer subclassing `TsvWriter` for `Features` and `Intervals`.
 
-    Writes native 0-based half-open `[start, end)` intervals directly through the Rayon-parallel
-    `bl_tsv_format_batch` formatter. In BED6 mode (`bed6=True`, default), column 1 resolves from
-    a feature's `chrom` qualifier (falling back to `seqid`), column 4 resolves from
-    `ID`/`Name`/`locus_tag`/`gene` (falling back to the feature type name or `.` for raw
-    `Intervals`), column 5 uses `score` (default `0`), and column 6 encodes the strand as `+`,
-    `-`, or `.`.
+    Writes native 0-based half-open [start, end) intervals through the
+    [Rayon](https://github.com/rayon-rs/rayon)-parallel TSV formatter. In BED6 mode
+    (`bed6=True`), column 1 resolves from a feature's `chrom` qualifier (falling back to
+    `seqid`), column 4 resolves from `ID`/`Name`/`locus_tag`/`gene` (falling back to the
+    feature type name or `.` for raw `Intervals`), column 5 uses `score` (falling back to 0),
+    and column 6 encodes the strand as `+`, `-`, or `.`.
 
     Attributes:
         BED3_COLUMNS: Canonical 3-column BED3 schema (`chrom`, `start`, `end`).
@@ -373,19 +373,18 @@ class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
         sep: bytes | str = b"\t",
         na_rep: bytes | str = b".",
     ) -> None:
-        r"""Initialize the stateful BED stream writer.
+        r"""Initialize the stateful [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) stream writer.
 
         Args:
             handle: Open writable binary stream for formatted BED output.
-            seqid: Default column-1 chromosome/contig identifier used when a feature lacks a
+            seqid: Fallback column-1 chromosome/contig identifier used when a feature lacks a
                 `chrom` qualifier or when serializing `Intervals`.
             bed6: When `True`, emit 6-column BED6 (`chrom`, `start`, `end`, `name`, `score`,
                 `strand`); when `False`, emit 3-column BED3 (`chrom`, `start`, `end`).
-            columns: Optional ordered subset of BED column names to emit.
-            header: When `True`, emit a delimited header line before BED rows (defaults to
-                `False` per standard BED specification).
-            sep: Column delimiter bytes or UTF-8 string (defaults to `b"\t"`).
-            na_rep: Missing-value placeholder token (defaults to `b"."`).
+            columns: Ordered subset of BED column names to emit.
+            header: Emit a delimited header line before BED rows.
+            sep: Column delimiter.
+            na_rep: Missing-value placeholder token.
         """
         self._seqid = self._norm_bytes(seqid) or b"contig_1"
         self._bed6 = bool(bed6)
@@ -486,17 +485,17 @@ class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
         seqid: bytes | str = b"contig_1",
         bed6: bool = False,
     ) -> bytes:
-        r"""Format `Intervals` or a single `Interval` directly into `BED3` or `BED6` bytes.
+        r"""Format `Intervals` or a single `Interval` directly into [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) (BED3 or BED6) bytes.
 
         Args:
             data: [`Intervals`][baclib.interval.Intervals] batch or scalar
                 [`Interval`][baclib.interval.Interval] to serialize.
             seqid: Column-1 chromosome/contig identifier written on every emitted row.
-            bed6: When `True`, emit 6 columns with placeholder `.` name, `0` score, and `+`/`-`/`.`
+            bed6: When `True`, emit 6 columns with placeholder `.` name, score 0, and `+`/`-`/`.`
                 strand; when `False`, emit 3-column BED3.
 
         Returns:
-            Encoded BED payload as `bytes`.
+            Encoded BED payload.
 
         Examples:
             Serialize a reverse-strand `Interval` as BED6 bytes:

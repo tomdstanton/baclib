@@ -1,23 +1,28 @@
-r"""Batched CSR graph community detection engines (`LeidenClusterer`, `MarkovClusterer`, `GreedyCoverClusterer`).
+r"""Batched graph community detection engines (`LeidenClusterer`, `MarkovClusterer`, `GreedyCoverClusterer`).
 
-This module provides zero-dependency, Rayon-parallelized graph clustering
-[`Tool`][baclib.pipeline.Tool] engines that map a [`Graphs`][baclib.graph.models.Graphs]
-batch directly to a ragged [`Clusters`][baclib.math.clustering.Clusters] partition:
+Provides [Rayon](https://github.com/rayon-rs/rayon)-parallelized graph clustering
+[`Tool`][baclib.pipeline.Tool] engines that partition a
+[Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+(CSR) [`Graphs`][baclib.graph.models.Graphs] batch into a ragged
+[`Clusters`][baclib.math.clustering.Clusters] partition:
 
 - **[`LeidenClusterer`][baclib.graph.clustering.LeidenClusterer]**: three-phase
-  multi-level Leiden optimization (Traag, Waltman & van Eck, 2019) guaranteeing
-  well-connected communities under Newman–Girvan Modularity $Q$ or the resolution-limit-free
-  Constant Potts Model (CPM) $H$.
+  multi-level [Leiden algorithm](https://en.wikipedia.org/wiki/Leiden_algorithm)
+  optimization (Traag, Waltman & van Eck, 2019) guaranteeing well-connected communities
+  under Newman-Girvan [Modularity](https://en.wikipedia.org/wiki/Modularity_(networks))
+  $Q$ or the resolution-limit-free Constant Potts Model (CPM) $H$.
 - **[`MarkovClusterer`][baclib.graph.clustering.MarkovClusterer]**: sparse column-pruned
-  Markov Clustering (`MCL`; van Dongen, 2000) driven by alternating random-walk expansion
-  and Hadamard inflation with scale-invariant max-neighbor self-loops.
+  [Markov Cluster Algorithm](https://en.wikipedia.org/wiki/Markov_cluster_algorithm)
+  (MCL; van Dongen, 2000) alternating random-walk expansion and Hadamard inflation with
+  scale-invariant max-neighbor self-loops.
 - **[`GreedyCoverClusterer`][baclib.graph.clustering.GreedyCoverClusterer]**: priority- or
-  degree-ordered greedy dominating-set star cover (CD-HIT / Linclust / Taylor–Butina style)
-  for linear-time dereplication of dense similarity graphs.
+  degree-ordered greedy dominating-set star cover ([CD-HIT](https://github.com/weizhongli/cdhit),
+  [MMseqs2](https://github.com/soedinglab/MMseqs2) Linclust, and Taylor-Butina style) for
+  linear-time dereplication of dense similarity graphs.
 
 In bacterial genomics, these engines partition protein homology networks into ortholog/COG
-gene families (e.g., separating paralogs within `wzy` or ABC-transporter superfamilies),
-cluster whole-genome or plasmid k-mer similarity graphs into clonal lineages and plasmid
+gene families (such as separating paralogs within wzy or ABC-transporter superfamilies),
+cluster genome or plasmid k-mer similarity graphs into clonal lineages and plasmid
 clusters, and detect conserved operon modules in synteny graphs.
 
 Examples:
@@ -59,8 +64,9 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
     r"""Abstract stateless graph clustering engine partitioning [`Graphs`][baclib.graph.models.Graphs] into [`Clusters`][baclib.math.clustering.Clusters].
 
     Subclasses implement [`__call__`][baclib.graph.clustering.GraphClusterer.__call__]
-    over a batched CSR graph container, producing global vertex partitions where each
-    graph's communities are disjoint and concatenated in batch order.
+    over a batched [Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+    (CSR) graph container, producing global vertex partitions where each graph's
+    communities are disjoint and concatenated in batch order.
     """
 
     type Objective = Literal["modularity", "cpm"]
@@ -100,21 +106,15 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
         objective: GraphClusterer.Objective = "modularity",
         weighted: bool = True,
     ) -> Types.Float64Array:
-        r"""Evaluate Newman–Girvan Modularity $Q$ or Constant Potts Model $H$ per graph.
+        r"""Evaluate Newman-Girvan [Modularity](https://en.wikipedia.org/wiki/Modularity_(networks)) $Q$ or Constant Potts Model $H$ per graph.
 
-        Scores the quality of a partition `clusters` on each graph in `graphs` in
-        $O(V + E)$ parallel time. For an undirected (symmetrized) weighted adjacency
-        matrix $A$ with total weight $2m = \sum_{ij} A_{ij}$, node strengths
-        $k_i = \sum_j A_{ij}$, resolution parameter $\gamma > 0$, and community internal
-        edge weight $e_c = \frac{1}{2} \sum_{i,j \in c} A_{ij}$:
+        Scores the quality of `clusters` on each graph in `graphs` in $O(V + E)$ parallel
+        time over the symmetrized weighted adjacency matrix with resolution $\gamma > 0$:
 
-        - **`"modularity"`** (Newman & Girvan, 2004; Reichardt & Bornholdt, 2006):
-
-          $$Q = \frac{1}{2m} \sum_{i,j} \left(A_{ij} - \gamma \frac{k_i k_j}{2m}\right) \delta(c_i, c_j).$$
-
-        - **`"cpm"`** (Traag, Van Dooren & Nesterov, 2011):
-
-          $$H = \sum_{c} \left(e_c - \gamma \binom{n_c}{2}\right).$$
+        - `"modularity"`: Newman-Girvan Modularity $Q$ (Newman & Girvan, 2004; Reichardt &
+          Bornholdt, 2006).
+        - `"cpm"`: Resolution-limit-free Constant Potts Model (CPM) objective $H$
+          penalizing community density at rate $\gamma$ (Traag, Van Dooren & Nesterov, 2011).
 
         Args:
             graphs: Input [`Graphs`][baclib.graph.models.Graphs] batch.
@@ -122,24 +122,23 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
                 `n_nodes` equals `graphs.total_nodes`.
             resolution: Positive resolution parameter $\gamma > 0$ controlling community
                 granularity.
-            objective: Quality function selector (`"modularity"` or `"cpm"`).
+            objective: Community quality objective to evaluate.
             weighted: When `True`, unpack edge weights from `graphs`; when `False`, treat
                 every edge as unit weight.
 
         Returns:
-            1D `float64` array of length `len(graphs)` containing the per-graph objective
-            value (`0.0` for edgeless graphs under `"modularity"`).
+            Per-graph objective values of length `len(graphs)` (0.0 for edgeless graphs
+            under `"modularity"`).
 
         Raises:
-            ValueError: If `resolution <= 0`, `objective` is invalid, or
+            ValueError: If `resolution <= 0`, `objective` is unsupported, or
                 `graphs.total_nodes != clusters.n_nodes`.
 
         References:
-            Newman, M. E. J., & Girvan, M. (2004). Finding and evaluating community
-            structure in networks. *Physical Review E*, 69(2), 026113.
-
-            Traag, V. A., Van Dooren, P., & Nesterov, Y. (2011). Narrow scope for
-            resolution-limit-free community detection. *Physical Review E*, 84(1), 016114.
+            - Newman, M. E. J., & Girvan, M. (2004). Finding and evaluating community
+              structure in networks. *Physical Review E*, 69(2), 026113.
+            - Traag, V. A., Van Dooren, P., & Nesterov, Y. (2011). Narrow scope for
+              resolution-limit-free community detection. *Physical Review E*, 84(1), 016114.
 
         Examples:
             ```python
@@ -179,42 +178,40 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
 
 # 1. Leiden Community Detection (Traag, Waltman & van Eck, 2019) -------------------------------------------------------
 class LeidenClusterer(GraphClusterer):
-    r"""Three-phase multi-level Leiden community detection engine (Traag, Waltman & van Eck, 2019).
+    r"""Three-phase multi-level [Leiden algorithm](https://en.wikipedia.org/wiki/Leiden_algorithm) community detection engine (Traag, Waltman & van Eck, 2019).
 
     Partitions each graph in a [`Graphs`][baclib.graph.models.Graphs] batch independently
-    in parallel by maximizing either Newman–Girvan Modularity $Q$ or the Constant Potts
-    Model (CPM) $H$ across three coupled phases per hierarchy level:
+    in parallel by maximizing either Newman-Girvan
+    [Modularity](https://en.wikipedia.org/wiki/Modularity_(networks)) $Q$ or the Constant
+    Potts Model (CPM) $H$ across three coupled phases per hierarchy level:
 
     1. **Fast local moving**: queue-driven greedy vertex moves improving the objective by
        more than `tol`.
     2. **Well-connected refinement**: splits each tentative community into internally
        well-connected sub-communities using Boltzmann-weighted random merges governed by
-       temperature `theta`, preventing the disconnected communities that Louvain can
-       produce.
+       temperature `theta`, preventing disconnected communities produced by the
+       [Louvain method](https://en.wikipedia.org/wiki/Louvain_method).
     3. **Graph aggregation**: contracts refined sub-communities into super-nodes while
        preserving the aggregate partition as the initial state for the next level.
-
-    Well suited for pangenome gene-family clustering, plasmid homology networks, and
-    multi-scale bacterial population structure analysis.
 
     Attributes:
         resolution: Positive resolution parameter $\gamma > 0$; higher values yield
             smaller, tighter communities.
-        objective: Quality objective (`"modularity"` or `"cpm"`).
-        weighted: Whether to unpack edge weights from `graphs` (`True`) or use unweighted
-            topology (`False`).
+        objective: Community quality objective to maximize.
+        weighted: Whether to unpack edge weights from `graphs` rather than treating edges
+            as unweighted.
         max_levels: Maximum multi-level coarsening depth per iteration.
         theta: Refinement randomness temperature $\theta \ge 0$ ($\theta = 0$ selects
             deterministically greedy merges).
         n_iterations: Number of full multi-level Leiden restarts starting from the
             previous partition.
         tol: Minimum strict objective gain required to accept a move or level improvement.
-        seed: Deterministic integer PRNG seed (mixed via `SplitMix64`) controlling vertex
-            visitation order and refinement sampling.
+        seed: Deterministic PRNG seed mixed via [`SplitMix64`][baclib.hashing.SplitMix64]
+            controlling vertex visitation order and refinement sampling.
 
     References:
-        Traag, V. A., Waltman, L., & van Eck, N. J. (2019). From Louvain to Leiden:
-        guaranteeing well-connected communities. *Scientific Reports*, 9, 5233.
+        - Traag, V. A., Waltman, L., & van Eck, N. J. (2019). From Louvain to Leiden:
+          guaranteeing well-connected communities. *Scientific Reports*, 9, 5233.
 
     Examples:
         ```python
@@ -259,12 +256,13 @@ class LeidenClusterer(GraphClusterer):
         object.__setattr__(self, "seed", int(self.seed))
 
     def __call__(self, graphs: Graphs[Any], /) -> Clusters:
-        r"""Partition all vertices across `graphs` using the 3-phase Leiden algorithm.
+        r"""Partition all vertices across `graphs` using the three-phase [Leiden algorithm](https://en.wikipedia.org/wiki/Leiden_algorithm).
 
-        Symmetrizes each graph's active CSR adjacency in Rust, executes `n_iterations`
-        passes of fast local moving, well-connected refinement, and multi-level
-        aggregation in $O(E)$ empirical work per pass, and packs communities across all
-        graphs into one contiguous [`Clusters`][baclib.math.clustering.Clusters] batch.
+        Symmetrizes each graph's active [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+        adjacency in [Rust](https://www.rust-lang.org/), executes `n_iterations` passes of
+        fast local moving, well-connected refinement, and multi-level aggregation in $O(E)$
+        empirical work per pass, and packs communities across all graphs into one
+        contiguous [`Clusters`][baclib.math.clustering.Clusters] batch.
 
         Args:
             graphs: Input [`Graphs`][baclib.graph.models.Graphs] batch.
@@ -307,47 +305,41 @@ class LeidenClusterer(GraphClusterer):
 
 # 2. Sparse Column-Pruned Markov Clustering (`MCL`; van Dongen, 2000) --------------------------------------------------
 class MarkovClusterer(GraphClusterer):
-    r"""Sparse column-pruned Markov Clustering engine (`MCL`; van Dongen, 2000).
+    r"""Sparse column-pruned [Markov Cluster Algorithm](https://en.wikipedia.org/wiki/Markov_cluster_algorithm) (MCL; van Dongen, 2000) engine.
 
     Simulates stochastic flow on each graph by constructing a column-stochastic Markov
-    transition matrix $M^{(0)}$ with scale-invariant self-loops
-    $A_{jj} \leftarrow \max(A_{jj},\; \text{loop\_weight} \cdot \max_{i \neq j} A_{ij})$
-    and iterating two alternating operators until convergence ($\|M^{(t+1)} - M^{(t)}\|_\infty < \text{tol}$):
+    transition matrix with scale-invariant diagonal self-loops scaled by `loop_weight`
+    times each vertex's maximum incident edge weight, then alternating two operators until
+    $\|M^{(t+1)} - M^{(t)}\|_\infty < \text{tol}$:
 
-    1. **Expansion**: $M \leftarrow M^2$ (random walks of length 2 boost flow within dense
-       clusters).
-    2. **Inflation & column pruning**: entrywise exponentiation followed by column
-       re-normalization,
+    1. **Expansion**: squares the transition matrix ($M \leftarrow M^2$) to reinforce
+       random-walk flow within dense clusters.
+    2. **Inflation and column pruning**: raises each entry to power $r = \text{inflation} > 1$,
+       re-normalizes columns, drops entries below `prune_threshold`, and retains at most
+       `max_neighbors` largest entries per column to preserve $O(V k^2)$ sparse work.
 
-       $$(\Gamma_r M)_{ij} = \frac{M_{ij}^r}{\sum_{k} M_{kj}^r}, \qquad r = \text{inflation} > 1,$$
-
-       coupled with dropping entries below `prune_threshold` and retaining at most
-       `max_neighbors` largest entries per column to preserve $O(V \cdot k^2)$ sparse
-       complexity.
-
-    `MCL` is the classic algorithm for bacterial protein family and ortholog clustering
-    (e.g., TribeMCL / OrthoMCL / Panaroo-style gene-family splitting).
+    Mirrors the flow-clustering step of [MCL](https://micans.org/mcl/), TribeMCL,
+    OrthoMCL, and Panaroo for partitioning bacterial protein families and ortholog groups.
 
     Attributes:
         inflation: Inflation exponent $r > 1.0$ controlling cluster granularity (typically
-            `1.4`–`4.0`; larger $r$ produces finer clusters).
+            1.4 to 4.0; larger $r$ produces finer clusters).
         loop_weight: Non-negative multiplier applied to each vertex's maximum incident edge
             weight when initializing diagonal self-loops.
         max_neighbors: Maximum non-zero entries kept per column after each expansion step
-            (`0` disables top-$k$ truncation).
+            (0 disables top-$k$ truncation).
         prune_threshold: Minimum column probability kept prior to re-normalization.
-        max_iter: Maximum expansion–inflation iterations before extracting attractors.
+        max_iter: Maximum expansion-inflation iterations before extracting attractors.
         tol: Convergence tolerance on the maximum entrywise matrix difference.
-        weighted: Whether to unpack edge weights from `graphs` (`True`) or treat all edges
-            as unit weight (`False`).
+        weighted: Whether to unpack edge weights from `graphs` rather than treating edges
+            as unit weight.
 
     References:
-        van Dongen, S. (2000). *Graph clustering by flow simulation* (PhD thesis).
-        University of Utrecht.
-
-        Enright, A. J., Van Dongen, S., & Ouzounis, C. A. (2002). An efficient algorithm
-        for large-scale detection of protein families. *Nucleic Acids Research*, 30(7),
-        1575–1584.
+        - van Dongen, S. (2000). *Graph clustering by flow simulation* (PhD thesis).
+          University of Utrecht.
+        - Enright, A. J., Van Dongen, S., & Ouzounis, C. A. (2002). An efficient algorithm
+          for large-scale detection of protein families. *Nucleic Acids Research*, 30(7),
+          1575-1584.
 
     Examples:
         ```python
@@ -390,9 +382,9 @@ class MarkovClusterer(GraphClusterer):
         object.__setattr__(self, "weighted", bool(self.weighted))
 
     def __call__(self, graphs: Graphs[Any], /) -> Clusters:
-        r"""Partition all vertices across `graphs` via sparse column-pruned Markov Clustering.
+        r"""Partition all vertices across `graphs` via sparse column-pruned [Markov Cluster Algorithm](https://en.wikipedia.org/wiki/Markov_cluster_algorithm) (MCL).
 
-        Runs independent expansion–inflation flow simulations in parallel across all
+        Runs independent expansion-inflation flow simulations in parallel across all
         graphs in `graphs`, extracts attractor components upon convergence, and returns a
         single packed [`Clusters`][baclib.math.clustering.Clusters] partition.
 
@@ -443,21 +435,22 @@ class GreedyCoverClusterer(GraphClusterer):
     new star cluster with representative $u$ and absorbs all currently unassigned
     neighbors $v \in N(u)$ in a single $O(V \log V + E)$ pass.
 
-    Directly mirrors the greedy representative-selection step of CD-HIT, MMseqs2/Linclust,
-    and Taylor–Butina clustering, for instance, prioritizing longer genes (`dnaA`/`recA`
-    full-length alleles) or higher-quality genome assemblies as cluster representatives.
+    Mirrors the greedy representative-selection step of
+    [CD-HIT](https://github.com/weizhongli/cdhit),
+    [MMseqs2](https://github.com/soedinglab/MMseqs2) Linclust, and Taylor-Butina
+    clustering, for example prioritizing longer dnaA/recA alleles or higher-N50 genome
+    assemblies as cluster representatives.
 
     Attributes:
         symmetrize: When `True`, treat edges as undirected by mirroring `(u, v)` to
             `(v, u)` before computing degrees and absorbing neighbors.
 
     References:
-        Li, W., & Godzik, A. (2006). Cd-hit: a fast program for clustering and comparing
-        large sets of protein or nucleotide sequences. *Bioinformatics*, 22(13),
-        1658–1659.
-
-        Steinegger, M., & Söding, J. (2018). Clustering huge protein sequence sets in
-        linear time. *Nature Communications*, 9, 2542.
+        - Li, W., & Godzik, A. (2006). Cd-hit: a fast program for clustering and comparing
+          large sets of protein or nucleotide sequences. *Bioinformatics*, 22(13),
+          1658-1659.
+        - Steinegger, M., & Söding, J. (2018). Clustering huge protein sequence sets in
+          linear time. *Nature Communications*, 9, 2542.
 
     Examples:
         ```python
@@ -490,9 +483,9 @@ class GreedyCoverClusterer(GraphClusterer):
 
         Args:
             graphs: Input [`Graphs`][baclib.graph.models.Graphs] batch.
-            priorities: Optional 1D integer priority vector of length `graphs.total_nodes`
-                (e.g., sequence lengths or assembly N50 scores); larger values are chosen
-                as cluster representatives first.
+            priorities: Optional per-vertex priority vector of length `graphs.total_nodes`
+                (such as sequence lengths or assembly N50 scores); larger values are
+                chosen as cluster representatives first.
 
         Returns:
             Ragged [`Clusters`][baclib.math.clustering.Clusters] partition with

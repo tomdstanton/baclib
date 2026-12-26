@@ -1,29 +1,27 @@
-"""Binary-first EMBL-EBI InterPro v7 REST API client, SoA entry catalogs, and HMM retrieval.
+"""EMBL-EBI [InterPro](https://www.ebi.ac.uk/interpro/) v7 REST client, entry catalogs, and HMM retrieval.
 
-Queries the EMBL-EBI InterPro v7 REST API (`https://www.ebi.ac.uk/interpro/api`) for protein
-family, domain, and active-site metadata across InterPro (`IPR003439`) and 14 member signature
-databases (`Pfam` `PF00005`, `NCBIfam`/`TIGRFAM` `NF000181`, `PANTHER`, `PIRSF`, `SFLD`,
-`AntiFam`, `CATH-Gene3D`, `SUPERFAMILY`, `CDD`, `PROSITE`, `SMART`, `PRINTS`, `HAMAP`).
+Queries the EMBL-EBI InterPro v7 REST API for protein family, domain, and active-site metadata
+across InterPro (IPR003439) and 14 member signature databases (Pfam PF00005, NCBIfam/TIGRFAM
+NF000181, PANTHER, PIRSF, SFLD, AntiFam, CATH-Gene3D, SUPERFAMILY, CDD, PROSITE, SMART, PRINTS,
+HAMAP).
 
 Key capabilities:
 
-- **Canonical accession parsing & SoA filtering**:
+- **Canonical accession parsing and filtering**:
   [`InterProEntries`][baclib.client.interpro.InterProEntries] normalizes versioned accessions
-  and supports vectorized filtering by source database, entry classification, and exact Gene
-  Ontology (`GO:`) term.
-- **Lazy cursor search & exact counts**:
+  and filters by source database, entry classification, and exact Gene Ontology (GO) term.
+- **Lazy cursor search and exact counts**:
   [`InterProClient.count_entries`][baclib.client.interpro.InterProClient.count_entries] and
   [`InterProClient.search_entries`][baclib.client.interpro.InterProClient.search_entries]
   filter entries by keyword, `source_db`, `entry_type`, `go_term`, `signature_in`, or
   `integrated` umbrella ID.
-- **Curated Profile-HMM hydration**:
+- **Curated profile-HMM retrieval**:
   [`InterProClient.fetch_hmms`][baclib.client.interpro.InterProClient.fetch_hmms] resolves
-  member or `IPR*` umbrella accessions into prioritized HMMER3 `.hmm` profiles and parses them
-  directly into a contiguous [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] SoA batch.
+  member or IPR umbrella accessions into prioritized HMMER3 `.hmm` profiles and parses them into
+  [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles].
 
-No API key is required. Programmatic queries against `https://www.ebi.ac.uk/interpro/api` are
-subject to EMBL-EBI's Terms of Use (`https://www.ebi.ac.uk/about/terms-of-use/`); default
-pacing uses `polite_delay=0.1` s, `max_concurrency=4`, and retries on HTTP `408`/`429`/`5xx`.
+No API key is required. Programmatic queries are subject to the
+[EMBL-EBI Terms of Use](https://www.ebi.ac.uk/about/terms-of-use/).
 
 Examples:
     Parse accessions and filter an `InterProEntries` catalog offline:
@@ -84,12 +82,7 @@ from baclib.types import Types
 
 
 class InterProDb(IntEnum):
-    """Canonical InterPro and member-database identifier codes (`uint8` column representation).
-
-    Encodes InterPro (`INTERPRO = 1`) and 14 integrated member signature databases (`PFAM`,
-    `NCBIFAM`, `PANTHER`, `PIRSF`, `SFLD`, `ANTIFAM`, `CATHGENE3D`, `SSF`, `CDD`, `PROFILE`,
-    `SMART`, `PROSITE`, `PRINTS`, `HAMAP`).
-    """
+    """Canonical [InterPro](https://www.ebi.ac.uk/interpro/) and integrated member-database identifier codes."""
 
     UNKNOWN = 0
     INTERPRO = 1
@@ -110,7 +103,7 @@ class InterProDb(IntEnum):
 
     @property
     def has_hmmer3_profile(self) -> bool:
-        """Whether EBI InterPro serves HMMER3 ASCII `.hmm` profiles (`?annotation=hmm`) for this database."""
+        """Whether [InterPro](https://www.ebi.ac.uk/interpro/) serves HMMER3 ASCII `.hmm` profiles for this database."""
         return self in (
             InterProDb.PFAM,
             InterProDb.NCBIFAM,
@@ -123,11 +116,10 @@ class InterProDb(IntEnum):
         )
 
     def to_api_str(self) -> str:
-        """Return the lowercase EBI InterPro v7 REST `source_db` path slug.
+        """Return the lowercase [InterPro](https://www.ebi.ac.uk/interpro/) v7 REST `source_db` path slug.
 
         Returns:
-            API path slug such as `"interpro"`, `"pfam"`, or `"ncbifam"`, or `""` for
-            `InterProDb.UNKNOWN`.
+            API path slug (for example `"interpro"` or `"pfam"`), or `""` for `InterProDb.UNKNOWN`.
         """
         match self:
             case InterProDb.INTERPRO:
@@ -165,14 +157,14 @@ class InterProDb(IntEnum):
 
     @classmethod
     def from_str(cls, raw: str | bytes | InterProDb | int | None) -> InterProDb:
-        """Parse an InterPro `source_database` slug, alias, or integer code into `InterProDb`.
+        """Parse an [InterPro](https://www.ebi.ac.uk/interpro/) `source_database` slug, alias, or numeric code.
 
         Recognizes aliases including `"ipr"`, `"tigrfam"`/`"tigrfams"` (`NCBIFAM`),
         `"gene3d"`/`"cath-gene3d"` (`CATHGENE3D`), `"superfamily"` (`SSF`), and
         `"prosite_profiles"` (`PROFILE`).
 
         Args:
-            raw: Database slug string/bytes, integer code `0..15`, existing `InterProDb`, or `None`.
+            raw: Database slug, integer code (0 to 15), existing `InterProDb`, or `None`.
 
         Returns:
             Matching [`InterProDb`][baclib.client.interpro.InterProDb], or `InterProDb.UNKNOWN`.
@@ -220,10 +212,10 @@ class InterProDb(IntEnum):
 
 
 class InterProType(IntEnum):
-    """Standardized InterPro entry classification type (`uint8` column representation).
+    """Standardized [InterPro](https://www.ebi.ac.uk/interpro/) entry classification type.
 
     Distinguishes families, domains, homologous superfamilies, repeats, functional sites, and
-    post-translational modifications (`PTM`).
+    post-translational modifications (PTMs).
     """
 
     UNKNOWN = 0
@@ -237,10 +229,10 @@ class InterProType(IntEnum):
     PTM = 8
 
     def to_api_str(self) -> str:
-        """Return the EBI InterPro v7 REST `type` query filter string.
+        """Return the [InterPro](https://www.ebi.ac.uk/interpro/) v7 REST `type` query filter string.
 
         Returns:
-            Lowercase filter token (e.g. `"family"`, `"domain"`, `"ptms"`), or `""` for
+            Lowercase filter token (for example `"family"` or `"ptms"`), or `""` for
             `InterProType.UNKNOWN`.
         """
         match self:
@@ -265,11 +257,11 @@ class InterProType(IntEnum):
 
     @classmethod
     def from_str(cls, raw: str | bytes | InterProType | int | None) -> InterProType:
-        """Parse an InterPro `type` string or integer code into an `InterProType` member.
+        """Parse an [InterPro](https://www.ebi.ac.uk/interpro/) `type` string or numeric code into `InterProType`.
 
         Args:
-            raw: Type name string/bytes (hyphens/spaces normalized to underscores), integer
-                code `0..8`, existing `InterProType`, or `None`.
+            raw: Type name (hyphens and spaces normalized to underscores), integer code (0 to 8),
+                existing `InterProType`, or `None`.
 
         Returns:
             Matching [`InterProType`][baclib.client.interpro.InterProType], or
@@ -310,18 +302,18 @@ class InterProType(IntEnum):
 
 
 class InterProEntry(View["InterProEntries"]):
-    """Zero-copy scalar cursor over a record in [`InterProEntries`][baclib.client.interpro.InterProEntries].
+    """Row view for an entry in [`InterProEntries`][baclib.client.interpro.InterProEntries].
 
     Attributes:
-        accession: Canonical unversioned accession bytes (e.g. `b"IPR003439"`, `b"PF00005"`).
-        short_name: Short mnemonic entry name bytes.
-        name: Full descriptive entry name bytes.
+        accession: Canonical unversioned accession (for example IPR003439 or PF00005).
+        short_name: Short mnemonic entry name.
+        name: Full descriptive entry name.
         source_db: Originating database as [`InterProDb`][baclib.client.interpro.InterProDb].
         entry_type: Classification as [`InterProType`][baclib.client.interpro.InterProType].
-        integrated_ipr: Parent `IPR*` umbrella accession bytes for member signatures, or `b""`.
-        member_accessions: Semicolon-delimited (`;`) member signature accessions ordered by
+        integrated_ipr: Parent IPR umbrella accession for member signatures, or `b""`.
+        member_accessions: Semicolon-delimited member signature accessions ordered by
             `DEFAULT_MEMBER_PRIORITY`.
-        go_terms: Semicolon-delimited (`;`) `GO:#######` Gene Ontology identifiers.
+        go_terms: Semicolon-delimited Gene Ontology identifiers.
     """
 
     __slots__ = ()
@@ -360,35 +352,34 @@ class InterProEntry(View["InterProEntries"]):
 
 
 class InterProEntries(Batch[InterProEntry], KeyedBase):
-    """Contiguous Structure-of-Arrays (SoA) batch of InterPro and member-database entries.
+    """Columnar batch of [InterPro](https://www.ebi.ac.uk/interpro/) and member-database entries.
 
     Attributes:
-        RE_IPR: Regex matching versioned or unversioned InterPro (`IPR*`) accessions.
-        RE_PFAM: Regex matching Pfam (`PF*`) accessions.
-        RE_NCBIFAM: Regex matching NCBIfam (`NF*`) and TIGRFAM (`TIGR*`) accessions.
-        RE_PANTHER: Regex matching PANTHER family/subfamily (`PTHR*[:SF*]`) accessions.
-        RE_PIRSF: Regex matching PIRSF (`PIRSF*`) accessions.
-        RE_SFLD: Regex matching SFLD (`SFLD*`) accessions.
-        RE_ANTIFAM: Regex matching AntiFam (`ANF*`) accessions.
-        RE_CATH: Regex matching CATH-Gene3D (`G3DSA:w.x.y.z`) accessions.
-        RE_SSF: Regex matching SUPERFAMILY (`SSF*`) accessions.
-        RE_SMART: Regex matching SMART (`SM*`) accessions.
-        RE_CDD: Regex matching CDD (`cd*`, `COG*`, `PRK*`, etc.) accessions.
-        RE_HAMAP: Regex matching HAMAP (`MF_*`) accessions.
-        RE_PRINTS: Regex matching PRINTS (`PR*`) accessions.
-        RE_PROSITE: Regex matching PROSITE (`PS*`) accessions.
-        RE_GENERIC_VER: Fallback regex stripping trailing `.version` suffixes.
-        DEFAULT_MEMBER_PRIORITY: Default member-database precedence order used when flattening
+        RE_IPR: Pattern matching versioned or unversioned InterPro accessions.
+        RE_PFAM: Pattern matching Pfam accessions.
+        RE_NCBIFAM: Pattern matching NCBIfam and TIGRFAM accessions.
+        RE_PANTHER: Pattern matching PANTHER family and subfamily accessions.
+        RE_PIRSF: Pattern matching PIRSF accessions.
+        RE_SFLD: Pattern matching SFLD accessions.
+        RE_ANTIFAM: Pattern matching AntiFam accessions.
+        RE_CATH: Pattern matching CATH-Gene3D accessions.
+        RE_SSF: Pattern matching SUPERFAMILY accessions.
+        RE_SMART: Pattern matching SMART accessions.
+        RE_CDD: Pattern matching CDD accessions.
+        RE_HAMAP: Pattern matching HAMAP accessions.
+        RE_PRINTS: Pattern matching PRINTS accessions.
+        RE_PROSITE: Pattern matching PROSITE accessions.
+        RE_GENERIC_VER: Fallback pattern stripping trailing version suffixes.
+        DEFAULT_MEMBER_PRIORITY: Member-database precedence order used when flattening
             `member_databases` mappings.
-        accessions: 1D fixed-width byte array of canonical entry accessions.
-        short_names: 1D fixed-width byte array of short names.
-        names: 1D fixed-width byte array of full entry descriptions.
-        source_dbs: 1D `uint8` array of [`InterProDb`][baclib.client.interpro.InterProDb] codes.
-        entry_types: 1D `uint8` array of [`InterProType`][baclib.client.interpro.InterProType]
-            codes.
-        integrated_iprs: 1D fixed-width byte array of parent `IPR*` umbrella accessions.
-        member_accessions: 1D fixed-width byte array of `;`-delimited member accessions.
-        go_terms: 1D fixed-width byte array of `;`-delimited `GO:` identifiers.
+        accessions: Canonical entry accessions.
+        short_names: Short entry names.
+        names: Full entry descriptions.
+        source_dbs: [`InterProDb`][baclib.client.interpro.InterProDb] codes.
+        entry_types: [`InterProType`][baclib.client.interpro.InterProType] codes.
+        integrated_iprs: Parent InterPro umbrella accessions.
+        member_accessions: Semicolon-delimited member accessions.
+        go_terms: Semicolon-delimited Gene Ontology identifiers.
     """
 
     RE_IPR: ClassVar[re.Pattern[str]] = re.compile(r"^(IPR\d+)(?:\.\d+)?$", re.IGNORECASE)
@@ -441,19 +432,19 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
         *,
         source_db: InterProDb | str | bytes | int | None = None,
     ) -> tuple[InterProDb, str]:
-        """Resolve `(InterProDb, canonical_accession)` from a raw or `'db:accession'` token.
+        """Resolve `(InterProDb, canonical_accession)` from a raw or prefixed [InterPro](https://www.ebi.ac.uk/interpro/) token.
 
-        Strips `.version` suffixes from versioned signatures (e.g. `"PF00005.31"` ->
-        `(InterProDb.PFAM, "PF00005")`) while preserving four-part CATH-Gene3D identifiers
-        (`"G3DSA:3.40.50.300"`).
+        Strips trailing version suffixes from versioned signatures (for example PF00005.31 maps
+        to `(InterProDb.PFAM, "PF00005")`) while preserving four-part CATH-Gene3D identifiers
+        (G3DSA:3.40.50.300).
 
         Args:
-            raw: Accession string or UTF-8 bytes, optionally prefixed with `"{source_db}:"`.
-            source_db: Optional explicit database hint overriding prefix inference.
+            raw: Accession token, optionally prefixed with `"{source_db}:"`.
+            source_db: Explicit database hint overriding prefix inference.
 
         Returns:
-            Tuple of `(InterProDb, canonical_unversioned_accession)`, or
-            `(InterProDb.UNKNOWN, raw_stripped)` when unrecognized.
+            Tuple `(InterProDb, canonical_accession)`, or `(InterProDb.UNKNOWN, stripped)` when
+            unrecognized.
         """
         s = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)).strip()
         if not s:
@@ -508,7 +499,7 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
 
     @classmethod
     def _extract_member_accessions(cls, raw_members: Any) -> bytes:
-        """Flatten an InterPro `member_databases` mapping or sequence into `;`-delimited canonical accessions."""
+        """Flatten an [InterPro](https://www.ebi.ac.uk/interpro/) `member_databases` mapping or sequence into semicolon-delimited accessions."""
         if not raw_members:
             return b""
         seen: dict[bytes, None] = {}
@@ -549,7 +540,7 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
 
     @classmethod
     def _extract_go_terms(cls, raw_go: Any) -> bytes:
-        """Flatten an InterPro `go_terms` sequence into `;`-delimited `GO:#######` byte tokens."""
+        """Flatten an [InterPro](https://www.ebi.ac.uk/interpro/) `go_terms` sequence into semicolon-delimited Gene Ontology tokens."""
         if not raw_go or not isinstance(raw_go, Sequence) or isinstance(raw_go, (str, bytes)):
             return b""
         seen: dict[bytes, None] = {}
@@ -561,16 +552,16 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
 
     @classmethod
     def from_raw_dicts(cls, items: Iterable[Mapping[str, Any]]) -> Self:
-        """Pack EBI InterPro v7 entry JSON dictionaries into an `InterProEntries` SoA batch.
+        """Pack EMBL-EBI [InterPro](https://www.ebi.ac.uk/interpro/) v7 entry JSON mappings into `InterProEntries`.
 
-        Accepts both top-level search result items (`{"metadata": {...}, "extra_fields": {...}}`)
-        and unwrapped metadata objects.
+        Accepts both top-level search result items (`{"metadata": ..., "extra_fields": ...}`) and
+        unwrapped metadata objects.
 
         Args:
-            items: Iterable of JSON mappings returned by `/entry/{source_db}` endpoints.
+            items: JSON mappings returned by InterPro entry endpoints.
 
         Returns:
-            Contiguous [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
+            [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
         """
         acc_list: list[bytes] = []
         short_list: list[bytes] = []
@@ -665,8 +656,8 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
         """Return the subset of entries matching `entry_type`.
 
         Args:
-            entry_type: Target [`InterProType`][baclib.client.interpro.InterProType] enum,
-                slug (e.g. `"family"`, `"domain"`), or integer code.
+            entry_type: Target [`InterProType`][baclib.client.interpro.InterProType], slug, or
+                integer code.
 
         Returns:
             Filtered [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
@@ -679,11 +670,11 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
     def filter_go_term(self, go_term: str | bytes) -> Self:
         """Return the subset of entries annotated with exact Gene Ontology term `go_term`.
 
-        Performs vectorized byte-window matching on `;`-bounded tokens so partial prefix
+        Performs vectorized byte-window matching on semicolon-bounded tokens so partial prefix
         collisions cannot match.
 
         Args:
-            go_term: Exact Gene Ontology identifier string or bytes (e.g. `"GO:0005524"`).
+            go_term: Exact Gene Ontology identifier (for example GO:0005524).
 
         Returns:
             Filtered [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
@@ -706,16 +697,15 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
 
 
 class InterProClient(Client):
-    """Rate-limited HTTP/1.1 keep-alive client for EMBL-EBI InterPro v7 metadata and Profile-HMMs.
+    """Rate-limited HTTP/1.1 client for EMBL-EBI [InterPro](https://www.ebi.ac.uk/interpro/) v7 metadata and profile HMMs.
 
     Attributes:
-        DEFAULT_BASE_URL: Default EMBL-EBI InterPro v7 API root URL
-            (`https://www.ebi.ac.uk/interpro/api`).
-        DEFAULT_PAGE_SIZE: Default page size (`200`, the EBI server maximum) for cursor
-            pagination in [`search_entries`][baclib.client.interpro.InterProClient.search_entries].
-        DEFAULT_HMM_SOURCES: Default prioritized HMMER3 member databases
-            (`NCBIFAM`, `PFAM`, `PANTHER`) used when expanding `IPR*` umbrella accessions.
-        RETRY_STATUSES: HTTP status codes retried automatically (`408`, `429`, `502`, `503`, `504`).
+        DEFAULT_BASE_URL: Default EMBL-EBI InterPro v7 API root URL.
+        DEFAULT_PAGE_SIZE: Maximum server page size used for cursor pagination in
+            [`search_entries`][baclib.client.interpro.InterProClient.search_entries].
+        DEFAULT_HMM_SOURCES: Default prioritized HMMER3 member databases consulted when expanding
+            InterPro umbrella accessions.
+        RETRY_STATUSES: HTTP status codes retried automatically.
 
     Examples:
         <!-- live-network -->
@@ -787,7 +777,7 @@ class InterProClient(Client):
         params: Mapping[str, str] | None = None,
         allow_404: bool = False,
     ) -> dict[str, Any] | None:
-        """Fetch JSON from InterPro, returning `None` on `HTTP 204 No Content` (or `404` when `allow_404=True`)."""
+        """Fetch JSON from [InterPro](https://www.ebi.ac.uk/interpro/), returning `None` on HTTP 204 (or 404 when `allow_404=True`)."""
         raw = self.get_bytes(
             endpoint,
             params=params,
@@ -846,22 +836,22 @@ class InterProClient(Client):
         *,
         allow_missing: bool = False,
     ) -> InterProEntries:
-        """Concurrently fetch InterPro or member-database entries by accession.
+        """Concurrently fetch [InterPro](https://www.ebi.ac.uk/interpro/) or member-database entries by accession.
 
-        Automatically routes each accession to `/entry/{source_db}/{accession}` using
+        Routes each accession to its source database endpoint using
         [`InterProEntries.parse_accession`][baclib.client.interpro.InterProEntries.parse_accession].
 
         Args:
-            accessions: Single accession (`"IPR003439"`, `"PF00005.31"`, `"ncbifam:NF000181"`),
-                sequence of accessions, or 1D `BytesArray`.
-            allow_missing: If `False` (default), raise `KeyError` for unrecognized accessions
-                or HTTP 404/204 misses; if `True`, silently skip missing entries.
+            accessions: One or more InterPro or member accessions (for example IPR003439,
+                PF00005.31, or ncbifam:NF000181).
+            allow_missing: If `True`, skip unrecognized or missing accessions instead of raising
+                `KeyError`.
 
         Returns:
-            Contiguous [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
+            [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
 
         Raises:
-            KeyError: If any accession cannot be parsed or is not found when
+            KeyError: If any accession cannot be parsed or is not found while
                 `allow_missing=False`.
         """
         targets: list[tuple[InterProDb, str]] = []
@@ -910,24 +900,23 @@ class InterProClient(Client):
         signature_in: InterProDb | str | bytes | int | None = None,
         integrated: str | bytes | None = None,
     ) -> int:
-        """Return the exact server-side entry count matching the search filters.
+        """Return the exact [InterPro](https://www.ebi.ac.uk/interpro/) entry count matching the search filters.
 
-        Issues a single lightweight request with `page_size=1` and zero cursor pagination.
+        Issues a single request with `page_size=1` and no cursor pagination.
 
         Args:
-            query: Optional free-text search string passed as `search`.
-            source_db: Target InterPro or member database (defaults to `InterProDb.INTERPRO`).
-            entry_type: Optional entry classification filter (e.g. `InterProType.DOMAIN`).
-            go_term: Optional exact `GO:` identifier filter.
-            go_category: Optional Gene Ontology aspect (`"biological_process"`,
-                `"molecular_function"`, or `"cellular_component"`).
-            signature_in: Optional member database filter (valid only when
-                `source_db=InterProDb.INTERPRO`).
-            integrated: Optional parent `IPR*` umbrella accession filter (valid only when
-                querying a member database).
+            query: Free-text search string passed as `search`.
+            source_db: Target InterPro or member database.
+            entry_type: Entry classification filter.
+            go_term: Exact Gene Ontology identifier filter.
+            go_category: Gene Ontology aspect (`"biological_process"`, `"molecular_function"`, or
+                `"cellular_component"`).
+            signature_in: Member database filter (valid only when `source_db=InterProDb.INTERPRO`).
+            integrated: Parent InterPro umbrella accession filter (valid only when querying a
+                member database).
 
         Returns:
-            Integer count of matching entries (`0` on HTTP 204/404).
+            Count of matching entries (0 on HTTP 204 or 404).
 
         Raises:
             ValueError: If `source_db`, `entry_type`, or `signature_in` is invalid or mutually
@@ -962,26 +951,23 @@ class InterProClient(Client):
         integrated: str | bytes | None = None,
         limit: int | None = 200,
     ) -> InterProEntries:
-        """Search `/entry/{source_db}` with cursor pagination and pack results into `InterProEntries`.
+        """Search [InterPro](https://www.ebi.ac.uk/interpro/) entries with cursor pagination into `InterProEntries`.
 
-        Follows EBI `next` pagination URLs lazily until exhausted or `limit` entries have been
-        collected.
+        Follows `next` pagination URLs lazily until exhausted or `limit` entries are collected.
 
         Args:
-            query: Optional free-text search term passed as `search`.
-            source_db: Target InterPro or member database (defaults to `InterProDb.INTERPRO`).
-            entry_type: Optional classification filter (`InterProType` or string slug).
-            go_term: Optional exact `GO:` identifier filter.
-            go_category: Optional Gene Ontology aspect filter.
-            signature_in: Optional member database filter (only valid with
-                `source_db=InterProDb.INTERPRO`).
-            integrated: Optional `IPR*` umbrella filter (only valid when querying a member
+            query: Free-text search term passed as `search`.
+            source_db: Target InterPro or member database.
+            entry_type: Entry classification filter.
+            go_term: Exact Gene Ontology identifier filter.
+            go_category: Gene Ontology aspect filter.
+            signature_in: Member database filter (valid only with `source_db=InterProDb.INTERPRO`).
+            integrated: Parent InterPro umbrella filter (valid only when querying a member
                 database).
-            limit: Maximum number of entries to retrieve (defaults to `200`; pass `None` to
-                paginate through all matches).
+            limit: Maximum entries to retrieve; pass `None` to paginate through all matches.
 
         Returns:
-            Contiguous [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
+            [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
 
         Raises:
             ValueError: If `source_db`, `entry_type`, or cross-database filter arguments are
@@ -1031,7 +1017,7 @@ class InterProClient(Client):
 
     @staticmethod
     def _canonicalize_parsed_hmms(profs: HmmProfiles, canonical_accessions: Sequence[bytes]) -> HmmProfiles:
-        """Rewrite `HmmProfiles.accessions` to canonical unversioned accessions while preserving `.hmm` `NAME` in `ids`."""
+        """Rewrite `HmmProfiles.accessions` to canonical unversioned accessions while preserving `.hmm` NAME in `ids`."""
         if len(profs) == 0:
             return profs
         canon_arr = np.array(list(canonical_accessions), dtype="S")
@@ -1039,7 +1025,7 @@ class InterProClient(Client):
         return profs.replace(ids=ids_arr, accessions=canon_arr)
 
     def _fetch_single_hmm_bytes(self, db: InterProDb, canon_acc: str) -> bytes:
-        """Fetch decompressed HMMER3 `.hmm` bytes for a single canonical member accession (`b''` on 404/204)."""
+        """Fetch decompressed HMMER3 `.hmm` bytes for a canonical member accession (`b""` on HTTP 404 or 204)."""
         ep = f"entry/{db.to_api_str()}/{urllib.parse.quote(canon_acc, safe=':')}"
         raw = self.get_bytes(ep, params={"annotation": "hmm"}, allow_404=True, decompress=True)
         return raw if (raw and HmmReader.sniff(raw)) else b""
@@ -1052,28 +1038,26 @@ class InterProClient(Client):
         prefer_single: bool = False,
         allow_missing: bool = False,
     ) -> list[tuple[InterProDb, str]]:
-        """Resolve member and `IPR*` umbrella accessions into deduplicated HMMER3 download targets.
+        """Resolve member and [InterPro](https://www.ebi.ac.uk/interpro/) umbrella accessions into deduplicated HMMER3 targets.
 
-        Expands `IPR*` umbrella entries via `/entry/interpro/{ipr}` into member signatures
-        belonging to `sources`, preserving the precedence order of `sources`.
+        Expands InterPro umbrella entries into member signatures belonging to `sources`,
+        preserving the precedence order of `sources`.
 
         Args:
-            accessions: One or more member (`PF00005`, `NF000181`) or umbrella (`IPR003439`)
-                accessions.
-            sources: Ordered sequence of HMMER3-capable member databases used to expand `IPR*`
-                umbrellas. Defaults to `DEFAULT_HMM_SOURCES` (`NCBIFAM`, `PFAM`, `PANTHER`).
-            prefer_single: If `True`, stop expanding an `IPR*` entry after the highest-priority
-                source database with at least one signature is matched.
-            allow_missing: If `True`, ignore unsupported accessions and unresolved `IPR*`
-                umbrellas instead of raising `KeyError`.
+            accessions: One or more member (PF00005, NF000181) or umbrella (IPR003439) accessions.
+            sources: Ordered HMMER3-capable member databases used to expand umbrella accessions;
+                uses `DEFAULT_HMM_SOURCES` when `None`.
+            prefer_single: If `True`, stop expanding an umbrella entry after the highest-priority
+                source database with at least one signature matches.
+            allow_missing: If `True`, ignore unsupported accessions and unresolved umbrellas
+                instead of raising `KeyError`.
 
         Returns:
-            Deduplicated list of `(InterProDb, canonical_accession)` pairs ready for HMM
-            download.
+            Deduplicated list of `(InterProDb, canonical_accession)` pairs ready for HMM download.
 
         Raises:
             ValueError: If `sources` contains a non-HMMER3 database.
-            KeyError: If any input accession cannot be resolved when `allow_missing=False`.
+            KeyError: If any input accession cannot be resolved while `allow_missing=False`.
         """
         resolved_sources = self._normalize_hmm_sources(sources)
 
@@ -1159,27 +1143,28 @@ class InterProClient(Client):
         prefer_single: bool = False,
         allow_missing: bool = False,
     ) -> HmmProfiles:
-        """Concurrently fetch curated HMMER3 Profile-HMMs into an `HmmProfiles` SoA batch.
+        """Concurrently fetch curated [InterPro](https://www.ebi.ac.uk/interpro/) HMMER3 profiles into `HmmProfiles`.
 
-        Supports direct member accessions (`PF00005`, `NF000181`, `PTHR*`) as well as `IPR*`
+        Accepts direct member accessions (PF00005, NF000181, PANTHER) as well as InterPro
         umbrella accessions expanded through
         [`resolve_hmm_targets`][baclib.client.interpro.InterProClient.resolve_hmm_targets].
         Canonicalizes `HmmProfiles.accessions` to unversioned accessions while preserving each
-        model's `.hmm` `NAME` field in `HmmProfiles.ids`.
+        model's `.hmm` NAME field in `HmmProfiles.ids`.
 
         Args:
-            accessions: Single accession, sequence of accessions, or 1D `BytesArray`.
-            sources: Ordered HMMER3 member databases consulted when expanding `IPR*` umbrellas.
-            prefer_single: If `True`, keep only the highest-priority member database per `IPR*`.
-            allow_missing: If `True`, skip missing or non-HMMER3 entries instead of raising.
+            accessions: One or more member or InterPro umbrella accessions.
+            sources: Ordered HMMER3 member databases consulted when expanding umbrella accessions;
+                uses `DEFAULT_HMM_SOURCES` when `None`.
+            prefer_single: If `True`, keep only the highest-priority member database per umbrella.
+            allow_missing: If `True`, skip missing or non-HMMER3 entries instead of raising
+                `KeyError`.
 
         Returns:
-            Contiguous [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch ready for SIMD
-            profile-HMM scanning.
+            [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch ready for profile-HMM scanning.
 
         Raises:
             ValueError: If `sources` contains a non-HMMER3 database.
-            KeyError: If any target fails resolution or returns no valid HMMER3 payload when
+            KeyError: If any target fails resolution or returns no valid HMMER3 payload while
                 `allow_missing=False`.
 
         Examples:

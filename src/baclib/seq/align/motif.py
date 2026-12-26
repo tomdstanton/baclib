@@ -1,41 +1,22 @@
-r"""Rust SIMD ungapped PWM `MotifScanner` and `FIMO`-grade `MotifHit` / `MotifHits` SoA containers.
+r"""Rust SIMD ungapped PWM `MotifScanner` and FIMO-style `MotifHit` / `MotifHits` containers.
 
-This module implements high-throughput ungapped Position Weight Matrix (PWM) motif scanning
-([`MotifScanner`][baclib.seq.align.motif.MotifScanner]) and its Structure-of-Arrays (SoA) hit
-containers ([`MotifHit`][baclib.seq.align.motif.MotifHit],
-[`MotifHits`][baclib.seq.align.motif.MotifHits]). The Rust kernel executes zero-transpose,
-in-place 4x4 dinucleotide `SimdLut16` (`NEON vqtbl1q_u8` / `AVX2 _mm256_shuffle_epi8`) and
-general-alphabet `SimdLut32` superblock filtering with information-content-sorted early exit and
-L1-tiled multi-motif Rayon parallelism.
+Implements ungapped [position weight matrix](https://en.wikipedia.org/wiki/Position_weight_matrix)
+(PWM) scanning ([`MotifScanner`][baclib.seq.align.motif.MotifScanner]) and hit containers
+([`MotifHit`][baclib.seq.align.motif.MotifHit], [`MotifHits`][baclib.seq.align.motif.MotifHits])
+in [Rust](https://www.rust-lang.org/). The scanning kernel uses quantized 4x4 dinucleotide and
+general-alphabet [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) lookup
+tables with information-content-sorted superblock early exit and L1-tiled multi-motif
+[Rayon](https://github.com/rayon-rs/rayon) parallelism.
 
-In microbial genomics, ungapped PWM scanning identifies cis-regulatory elements across bacterial
-chromosomes and plasmids (such as `NC_000913.3`) on both strands, including $\sigma^{70}$ `-35`/`-10`
-promoters, Fur/LexA/CRP transcription factor binding sites, and riboswitch or terminator motifs,
-converting statistically calibrated hits directly into [`Features`][baclib.seq.models.Features]
-annotations.
-
-Mathematical model:
-    For a motif of width $W$ with position probabilities $P_{j, a}$ and background frequencies
-    $q_a$, the log-odds score of window $x_{i:i+W}$ is:
-
-    $$
-    S(x_{i:i+W}) = \sum_{j=0}^{W-1} \log_2 \frac{P_{j, x_{i+j}}}{q_{x_{i+j}}}
-    $$
-
-    Exact background tail probabilities are evaluated via `TFM-PVALUE` iterative granularity
-    refinement (Touzet & Varré, 2007):
-
-    $$
-    p(s) = \Pr_{X \sim q^{\otimes W}}\!\bigl(S(X) \ge s\bigr)
-    $$
-
-    Multiple-testing correction (`qvalues`) applies the Benjamini-Hochberg step-up procedure
-    (`FIMO`-style) across the exact count $M_{\mathrm{win}}$ of evaluated windows (per motif when
-    `qvalue_by_motif=True` or pooled globally):
-
-    $$
-    q_{(r)} = \min_{k \ge r} \min\!\left(1,\; \frac{M_{\mathrm{win}}}{k}\, p_{(k)}\right)
-    $$
+In bacterial replicons such as NC_000913.3, ungapped PWM scanning locates cis-regulatory elements
+on both strands (including $\sigma^{70}$ -35/-10 promoters, Fur/LexA/CRP binding sites, and
+riboswitch or terminator motifs) and converts hits directly into
+[`Features`][baclib.seq.models.Features]. Window log-odds scores are calibrated against the
+background model using TFM-PVALUE iterative granularity refinement (Touzet & Varré, 2007), and
+false discovery rate `qvalues` follow the
+[Benjamini-Hochberg procedure](https://en.wikipedia.org/wiki/False_discovery_rate#Benjamini%E2%80%93Hochberg_procedure)
+as in [FIMO](https://meme-suite.org/meme/doc/fimo.html) (Grant et al., 2011; Benjamini & Hochberg,
+1995) over the exact count of evaluated sequence windows.
 
 References:
     - Touzet, H., & Varré, J.-S. (2007). Efficient and accurate P-value computation for Position
@@ -94,7 +75,8 @@ class MotifHit(View["MotifHits"]):
 
     Backed by a parent [`MotifHits`][baclib.seq.align.motif.MotifHits] batch, exposing scalar
     `seq_index`, `motif_index`, stranded `interval`, log-odds `score`, exact tail `pvalue`, and
-    Benjamini-Hochberg `qvalue`.
+    [Benjamini-Hochberg](https://en.wikipedia.org/wiki/False_discovery_rate#Benjamini%E2%80%93Hochberg_procedure)
+    `qvalue`.
     """
 
     __slots__ = ()
@@ -126,21 +108,21 @@ class MotifHit(View["MotifHits"]):
 
 
 class MotifHits(Batch[MotifHit], LocusBase):
-    r"""Relational Structure-of-Arrays (SoA) batch of ungapped motif matches with `FIMO`-grade statistics.
+    r"""Batch of ungapped motif matches with [FIMO](https://meme-suite.org/meme/doc/fimo.html)-style tail statistics.
 
     Stores matched sequence and motif indices, stranded genomic [`Intervals`][baclib.interval.Intervals],
-    log-odds PWM scores, exact `TFM-PVALUE` tail probabilities, and Benjamini-Hochberg false
-    discovery rate `qvalues` in parallel contiguous arrays.
+    log-odds [PWM](https://en.wikipedia.org/wiki/Position_weight_matrix) scores, exact TFM-PVALUE
+    tail probabilities, and
+    [Benjamini-Hochberg](https://en.wikipedia.org/wiki/False_discovery_rate#Benjamini%E2%80%93Hochberg_procedure)
+    false discovery rate `qvalues` in parallel contiguous arrays.
 
     Attributes:
-        seq_indices: 1D `uint32` index of the matched sequence in the scanned `Seqs` batch.
-        motif_indices: 1D `uint32` index of the matched motif in the scanned `Motifs` batch.
-        intervals: Stranded 0-based [`Intervals`][baclib.interval.Intervals] of each motif match
-            (`Strand.FORWARD` / `Strand.REVERSE` / `Strand.UNSTRANDED`).
-        scores: 1D `float32` ungapped log-odds PWM match scores (in bits).
-        pvalues: 1D `float32` exact background tail probabilities $\Pr(S \ge s)$.
-        qvalues: 1D `float32` Benjamini-Hochberg FDR-adjusted $q$-values across evaluated sequence
-            windows.
+        seq_indices: Index of the matched sequence in the scanned `Seqs` batch.
+        motif_indices: Index of the matched motif in the scanned `Motifs` batch.
+        intervals: Stranded 0-based [`Intervals`][baclib.interval.Intervals] of each motif match.
+        scores: Ungapped log-odds PWM match scores in bits.
+        pvalues: Exact background tail probabilities $\Pr(S \ge s)$.
+        qvalues: Benjamini-Hochberg FDR-adjusted $q$-values across evaluated sequence windows.
 
     Examples:
         Resolve overlapping motif hits on a single sequence by maximum log-odds score:
@@ -178,16 +160,15 @@ class MotifHits(Batch[MotifHit], LocusBase):
     ) -> Features:
         r"""Convert `MotifHits` into a [`Features`][baclib.seq.models.Features] annotation batch.
 
-        Vectorizes all hit metadata in Rust without per-hit Python loops, attaching four
-        [`Qualifiers`][baclib.seq.models.Qualifiers] per feature: `Name` (from `motifs.ids` or
-        fallback `b"motif_<idx>"`), `score` (4 decimals), `pvalue` (6 decimals), and `qvalue`
-        (6 decimals). Ready for direct export via GFF3 or GenBank writers.
+        Vectorizes hit formatting in [Rust](https://www.rust-lang.org/), attaching four
+        [`Qualifiers`][baclib.seq.models.Qualifiers] per feature: `b"Name"` (from `motifs.ids` or
+        fallback `b"motif_<idx>"`), `b"score"` (4 decimals), `b"pvalue"` (6 decimals), and
+        `b"qvalue"` (6 decimals), ready for GFF3 or GenBank export.
 
         Args:
-            motifs: Optional source [`Motifs`][baclib.seq.motifs.Motifs] batch supplying motif
-                names via `motifs.ids` (falls back to `b"motif_{i}"` for missing or empty IDs).
-            key: [`FeatureKey`][baclib.seq.models.FeatureKey] assigned to every emitted feature
-                (defaults to `FeatureKey.REGULATORY`).
+            motifs: Source [`Motifs`][baclib.seq.motifs.Motifs] batch supplying motif names via
+                `motifs.ids`; falls back to `b"motif_<idx>"` when `None` or empty.
+            key: [`FeatureKey`][baclib.seq.models.FeatureKey] assigned to every emitted feature.
 
         Returns:
             [`Features`][baclib.seq.models.Features] batch of length `len(self)` carrying four
@@ -268,25 +249,25 @@ class MotifHits(Batch[MotifHit], LocusBase):
 
 # Engine ---------------------------------------------------------------------------------------------------------------
 class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
-    r"""Rust SIMD ungapped position-weight motif scanner (`SimdLut16` / `SimdLut32` + `TFM-PVALUE` + `FIMO` `qvalues`).
+    r"""[Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) ungapped [PWM](https://en.wikipedia.org/wiki/Position_weight_matrix) motif scanner with TFM-PVALUE calibration and [FIMO](https://meme-suite.org/meme/doc/fimo.html)-style `qvalues`.
 
-    Precompiles all forward (and, for complement-capable alphabets, reverse-complement) motif
-    orientations into quantized SIMD lookup tables sorted by column information content so
-    superblock early-exit skips non-matching genome windows in nanoseconds. Amortized runtime is
+    Compiles forward (and reverse-complement for complement-capable alphabets) motif orientations
+    into quantized SIMD lookup tables ordered by column information content so superblock early
+    exit skips non-matching windows. Amortized runtime is
     $O(N_{\mathrm{bp}} \cdot N_{\mathrm{motifs}} \cdot W_{\mathrm{eff}} / W_{\mathrm{SIMD}})$
-    across Rayon threads.
+    across [Rayon](https://github.com/rayon-rs/rayon) threads.
 
     Attributes:
-        pvalue: Default exact `TFM-PVALUE` significance threshold in `(0, 1]` inverted into
-            per-motif score cutoffs (set to `None` to threshold solely via `min_score`).
-        min_score: Optional default raw log-odds score floor in bits. When both `pvalue` and
-            `min_score` are configured on the scanner, each motif uses
-            $\max(s_{\text{pvalue}}, s_{\text{min}})$.
-        both_strands: Default flag scanning both `+` and `-` strands on complement-capable
-            alphabets (`Alphabet.DNA`, `Alphabet.RNA`). Ignored automatically on amino-acid motifs.
-        qvalue_by_motif: If `True` (matching `FIMO`), compute Benjamini-Hochberg `qvalues`
-            independently per motif using that motif's evaluated window count; if `False`, pool
-            all motifs into a single global FDR family.
+        pvalue: Exact TFM-PVALUE significance threshold in (0, 1] inverted into per-motif score
+            cutoffs; set to `None` to threshold solely via `min_score`.
+        min_score: Raw log-odds score floor in bits; when both `pvalue` and `min_score` are set,
+            each motif uses $\max(s_{\mathrm{pvalue}}, s_{\mathrm{min}})$.
+        both_strands: Scan both forward and reverse strands on complement-capable alphabets
+            (`Alphabet.DNA`, `Alphabet.RNA`); ignored on amino-acid motifs.
+        qvalue_by_motif: If `True` (matching FIMO), compute
+            [Benjamini-Hochberg](https://en.wikipedia.org/wiki/False_discovery_rate#Benjamini%E2%80%93Hochberg_procedure)
+            `qvalues` independently per motif using that motif's evaluated window count; if `False`,
+            pool all motifs into one global FDR family.
 
     References:
         - Touzet, H., & Varré, J.-S. (2007). Efficient and accurate P-value computation for Position
@@ -295,7 +276,7 @@ class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
           given motif. *Bioinformatics*, 27(7), 1017-1018.
 
     Examples:
-        Scan a DNA sequence with a score threshold override and inspect exact $p$-values:
+        Scan a DNA sequence with a significance threshold and inspect exact $p$-values:
 
         ```python
         import numpy as np
@@ -382,26 +363,28 @@ class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
         min_score: float | Sequence[float] | Types.Float32Array | None = None,
         both_strands: bool | None = None,
     ) -> MotifHits:
-        r"""Scan `seqs` against `motifs` in one L1-tiled SIMD pass, returning [`MotifHits`][baclib.seq.align.motif.MotifHits].
+        r"""Scan `seqs` against `motifs` in one L1-tiled [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) pass, returning [`MotifHits`][baclib.seq.align.motif.MotifHits].
 
         Accepts either single cursor views (`Seq`, `Motif`) or full batches (`Seqs`, `Motifs`).
         Per-call `pvalue` and `min_score` overrides accept either a scalar or a per-motif sequence
         of length `len(motifs)`. Passing only `min_score` on a call overrides the scanner's
-        default `pvalue` threshold; passing both takes the elementwise maximum threshold.
+        `pvalue` threshold; passing both takes the elementwise maximum threshold.
 
         Args:
             seqs: Single [`Seq`][baclib.seq.models.Seq] or [`Seqs`][baclib.seq.models.Seqs] batch
                 to scan.
             motifs: Single [`Motif`][baclib.seq.motifs.Motif] or
-                [`Motifs`][baclib.seq.motifs.Motifs] batch defining log-odds PWMs and backgrounds.
-            pvalue: Optional scalar or per-motif sequence of `TFM-PVALUE` thresholds in `(0, 1]`.
-            min_score: Optional scalar or per-motif sequence of minimum log-odds score thresholds.
-            both_strands: Optional override for `self.both_strands` (only active on complement-
-                capable alphabets).
+                [`Motifs`][baclib.seq.motifs.Motifs] batch defining log-odds
+                [PWMs](https://en.wikipedia.org/wiki/Position_weight_matrix) and backgrounds.
+            pvalue: Scalar or per-motif sequence of TFM-PVALUE thresholds in (0, 1].
+            min_score: Scalar or per-motif sequence of minimum log-odds score thresholds.
+            both_strands: Override for `self.both_strands` on complement-capable alphabets.
 
         Returns:
             [`MotifHits`][baclib.seq.align.motif.MotifHits] batch with exact `scores`, `pvalues`,
-            and Benjamini-Hochberg `qvalues`.
+            and
+            [Benjamini-Hochberg](https://en.wikipedia.org/wiki/False_discovery_rate#Benjamini%E2%80%93Hochberg_procedure)
+            `qvalues`.
 
         Raises:
             ValueError: If neither `pvalue` nor `min_score` is set (on either the scanner or the

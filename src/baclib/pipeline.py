@@ -1,29 +1,29 @@
 r"""Composable callable engines (`Tool`), partial batch binding (`BoundTool`), and multi-stage `Pipeline` workflows.
 
-Bacterial genomics analyses, gene prediction, motif scanning, Profile-HMM search, k-mer sketching,
-sequence alignment, and interval coalescing, naturally factor into pure, configurable
-[`Batch`][baclib.struct.Batch]-to-[`Batch`][baclib.struct.Batch] transformations. This module
-defines the uniform execution algebra shared across all `baclib` compute engines:
+Defines the execution algebra shared across baclib
+[`Batch`][baclib.struct.Batch]-to-[`Batch`][baclib.struct.Batch] compute engines (gene prediction,
+motif scanning, [Profile-HMM](https://en.wikipedia.org/wiki/Hidden_Markov_model) search,
+[k-mer](https://en.wikipedia.org/wiki/K-mer) sketching, sequence alignment, and interval
+coalescing):
 
 - [`Tool[In, Out]`][baclib.pipeline.Tool]: Immutable, keyword-only (`kw_only=True`)
   [`Struct`][baclib.struct.Struct] engine parameterized by concrete input and output `Batch` types
   (`In` may be a `Batch`, union of `Batch`es, or binary 2-tuple `tuple[QueryBatch, TargetBatch]`).
-  Class creation validates and records `input_type` / `output_type` automatically, and `__call__`
-  is the single canonical execution entrypoint.
+  Class creation validates and records `input_type` and `output_type`, and `__call__` is the single
+  canonical execution entrypoint.
 - [`BoundTool[In, Out]`][baclib.pipeline.BoundTool]: Produced by
   [`bind_queries`][baclib.pipeline.Tool.bind_queries] or
   [`bind_targets`][baclib.pipeline.Tool.bind_targets] to freeze one side of a binary `Tool` (such
-  as a curated reference genome or HMM database) into a `.bacz`-savable, streamable unary tool.
+  as a reference genome or HMM database) into a `.bacz`-savable, streamable unary tool.
 - [`Pipeline[In, Out]`][baclib.pipeline.Pipeline] and
   [`ChainPipeline[In, Out]`][baclib.pipeline.ChainPipeline]: Compose compatible unary tools using
   the pipe operator `tool_a | tool_b`, [`Pipeline.chain`][baclib.pipeline.Pipeline.chain], or
-  declarative subclasses, verifying stage-to-stage type compatibility ($T_k^{\text{out}} \subseteq T_{k+1}^{\text{in}}$)
-  eagerly before processing any data.
+  declarative subclasses, verifying stage-to-stage type compatibility
+  ($T_k^{\text{out}} \subseteq T_{k+1}^{\text{in}}$) eagerly before processing data.
 - **Out-of-core chunked streaming**: [`stream`][baclib.pipeline.Tool.stream] and
-  [`to_store`][baclib.pipeline.Tool.to_store] process arbitrarily large
-  [`BaseReader`][baclib.io.base.BaseReader] files, [`BatchStore`][baclib.io.store.BatchStore]
-  archives, or `Batch` iterables in bounded memory while automatically shifting output
-  `_input_index_fields` by cumulative global record offsets.
+  [`to_store`][baclib.pipeline.Tool.to_store] process [`BaseReader`][baclib.io.base.BaseReader]
+  files, [`BatchStore`][baclib.io.store.BatchStore] archives, or `Batch` iterables in bounded
+  memory while shifting output `_input_index_fields` by cumulative global record offsets.
 
 Examples:
     Build two custom `Tool` engines over `Intervals`, compose them with `|`, execute in memory,
@@ -74,8 +74,9 @@ from pathlib import Path
 from types import GenericAlias, UnionType
 from typing import Any, ClassVar, TypeAliasType, TypeVar, Union, cast, dataclass_transform, get_args, get_origin
 
+from baclib.io.bacz import BaczWriter
 from baclib.io.base import BaseReader
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.store import BatchStore
 from baclib.struct import Batch, RaggedBatch, Struct
 
 
@@ -277,8 +278,9 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
         r"""Bind a fixed query `Batch` to a binary `Tool`, producing a unary [`BoundTool`][baclib.pipeline.BoundTool].
 
         Fixes the first argument of a `Tool[tuple[QueryBatch, TargetBatch], Out]` (such as a panel
-        of antimicrobial-resistance Profile-HMMs) so the resulting unary engine accepts streaming
-        target batches and can be piped with `|` or persisted to `.bacz`.
+        of [Profile-HMMs](https://en.wikipedia.org/wiki/Hidden_Markov_model)) so the resulting
+        unary engine accepts streaming target batches and can be piped with `|` or persisted to
+        `.bacz`.
 
         Args:
             queries: Concrete query `Batch` matching the first element of this tool's binary input
@@ -297,8 +299,8 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
         r"""Bind a fixed target `Batch` to a binary `Tool`, producing a unary [`BoundTool`][baclib.pipeline.BoundTool].
 
         Fixes the second argument of a `Tool[tuple[QueryBatch, TargetBatch], Out]` (such as a
-        reference chromosome `NC_000913.3` or protein database) so the resulting unary engine
-        accepts streaming query batches and can be piped with `|` or saved to `.bacz`.
+        reference chromosome NC_000913.3 or protein database) so the resulting unary engine accepts
+        streaming query batches and can be piped with `|` or saved to `.bacz`.
 
         Args:
             targets: Concrete target `Batch` matching the second element of this tool's binary
@@ -381,18 +383,20 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
 
         Streams batches from an iterable, seekable `.bacz` [`BatchStore`][baclib.io.store.BatchStore],
         or streaming [`BaseReader`][baclib.io.base.BaseReader] in $O(\text{batch\_size})$ working
-        memory. For tools emitting indexed outputs (e.g. `seq_indices`, `query_indices`), any
-        `_input_index_fields` column is shifted automatically by the cumulative input record count
-        so concatenated outputs match single-batch execution identically.
+        memory. For tools emitting indexed outputs (such as `seq_indices` or `query_indices`), any
+        `_input_index_fields` column is shifted by the cumulative input record count so concatenated
+        outputs match single-batch execution.
 
         Args:
-            source: Iterable of input `Batch` chunks, an open [`BatchStore`][baclib.io.store.BatchStore],
-                or a [`BaseReader`][baclib.io.base.BaseReader] (such as a FASTA/FASTQ reader).
-            batch_size: Number of records per chunk when reading from a `BaseReader` (default
-                `4096`; ignored for `BatchStore` and pre-chunked iterables).
+            source: Input `Batch` chunks, an open [`BatchStore`][baclib.io.store.BatchStore], or a
+                [`BaseReader`][baclib.io.base.BaseReader] (such as a
+                [FASTA](https://en.wikipedia.org/wiki/FASTA_format) or
+                [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) reader).
+            batch_size: Records per chunk when reading from a `BaseReader` (ignored for
+                `BatchStore` and pre-chunked iterables).
 
         Yields:
-            Transformed output `Batch` chunks of type `Out` with globally consistent index columns.
+            Transformed output `Batch` chunks with globally consistent index columns.
 
         Raises:
             TypeError: If `self.is_streamable` is `False` or `source` produces incompatible `Batch`
@@ -423,21 +427,20 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
     ) -> BatchStore[Out]:
         r"""Stream `source` through this tool directly into a seekable `.bacz` [`BatchStore`][baclib.io.store.BatchStore].
 
-        Combines [`stream`][baclib.pipeline.Tool.stream] with [`BatchWriter`][baclib.io.store.BatchWriter]
-        so pan-genome outputs larger than RAM write incrementally to compressed, row-group-indexed
-        disk storage and return an immediately queryable `BatchStore[Out]`.
+        Combines [`stream`][baclib.pipeline.Tool.stream] with [`BaczWriter`][baclib.io.bacz.BaczWriter]
+        to write large outputs incrementally to row-group-indexed
+        [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+        disk storage and return a queryable `BatchStore[Out]`.
 
         Args:
-            source: Iterable of input `Batch` chunks, an open `BatchStore`, or a `BaseReader`.
+            source: Input `Batch` chunks, an open `BatchStore`, or a `BaseReader`.
             dest: Destination filesystem path for the output `.bacz` store.
-            batch_size: Input chunk size when pulling from a `BaseReader` (default `4096`).
-            row_group_size: Target number of output records buffered per on-disk row group (default
-                `65_536`).
-            compress: Whether to compress row groups with Seekable-Zstandard (default `True`).
-            level: Zstandard compression level (default `3`).
-            frame_size: Target uncompressed byte size per Seekable-Zstandard frame (default
-                `65_536`).
-            overwrite: Whether to replace an existing file at `dest` (default `True`).
+            batch_size: Input chunk size when pulling from a `BaseReader`.
+            row_group_size: Target output records buffered per on-disk row group.
+            compress: Whether to compress row groups with Seekable Zstandard.
+            level: [Zstandard](https://facebook.github.io/zstd/) compression level.
+            frame_size: Target uncompressed byte size per Seekable Zstandard frame.
+            overwrite: Whether to replace an existing file at `dest`.
 
         Returns:
             Read-only [`BatchStore`][baclib.io.store.BatchStore] opened on `dest` yielding batches
@@ -452,7 +455,7 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
                 f"{type(self).__name__} is not streamable across independent chunks; call it on a full Batch."
             )
         out_cls = cast(type[Out], self.out_type)
-        with BatchWriter(
+        with BaczWriter(
             dest,
             out_cls,
             row_group_size=row_group_size,
@@ -577,14 +580,16 @@ class Pipeline[In = Any, Out: Batch[Any] = Batch[Any]](Tool[In, Out], ABC):
 
     Supports three composition patterns:
 
-    1. **Declarative sequential subclass**: Declare ordered `Tool` fields on a `Pipeline` subclass
-       without overriding `__call__`. Class creation automatically validates that consecutive stages
-       type-match, derives `input_type`/`output_type` from the first and last stage, and propagates
-       cumulative per-stage index offsets during `.stream()`.
-    2. **Custom branching subclass**: Declare child `Tool` fields (optionally `| None`) and override
-       `__call__` to combine multiple analyses (e.g. combining gene calls with HMM annotations).
-    3. **Ad-hoc linear chains**: Combine any compatible unary tools with `tool_a | tool_b` or
-       [`Pipeline.chain`][baclib.pipeline.Pipeline.chain] $\to$ [`ChainPipeline`][baclib.pipeline.ChainPipeline].
+    - **Declarative sequential subclass**: Declare ordered `Tool` fields on a `Pipeline` subclass
+      without overriding `__call__`. Class creation validates that consecutive stages type-match,
+      derives `input_type` and `output_type` from the first and last stage, and propagates
+      cumulative per-stage index offsets during `.stream()`.
+    - **Custom branching subclass**: Declare child `Tool` fields (optionally `| None`) and override
+      `__call__` to combine multiple analyses (such as gene calls with
+      [Profile-HMM](https://en.wikipedia.org/wiki/Hidden_Markov_model) annotations).
+    - **Ad-hoc linear chains**: Combine compatible unary tools with `tool_a | tool_b` or
+      [`Pipeline.chain`][baclib.pipeline.Pipeline.chain], producing a
+      [`ChainPipeline`][baclib.pipeline.ChainPipeline].
 
     Examples:
         Declare a reusable sequential `Pipeline` subclass whose I/O types are inferred automatically:

@@ -1,25 +1,26 @@
-r"""Structure-of-Arrays biological sequence, quality-scored read, and genomic feature containers.
+r"""Structure-of-Arrays biological sequence and genomic feature containers.
 
-Storing millions of bacterial contigs, sequencing reads, or GenBank/GFF3 feature annotations as
-individual Python objects fragments heap memory and forces pointer-chasing across CPU cache lines.
-This module packs variable-length payloads into flat, contiguous `uint8` ragged tapes indexed by
-parallel `int32` `offsets` and `lengths` arrays ([`RaggedBatch`][baclib.struct.RaggedBatch]),
-passing zero-copy C-ABI views directly into Rust SIMD and Rayon worker kernels.
+Packs variable-length sequence and [GenBank](https://www.ncbi.nlm.nih.gov/genbank/)/[GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)
+annotation payloads into flat contiguous byte tapes indexed by parallel `offsets` and `lengths`
+arrays ([`RaggedBatch`][baclib.struct.RaggedBatch]), passing zero-copy C-ABI views directly into
+[Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+and [Rayon](https://github.com/rayon-rs/rayon) worker kernels.
 
-In microbial genomics, these containers represent linear draft contigs, circular chromosomes and
-plasmids (e.g., `NC_000913.3` / `GCF_000005845.2`), quality-scored short and long reads, and
-annotated prokaryotic features (`CDS`, `tRNA`, `rRNA`, `IS_element`, `biosynthetic_gene_cluster`):
+These containers represent linear draft contigs, circular chromosomes and plasmids (such as
+NC_000913.3 / GCF_000005845.2), and annotated prokaryotic features (CDS, tRNA, rRNA, IS_element,
+biosynthetic_gene_cluster):
 
-- **Coordinates & circularity**: Intervals use 0-based half-open `[start, end)` coordinates with
-  `Strand.FORWARD` (`+1`) or `Strand.REVERSE` (`-1`). When `end > len(parent)`, [`Seqs.extract`][baclib.seq.models.Seqs.extract]
-  wraps seamlessly modulo sequence length across the circular origin of replication (`oriC`).
+- **Coordinates and circularity**: Intervals use 0-based half-open [start, end) coordinates with
+  `Strand.FORWARD` (+1) or `Strand.REVERSE` (-1). When `end > len(parent)`,
+  [`Seqs.extract`][baclib.seq.models.Seqs.extract] wraps modulo sequence length across the
+  circular origin of replication (oriC).
 - **Circular canonicalization**: [`Seqs.canonicalize_circular`][baclib.seq.models.Seqs.canonicalize_circular]
-  rotates and strand-orients circular plasmids or chromosomes to a unique SplitMix64 $k$-mer
-  breakpoint so differently linearized assemblies of the same replicon become byte-identical.
-- **GC composition & quality-scored reads**: Per-sequence fractional GC is
-  $\mathrm{GC} = \frac{N_G + N_C}{N_A + N_C + N_G + N_{T/U}}$ (defaulting to `0.5` when empty).
-  Quality-scored single-end, paired-end, and multi-run sequencing read containers live in
-  [`baclib.seq.reads`][baclib.seq.reads.Reads].
+  rotates and strand-orients circular replicons to a unique SplitMix64
+  [k-mer](https://en.wikipedia.org/wiki/K-mer) breakpoint so differently linearized assemblies of
+  the same replicon become byte-identical.
+- **GC composition and reads**: Per-sequence fractional GC is (G + C) / (A + C + G + T + U)
+  (0.5 when empty). [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality-scored
+  sequencing read containers live in [`baclib.seq.reads`][baclib.seq.reads.Reads].
 
 Examples:
     Build bacterial contigs and quality-scored reads, compute GC content, SIMD reverse complements,
@@ -54,6 +55,7 @@ import numpy as np
 
 from baclib._native.loader import Native
 from baclib._native.seq import NativeSeq
+from baclib.arrow import Arrow
 from baclib.hashing import KeyedBase
 from baclib.interval import Interval, Intervals, LocusBase, Strand
 from baclib.seq.alphabet import Alphabet, AlphabetSniffer, GeneticCode
@@ -64,10 +66,10 @@ from baclib.types import Types
 
 # Classes --------------------------------------------------------------------------------------------------------------
 class Seq[B: Seqs[Any] = Any](View[B]):
-    r"""Immutable zero-copy cursor over a single biological sequence in a [`Seqs`][baclib.seq.models.Seqs] batch.
+    r"""Zero-copy cursor over a single biological sequence in a [`Seqs`][baclib.seq.models.Seqs] batch.
 
-    Exposes the record's byte identifier (`id`) and a zero-copy `uint8` byte slice (`seq`) backed
-    directly by its parent [`Seqs`][baclib.seq.models.Seqs] ragged tape.
+    Exposes the record identifier (`id`) and a zero-copy byte slice (`seq`) backed directly by its
+    parent [`Seqs`][baclib.seq.models.Seqs] ragged tape.
     """
 
     __slots__ = ()
@@ -99,7 +101,7 @@ class Seq[B: Seqs[Any] = Any](View[B]):
 
     @property
     def seq(self) -> Types.UInt8Array:
-        r"""Zero-copy 1D `uint8` sequence byte array view."""
+        r"""Zero-copy sequence byte view."""
         off = int(self._batch.offsets[self._index])
         return self._batch.seqs[off : off + int(self._batch.lengths[self._index])]
 
@@ -114,14 +116,13 @@ class Seq[B: Seqs[Any] = Any](View[B]):
     def __getitem__(self, item: slice) -> Types.UInt8Array: ...
 
     def __getitem__(self, item: int | slice) -> int | Types.UInt8Array:
-        r"""Access a single ASCII byte (`int`) or zero-copy sub-sequence slice (`uint8` array).
+        r"""Access a single ASCII byte or a zero-copy sub-sequence slice.
 
         Args:
-            item: Integer position index or slice along this sequence.
+            item: Position index or slice along this sequence.
 
         Returns:
-            ASCII byte integer when `item` is an `int`, or a zero-copy 1D `uint8` sub-sequence view
-            when `item` is a `slice`.
+            ASCII byte integer for an integer index, or a zero-copy sub-sequence view for a slice.
         """
         if isinstance(item, int):
             return int(self.seq[item])
@@ -131,16 +132,18 @@ class Seq[B: Seqs[Any] = Any](View[B]):
 class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
     r"""Ragged Structure-of-Arrays (SoA) batch container for biological nucleotide or protein sequences.
 
-    Concatenates all sequence ASCII bytes into a single contiguous 1D `uint8` tape (`seqs`) indexed
-    by parallel `int32` `offsets` and `lengths`, enabling zero-copy C-ABI transfer into Rust SIMD
-    and Rayon multi-threaded kernels for reverse complementation, GC content, exact deduplication,
-    6-frame translation, circular replicon canonicalization, and suffix-array indexing.
+    Concatenates all sequence ASCII bytes into a single contiguous tape (`seqs`) indexed by
+    `offsets` and `lengths`, passing zero-copy C-ABI views into [Rust](https://www.rust-lang.org/)
+    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) and
+    [Rayon](https://github.com/rayon-rs/rayon) kernels for reverse complementation, GC content,
+    deduplication, 6-frame translation, circular replicon canonicalization, and
+    [suffix-array](https://en.wikipedia.org/wiki/Suffix_array) indexing.
 
     Attributes:
-        ids: 1D fixed-width byte-string array of sequence identifiers (e.g., contig or locus names).
-        seqs: Flat contiguous 1D `uint8` buffer storing all concatenated ASCII sequence bytes.
-        offsets: 1D `int32` array of 0-based start offsets into `seqs` for each sequence.
-        lengths: 1D `int32` array of byte lengths for each sequence.
+        ids: Fixed-width byte-string sequence identifiers (such as contig or locus names).
+        seqs: Concatenated ASCII sequence bytes across all records.
+        offsets: 0-based start offsets into `seqs` for each sequence.
+        lengths: Byte lengths for each sequence.
 
     Examples:
         Construct a batch of bacterial contigs, look up by byte identifier, and deduplicate:
@@ -167,14 +170,14 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
 
     @classmethod
     def normalize_seq_bytes(cls, raw: bytes, *, uppercase: bool = True) -> bytes:
-        r"""Strip ASCII whitespace (`\r\n\t `) and optionally fold ASCII letters to uppercase.
+        r"""Strip ASCII whitespace (`b"\r\n\t "`) and optionally fold ASCII letters to uppercase.
 
         Args:
-            raw: Raw sequence byte string potentially containing line breaks or lowercase bases.
-            uppercase: If `True`, map lowercase ASCII `a..z` to uppercase `A..Z`. Defaults to `True`.
+            raw: Raw sequence bytes potentially containing line breaks or lowercase letters.
+            uppercase: If `True`, fold lowercase ASCII a-z to uppercase A-Z.
 
         Returns:
-            Normalized `bytes` sequence buffer without ASCII whitespace.
+            Normalized sequence bytes without ASCII whitespace.
         """
         return raw.translate(cls.UPPER_TABLE if uppercase else None, cls.WHITESPACE)
 
@@ -190,14 +193,15 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         r"""Pack aligned sequence `ids` and `seq_parts` byte buffers into a contiguous `Seqs` batch.
 
         Args:
-            ids: Sequence of byte identifiers or 1D `BytesArray` aligned 1-to-1 with `seq_parts`.
-            seq_parts: Sequence of raw `bytes` sequence payloads to concatenate into the ragged tape.
-            normalize: If `True`, strip ASCII whitespace via [`normalize_seq_bytes`][baclib.seq.models.Seqs.normalize_seq_bytes].
-                Defaults to `False`.
-            uppercase: When `normalize=True`, fold lowercase letters to uppercase. Defaults to `True`.
+            ids: Byte identifiers aligned 1-to-1 with `seq_parts`.
+            seq_parts: Sequence payloads to concatenate into the ragged tape.
+            normalize: If `True`, strip ASCII whitespace via
+                [`normalize_seq_bytes`][baclib.seq.models.Seqs.normalize_seq_bytes].
+            uppercase: When `normalize=True`, fold lowercase letters to uppercase.
 
         Returns:
-            Newly allocated [`Seqs`][baclib.seq.models.Seqs] SoA batch (or `cls.empty()` if `seq_parts` is empty).
+            Newly allocated [`Seqs`][baclib.seq.models.Seqs] batch (or `cls.empty()` if `seq_parts`
+            is empty).
         """
         if (n := len(seq_parts)) == 0:
             return cls.empty()
@@ -210,19 +214,14 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         return cls(ids=ids_arr, seqs=seqs, offsets=offsets, lengths=lengths)
 
     def gc_contents(self) -> Types.Float32Array:
-        r"""Compute per-sequence fractional GC content in parallel via Rust SIMD.
+        r"""Compute per-sequence fractional GC content in parallel via [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data).
 
-        Evaluates case-insensitively over unambiguous canonical nucleotide bases:
-
-        $$
-        \mathrm{GC}_i = \frac{N_G + N_C}{N_A + N_C + N_G + N_T + N_U}
-        $$
-
-        returning `0.5` for sequences containing zero unambiguous nucleotide bases. Runs in
-        $O(\sum_i L_i / P)$ time across $P$ Rayon worker threads.
+        Evaluates (G + C) / (A + C + G + T + U) case-insensitively over unambiguous nucleotide
+        bases, returning 0.5 for sequences with zero unambiguous bases. Runs in $O(\sum_i L_i / P)$
+        time across $P$ [Rayon](https://github.com/rayon-rs/rayon) worker threads.
 
         Returns:
-            1D `float32` array of length `len(self)` with per-sequence GC fractions in `[0.0, 1.0]`.
+            Per-sequence GC fractions of length `len(self)` in [0.0, 1.0].
         """
         return NativeSeq.seqs_gc_contents(self)
 
@@ -234,24 +233,23 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
     ) -> tuple[Seqs[Any], Types.UInt32Array, Types.UInt32Array]:
         r"""Deduplicate sequences via exact byte-verified 64-bit hashing in $O(\sum_i L_i)$ expected time.
 
-        Useful for collapsing redundant bacterial alleles, CDS catalogs, or amplicon sequences into a
-        non-redundant dictionary while retaining deterministic integer back-references. When `base`
-        is supplied (`U_base = len(base)`), indices `0 .. U_base - 1` remain strictly immutable
-        (preserving `base`'s order, bytes, and `base.ids`), and newly observed unique sequences from
-        `self` are appended at `U_base .. U_total - 1`.
+        Collapses redundant alleles, CDS catalogs, or amplicons into a non-redundant dictionary
+        with deterministic integer back-references. When `base` is supplied, indices 0 through
+        `len(base) - 1` stay immutable (preserving `base`'s order, bytes, and `base.ids`), and
+        newly observed unique sequences from `self` are appended after them.
 
         Args:
-            base: Optional immutable catalog [`Seqs`][baclib.seq.models.Seqs] whose records are seeded
-                first at fixed indices `0 .. len(base) - 1`. Defaults to `None`.
+            base: Immutable catalog [`Seqs`][baclib.seq.models.Seqs] whose records are seeded first
+                at fixed indices 0 through `len(base) - 1`.
             uppercase: If `True`, fold ASCII lowercase letters to uppercase during hashing and byte
-                equality verification. Defaults to `False`.
+                equality verification.
 
         Returns:
-            Three-tuple `(unique_seqs, inverse_ids, counts)` where `unique_seqs` is the non-redundant
-            [`Seqs`][baclib.seq.models.Seqs] catalog, `inverse_ids` (`uint32`, length `len(self)`)
-            maps each input row to its index in `unique_seqs`, and `counts` (`uint32`, length
-            `len(unique_seqs)`) counts occurrences strictly in `self` (`counts.sum() == len(self)`,
-            with `0` for `base` entries absent from `self`).
+            Three-tuple `(unique_seqs, inverse_ids, counts)` where `unique_seqs` is the
+            non-redundant [`Seqs`][baclib.seq.models.Seqs] catalog, `inverse_ids` (length
+            `len(self)`) maps each input row to its index in `unique_seqs`, and `counts` (length
+            `len(unique_seqs)`) counts occurrences in `self` (`counts.sum() == len(self)`, with 0
+            for `base` entries absent from `self`).
 
         Examples:
             Extend an existing bacterial allele catalog without mutating previously assigned IDs:
@@ -284,8 +282,8 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         r"""Infer `Alphabet.DNA`, `Alphabet.RNA`, or `Alphabet.AMINO` from active sequence bytes.
 
         Args:
-            sniffer: Optional configured [`AlphabetSniffer`][baclib.seq.alphabet.AlphabetSniffer].
-                Defaults to `None` (uses `AlphabetSniffer.DEFAULT`).
+            sniffer: Configured [`AlphabetSniffer`][baclib.seq.alphabet.AlphabetSniffer] (`None`
+                uses `AlphabetSniffer.DEFAULT`).
 
         Returns:
             Inferred [`Alphabet`][baclib.seq.alphabet.Alphabet] singleton.
@@ -304,23 +302,25 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         *,
         alphabet: Alphabet = Alphabet.DNA,
     ) -> Seqs[Any]:
-        r"""Extract oriented sub-sequences in parallel via Rust SIMD, including circular wrap-around.
+        r"""Extract oriented sub-sequences in parallel via [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data), including circular wrap-around.
 
-        Slices 0-based half-open intervals `[starts[i], ends[i])` from `self[indices[i]]` in
-        $O(\sum_i (e_i - s_i) / P)$ time across Rayon workers. Intervals with `strands[i] < 0`
-        (`Strand.REVERSE`) are reverse-complemented in-place via SIMD LUT shuffles; intervals with
-        `ends[i] > len(parent)` wrap seamlessly modulo `len(parent)` across circular replicon origins
-        (`oriC`).
+        Slices 0-based half-open intervals [starts[i], ends[i]) from `self[indices[i]]` in
+        $O(\sum_i (e_i - s_i) / P)$ time across [Rayon](https://github.com/rayon-rs/rayon) workers.
+        Intervals with `strands[i] < 0` (`Strand.REVERSE`) are reverse-complemented via SIMD LUT
+        shuffles; intervals with `ends[i] > len(parent)` wrap modulo `len(parent)` across circular
+        replicon origins (oriC).
 
         Args:
-            indices: 1D `int32` parent sequence indices into `self`.
-            starts: 1D `int32` 0-based inclusive start coordinates.
-            ends: 1D `int32` 0-based exclusive end coordinates (may exceed parent length on circular replicons).
-            strands: 1D `int8` strand orientations (`>= 0` forward, `< 0` reverse-complement).
-            new_ids: Optional byte identifiers for the extracted sub-sequences; auto-generated as
-                `seq_00001`, `seq_00002`, ... when `None`.
+            indices: 0-based parent sequence indices into `self`.
+            starts: 0-based inclusive start coordinates.
+            ends: 0-based exclusive end coordinates (may exceed parent length on circular
+                replicons).
+            strands: Strand orientations (non-negative for forward, negative for reverse
+                complement).
+            new_ids: Byte identifiers for the extracted sub-sequences (`None` generates
+                `b"seq_00001"`, `b"seq_00002"`, ...).
             alphabet: Complement-capable [`Alphabet`][baclib.seq.alphabet.Alphabet] supplying
-                `complement_lut`. Defaults to `Alphabet.DNA`.
+                `complement_lut`.
 
         Returns:
             Newly allocated [`Seqs`][baclib.seq.models.Seqs] batch containing the extracted
@@ -366,14 +366,15 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         return Seqs(new_ids_arr, out_seqs, offsets, lengths)
 
     def reverse_complement(self, alphabet: Alphabet = Alphabet.DNA) -> Seqs[Any]:
-        r"""Return a new `Seqs` batch with every sequence reverse-complemented via Rust SIMD.
+        r"""Return a new `Seqs` batch with every sequence reverse-complemented via [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data).
 
-        Reverses each sequence and translates bases through `alphabet.complement_lut` in $O(\sum_i L_i / P)$
-        time across Rayon workers while preserving `self.ids` and letter case.
+        Reverses each sequence and translates bases through `alphabet.complement_lut` in
+        $O(\sum_i L_i / P)$ time across [Rayon](https://github.com/rayon-rs/rayon) workers while
+        preserving `self.ids` and letter case.
 
         Args:
             alphabet: Complement-capable [`Alphabet`][baclib.seq.alphabet.Alphabet] (`Alphabet.DNA`
-                or `Alphabet.RNA`). Defaults to `Alphabet.DNA`.
+                or `Alphabet.RNA`).
 
         Returns:
             New [`Seqs`][baclib.seq.models.Seqs] container with reverse-complemented sequences.
@@ -396,19 +397,17 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         return Seqs(self.ids, out_seqs, offsets, lengths)
 
     def canonicalize_circular(self, *, k: int = 21, alphabet: Alphabet = Alphabet.DNA) -> Seqs[Any]:
-        r"""Rotate and strand-normalize circular replicons to a unique canonical SplitMix64 $k$-mer origin.
+        r"""Rotate and strand-normalize circular replicons to a unique canonical SplitMix64 [k-mer](https://en.wikipedia.org/wiki/K-mer) origin.
 
-        Different assemblers linearize the same circular bacterial chromosome or plasmid at arbitrary
-        breakpoints and on either strand. For each sequence of length $L$, this kernel scans all $2L$
-        circular $k$-mers across both strands in $O(L)$ time, selects the unique rotation and strand
-        orientation minimizing the SplitMix64 $k$-mer hash, and rotates the sequence so that breakpoint
-        begins at index `0`. Two circularly equivalent assemblies therefore produce byte-identical
-        outputs ready for exact deduplication or hashing.
+        For each sequence of length $L$, scans all $2L$ circular k-mers across both strands in
+        $O(L)$ time, selects the rotation and strand minimizing the SplitMix64 k-mer hash, and
+        rotates the sequence so that breakpoint begins at index 0. Circularly equivalent assemblies
+        therefore produce byte-identical outputs for exact deduplication or hashing.
 
         Args:
-            k: Circular $k$-mer length (`>= 1`) used to identify the canonical origin. Defaults to `21`.
+            k: Circular k-mer length ($k \ge 1$) used to identify the canonical origin.
             alphabet: Complement-capable [`Alphabet`][baclib.seq.alphabet.Alphabet] used for
-                reverse complementation and dense base encoding. Defaults to `Alphabet.DNA`.
+                reverse complementation and dense base encoding.
 
         Returns:
             New [`Seqs`][baclib.seq.models.Seqs] batch of canonically rotated and strand-oriented
@@ -450,21 +449,21 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         frames: Types.Int8Array | None = None,
         to_stop: bool = False,
     ) -> Seqs[Seq[Any]]:
-        r"""Translate nucleotide sequences into protein sequences in parallel via Rust SIMD.
+        r"""Translate nucleotide sequences into protein sequences in parallel via [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data).
 
-        Uses the 125-entry codon lookup table on `code` (defaulting to NCBI Translation Table 11:
-        `GeneticCode.BACTERIAL`) in $O(\sum_i L_i / P)$ time.
+        Uses the 125-entry codon lookup table on `code` (an
+        [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+        table) in $O(\sum_i L_i / P)$ time.
 
         Args:
-            code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] translation table. Defaults to
-                `GeneticCode.BACTERIAL`.
-            frames: Optional 1D `int8` reading-frame offsets (`0`, `1`, or `2`) per sequence.
-                Defaults to `None` (frame `0` for all sequences).
-            to_stop: If `True`, terminate translation before the first stop codon (`*`). Defaults to `False`.
+            code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] translation table.
+            frames: Per-sequence reading-frame offsets (0, 1, or 2; `None` uses frame 0 for all
+                sequences).
+            to_stop: If `True`, terminate translation before the first stop codon (*).
 
         Returns:
-            New [`Seqs`][baclib.seq.models.Seqs] container of translated amino-acid sequences aligned
-            1-to-1 with `self.ids`.
+            New [`Seqs`][baclib.seq.models.Seqs] container of translated amino-acid sequences
+            aligned 1-to-1 with `self.ids`.
         """
         if len(self) == 0:
             return Seqs.empty()
@@ -481,12 +480,12 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         return Seqs(self.ids, out_seqs, offsets, lengths)
 
     def project_alphabet(self, target_alphabet: Alphabet) -> Seqs[Any]:
-        r"""Project sequence bytes onto the primary symbols of `target_alphabet` via a 256-byte LUT.
+        r"""Project sequence bytes onto the primary symbols of `target_alphabet` via a 256-byte [lookup table](https://en.wikipedia.org/wiki/Lookup_table).
 
-        Maps every symbol (and alias) in `target_alphabet` to its canonical uppercase representative
-        and replaces unmapped bytes with `target_alphabet.wildcard_byte` (`N` or `X`) in $O(\sum_i L_i)$
-        time, for example compressing 20-letter bacterial proteomes onto `Alphabet.MURPHY` or
-        `Alphabet.MMSEQS` reduced alphabets for sensitive distant-homology seeding.
+        Maps every symbol and alias in `target_alphabet` to its canonical uppercase representative
+        and replaces unmapped bytes with `target_alphabet.wildcard_byte` (N or X) in $O(\sum_i L_i)$
+        time, for example compressing 20-letter proteomes onto `Alphabet.MURPHY` or
+        `Alphabet.MMSEQS` for distant-homology seeding.
 
         Args:
             target_alphabet: Target [`Alphabet`][baclib.seq.alphabet.Alphabet] defining the output
@@ -515,26 +514,28 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         max_len: int | None = None,
         pad_value: int | None = None,
     ) -> Padded:
-        r"""Tokenize sequences into a dense 2D [`Padded`][baclib.struct.Padded] `uint8` matrix in Rust SIMD.
+        r"""Tokenize sequences into a dense 2D [`Padded`][baclib.struct.Padded] matrix in [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data).
 
-        Maps ASCII bytes through `alphabet.kmer_lut` (`0 .. len(alphabet) - 1` for canonical
-        symbols, `len(alphabet)` for unknown/ambiguous residues) and right-pads or right-truncates
-        to `max_len` with `pad_value` (defaulting to `len(alphabet) + 1`, e.g., `5` for DNA and
-        `21` for amino acids) in a single fused Rayon + NEON/AVX2 pass.
+        Maps ASCII bytes through `alphabet.kmer_lut` ($0 \dots K - 1$ for canonical symbols, $K$
+        for unknown or ambiguous residues) and right-pads or right-truncates to `max_len` with
+        `pad_value` (using `len(alphabet) + 1`, such as 5 for DNA and 21 for amino acids, when
+        `pad_value` is `None`) in a single fused [Rayon](https://github.com/rayon-rs/rayon) and
+        SIMD pass.
 
         Args:
-            alphabet: Target [`Alphabet`][baclib.seq.alphabet.Alphabet] (auto-inferred via
-                [`infer_alphabet`][baclib.seq.models.Seqs.infer_alphabet] when `None`).
-            max_len: Static target width `>= 0` (defaults to `max(self.lengths)`, or `0` when empty).
-            pad_value: Byte token written in padded positions (`0..255`; defaults to
+            alphabet: Target [`Alphabet`][baclib.seq.alphabet.Alphabet] (`None` infers via
+                [`infer_alphabet`][baclib.seq.models.Seqs.infer_alphabet]).
+            max_len: Non-negative static target width (`None` uses `max(self.lengths)`, or 0 when
+                empty).
+            pad_value: Byte token in [0, 255] written in padded positions (`None` uses
                 `len(alphabet) + 1`).
 
         Returns:
-            Immutable [`Padded`][baclib.struct.Padded] batch with `(len(self), width)` `uint8`
-            tokens, boolean validity mask, and clipped `int32` lengths.
+            Immutable [`Padded`][baclib.struct.Padded] batch with `(len(self), width)` tokens,
+            boolean validity mask, and clipped lengths.
 
         Raises:
-            ValueError: If `max_len < 0` or `pad_value` is outside `[0, 255]`.
+            ValueError: If `max_len < 0` or `pad_value` is outside [0, 255].
         """
         alph = self.infer_alphabet() if alphabet is None else alphabet
         pad_u8 = (len(alph) + 1) if pad_value is None else int(pad_value)
@@ -557,24 +558,25 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         uppercase: bool = True,
         both_strands: bool = False,
     ) -> SuffixArray:
-        r"""Build a Generalized Enhanced Suffix Array ([`SuffixArray`][baclib.suffix.SuffixArray]) over `self`.
+        r"""Build a Generalized Enhanced [Suffix Array](https://en.wikipedia.org/wiki/Suffix_array) ([`SuffixArray`][baclib.suffix.SuffixArray]) over `self`.
 
-        Constructs the induced-sorting suffix array and LCP array over the concatenated sequences in
-        $O(\sum_i L_i)$ time, optionally indexing both forward and reverse-complement strands for
-        exact maximal-exact-match (MEM) seeding across bacterial genomes.
+        Constructs the induced-sorting suffix array and LCP array over the concatenated sequences
+        in $O(\sum_i L_i)$ time, optionally indexing both forward and reverse-complement strands
+        for maximal-exact-match (MEM) seeding.
 
         Args:
-            alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] used for wildcard masking
-                and complementation, or `None` for raw ASCII indexing. Defaults to `Alphabet.DNA`.
-            mask_wildcards: If `True` and `alphabet` is provided, map non-alphabet/wildcard bytes to
-                sentinel `0` stoppers so matches never span `N`/`X` gaps. Defaults to `True`.
-            uppercase: If `True` (and `mask_wildcards=False` or `alphabet=None`), fold lowercase ASCII
-                letters to uppercase before indexing. Defaults to `True`.
+            alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] for wildcard masking
+                and complementation, or `None` for raw ASCII indexing.
+            mask_wildcards: If `True` and `alphabet` is provided, map non-alphabet and wildcard
+                bytes to sentinel 0 stoppers so matches never span N or X gaps.
+            uppercase: If `True` (and `mask_wildcards=False` or `alphabet=None`), fold lowercase
+                ASCII letters to uppercase before indexing.
             both_strands: If `True`, index both forward and reverse-complement strands of every
-                sequence. Defaults to `False`.
+                sequence.
 
         Returns:
-            Constructed [`SuffixArray`][baclib.suffix.SuffixArray] ready for exact pattern and MEM queries.
+            Constructed [`SuffixArray`][baclib.suffix.SuffixArray] ready for exact pattern and MEM
+            queries.
 
         Raises:
             ValueError: If `both_strands=True` is requested without a complement-capable `alphabet`.
@@ -609,12 +611,11 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
 
         Args:
             alphabet: [`Alphabet`][baclib.seq.alphabet.Alphabet] whose primary symbols are sampled
-                independently and uniformly. Defaults to `Alphabet.DNA`.
-            n_seqs: Number of sequences to generate (`>= 0`). Defaults to `10`.
-            length: Either a fixed non-negative integer length or an inclusive `(min_len, max_len)`
-                2-tuple sampled uniformly per sequence. Defaults to `(50, 250)`.
-            rng: Optional `np.random.Generator`, integer seed, or `None` passed to
-                `np.random.default_rng`.
+                independently and uniformly.
+            n_seqs: Number of sequences to generate (non-negative).
+            length: Fixed non-negative length or inclusive `(min_len, max_len)` range sampled
+                uniformly per sequence.
+            rng: Random generator, integer seed, or `None` passed to `np.random.default_rng`.
 
         Returns:
             Newly generated [`Seqs`][baclib.seq.models.Seqs] batch with IDs `b"0"`, `b"1"`, ...
@@ -646,12 +647,7 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
 
 
 class FeatureKey(IntEnum):
-    r"""Standardized INSDC and GFF3 genomic feature type codes stored in [`Features.keys`][baclib.seq.models.Features].
-
-    Covers canonical prokaryotic chromosomal and plasmid annotations including `CDS`, `GENE`,
-    `TRNA`, `RRNA`, `TMRNA`, `NCRNA`, `REGULATORY`, `REPEAT_REGION`, `IS_ELEMENT`, `MOBILE_ELEMENT`,
-    and `BIOSYNTHETIC_GENE_CLUSTER`.
-    """
+    r"""Standardized [INSDC](https://www.insdc.org/) and [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) genomic feature type codes stored in [`Features.keys`][baclib.seq.models.Features]."""
 
     UNKNOWN = 0
     CDS = 1
@@ -692,23 +688,23 @@ class Qualifier(View):
 
     @property
     def value(self) -> Types.UInt8Array:
-        r"""Zero-copy 1D `uint8` qualifier value slice."""
+        r"""Zero-copy qualifier value byte slice."""
         s = int(self._batch.offsets[self._index])
         return self._batch.values[s : s + int(self._batch.lengths[self._index])]
 
 
 class Qualifiers(RaggedBatch[Qualifier]):
-    r"""Ragged Structure-of-Arrays (SoA) batch of `(key, value)` GenBank/GFF3 feature qualifiers.
+    r"""Ragged Structure-of-Arrays (SoA) batch of `(key, value)` [GenBank](https://www.ncbi.nlm.nih.gov/genbank/)/[GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) feature qualifiers.
 
-    Stores qualifier tag names (`keys`) in a compact 1D byte-string array and variable-length
-    values in a flat `uint8` tape indexed by `offsets` and `lengths`, avoiding `|S{max}` memory
-    inflation when bacterial annotations include long `/translation` or `/note` values.
+    Stores qualifier tag names (`keys`) in a fixed-width byte-string array and variable-length
+    values in a flat byte tape indexed by `offsets` and `lengths`, avoiding fixed-width memory
+    inflation when annotations include long translation or note values.
 
     Attributes:
-        keys: 1D byte-string array of qualifier tag names (e.g., `b"locus_tag"`, `b"gene"`, `b"product"`).
-        values: Flat concatenated 1D `uint8` buffer of raw ASCII qualifier value bytes.
-        offsets: 1D `int32` array of 0-based start offsets into `values`.
-        lengths: 1D `int32` array of byte lengths in `values` per qualifier.
+        keys: Qualifier tag names (such as `b"locus_tag"`, `b"gene"`, `b"product"`).
+        values: Concatenated raw ASCII qualifier value bytes.
+        offsets: 0-based start offsets into `values`.
+        lengths: Byte lengths in `values` per qualifier.
 
     Examples:
         Pack multi-valued bacterial gene qualifiers and query by tag name:
@@ -744,7 +740,7 @@ class Qualifiers(RaggedBatch[Qualifier]):
 
         Args:
             key: Qualifier tag name to look up.
-            default: Fallback value returned when `key` is not present. Defaults to `None`.
+            default: Fallback value returned when `key` is not present.
 
         Returns:
             Matching qualifier byte string, or `default` if no entry matches `key`.
@@ -825,7 +821,7 @@ class Qualifiers(RaggedBatch[Qualifier]):
         r"""Construct `Qualifiers` from a mapping (with optional multi-valued iterables) or `(key, value)` pairs.
 
         Args:
-            mapping: Dictionary/mapping of `key -> value | Iterable[value]` or sequence of
+            mapping: Mapping of keys to single or iterable byte values, or a sequence of
                 `(key, value)` byte pairs.
 
         Returns:
@@ -891,14 +887,15 @@ class Features(RaggedBatch[Feature], LocusBase):
     [`Qualifiers`][baclib.seq.models.Qualifiers] container indexed by `offsets` and `lengths`.
 
     Attributes:
-        keys: 1D `uint8` array of [`FeatureKey`][baclib.seq.models.FeatureKey] enum codes.
-        intervals: 1-to-1 [`Intervals`][baclib.interval.Intervals] batch (`starts`, `ends`, `strands`).
+        keys: Per-feature [`FeatureKey`][baclib.seq.models.FeatureKey] enum codes.
+        intervals: 1-to-1 [`Intervals`][baclib.interval.Intervals] batch (`starts`, `ends`,
+            `strands`).
         qualifiers: Concatenated [`Qualifiers`][baclib.seq.models.Qualifiers] across all features.
-        offsets: 1D `int32` start offsets into `qualifiers` per feature.
-        lengths: 1D `int32` qualifier counts per feature.
+        offsets: Start offsets into `qualifiers` per feature.
+        lengths: Qualifier counts per feature.
 
     Examples:
-        Construct a batch of prokaryotic `CDS` and `tRNA` features and filter by feature key:
+        Construct a batch of prokaryotic CDS and tRNA features and filter by feature key:
 
         ```python
         from baclib.interval import Interval, Strand
@@ -1009,3 +1006,90 @@ class Features(RaggedBatch[Feature], LocusBase):
         else:
             mask = np.isin(self.keys, codes)
         return self._get_slice(mask)
+
+    def _first_qualifier_indices(self, priority: tuple[bytes, ...]) -> Types.Int32Array:
+        r"""Resolve the first non-empty qualifier index matching `priority` per feature (-1 if absent)."""
+        m = len(self)
+        chosen = np.full(m, -1, dtype=np.int32)
+        s, e = self.active_bounds if m > 0 else (0, 0)
+        if m == 0 or s >= e or len(self.qualifiers) == 0:
+            return chosen
+        quals = self.qualifiers
+        q_keys, non_empty = quals.keys[s:e], quals.lengths[s:e] > 0
+        f_idx = RaggedBatch.expand_offsets_u32(self.offsets, self.lengths)
+        for tag in priority:
+            hits = np.flatnonzero((q_keys == tag) & non_empty)
+            if len(hits) > 0:
+                u_f, first_pos = np.unique(f_idx[hits], return_index=True)
+                unset = chosen[u_f] < 0
+                if np.any(unset):
+                    chosen[u_f[unset]] = s + hits[first_pos[unset]]
+        return chosen
+
+    def qualifier_values(
+        self,
+        keys: bytes | Sequence[bytes],
+        *,
+        default: bytes = b"",
+    ) -> Types.BytesArray:
+        r"""Extract the first non-empty qualifier value matching `keys` per feature.
+
+        Probes `keys` in priority order across all features using vectorized
+        [Rust](https://www.rust-lang.org/) and [NumPy](https://numpy.org/) operations, packing
+        matched ragged byte values into a fixed-width byte-string array and filling unmatched
+        features with `default`.
+
+        Args:
+            keys: Single qualifier key (such as `b"gene"`) or ordered priority sequence of
+                qualifier keys (such as `(b"gene", b"locus_tag", b"product")`).
+            default: Fallback byte string used when a feature lacks all requested keys.
+
+        Returns:
+            Read-only byte-string array of length `len(self)` aligned 1-to-1 with `self`.
+
+        Examples:
+            ```python
+            from baclib.interval import Interval, Strand
+            from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers
+
+            f1 = Feature(FeatureKey.CDS, Interval(0, 900, Strand.FORWARD), Qualifiers.from_mapping({b"gene": b"wzy"}))
+            f2 = Feature(
+                FeatureKey.CDS, Interval(900, 1800, Strand.FORWARD), Qualifiers.from_mapping({b"locus_tag": b"KL1_02"})
+            )
+            f3 = Feature(FeatureKey.CDS, Interval(1800, 2400, Strand.FORWARD), Qualifiers.empty())
+            feats = Features.from_list([f1, f2, f3])
+            assert feats.qualifier_values((b"gene", b"locus_tag"), default=b"NA").tolist() == [
+                b"wzy",
+                b"KL1_02",
+                b"NA",
+            ]
+            ```
+        """
+        m = len(self)
+        if m == 0:
+            return Types.EMPTY_BYTES
+        priority = (bytes(keys),) if isinstance(keys, (bytes, np.bytes_)) else tuple(bytes(k) for k in keys)
+        def_b = bytes(default)
+        if not priority:
+            out = np.full(m, def_b, dtype=f"|S{max(1, len(def_b))}")
+            out.flags.writeable = False
+            return out
+        chosen_q = self._first_qualifier_indices(priority)
+        has_q = chosen_q >= 0
+        if not bool(np.any(has_q)):
+            out = np.full(m, def_b, dtype=f"|S{max(1, len(def_b))}")
+            out.flags.writeable = False
+            return out
+        quals = self.qualifiers
+        if bool(np.all(has_q)):
+            out = Arrow.pack_bytes(quals.offsets[chosen_q], quals.lengths[chosen_q], quals.values)
+            out.flags.writeable = False
+            return out
+        hit_pos = np.flatnonzero(has_q)
+        q_sel = chosen_q[hit_pos]
+        packed = Arrow.pack_bytes(quals.offsets[q_sel], quals.lengths[q_sel], quals.values)
+        width = max(int(packed.dtype.itemsize), len(def_b), 1)
+        out = np.full(m, def_b, dtype=f"|S{width}")
+        out[hit_pos] = packed
+        out.flags.writeable = False
+        return out

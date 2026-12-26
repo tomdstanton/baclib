@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 from baclib.graph.models import Graph, Graphs
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.bacz import BaczWriter
+from baclib.io.store import BatchStore
 from baclib.math.sparse import CSRMatrix
 from baclib.seq.align.anchors import AnchorFinder
 from baclib.seq.align.pairwise import PairwiseAligner
@@ -237,10 +238,10 @@ def test_pan_graphs_shared_csr_and_codon_deltas_arrow_and_store(tmp_path: Path) 
     empty_pan = _PanGraphs.empty()
     assert len(_PanGraphs.from_arrow(empty_pan)) == 0
 
-    # `.bacz` single-file and multi-Row-Group `BatchWriter` / `BatchStore` round-trip.
+    # `.bacz` single-file and multi-Row-Group `BaczWriter` / `BatchStore` round-trip.
     assert _PanGraphs.from_bytes(pan.to_bytes()) == pan
     store_path = tmp_path / "pan.bacz"
-    with BatchWriter(store_path, _PanGraphs, row_group_size=1) as w:
+    with BaczWriter(store_path, _PanGraphs, row_group_size=1) as w:
         w.write(pan[:1])
         w.write(pan[1:])
     with BatchStore.open(store_path) as st:

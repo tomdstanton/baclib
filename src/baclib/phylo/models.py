@@ -1,26 +1,27 @@
 r"""CSR-native phylogenetic/taxonomic trees and pairwise evolutionary distance matrices.
 
-This module extends [`Graphs`][baclib.graph.models.Graphs] with compact, zero-copy
-containers for microbial phylogenetics, taxonomy, and pairwise genome distances:
+Extends [`Graphs`][baclib.graph.models.Graphs] with compact, zero-copy
+[Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+(CSR) containers for phylogenetics, taxonomy, and pairwise genome distances:
 
 - **Bit-packed tree primitives**: [`PhyloNode`][baclib.phylo.models.PhyloNode] packs
   leaf/root flags, 6-bit [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank], 7-bit
-  bootstrap support (`0..100`), and a 17-bit `taxon_id` into one 32-bit word;
-  [`PhyloEdge`][baclib.phylo.models.PhyloEdge] packs orientation, IEEE-754 binary16
+  bootstrap support (0 to 100), and a 17-bit `taxon_id` into one 32-bit word;
+  [`PhyloEdge`][baclib.phylo.models.PhyloEdge] packs orientation,
+  [IEEE-754 binary16](https://en.wikipedia.org/wiki/Half-precision_floating-point_format)
   `branch_length`, and edge weight into one 64-bit word.
 - **Batched phylogenetic trees**: [`PhyloTrees`][baclib.phylo.models.PhyloTrees] (cursor
-  [`PhyloTree`][baclib.phylo.models.PhyloTree]) stores arbitrarily many rooted or
-  unrooted trees in five contiguous `uint32` CSR arrays, providing native Rust $O(V)$
-  Euler tours (`tin`/`tout`/depths/parents/root distances), Lowest/Most Recent Common
-  Ancestor queries ([`lca`][baclib.phylo.models.PhyloTrees.lca],
-  [`mrca`][baclib.phylo.models.PhyloTrees.mrca]), patristic distance matrices
-  $d(u, v) = d_{\text{root}}(u) + d_{\text{root}}(v) - 2\,d_{\text{root}}(\operatorname{LCA}(u, v))$,
-  minimal subtree induction, outgroup/midpoint rerooting, and taxonomic rank collapsing.
+  [`PhyloTree`][baclib.phylo.models.PhyloTree]) stores rooted or unrooted trees in five
+  contiguous unsigned 32-bit CSR arrays, providing [Rust](https://www.rust-lang.org/)
+  $O(V)$ [Euler tours](https://en.wikipedia.org/wiki/Euler_tour_technique),
+  [Lowest common ancestor](https://en.wikipedia.org/wiki/Lowest_common_ancestor) (LCA)
+  and MRCA queries ([`lca`][baclib.phylo.models.PhyloTrees.lca],
+  [`mrca`][baclib.phylo.models.PhyloTrees.mrca]), patristic distance matrices, minimal
+  subtree induction, outgroup/midpoint rerooting, and taxonomic rank collapsing.
 - **Pairwise evolutionary distance matrices**:
   [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] (cursor
-  [`DistanceMatrix`][baclib.phylo.models.DistanceMatrix]) stores batches of dense or
-  sparse upper-triangular symmetric `float64` distance matrices (e.g., Mash/ANI, core-SNP,
-  or patristic distances) with leaf taxonomic metadata, feeding directly into
+  [`DistanceMatrix`][baclib.phylo.models.DistanceMatrix]) stores dense or sparse
+  upper-triangular symmetric distance matrices with leaf taxonomic metadata, feeding into
   [`UPGMA`][baclib.phylo.inference.UPGMA] and
   [`NeighborJoining`][baclib.phylo.inference.NeighborJoining].
 
@@ -61,22 +62,21 @@ from baclib.types import Types
 
 # Bit-Packed Tree Elements ---------------------------------------------------------------------------------------------
 class PhyloNode(Node, total_bits=32):
-    r"""32-bit bit-packed phylogenetic or taxonomic vertex word stored in `PhyloTrees.node_types`.
+    """32-bit bit-packed phylogenetic or taxonomic vertex word stored in `PhyloTrees.node_types`.
 
-    Bit layout: `IS_LEAF` (bit `0`), `IS_ROOT` (bit `1`), `RANK` (bits `2..7`,
-    [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank]), `SUPPORT` (bits `8..14`,
-    bootstrap percentage `0..100` or `UNANNOTATED_SUPPORT = 127`), and `TAXON_ID`
-    (bits `15..31`, supporting up to `131_071` distinct taxon indices).
+    Packs `IS_LEAF` (bit 0), `IS_ROOT` (bit 1), `RANK` (bits 2 to 7,
+    [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank]), `SUPPORT` (bits 8 to 14,
+    bootstrap percentage 0 to 100 or `UNANNOTATED_SUPPORT`), and `TAXON_ID` (bits 15 to 31).
 
     Attributes:
         IS_LEAF: 1-bit flag marking tip/leaf vertices.
         IS_ROOT: 1-bit flag marking the root vertex of a rooted tree.
         RANK: 6-bit [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank] field.
-        SUPPORT: 7-bit integer branch/clade support (`0..100`, or `127` when unannotated).
-        TAXON_ID: 17-bit integer taxon identifier (`0..131_071`).
-        UNANNOTATED_SUPPORT: Sentinel value (`127`) representing missing support (`None`).
-        MAX_RANK: Maximum 6-bit rank code (`63`).
-        MAX_TAXON_ID: Maximum 17-bit taxon ID (`131_071`).
+        SUPPORT: 7-bit branch/clade support (0 to 100, or `UNANNOTATED_SUPPORT`).
+        TAXON_ID: 17-bit taxon identifier.
+        UNANNOTATED_SUPPORT: Sentinel value representing missing support (`None`).
+        MAX_RANK: Maximum 6-bit rank code.
+        MAX_TAXON_ID: Maximum 17-bit taxon ID.
         TAXONOMIC_MASK: Bitmask combining `RANK` and `TAXON_ID` for quotient/matching ops.
     """
 
@@ -125,18 +125,18 @@ class PhyloNode(Node, total_bits=32):
         r"""Pack phylogenetic vertex metadata into a 32-bit unsigned integer word.
 
         Args:
-            taxon_id: Integer taxon identifier in `[0, MAX_TAXON_ID]`.
-            rank: Taxonomic rank code (`TaxonomicRank` or integer in `[0, 63]`).
-            support: Optional bootstrap/clade support percentage clamped to `[0, 100]`
-                (`None` encodes `UNANNOTATED_SUPPORT = 127`).
+            taxon_id: Integer taxon identifier in $[0, \text{MAX\_TAXON\_ID}]$.
+            rank: Taxonomic rank code (clamped to $[0, \text{MAX\_RANK}]$).
+            support: Optional bootstrap/clade support percentage clamped to 0 to 100
+                (`UNANNOTATED_SUPPORT` when `None`).
             is_leaf: Whether the vertex is a terminal tip.
             is_root: Whether the vertex is the tree root.
 
         Returns:
-            Packed 32-bit integer compatible with `PhyloTrees.node_types`.
+            Packed 32-bit word compatible with `PhyloTrees.node_types`.
 
         Raises:
-            ValueError: If `taxon_id` lies outside `[0, MAX_TAXON_ID]`.
+            ValueError: If `taxon_id` lies outside $[0, \text{MAX\_TAXON\_ID}]$.
         """
         tid = int(taxon_id)
         if not (0 <= tid <= cls.MAX_TAXON_ID):
@@ -168,7 +168,7 @@ class PhyloNode(Node, total_bits=32):
 
     @property
     def support(self) -> int | None:
-        """Bootstrap/clade support in `0..100`, or `None` if unannotated."""
+        """Bootstrap/clade support in 0 to 100, or `None` if unannotated."""
         raw = PhyloNode.SUPPORT.extract(int(self))
         return None if raw >= self.UNANNOTATED_SUPPORT else raw
 
@@ -184,18 +184,18 @@ class PhyloNode(Node, total_bits=32):
 
 
 class PhyloEdge(Edge, total_bits=64):
-    r"""64-bit bit-packed phylogenetic branch (`(source, target)` + 32-bit evolutionary payload).
+    """64-bit bit-packed phylogenetic branch (`(source, target)` plus 32-bit evolutionary payload).
 
-    Stores `DIRECTED` (bit `0`), an IEEE-754 `float16` evolutionary branch length in
-    `BRANCH_LENGTH_F16` (bits `1..16`, range `[0.0, 65504.0]`), and a 15-bit integer
-    `WEIGHT` (bits `17..31`) inside the low 32-bit `edge_type` word.
+    Stores `DIRECTED` (bit 0), an [IEEE-754 binary16](https://en.wikipedia.org/wiki/Half-precision_floating-point_format)
+    evolutionary branch length in `BRANCH_LENGTH_F16` (bits 1 to 16), and a 15-bit integer
+    `WEIGHT` (bits 17 to 31) inside the low 32-bit `edge_type` word.
 
     Attributes:
         BRANCH_LENGTH_F16: 16-bit IEEE-754 binary16 bit pattern encoding non-negative
             evolutionary branch length.
-        WEIGHT: 15-bit unsigned integer edge weight (`0..32_767`).
-        F16_MAX: Maximum finite `float16` branch length (`65504.0`).
-        MAX_WEIGHT: Maximum 15-bit integer weight (`32_767`).
+        WEIGHT: 15-bit unsigned integer edge weight.
+        F16_MAX: Maximum finite binary16 branch length.
+        MAX_WEIGHT: Maximum 15-bit integer weight.
     """
 
     __slots__ = ()
@@ -239,9 +239,10 @@ class PhyloEdge(Edge, total_bits=64):
 
         Args:
             branch_length: Non-negative evolutionary branch length (clamped to
-                `[0.0, 65504.0]` and encoded as IEEE-754 `float16`).
-            directed: Whether the parent-to-child branch is directed (`True`).
-            weight: Non-negative integer weight clamped to `[0, MAX_WEIGHT]`.
+                $[0, \text{F16\_MAX}]$ and encoded as
+                [IEEE-754 binary16](https://en.wikipedia.org/wiki/Half-precision_floating-point_format)).
+            directed: Whether the parent-to-child branch is directed.
+            weight: Non-negative integer weight clamped to $[0, \text{MAX\_WEIGHT}]$.
 
         Returns:
             Packed 32-bit unsigned integer payload compatible with `PhyloTrees.edge_types`.
@@ -252,7 +253,7 @@ class PhyloEdge(Edge, total_bits=64):
 
     @property
     def branch_length(self) -> float:
-        """Decoded evolutionary branch length (`float`) unpacked from `BRANCH_LENGTH_F16`."""
+        """Decoded evolutionary branch length unpacked from `BRANCH_LENGTH_F16`."""
         return self._decode_branch_length(PhyloEdge.BRANCH_LENGTH_F16.extract(int(self)))
 
     def __repr__(self) -> str:
@@ -262,10 +263,10 @@ class PhyloEdge(Edge, total_bits=64):
 
 # Tree Graph View & SoA Batch ------------------------------------------------------------------------------------------
 class PhyloTree[B: PhyloTrees = Any](Graph[B]):
-    r"""Zero-copy CSR-backed cursor view of a single phylogenetic or taxonomic tree in [`PhyloTrees`][baclib.phylo.models.PhyloTrees].
+    """Zero-copy [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))-backed cursor view of a single phylogenetic or taxonomic tree in [`PhyloTrees`][baclib.phylo.models.PhyloTrees].
 
     Inherits zero-copy CSR array access (`node_types`, `edge_indptr`, `edge_targets`,
-    `edge_types`) and uses [`PhyloNode`][baclib.phylo.models.PhyloNode] /
+    `edge_types`) and uses [`PhyloNode`][baclib.phylo.models.PhyloNode] and
     [`PhyloEdge`][baclib.phylo.models.PhyloEdge] bit layouts.
     """
 
@@ -277,18 +278,20 @@ class PhyloTree[B: PhyloTrees = Any](Graph[B]):
 
 
 class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
-    r"""CSR-native 5-array Structure-of-Arrays (SoA) batch of phylogenetic and taxonomic trees.
+    r"""[Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) [Structure of arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA) batch of phylogenetic and taxonomic trees.
 
-    Stores one or more rooted or unrooted trees, such as core-genome phylogenies, gene-tree
-    forests (e.g., per-ortholog trees for `dnaA`, `recA`, `wzy`), or NCBI/GTDB taxonomic
-    hierarchies, in the five block-diagonal `uint32` arrays inherited from
-    [`Graphs`][baclib.graph.models.Graphs]. All node metadata (`is_leaf`, `is_root`,
-    `ranks`, `supports`, `taxon_ids`) and edge branch lengths (`edge_branch_lengths`)
-    unpack directly from bit-packed words without extra columns.
+    Stores rooted or unrooted trees (such as core-genome phylogenies, per-ortholog gene-tree
+    forests for dnaA, recA, or wzy, or [NCBI Taxonomy](https://www.ncbi.nlm.nih.gov/taxonomy)
+    and [GTDB](https://gtdb.ecogenomic.org/) hierarchies) in the five block-diagonal arrays
+    inherited from [`Graphs`][baclib.graph.models.Graphs]. Node metadata (`is_leaf`,
+    `is_root`, `ranks`, `supports`, `taxon_ids`) and edge branch lengths
+    (`edge_branch_lengths`) unpack directly from bit-packed words.
 
-    Provides Rust-backed $O(V)$ Euler tours, LCA/MRCA queries, patristic distance
-    matrices, minimal subtree induction, outgroup and midpoint rerooting, and taxonomic
-    rank collapsing.
+    Provides [Rust](https://www.rust-lang.org/)-backed $O(V)$
+    [Euler tours](https://en.wikipedia.org/wiki/Euler_tour_technique),
+    [LCA](https://en.wikipedia.org/wiki/Lowest_common_ancestor)/MRCA queries, patristic
+    distance matrices, minimal subtree induction, outgroup and midpoint rerooting, and
+    taxonomic rank collapsing.
 
     Examples:
         ```python
@@ -318,32 +321,32 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
 
     @property
     def is_leaf(self) -> Types.BoolArray:
-        """1D boolean mask marking leaf/tip vertices across the active batch."""
+        """Boolean mask marking leaf/tip vertices across the active batch."""
         return PhyloNode.IS_LEAF.extract_array(self.active_node_types).astype(np.bool_)
 
     @property
     def is_root(self) -> Types.BoolArray:
-        """1D boolean mask marking root vertices across the active batch."""
+        """Boolean mask marking root vertices across the active batch."""
         return PhyloNode.IS_ROOT.extract_array(self.active_node_types).astype(np.bool_)
 
     @property
     def ranks(self) -> Types.UInt8Array:
-        """1D `uint8` array of [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank] codes across active vertices."""
+        """[`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank] codes unpacked across active vertices."""
         return PhyloNode.RANK.extract_array(self.active_node_types).astype(np.uint8)
 
     @property
     def supports(self) -> Types.UInt8Array:
-        """1D `uint8` array of branch/clade support values (`0..100`, or `127` when unannotated)."""
+        """Branch/clade support values (0 to 100, or `PhyloNode.UNANNOTATED_SUPPORT`)."""
         return PhyloNode.SUPPORT.extract_array(self.active_node_types).astype(np.uint8)
 
     @property
     def taxon_ids(self) -> Types.UInt32Array:
-        """1D `uint32` array of 17-bit taxon IDs unpacked across active vertices."""
+        """17-bit taxon IDs unpacked across active vertices."""
         return PhyloNode.TAXON_ID.extract_array(self.active_node_types)
 
     @property
     def edge_branch_lengths(self) -> Types.Float32Array:
-        """1D `float32` array of decoded evolutionary branch lengths aligned with `active_edge_types`."""
+        """Decoded evolutionary branch lengths aligned with `active_edge_types`."""
         return self._decode_f16_array(self.active_edge_types)
 
     # Euler-RMQ LCA, Subtree Induction & Rerooting Methods -------------------------------------------------------------
@@ -357,7 +360,7 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
     def euler_tour(
         self, tree_idx: int = 0
     ) -> tuple[Types.Int32Array, Types.Int32Array, Types.UInt16Array, Types.Int32Array, Types.Float64Array]:
-        r"""Compute DFS entry/exit timestamps, depths, parents, and root distances for tree `tree_idx` in $O(V)$ time.
+        r"""Compute [Euler tour](https://en.wikipedia.org/wiki/Euler_tour_technique) [DFS](https://en.wikipedia.org/wiki/Depth-first_search) timestamps, depths, parents, and root distances for tree `tree_idx` in $O(V)$ time.
 
         Vertex $v$ lies in the subtree rooted at $u$ if and only if
         $\text{tin}[u] \le \text{tin}[v] \le \text{tout}[u]$, enabling $O(1)$
@@ -367,10 +370,9 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
             tree_idx: Index of the tree inside `self` (supports negative indexing).
 
         Returns:
-            5-tuple `(tin, tout, depths, parents, root_distances)` of length-`V` arrays
-            holding DFS entry times (`int32`), exit times (`int32`), hop depths
-            (`uint16`), parent vertex indices (`int32`, `-1` for the root), and cumulative
-            evolutionary distances from the root (`float64`).
+            5-tuple `(tin, tout, depths, parents, root_distances)` of length-$V$ arrays
+            holding DFS entry times, exit times, hop depths, parent vertex indices (-1 for
+            the root), and cumulative evolutionary distances from the root.
 
         Raises:
             IndexError: If `tree_idx` is out of bounds for `self`.
@@ -379,7 +381,7 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         return NativePhylo.euler_tour(n_s, n_e, self.edge_indptr, self.edge_targets, self.edge_types)
 
     def lca(self, u: int, v: int, *, tree_idx: int = 0) -> int:
-        r"""Find the Lowest Common Ancestor (LCA) of vertices `u` and `v` in tree `tree_idx`.
+        r"""Find the [Lowest common ancestor](https://en.wikipedia.org/wiki/Lowest_common_ancestor) (LCA) of vertices `u` and `v` in tree `tree_idx`.
 
         Args:
             u: Local 0-based vertex index of the first vertex.
@@ -400,17 +402,17 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         return NativePhylo.mrca(n_s, n_e, self.edge_indptr, self.edge_targets, self.edge_types, q)
 
     def mrca(self, nodes: Iterable[int], *, tree_idx: int = 0) -> int:
-        r"""Find the Most Recent Common Ancestor (MRCA) of an arbitrary vertex set `nodes` in tree `tree_idx`.
+        """Find the Most Recent Common Ancestor (MRCA) of vertex set `nodes` in tree `tree_idx`.
 
-        Useful for identifying the deepest shared clade or taxonomic rank spanning all
-        isolates carrying a given accessory gene (e.g., `wzy` or a plasmid replicon).
+        Identifies the deepest shared clade or taxonomic rank spanning `nodes` (such as
+        isolates carrying wzy or a shared plasmid replicon).
 
         Args:
             nodes: Iterable of local 0-based vertex indices in tree `tree_idx`.
             tree_idx: Index of the tree inside `self`.
 
         Returns:
-            Local 0-based vertex index of the MRCA, or `-1` if `nodes` is empty.
+            Local 0-based vertex index of the MRCA, or -1 if `nodes` is empty.
 
         Raises:
             IndexError: If `tree_idx` or any index in `nodes` is out of bounds.
@@ -425,15 +427,14 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         return NativePhylo.mrca(n_s, n_e, self.edge_indptr, self.edge_targets, self.edge_types, arr)
 
     def lineage(self, node: int, *, tree_idx: int = 0) -> Types.Int32Array:
-        r"""Trace the ancestor path from the root down to `node` in tree `tree_idx`.
+        """Trace the ancestor path from the root down to `node` in tree `tree_idx`.
 
         Args:
             node: Local 0-based target vertex index.
             tree_idx: Index of the tree inside `self`.
 
         Returns:
-            1D `int32` array of local vertex indices ordered from root (`[0]`) to `node`
-            (`[-1]`).
+            Local vertex indices ordered from root (`[0]`) to `node` (`[-1]`).
 
         Raises:
             IndexError: If `tree_idx` or `node` is out of bounds.
@@ -489,11 +490,9 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
     ) -> Types.Float64Array[int, int]:
         r"""Compute the symmetric pairwise patristic distance matrix over `nodes` in tree `tree_idx`.
 
-        Evaluates exact tree-path evolutionary distances via root distances and lowest
-        common ancestors:
-
-        $$d_{\text{pat}}(u, v) = d_{\text{root}}(u) + d_{\text{root}}(v) - 2\,d_{\text{root}}\!\bigl(\operatorname{LCA}(u, v)\bigr)$$
-
+        Evaluates exact tree-path distances via root distances and
+        [Lowest common ancestor](https://en.wikipedia.org/wiki/Lowest_common_ancestor)
+        (LCA) as $d_{\text{root}}(u) + d_{\text{root}}(v) - 2 d_{\text{root}}(\operatorname{LCA}(u, v))$
         in $O(V + K^2)$ time for $K$ queried vertices.
 
         Args:
@@ -504,7 +503,7 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
             tree_idx: Index of the tree inside `self`.
 
         Returns:
-            Symmetric 2D `(K, K)` `float64` matrix of pairwise evolutionary path lengths.
+            Symmetric 2D `(K, K)` matrix of pairwise evolutionary path lengths.
 
         Raises:
             IndexError: If `tree_idx` or any index in `nodes` is out of bounds.
@@ -567,10 +566,10 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
     def root_at_midpoint(self) -> Self:
         r"""Reroot every tree in `self` at the exact midpoint of its longest patristic diameter.
 
-        Locates the farthest pair of leaves $(u^*, v^*)$ via two linear-time BFS sweeps in
-        $O(V)$ time per tree and places the root at distance $\frac{1}{2} d_{\text{pat}}(u^*, v^*)$
-        along the diameter path, a standard rootless-to-rooted heuristic for bacterial
-        core-genome phylogenies without a known outgroup.
+        Locates the farthest pair of leaves $(u^*, v^*)$ via two linear-time
+        [BFS](https://en.wikipedia.org/wiki/Breadth-first_search) sweeps in $O(V)$ time
+        per tree and places the root at distance $\frac{1}{2} d_{\text{pat}}(u^*, v^*)$
+        along the diameter path.
 
         Returns:
             New `PhyloTrees` batch of the same length with midpoint-rooted trees.
@@ -593,8 +592,9 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         r"""Prune all vertices strictly more specific than taxonomic `rank` across all trees.
 
         Removes vertices whose packed `PhyloNode.RANK` exceeds `int(rank)` in $O(V + E)$
-        time, for example, collapsing strain/isolate leaves up to `TaxonomicRank.SPECIES`
-        or `TaxonomicRank.GENUS` in a GTDB/NCBI taxonomy tree.
+        time (for example, collapsing strain/isolate leaves up to `TaxonomicRank.SPECIES`
+        or `TaxonomicRank.GENUS` in a [GTDB](https://gtdb.ecogenomic.org/) or
+        [NCBI Taxonomy](https://www.ncbi.nlm.nih.gov/taxonomy) tree).
 
         Args:
             rank: Deepest [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank] (or integer
@@ -627,20 +627,21 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
     ) -> Self:
         r"""Construct a 1-tree `PhyloTrees` batch from a parent-pointer array in $O(V)$ time.
 
-        Automatically sets `IS_ROOT` on vertices with `parents[u] < 0` and `IS_LEAF` on
-        vertices with zero children, packing node attributes and `float16` branch lengths
-        into CSR adjacency lists in Rust.
+        Sets `IS_ROOT` on vertices with `parents[u] < 0` and `IS_LEAF` on vertices with
+        zero children, packing node attributes and half-precision branch lengths into
+        [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+        adjacency lists in [Rust](https://www.rust-lang.org/).
 
         Args:
-            parents: 1D length-`V` `int32` parent array where `parents[u] == -1` marks a
-                root vertex and `parents[u] >= 0` is the parent index of `u`.
-            taxon_ids: Optional length-`V` `uint32` taxon identifiers (defaults to `0`).
-            ranks: Optional length-`V` `uint8` [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank]
-                codes (defaults to `NO_RANK = 0`).
-            supports: Optional length-`V` `uint8` support values in `0..100` (defaults to
-                `UNANNOTATED_SUPPORT = 127`).
-            branch_lengths: Optional length-`V` non-negative incoming branch lengths
-                (defaults to `1.0` for non-roots and `0.0` for roots).
+            parents: Length-$V$ parent array where `parents[u] == -1` marks a root vertex
+                and `parents[u] >= 0` is the parent index of `u`.
+            taxon_ids: Optional length-$V$ taxon identifiers (all 0 when `None`).
+            ranks: Optional length-$V$ [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank]
+                codes (`TaxonomicRank.NO_RANK` when `None`).
+            supports: Optional length-$V$ support values in 0 to 100
+                (`PhyloNode.UNANNOTATED_SUPPORT` when `None`).
+            branch_lengths: Optional length-$V$ non-negative incoming branch lengths
+                (1.0 for non-roots and 0.0 for roots when `None`).
 
         Returns:
             1-tree [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batch.
@@ -677,10 +678,10 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
 
 # Pairwise Distance Matrix View & CSR SoA Batch ------------------------------------------------------------------------
 class DistanceMatrix[B: DistanceMatrices = Any](Graph[B]):
-    r"""Zero-copy CSR-backed cursor view of one symmetric pairwise distance matrix in [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices].
+    """Zero-copy [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))-backed cursor view of one symmetric pairwise distance matrix in [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices].
 
-    Exposes zero-copy upper-triangular `float64` `distances` alongside leaf `taxon_ids`
-    and `ranks` unpacked from the parent batch.
+    Exposes zero-copy upper-triangular `distances` alongside leaf `taxon_ids` and `ranks`
+    unpacked from the parent batch.
     """
 
     __slots__ = ()
@@ -691,35 +692,35 @@ class DistanceMatrix[B: DistanceMatrices = Any](Graph[B]):
 
     @property
     def distances(self) -> Types.Float64Array:
-        r"""Zero-copy 1D `float64` view of stored pairwise distances for this matrix."""
+        """Zero-copy view of stored pairwise distances for this matrix."""
         n_s, n_e = self._node_span()
         b = self._batch
         return b.distances[int(b.edge_indptr[n_s]) : int(b.edge_indptr[n_e])]
 
     @property
     def taxon_ids(self) -> Types.UInt32Array:
-        r"""1D `uint32` array of leaf taxon IDs unpacked from `self.node_types`."""
+        """Leaf taxon IDs unpacked from `self.node_types`."""
         return PhyloNode.TAXON_ID.extract_array(self.node_types)
 
     @property
     def ranks(self) -> Types.UInt8Array:
-        r"""1D `uint8` array of leaf taxonomic ranks unpacked from `self.node_types`."""
+        """Leaf taxonomic ranks unpacked from `self.node_types`."""
         return PhyloNode.RANK.extract_array(self.node_types).astype(np.uint8)
 
 
 class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
-    r"""CSR-native Structure-of-Arrays (SoA) batch of dense or sparse upper-triangular symmetric distance matrices.
+    r"""[Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) [Structure of arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA) batch of dense or sparse upper-triangular symmetric distance matrices.
 
     Represents each $N \times N$ symmetric evolutionary distance matrix (such as pairwise
-    Mash/ANI divergences, core-SNP distances, or Robinson–Foulds tree distances) as an
-    undirected graph storing only strictly upper-triangular pairs $i < j$ in CSR form,
-    with lossless `float64` weights in the aligned edge field `distances` and leaf
-    `taxon_id` / `rank` metadata packed into `node_types` via
-    [`PhyloNode`][baclib.phylo.models.PhyloNode].
+    Mash/ANI divergences, core-SNP distances, or
+    [Robinson-Foulds](https://en.wikipedia.org/wiki/Robinson%E2%80%93Foulds_metric) tree
+    distances) as an undirected graph storing strictly upper-triangular pairs $i < j$ in
+    CSR form, with lossless floating-point weights in `distances` and leaf `taxon_id`/
+    `rank` metadata packed into `node_types` via [`PhyloNode`][baclib.phylo.models.PhyloNode].
 
     Attributes:
-        distances: 1D `float64` array of stored non-negative upper-triangular pairwise
-            distances aligned with `edge_targets`.
+        distances: Non-negative upper-triangular pairwise distances aligned with
+            `edge_targets`.
 
     Examples:
         ```python
@@ -740,7 +741,7 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
 
     @property
     def active_distances(self) -> Types.Float64Array:
-        r"""1D `float64` view of stored pairwise distances across the active slice of `self`."""
+        """View of stored pairwise distances across the active slice of `self`."""
         if len(self.node_offsets) <= 1:
             return Types.EMPTY_F64
         n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
@@ -748,12 +749,12 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
 
     @property
     def taxon_ids(self) -> Types.UInt32Array:
-        r"""1D `uint32` array of leaf taxon IDs across all active matrices."""
+        """Leaf taxon IDs across all active matrices."""
         return PhyloNode.TAXON_ID.extract_array(self.active_node_types)
 
     @property
     def ranks(self) -> Types.UInt8Array:
-        r"""1D `uint8` array of leaf taxonomic ranks across all active matrices."""
+        """Leaf taxonomic ranks across all active matrices."""
         return PhyloNode.RANK.extract_array(self.active_node_types).astype(np.uint8)
 
     def _matrix_span(self, matrix_idx: int = 0) -> tuple[int, int]:
@@ -798,20 +799,21 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
         taxon_ids: Sequence[int] | Types.UInt32Array | None = None,
         ranks: Sequence[int] | Types.UInt8Array | None = None,
     ) -> Self:
-        r"""Build a 1-matrix upper-triangular CSR `DistanceMatrices` batch from COO triplets.
+        r"""Build a 1-matrix upper-triangular [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) `DistanceMatrices` batch from [COO](https://en.wikipedia.org/wiki/Sparse_matrix#Coordinate_list_(COO)) triplets.
 
         Canonicalizes every off-diagonal pair to `(min(r, c), max(r, c))`, drops diagonal
-        entries, clamps non-finite/negative distances to `0.0`, and averages duplicate
+        entries, clamps non-finite/negative distances to 0.0, and averages duplicate
         `(u, v)` observations.
 
         Args:
             n_leaves: Number of taxa/leaves $N \ge 0$.
-            rows: 1D sequence of row indices in `[0, n_leaves)`.
-            cols: 1D sequence of column indices in `[0, n_leaves)` matching `rows`.
-            distances: 1D array-like of pairwise `float64` distances matching `rows`.
-            node_types: Optional pre-packed length-`n_leaves` `uint32` `PhyloNode` words
+            rows: Row indices in $[0, \text{n\_leaves})$.
+            cols: Column indices in $[0, \text{n\_leaves})$ matching `rows`.
+            distances: Pairwise distances matching `rows`.
+            node_types: Optional pre-packed length-`n_leaves` `PhyloNode` words
                 (overrides `taxon_ids` and `ranks`).
-            taxon_ids: Optional length-`n_leaves` leaf taxon IDs (`0..131_071`).
+            taxon_ids: Optional length-`n_leaves` leaf taxon IDs in
+                $[0, \text{PhyloNode.MAX\_TAXON\_ID}]$.
             ranks: Optional length-`n_leaves` [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank]
                 codes.
 
@@ -821,7 +823,7 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
         Raises:
             ValueError: If `n_leaves < 0`, array lengths mismatch, or `taxon_ids` exceed
                 `PhyloNode.MAX_TAXON_ID`.
-            IndexError: If any `(row, col)` index lies outside `[0, n_leaves)`.
+            IndexError: If any `(row, col)` index lies outside $[0, \text{n\_leaves})$.
         """
         n = int(n_leaves)
         if n < 0:
@@ -929,10 +931,12 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
             matrices: Single 2D `(N, N)` array-like, 3D `(B, N, N)` array, or sequence of
                 possibly variable-sized square 2D distance matrices.
             taxon_ids: Optional 1D leaf taxon IDs (broadcast across uniform matrices) or
-                per-matrix sequence / 2D array of leaf taxon IDs.
+                per-matrix sequence or 2D array of leaf taxon IDs.
             ranks: Optional 1D or per-matrix leaf taxonomic ranks.
             max_distance: Optional non-negative distance cutoff; pairs with
-                $d_{ij} > \text{max\_distance}$ are omitted from CSR storage.
+                $d_{ij} > \text{max\_distance}$ are omitted from
+                [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+                storage.
 
         Returns:
             [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] batch containing
@@ -1035,19 +1039,18 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
         taxon_ids: Sequence[int] | Types.UInt32Array | None = None,
         ranks: Sequence[int] | Types.UInt8Array | None = None,
     ) -> Self:
-        r"""Build a 1-matrix CSR `DistanceMatrices` batch losslessly from a square `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
+        """Build a 1-matrix [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) `DistanceMatrices` batch losslessly from a square [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
 
-        Stores raw `float64` distances directly without bitfield quantization, collapsing
-        symmetric `(i, j)` / `(j, i)` pairs via averaging into canonical upper-triangular
-        CSR form.
+        Stores raw distances directly without bitfield quantization, collapsing symmetric
+        `(i, j)` and `(j, i)` pairs via averaging into upper-triangular CSR form.
 
         Args:
             csr: Square `(N, N)` sparse distance matrix.
-            node_types: Optional length-`N` pre-packed `uint32` `PhyloNode` words.
+            node_types: Optional length-`N` pre-packed `PhyloNode` words.
             directed: Accepted for [`Graphs.from_csr`][baclib.graph.models.Graphs.from_csr]
                 signature compatibility; ignored because distance matrices are symmetric.
             weight_scale: Accepted for [`Graphs.from_csr`][baclib.graph.models.Graphs.from_csr]
-                signature compatibility; ignored because `float64` values are stored losslessly.
+                signature compatibility; ignored because values are stored losslessly.
             taxon_ids: Optional length-`N` leaf taxon IDs.
             ranks: Optional length-`N` leaf taxonomic ranks.
 
@@ -1086,19 +1089,20 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
         drop_self_loops: bool = True,
         matrix_idx: int | None = None,
     ) -> CSRMatrix:
-        r"""Export the active batch (or a single matrix `matrix_idx`) as a lossless `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
+        """Export the active batch (or a single matrix `matrix_idx`) as a lossless [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
 
         Args:
             symmetrize: When `True`, mirror upper-triangular distances `(i, j)` to `(j, i)`.
             use_weights: When `True`, populate values from `self.distances`; when `False`,
-                emit `1.0` per stored pair.
-            sum_duplicates: When `True`, sum duplicate entries; when `False`, take `max`.
+                emit weight 1.0 per stored pair.
+            sum_duplicates: When `True`, sum duplicate entries; when `False`, take the
+                maximum.
             drop_self_loops: When `True`, omit diagonal entries `i == j`.
             matrix_idx: Optional index of a single matrix inside `self`; when `None`,
                 exports the entire active batch as a block-diagonal `CSRMatrix`.
 
         Returns:
-            Square `float64` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
+            Square [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
         """
         if len(self) == 0 or self.total_nodes == 0:
             return CSRMatrix.empty(0, 0)
@@ -1125,17 +1129,17 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
         )
 
     def to_dense(self, matrix_idx: int = 0, *, missing_distance: float = np.nan) -> Types.Float64Array[int, int]:
-        r"""Materialize matrix `matrix_idx` as a dense symmetric `(N, N)` `float64` NumPy array.
+        """Materialize matrix `matrix_idx` as a dense symmetric `(N, N)` [NumPy](https://numpy.org/) array.
 
-        Sets the main diagonal to `0.0` and fills any structurally absent off-diagonal
-        entries with `missing_distance`.
+        Sets the main diagonal to 0.0 and fills structurally absent off-diagonal entries
+        with `missing_distance`.
 
         Args:
             matrix_idx: Index of the matrix inside `self` (supports negative indexing).
-            missing_distance: Fill value for unobserved off-diagonal pairs (default `nan`).
+            missing_distance: Fill value for unobserved off-diagonal pairs.
 
         Returns:
-            Dense symmetric `(N, N)` `float64` distance matrix.
+            Dense symmetric `(N, N)` distance matrix.
 
         Raises:
             IndexError: If `matrix_idx` is out of bounds for `self`.

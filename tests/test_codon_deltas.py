@@ -3,7 +3,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.bacz import BaczWriter
+from baclib.io.store import BatchStore
 from baclib.math.sparse import PairHitsBase
 from baclib.seq.alphabet import GeneticCode
 from baclib.seq.codons import CodonDeltaFlags, CodonDeltas
@@ -110,7 +111,7 @@ def test_codon_deltas_serialization_slicing_concat_and_arrow(tmp_path: Path) -> 
     cat = CodonDeltas.concat([deltas[:3], other])
     assert cat.to_seqs() == Seqs.concat((seqs[:3], other.to_seqs()))
 
-    # `.bacz` single-file, multi-RG `BatchWriter`/`BatchStore`, and Arrow round-trips.
+    # `.bacz` single-file, multi-RG `BaczWriter`/`BatchStore`, and Arrow round-trips.
     assert CodonDeltas.from_bytes(deltas.to_bytes()) == deltas
     rt_arrow = CodonDeltas.from_arrow(deltas)
     assert rt_arrow == deltas
@@ -118,7 +119,7 @@ def test_codon_deltas_serialization_slicing_concat_and_arrow(tmp_path: Path) -> 
     assert rt_arrow.to_seqs() == seqs
 
     p = tmp_path / "codons.bacz"
-    with BatchWriter(p, CodonDeltas, row_group_size=3) as w:
+    with BaczWriter(p, CodonDeltas, row_group_size=3) as w:
         w.write(deltas[:4])
         w.write(deltas[4:])
     with BatchStore.open(p) as st:

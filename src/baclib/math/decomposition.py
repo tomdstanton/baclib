@@ -1,38 +1,40 @@
 r"""Bayesian count-matrix factorization (`LatentDirichletAllocation`) and sparse mixture deconvolution (`DirichletModel`).
 
-This module provides `baclib`'s generalized, group-unaware probabilistic decomposition engine over
-non-negative sparse count matrices ([`CSRMatrix`][baclib.math.sparse.CSRMatrix]), inspired by
-`sklearn.decomposition.LatentDirichletAllocation` (Blei, Ng, & Jordan, 2003; Hoffman, Bach, & Blei,
-2010) and adapted to `baclib`'s immutable Equinox-style [`Struct`][baclib.struct.Struct] model:
+Provides probabilistic decomposition over non-negative sparse count matrices
+([`CSRMatrix`][baclib.math.sparse.CSRMatrix]), following
+[scikit-learn](https://scikit-learn.org/)'s
+[Latent Dirichlet allocation](https://en.wikipedia.org/wiki/Latent_Dirichlet_allocation)
+(Blei, Ng, & Jordan, 2003; Hoffman, Bach, & Blei, 2010) on immutable
+[`Struct`][baclib.struct.Struct] models:
 
-- **[`LatentDirichletAllocation`][baclib.math.decomposition.LatentDirichletAllocation]**: Immutable
-  hyperparameter specification fitting batch or online (mini-batch / streaming) Variational Bayes
-  topic models on `(n_samples, n_features)` count matrices (such as pangenome gene-presence tables,
-  k-mer count matrices, or codon usage profiles), returning a `.bacz`-serializable
+- **[`LatentDirichletAllocation`][baclib.math.decomposition.LatentDirichletAllocation]**:
+  Immutable hyperparameter specification fitting batch or online (mini-batch/streaming)
+  [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods) topic
+  models on `(n_samples, n_features)` count matrices (such as pangenome gene-presence
+  tables, k-mer counts, or codon usage profiles), returning a `.bacz`-serializable
   [`DirichletModel`][baclib.math.decomposition.DirichletModel].
 - **[`DirichletModel`][baclib.math.decomposition.DirichletModel]**: Immutable learned or
   fixed-reference model unifying:
-  1. **Multi-sample Variational Bayes & reference inference** (`model(X)`): maps `(n_samples,
-     n_features)` cohorts to `(n_samples, n_components)` posterior proportions, Dirichlet
-     concentrations $\gamma_{sk}$, or exposure-normalized rates $\hat{\lambda}_{sk}$ in parallel
-     across Rayon threads using `wide::f64x4` SIMD inner loops.
-  2. **Exposure-normalized fixed-reference deconvolution** (`DirichletModel.from_reference` +
-     `model.deconvolve`): solves $y_f \sim \text{Poisson}((A \lambda)_f)$ with positive component
-     exposures $w_k > 0$ (such as effective locus lengths $\ell_k$), bipartite connected-component
-     block decomposition, SQUAREM-accelerated EM + $\Delta\text{BIC}$ pruning (`solver="em"`), and
-     sparse Dirichlet Variational Bayes (`solver="vb"`).
-- **[`DeconvolutionResult`][baclib.math.decomposition.DeconvolutionResult]**: Immutable single-sample
-  deconvolution output carrying `proportions`, exposure-normalized `rates`, posterior Dirichlet
-  `concentrations`, `assigned_counts`, `unique_counts`, `exclusive_counts`, `log_likelihood`,
-  `n_active`, and `iters`.
-
-Multi-scheme or taxonomic grouping stays cleanly outside `baclib.math` and composes via standard
-sparse algebra on [`ColoredBase.color_matrix`][baclib.coloring.ColoredBase.color_matrix]
-(`G = index.color_matrix(); scheme_rates = G.T @ res.rates`).
+  - **Multi-sample Variational Bayes and reference inference** (`model(X)`): maps
+    `(n_samples, n_features)` cohorts to `(n_samples, n_components)` posterior
+    proportions, Dirichlet concentrations $\gamma_{sk}$, or exposure-normalized rates
+    $\hat{\lambda}_{sk}$ across [Rayon](https://github.com/rayon-rs/rayon) threads with
+    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) inner loops.
+  - **Exposure-normalized fixed-reference deconvolution** (`DirichletModel.from_reference`
+    and `model.deconvolve`): solves $y_f \sim \text{Poisson}((A \lambda)_f)$ with positive
+    component exposures $w_k > 0$ (such as effective locus lengths $\ell_k$), bipartite
+    connected-component block decomposition, SQUAREM-accelerated
+    [Expectation-maximization](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm)
+    (EM) with [BIC](https://en.wikipedia.org/wiki/Bayesian_information_criterion) pruning
+    (`solver="em"`), and sparse Dirichlet Variational Bayes (`solver="vb"`).
+- **[`DeconvolutionResult`][baclib.math.decomposition.DeconvolutionResult]**: Immutable
+  single-sample deconvolution output carrying `proportions`, exposure-normalized `rates`,
+  posterior Dirichlet `concentrations`, `assigned_counts`, `unique_counts`,
+  `exclusive_counts`, `log_likelihood`, `n_active`, and `iters`.
 
 Examples:
-    Fit an unsupervised Latent Dirichlet Allocation model and also run exposure-normalized fixed-reference
-    deconvolution over unequal-length loci (`KL1` 25 kb, `O1` 10 kb, `wbbY` 1 kb):
+    Fit an unsupervised Latent Dirichlet allocation model and run exposure-normalized
+    fixed-reference deconvolution over unequal-length loci (KL1 25 kb, O1 10 kb, wbbY 1 kb):
 
     ```python
     import numpy as np
@@ -89,27 +91,29 @@ class DeconvolutionResult(Struct):
     r"""Immutable single-sample mixture deconvolution output from [`DirichletModel.deconvolve`][baclib.math.decomposition.DirichletModel.deconvolve].
 
     Bundles global molar proportions $\hat{\pi}$, exposure-normalized intensities $\hat{\lambda}$,
-    posterior Dirichlet concentration parameters $\gamma = \alpha + \hat{n}$, posterior expected
-    assigned counts $\hat{n}$, design-wide unique and active-support exclusive observation counts,
-    final log-likelihood (or variational ELBO), active component count, and solver iteration count.
+    posterior [Dirichlet](https://en.wikipedia.org/wiki/Dirichlet_distribution) concentration
+    parameters $\gamma = \alpha + \hat{n}$, posterior expected assigned counts $\hat{n}$,
+    design-wide unique and active-support exclusive observation counts, final log-likelihood
+    (or variational [ELBO](https://en.wikipedia.org/wiki/Evidence_lower_bound)), active
+    component count, and solver iteration count.
 
     Attributes:
-        proportions: 1D `float64` global molar simplex proportions
+        proportions: Global molar simplex proportions
             $\hat{\pi}_k = \hat{\lambda}_k / \sum_j \hat{\lambda}_j$ of length `n_components`
-            (`0.0` on inactive or pruned columns).
-        rates: 1D `float64` exposure-normalized intensities $\hat{\lambda}_k = \hat{n}_k / w_k$
+            (0.0 on inactive or pruned columns).
+        rates: Exposure-normalized intensities $\hat{\lambda}_k = \hat{n}_k / w_k$
             (observations per unit exposure, such as reads per bp sequencing depth when
-            `exposures` holds effective locus lengths; equals `assigned_counts` when exposures are
-            unit `1.0`).
-        concentrations: 1D `float64` posterior Dirichlet concentration vector
-            $\gamma_k = \alpha + \hat{n}_k$ of length `n_components`.
-        assigned_counts: 1D `float64` posterior expected observation counts $\hat{n}_k$ assigned to
-            each component (summing to the total explained observation weight).
-        unique_counts: 1D `float64` sum of observed feature counts uniquely compatible with each
-            component across the full design matrix (`row_nnz == 1`).
-        exclusive_counts: 1D `float64` sum of observed feature counts compatible solely with each
-            component among the surviving active support (`rates > 0`).
-        log_likelihood: Evaluated unpenalized mixture log-likelihood (for `solver="em"`) or single-sample
+            `exposures` holds effective locus lengths; equals `assigned_counts` under unit
+            exposures).
+        concentrations: Posterior Dirichlet concentration vector $\gamma_k = \alpha + \hat{n}_k$
+            of length `n_components`.
+        assigned_counts: Posterior expected observation counts $\hat{n}_k$ assigned to each
+            component (summing to the total explained observation weight).
+        unique_counts: Sum of observed feature counts uniquely compatible with each component
+            across the full design matrix (`row_nnz == 1`).
+        exclusive_counts: Sum of observed feature counts compatible solely with each component
+            among the surviving active support (`rates > 0`).
+        log_likelihood: Unpenalized mixture log-likelihood (for `solver="em"`) or single-sample
             variational ELBO (for `solver="vb"`).
         n_active: Number of surviving components with strictly positive `rates`.
         iters: Total solver iterations executed (including any backward pruning refits).
@@ -128,33 +132,35 @@ class DeconvolutionResult(Struct):
 
 # 2. Immutable Fitted / Fixed-Reference Dirichlet Model ----------------------------------------------------------------
 class DirichletModel(Struct):
-    r"""Immutable, `.bacz`-serializable Dirichlet-Multinomial topic and reference-deconvolution model.
+    r"""Immutable, `.bacz`-serializable [Dirichlet](https://en.wikipedia.org/wiki/Dirichlet_distribution)-multinomial topic and reference-deconvolution model.
 
     Stores component-by-feature profiles in `components` (`(n_components, n_features)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix])
     together with strictly positive component `exposures` $w \in \mathbb{R}_{>0}^K$ and Dirichlet
     priors `doc_topic_prior` ($\alpha > 0$) and `topic_word_prior` ($\eta \ge 0$):
 
-    - **Fitted Variational Bayes LDA (`topic_word_prior > 0`)**: Produced by
-      [`LatentDirichletAllocation.fit`][baclib.math.decomposition.LatentDirichletAllocation.fit],
+    - **Fitted [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods)
+      [LDA](https://en.wikipedia.org/wiki/Latent_Dirichlet_allocation) (`topic_word_prior > 0`)**:
+      Produced by [`LatentDirichletAllocation.fit`][baclib.math.decomposition.LatentDirichletAllocation.fit],
       [`partial_fit`][baclib.math.decomposition.LatentDirichletAllocation.partial_fit], or
       [`fit_stream`][baclib.math.decomposition.LatentDirichletAllocation.fit_stream]. Each row of
       `components` holds the variational topic-feature Dirichlet parameter $\Lambda_{kf} = \eta + s_{kf}$.
-    - **Fixed-Reference Deconvolution (`topic_word_prior == 0`)**: Built via
+    - **Fixed-reference deconvolution (`topic_word_prior == 0`)**: Built via
       [`DirichletModel.from_reference`][baclib.math.decomposition.DirichletModel.from_reference] from
       an `(n_features, n_components)` compatibility or alignment-likelihood matrix $A$ and optional
-      exposure vector $w$ (such as effective target lengths). Preserves hard structural zeros so
-      E-steps execute in $O(\text{nnz}(A))$ time.
+      exposure vector $w$ (such as effective target lengths), preserving structural zeros so
+      E-steps run in $O(\text{nnz}(A))$ time.
 
     Attributes:
         components: `(n_components, n_features)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] storing
             variational topic pseudo-counts $\Lambda$ (LDA mode) or $A^\top$ (reference mode).
-        exposures: 1D `float64` positive component exposures $w_k > 0$ of length `n_components`
-            (defaults to all `1.0`).
+        exposures: Positive component exposures $w_k > 0$ of length `n_components` (all 1.0 when
+            omitted).
         doc_topic_prior: Symmetric Dirichlet sample-component concentration $\alpha > 0$.
-        topic_word_prior: Symmetric Dirichlet component-feature concentration $\eta \ge 0$
-            (`0.0` marks a fixed-reference model).
-        bound: Training variational ELBO (`0.0` for fixed-reference models).
-        n_iter: Number of outer VB epochs executed during `fit`.
+        topic_word_prior: Symmetric Dirichlet component-feature concentration $\eta \ge 0$ (0.0
+            marks a fixed-reference model).
+        bound: Training variational [ELBO](https://en.wikipedia.org/wiki/Evidence_lower_bound)
+            (0.0 for fixed-reference models).
+        n_iter: Number of outer Variational Bayes epochs executed during `fit`.
         n_batch_iter: Cumulative online mini-batch updates executed (tracks Robbins-Monro decay
             $\rho_u = (\tau_0 + u)^{-\kappa}$ across `partial_fit` calls).
     """
@@ -245,10 +251,13 @@ class DirichletModel(Struct):
             design: Non-negative `(n_features, n_components)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix]
                 or 2D array where entry $A_{fk}$ measures compatibility or alignment likelihood between
                 feature $f$ and reference component $k$.
-            exposures: Optional 1D positive component exposures $w_k > 0$ of length `n_components`
-                (such as effective target sequence lengths $\ell_k$); defaults to all `1.0`.
-            doc_topic_prior: Symmetric Dirichlet concentration $\alpha > 0$ (`1.0` for unregularized
-                EM MLE; `< 1.0` such as `0.01` for sparse Variational Bayes pruning).
+            exposures: Optional positive component exposures $w_k > 0$ of length `n_components`
+                (such as effective target sequence lengths $\ell_k$; unit exposures when `None`).
+            doc_topic_prior: Symmetric Dirichlet concentration $\alpha > 0$ (1.0 for unregularized
+                [EM](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm) MLE;
+                values below 1.0 such as 0.01 for sparse
+                [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods)
+                pruning).
 
         Returns:
             Immutable fixed-reference [`DirichletModel`][baclib.math.decomposition.DirichletModel]
@@ -292,28 +301,30 @@ class DirichletModel(Struct):
     ) -> Types.Float64Array[int, int]:
         r"""Infer `(n_samples, n_components)` abundances across one or many samples in parallel.
 
-        For fitted LDA models (`topic_word_prior > 0`), executes parallel Rayon Variational Bayes
-        document inference returning normalized topic proportions (`normalize=True`) or unnormalized
-        posterior Dirichlet parameters $\gamma_{sk}$ (`normalize=False`).
+        For fitted [LDA](https://en.wikipedia.org/wiki/Latent_Dirichlet_allocation) models
+        (`topic_word_prior > 0`), runs [Rayon](https://github.com/rayon-rs/rayon)-parallel
+        [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods)
+        document inference returning normalized topic proportions (`normalize=True`) or
+        unnormalized posterior Dirichlet parameters $\gamma_{sk}$ (`normalize=False`).
 
-        For fixed-reference models (`topic_word_prior == 0`), executes parallel Rayon sparse
-        reference deconvolution over `(n_samples, n_features)` against the reference design matrix
-        and `exposures`, returning exposure-normalized proportions (`normalize=True`) or raw
+        For fixed-reference models (`topic_word_prior == 0`), runs parallel sparse reference
+        deconvolution over `(n_samples, n_features)` against the reference design matrix and
+        `exposures`, returning exposure-normalized proportions (`normalize=True`) or raw
         per-unit-exposure rates $\hat{\lambda}_{sk}$ (`normalize=False`).
 
         Args:
             x: `(n_samples, n_features)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] or 1D/2D array
                 of non-negative feature counts.
-            normalize: If `True` (default), row-normalize outputs to simplex proportions; if `False`,
-                return Dirichlet concentrations $\gamma_{sk}$ (LDA mode) or exposure-normalized rates
+            normalize: If `True`, row-normalize outputs to simplex proportions; if `False`, return
+                Dirichlet concentrations $\gamma_{sk}$ (LDA mode) or exposure-normalized rates
                 $\hat{\lambda}_{sk}$ (reference mode).
-            solver: Inference solver used in fixed-reference mode (`"vb"` or `"em"`; ignored in
-                fitted LDA mode which always runs Variational Bayes).
+            solver: Deconvolution solver used in fixed-reference mode (ignored in fitted LDA mode,
+                which always runs Variational Bayes).
             max_iter: Maximum per-sample inference iterations.
             tol: Per-sample convergence tolerance.
 
         Returns:
-            2D `float64` array of shape `(n_samples, n_components)`.
+            2D array of shape `(n_samples, n_components)`.
         """
         x_csr = self._coerce_matrix_csr(x, expected_cols=self.n_features, name="x")
         if not self.is_reference:
@@ -359,21 +370,26 @@ class DirichletModel(Struct):
         bipartite connected components $\{(\mathcal{R}_b, \mathcal{C}_b)\}$ in $O(\text{nnz})$ time
         and solves each independent block under exposure weights $w = \text{self.exposures}$:
 
-        - **`solver="em"`**: SQUAREM-accelerated exposure-normalized Poisson/Multinomial EM maximizing
-          $\sum_{f \in \mathcal{R}_b} y_f \ln\bigl(\sum_k (A_{fk} / w_k)\theta_k\bigr) + (\alpha - 1)
-          \sum_k \ln \theta_k$, with optional block-local `min_weight` and greedy backward `min_llr`
-          or $\Delta\text{BIC}$ ($\frac{1}{2} \ln Y_b$) elimination of non-essential components.
-        - **`solver="vb"`**: SQUAREM-accelerated sparse Dirichlet Variational Bayes (`digamma` $\Psi$)
-          valid for arbitrary $\alpha > 0$ (including sparse $\alpha < 1$), naturally collapsing
-          unsupported mosaic components while returning posterior Dirichlet `concentrations`.
+        - `solver="em"`: SQUAREM-accelerated exposure-normalized Poisson/Multinomial
+          [EM](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm) with
+          optional block-local `min_weight` and greedy backward `min_llr` or
+          [BIC](https://en.wikipedia.org/wiki/Bayesian_information_criterion)
+          ($\frac{1}{2} \ln Y_b$) pruning of non-essential components.
+        - `solver="vb"`: SQUAREM-accelerated sparse Dirichlet
+          [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods)
+          (using digamma $\Psi$) valid for arbitrary $\alpha > 0$ (including sparse $\alpha < 1$),
+          collapsing unsupported mosaic components while returning posterior Dirichlet
+          `concentrations`.
 
         Args:
-            counts: 1D non-negative observed feature count vector $y$ of length `n_features`.
-            solver: Inference method, `"em"` (default) or `"vb"`.
-            max_iter: Maximum EM/VB iterations per fit.
+            counts: Non-negative observed feature count vector $y$ of length `n_features`.
+            solver: Inference solver to run on each connected block.
+            max_iter: Maximum EM/Variational Bayes iterations per fit.
             tol: Convergence tolerance on simplex proportions or relative assigned counts.
             min_weight: Post-convergence block-local floor zeroing negligible non-essential components.
-            min_llr: Minimum log-likelihood (or ELBO) drop required to retain a non-essential component.
+            min_llr: Minimum log-likelihood (or
+                [ELBO](https://en.wikipedia.org/wiki/Evidence_lower_bound)) drop required to
+                retain a non-essential component.
             bic_prune: When `True`, enforce a block-local $\Delta\text{BIC}$ penalty floor
                 $\max(\text{min\_llr},\; \tfrac{1}{2} \ln Y_b)$ per active component.
 
@@ -382,7 +398,7 @@ class DirichletModel(Struct):
 
         Raises:
             ValueError: If `counts` length differs from `n_features`, `min_llr < 0.0`, or `solver`
-                is invalid.
+                is unsupported.
         """
         y_arr = np.ascontiguousarray(counts, dtype=np.float64).ravel()
         if len(y_arr) != self.n_features:
@@ -414,17 +430,17 @@ class DirichletModel(Struct):
         max_iter: int = 100,
         tol: float = 1e-3,
     ) -> float:
-        r"""Evaluate the variational Evidence Lower Bound (ELBO) on sample count matrix `x`.
+        r"""Evaluate the variational [Evidence lower bound](https://en.wikipedia.org/wiki/Evidence_lower_bound) (ELBO) on sample count matrix `x`.
 
         Args:
             x: `(n_samples, n_features)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] or 1D/2D array.
             total_samples: Optional corpus scale $D$ scaling the topic-prior KL term in LDA mode
-                (defaults to `x.n_rows`).
+                (uses `x.n_rows` when `None`).
             max_iter: Maximum per-sample variational E-step iterations.
             tol: Per-sample convergence tolerance.
 
         Returns:
-            Scalar variational ELBO (`float`).
+            Scalar variational ELBO.
         """
         x_csr = self._coerce_matrix_csr(x, expected_cols=self.n_features, name="x")
         if x_csr.n_rows == 0 or self.n_components == 0 or self.n_features == 0:
@@ -469,7 +485,7 @@ class DirichletModel(Struct):
             tol: Per-sample convergence tolerance.
 
         Returns:
-            Scalar perplexity (`0.0` when total observed count is zero).
+            Scalar perplexity (0.0 when total observed count is zero).
         """
         x_csr = self._coerce_matrix_csr(x, expected_cols=self.n_features, name="x")
         total_cnt = float(x_csr.values.sum()) if len(x_csr.values) > 0 else 0.0
@@ -481,38 +497,40 @@ class DirichletModel(Struct):
 
 # 3. Unsupervised & Streaming Latent Dirichlet Allocation Engine -------------------------------------------------------
 class LatentDirichletAllocation(Struct, kw_only=True):
-    r"""Immutable Variational Bayes Latent Dirichlet Allocation estimator (Hoffman, Bach, & Blei, 2010).
+    r"""Immutable [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods) [Latent Dirichlet allocation](https://en.wikipedia.org/wiki/Latent_Dirichlet_allocation) estimator (Hoffman, Bach, & Blei, 2010).
 
     Models each sample $s \in [0, S)$ as a Dirichlet mixture $\theta_s \sim \text{Dir}(\alpha)$ over
     $K$ latent component-feature distributions $\beta_k \sim \text{Dir}(\eta)$, maximizing the
-    variational Evidence Lower Bound (ELBO) in parallel across Rayon threads with `wide::f64x4` SIMD
-    feature-vector dot products and AXPY accumulations.
+    variational [ELBO](https://en.wikipedia.org/wiki/Evidence_lower_bound) in parallel across
+    [Rayon](https://github.com/rayon-rs/rayon) threads with
+    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) inner loops.
 
-    Unlike mutable `sklearn` estimators, `LatentDirichletAllocation` is an immutable configuration
-    `Struct`: [`fit`][baclib.math.decomposition.LatentDirichletAllocation.fit],
+    Unlike mutable [scikit-learn](https://scikit-learn.org/) estimators,
+    `LatentDirichletAllocation` is an immutable `Struct`:
+    [`fit`][baclib.math.decomposition.LatentDirichletAllocation.fit],
     [`partial_fit`][baclib.math.decomposition.LatentDirichletAllocation.partial_fit], and
     [`fit_stream`][baclib.math.decomposition.LatentDirichletAllocation.fit_stream] return new
     `.bacz`-serializable [`DirichletModel`][baclib.math.decomposition.DirichletModel] snapshots.
 
     Attributes:
-        n_components: Number of latent topics / components $K \ge 1$ (default `10`).
+        n_components: Number of latent topics/components $K \ge 1$.
         doc_topic_prior: Symmetric Dirichlet sample-component prior $\alpha > 0$
-            (defaults to `1.0 / n_components`).
+            ($1 / K$ when `None`).
         topic_word_prior: Symmetric Dirichlet component-feature prior $\eta > 0$
-            (defaults to `1.0 / n_components`).
-        learning_method: `"batch"` (full-corpus VB per epoch) or `"online"` (shuffled mini-batch VB
-            with Robbins-Monro step decay $\rho_u = (\tau_0 + u)^{-\kappa}$).
-        learning_decay: Online step decay exponent $\kappa \in (0.5, 1.0]$ (default `0.7`).
-        learning_offset: Online step offset $\tau_0 > 0$ downweighting early mini-batches (default `10.0`).
-        max_iter: Maximum outer epochs in `fit` (default `10`).
-        max_doc_update_iter: Maximum inner variational iterations per sample (default `100`).
-        batch_size: Mini-batch sample count for `learning_method="online"` (default `128`).
-        mean_change_tol: Inner per-sample $\gamma$ convergence tolerance (default `1e-3`).
-        perp_tol: Early-stopping perplexity delta threshold when `evaluate_every > 0` (default `1e-1`).
-        evaluate_every: Epoch cadence for ELBO/perplexity evaluation during `fit` (`0` evaluates once
-            at completion).
-        total_samples: Corpus size scale $D$ used by `partial_fit` and `fit_stream` (default `1_000_000`).
-        seed: Deterministic 64-bit `SplitMix64` / `xorshift64*` PRNG seed (default `0`).
+            ($1 / K$ when `None`).
+        learning_method: Full-corpus batch updates (`"batch"`) or shuffled mini-batch updates
+            with Robbins-Monro step decay $\rho_u = (\tau_0 + u)^{-\kappa}$ (`"online"`).
+        learning_decay: Online step decay exponent $\kappa \in (0.5, 1.0]$.
+        learning_offset: Online step offset $\tau_0 > 0$ downweighting early mini-batches.
+        max_iter: Maximum outer epochs in `fit`.
+        max_doc_update_iter: Maximum inner variational iterations per sample.
+        batch_size: Mini-batch sample count for `learning_method="online"`.
+        mean_change_tol: Inner per-sample $\gamma$ convergence tolerance.
+        perp_tol: Early-stopping perplexity delta threshold when `evaluate_every > 0`.
+        evaluate_every: Epoch cadence for ELBO/perplexity evaluation during `fit` (0 evaluates
+            once at completion).
+        total_samples: Corpus size scale $D$ used by `partial_fit` and `fit_stream`.
+        seed: Deterministic 64-bit SplitMix64/xorshift64* PRNG seed.
 
     References:
         - Blei, D. M., Ng, A. Y., & Jordan, M. I. (2003). Latent Dirichlet Allocation.
@@ -572,7 +590,7 @@ class LatentDirichletAllocation(Struct, kw_only=True):
         return (1.0 / float(self.n_components)) if self.topic_word_prior is None else float(self.topic_word_prior)
 
     def fit(self, x: CSRMatrix | ArrayLike) -> DirichletModel:
-        r"""Fit a Variational Bayes LDA [`DirichletModel`][baclib.math.decomposition.DirichletModel] on count matrix `x`.
+        """Fit a [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods) [LDA](https://en.wikipedia.org/wiki/Latent_Dirichlet_allocation) [`DirichletModel`][baclib.math.decomposition.DirichletModel] on count matrix `x`.
 
         Args:
             x: `(n_samples, n_features)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] or 2D non-negative
@@ -615,11 +633,11 @@ class LatentDirichletAllocation(Struct, kw_only=True):
         x: CSRMatrix | ArrayLike,
         model: DirichletModel | None = None,
     ) -> DirichletModel:
-        r"""Advance an online Variational Bayes [`DirichletModel`][baclib.math.decomposition.DirichletModel] by one mini-batch.
+        r"""Advance an online [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods) [`DirichletModel`][baclib.math.decomposition.DirichletModel] by one mini-batch.
 
-        Initializes a new `Gamma(100, 0.01)` topic matrix from `self.seed` when `model is None`, or
-        applies Robbins-Monro step $\rho_u = (\tau_0 + u)^{-\kappa}$ to `model.components` at
-        `u = model.n_batch_iter` without mutating `model`.
+        Initializes a new $\text{Gamma}(100, 0.01)$ topic matrix from `self.seed` when
+        `model is None`, or applies Robbins-Monro step $\rho_u = (\tau_0 + u)^{-\kappa}$ to
+        `model.components` at `u = model.n_batch_iter` without mutating `model`.
 
         Args:
             x: `(batch_samples, n_features)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] or 2D array.
@@ -676,7 +694,7 @@ class LatentDirichletAllocation(Struct, kw_only=True):
         *,
         model: DirichletModel | None = None,
     ) -> DirichletModel:
-        r"""Stream online Variational Bayes updates across an arbitrary iterable of sample chunks.
+        """Stream online [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods) updates across an iterable of sample chunks.
 
         Args:
             batches: Iterable yielding `(batch_samples, n_features)` count matrices.

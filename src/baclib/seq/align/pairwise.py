@@ -1,46 +1,27 @@
-r"""Pairwise sequence alignment SIMD engines (`block-aligner`, `WFA2`, Farrar SW) and relational SoA containers.
+r"""Pairwise sequence alignment SIMD engines (block-aligner, WFA2, Farrar Smith-Waterman) and alignment containers.
 
-This module implements [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] alongside its
-relational Structure-of-Arrays (SoA) result containers
-([`PairwiseAlignment`][baclib.seq.align.pairwise.PairwiseAlignment],
-[`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]). Three specialized Rust SIMD
-kernels share a unified API:
+Provides [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] alongside its result
+containers ([`PairwiseAlignment`][baclib.seq.align.pairwise.PairwiseAlignment],
+[`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]). Three
+[Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+kernels share one interface:
 
-- **`BLOCK` / `BANDED` (`block-aligner`)**: Adaptive-band or fixed-band affine-gap SIMD dynamic
-  programming (Liu & Steinegger, 2023) supporting local, anchor-guided, and piecewise chain-guided
-  extension with Z-drop termination.
-- **`WFA` (Wavefront Alignment)**: Gap-affine wavefront algorithm (Marco-Sola et al., 2021) whose
-  $O(s^2)$ runtime scales with alignment penalty $s$ rather than sequence length, ideal for high-
-  identity bacterial reads, plasmids, and strain-level contig comparisons.
-- **Farrar striped SIMD Smith-Waterman-Gotoh**: Exact score-only all-pairs matrices
-  ([`scores`][baclib.seq.align.pairwise.PairwiseAligner.scores]), two-pass database screening
-  ([`search`][baclib.seq.align.pairwise.PairwiseAligner.search]), and composition-matched
-  target-shuffled Z-scores ([`zscores`][baclib.seq.align.pairwise.PairwiseAlignments.zscores]).
+- **Adaptive or fixed-band DP ([block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner))**:
+  Affine-gap local, anchor-guided, and piecewise chain-guided extension (Liu & Steinegger, 2023)
+  with [Minimap2](https://github.com/lh3/minimap2)-style Z-drop termination (Li, 2018).
+- **[Wavefront alignment (WFA2)](https://github.com/smarco/WFA2-lib)**: Gap-affine wavefront
+  algorithm (Marco-Sola et al., 2021) scaling in $O(s^2)$ with alignment penalty $s$ rather than
+  sequence length, suited to high-identity reads, plasmids, and strain-level contigs.
+- **Farrar striped SIMD [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm)**:
+  Exact affine-gap local DP (Smith & Waterman, 1981; Gotoh, 1982; Farrar, 2007) for score-only
+  all-pairs matrices ([`scores`][baclib.seq.align.pairwise.PairwiseAligner.scores]), two-pass
+  database screening ([`search`][baclib.seq.align.pairwise.PairwiseAligner.search]), and
+  composition-matched target-shuffled Z-scores
+  ([`zscores`][baclib.seq.align.pairwise.PairwiseAlignments.zscores]).
 
-In microbial genomics, these kernels cover exact variant-preserving read alignment to reference
-replicons (`NC_000913.3`), piecewise long-contig alignment across IS-element rearrangements via
-`align_chains`, protein ortholog comparison (`dnaA`, `recA`, `wzy`), and direct accumulation into
-base-resolution [`Pileups`][baclib.seq.align.pileup.Pileups].
-
-Mathematical formulation:
-    Local affine-gap Smith-Waterman-Gotoh DP (Smith & Waterman, 1981; Gotoh, 1982) computes:
-
-    $$
-    H_{i,j} = \max\!\bigl\{0,\; H_{i-1,j-1} + S(q_i, t_j),\; E_{i,j},\; F_{i,j}\bigr\}
-    $$
-
-    $$
-    E_{i,j} = \max\!\bigl\{H_{i,j-1} - o - e,\; E_{i,j-1} - e\bigr\}, \qquad
-    F_{i,j} = \max\!\bigl\{H_{i-1,j} - o - e,\; F_{i-1,j} - e\bigr\}
-    $$
-
-    During anchor- or chain-guided extension, the Z-drop heuristic (Li, 2018) halts (and optionally
-    splits a chain) whenever the score drops below the best prefix score $S_{\max}$ beyond a linear
-    gap allowance:
-
-    $$
-    S_{\max} - S_{i,j} > Z + e \cdot \bigl|(i - i_{\max}) - (j - j_{\max})\bigr|
-    $$
+Together these kernels support read alignment to reference replicons (such as NC_000913.3),
+piecewise contig alignment via `align_chains`, protein ortholog comparison (dnaA, recA, wzy), and
+base-resolution [`Pileups`][baclib.seq.align.pileup.Pileups] accumulation.
 
 References:
     - Smith, T. F., & Waterman, M. S. (1981). Identification of common molecular subsequences.
@@ -57,8 +38,9 @@ References:
       sequences and position-specific scoring matrices. *Bioinformatics*, 39(8), btad487.
 
 Examples:
-    Align forward and reverse-complement DNA reads with one SNP and one deletion across `block` and
-    `wfa` modes, inspecting identity and CIGAR output:
+    Align forward and reverse-complement DNA reads with one SNP and one deletion across
+    `mode="block"` and `mode="wfa"`, inspecting identity and
+    [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) output:
 
     ```python
     from baclib.interval import Strand
@@ -165,27 +147,28 @@ class PairwiseAlignment(View["PairwiseAlignments"]):
 
 
 class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
-    r"""Relational Structure-of-Arrays (SoA) batch of pairwise sequence alignments.
+    r"""Batch of pairwise sequence alignments.
 
-    Stores alignment scores, exact edit counts (`matches`, `mismatches`, `gaps`), mapping quality
-    (`mapq`), aligned [`Intervals`][baclib.interval.Intervals] on query and target, and optional
-    BAM-packed [`Cigars`][baclib.seq.align.cigar.Cigars] in contiguous arrays. Supports direct
-    Karlin-Altschul scoring, shuffled Z-scores, $5'$ CIGAR left-normalization, and accumulation
-    into base-resolution [`Pileups`][baclib.seq.align.pileup.Pileups].
+    Stores alignment scores, exact edit counts (`matches`, `mismatches`, `gaps`),
+    [Phred-scaled](https://en.wikipedia.org/wiki/Phred_quality_score) mapping quality (`mapq`),
+    aligned [`Intervals`][baclib.interval.Intervals] on query and target, and BAM-packed
+    [`Cigars`][baclib.seq.align.cigar.Cigars] in contiguous arrays. Supports Karlin-Altschul
+    scoring, shuffled Z-scores, $5'$
+    [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) left-normalization,
+    and [`Pileups`][baclib.seq.align.pileup.Pileups] accumulation.
 
     Attributes:
-        query_indices: 1D `uint32` query sequence index per alignment.
-        target_indices: 1D `uint32` target sequence index per alignment.
-        scores: 1D `int32` affine-gap alignment score per record.
-        matches: 1D `int32` exact matching residue/base count per record.
-        mismatches: 1D `int32` aligned mismatch count per record.
-        gaps: 1D `int32` total inserted and deleted column count per record.
-        mapq: 1D `uint8` Phred-scaled mapping quality (`255` when unavailable).
-        query_intervals: Aligned [`Intervals`][baclib.interval.Intervals] on query sequences
-            (carrying `Strand.FORWARD`, `Strand.REVERSE`, or `Strand.UNSTRANDED`).
+        query_indices: Query sequence index per alignment.
+        target_indices: Target sequence index per alignment.
+        scores: Affine-gap alignment score per record.
+        matches: Exact matching residue or base count per record.
+        mismatches: Aligned mismatch count per record.
+        gaps: Total inserted and deleted column count per record.
+        mapq: Phred-scaled mapping quality (255 when unavailable).
+        query_intervals: Aligned [`Intervals`][baclib.interval.Intervals] on query sequences.
         target_intervals: Aligned [`Intervals`][baclib.interval.Intervals] on target sequences.
-        cigars: Optional [`Cigars`][baclib.seq.align.cigar.Cigars] batch (auto-populated with
-            unannotated `*` records when omitted).
+        cigars: [`Cigars`][baclib.seq.align.cigar.Cigars] batch (populated with unannotated *
+            records when omitted).
 
     Examples:
         Compute percent identity and Karlin-Altschul bitscores for a protein alignment batch:
@@ -227,7 +210,7 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
                 $\lambda$ and $K$.
 
         Returns:
-            1D `float32` array of bitscores aligned with `self`.
+            Bitscores aligned with `self`.
         """
         return matrix.bitscore(self.scores)
 
@@ -246,16 +229,12 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
         r"""Compute composition-matched target-shuffled Z-scores for all alignments.
 
         For each aligned pair $(q_i, t_i)$ with observed score $S_i$, draws `n_shuffles`
-        deterministic `SplitMix64` Fisher-Yates permutations of $t_i$, scores each permutation via
-        Farrar striped SIMD Smith-Waterman-Gotoh, and computes:
-
-        $$
-        Z_i = \frac{S_i - \mu_{\text{shuf}, i}}{\sigma_{\text{shuf}, i}}
-        $$
-
-        Eliminates compositional bias false positives in low-complexity or extreme-GC microbial
-        proteins and DNA regions. Runs in parallel in
-        $O\!\left(N_{\text{aln}} \cdot N_{\text{shuf}} \cdot L_q L_t / W_{\text{SIMD}}\right)$
+        deterministic SplitMix64 Fisher-Yates permutations of $t_i$, scores each permutation via
+        Farrar striped [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+        [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) DP, and
+        computes $Z_i = (S_i - \mu_{\mathrm{shuf}, i}) / \sigma_{\mathrm{shuf}, i}$. This discounts
+        compositional bias false positives in low-complexity or extreme-GC regions. Runs in
+        parallel in $O\!\left(N_{\mathrm{aln}} \cdot N_{\mathrm{shuf}} \cdot L_q L_t / W_{\mathrm{SIMD}}\right)$
         time.
 
         Args:
@@ -267,11 +246,11 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
             gap_extend: Affine gap extension penalty $e$.
             both_strands: If `True`, score shuffled targets on both strands (complement-capable
                 alphabets only).
-            n_shuffles: Number of target permutations per alignment (`>= 2`).
+            n_shuffles: Number of target permutations per alignment (at least 2).
             seed: Deterministic RNG seed for reproducible permutations.
 
         Returns:
-            1D `float32` array of composition-matched Z-scores aligned with `self`.
+            Composition-matched Z-scores aligned with `self`.
 
         Raises:
             ValueError: If `n_shuffles < 2` or `both_strands=True` on a non-complementable
@@ -319,41 +298,40 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
 
 # Engine ---------------------------------------------------------------------------------------------------------------
 class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
-    r"""High-performance batched pairwise sequence aligner backed by Farrar SIMD, `block-aligner`, and `WFA2`.
+    r"""Batched pairwise sequence aligner backed by Farrar [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data), [block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner), and [WFA2](https://github.com/smarco/WFA2-lib).
 
-    Supports four complementary workflows through a single immutable `Tool` configuration:
+    Supports four workflows through a single immutable `Tool` configuration:
 
-    1. **Direct pair or guided alignment (`__call__`)**: 1-to-1, explicit `(query_indices,
-       target_indices)`, [`Anchors`][baclib.seq.align.anchors.Anchors]-guided banded/block
-       extension, or piecewise [`Chains`][baclib.seq.align.chaining.Chains] alignment.
-    2. **Score-only matrix (`scores`)**: Exact Farrar striped SIMD Smith-Waterman-Gotoh scores in
-       $O(L_q L_t / W_{\text{SIMD}})$ without traceback allocation.
-    3. **All-vs-all database screening (`search` / `.bind_targets()`)**: Two-pass Farrar SIMD score
-       filter followed by traceback/CIGAR generation and optional shuffled Z-score filtering on
-       survivors. Binding targets via `.bind_targets(db)` routes through `_call_bound` to `search`.
-    4. **Chain-guided base alignment (`align_chains`)**: Piecewise extension across
-       [`Chains`][baclib.seq.align.chaining.Chains] anchors with optional mid-chain Z-drop
-       splitting.
+    - **Direct pair or guided alignment (`__call__`)**: 1-to-1, explicit `(query_indices,
+      target_indices)`, [`Anchors`][baclib.seq.align.anchors.Anchors]-guided banded/block
+      extension, or piecewise [`Chains`][baclib.seq.align.chaining.Chains] alignment.
+    - **Score-only matrix (`scores`)**: Exact Farrar striped SIMD
+      [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) scores in
+      $O(L_q L_t / W_{\mathrm{SIMD}})$ without traceback allocation.
+    - **All-vs-all database screening (`search` / `.bind_targets()`)**: Two-pass Farrar SIMD score
+      filter followed by traceback/[CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
+      generation and optional shuffled Z-score filtering on survivors. Binding targets via
+      `.bind_targets(db)` routes through `_call_bound` to `search`.
+    - **Chain-guided base alignment (`align_chains`)**: Piecewise extension across
+      [`Chains`][baclib.seq.align.chaining.Chains] anchors with optional mid-chain Z-drop
+      splitting.
 
     Attributes:
-        matrix: Base [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] (defaults to
-            `SubstitutionMatrix.BLOSUM62`).
+        matrix: Base [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix].
         gap_open: Affine gap opening penalty $o \ge 0$ (total penalty for length $\ell$ is
             $o + e \cdot \ell$).
-        gap_extend: Affine gap extension penalty $e \ge 1$ per residue/base.
-        k: Band half-width parameter for `BANDED` mode and anchor-guided diagonal corridors.
-        mode: Alignment kernel mode (`"block"` adaptive SIMD block-aligner DP, `"banded"`
-            fixed-width banded SIMD DP, or `"wfa"` gap-affine wavefront alignment;
-            `PairwiseAligner.Mode`).
-        block_size: Initial SIMD block dimension for `block-aligner` adaptive-band DP (`BLOCK`
-            mode); automatically grows up to 16,384 when needed.
+        gap_extend: Affine gap extension penalty $e \ge 1$ per residue or base.
+        k: Band half-width for fixed-width banded mode and anchor-guided diagonal corridors.
+        mode: Alignment kernel selecting adaptive-band block-aligner DP, fixed-width banded DP, or
+            WFA2 gap-affine wavefront alignment.
+        block_size: Initial SIMD block dimension for adaptive-band block-aligner DP; grows up to
+            16,384 when needed.
         z_drop: Z-drop threshold $Z$ halting extension when score drops by more than
             $Z + e \cdot |\Delta i - \Delta j|$ from the peak.
-        emit_cigar: Default flag controlling whether packed `=`/`X`/`I`/`D` CIGAR strings are
-            reconstructed via traceback.
-        both_strands: Default flag enabling forward and reverse-complement alignment for
-            complement-capable alphabets (selecting the higher-scoring strand).
-        alphabet: Optional target [`Alphabet`][baclib.seq.alphabet.Alphabet] onto which `matrix` is
+        emit_cigar: Reconstruct packed extended CIGAR operations via traceback.
+        both_strands: Align both forward and reverse-complement strands on complement-capable
+            alphabets, selecting the higher-scoring strand.
+        alphabet: Target [`Alphabet`][baclib.seq.alphabet.Alphabet] onto which `matrix` is
             projected via [`effective_matrix`][baclib.seq.align.pairwise.PairwiseAligner.effective_matrix].
 
     References:
@@ -424,7 +402,7 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
                 produced with this aligner's scoring scheme.
 
         Returns:
-            1D `float32` array of bitscores aligned with `alignments`.
+            Bitscores aligned with `alignments`.
         """
         if len(alignments) == 0:
             return Types.EMPTY_F32
@@ -445,7 +423,7 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
                 $N = \sum_j L_{t_j}$.
 
         Returns:
-            1D `float64` array of $E$-values aligned with `alignments`.
+            $E$-values aligned with `alignments`.
         """
         if len(alignments) == 0:
             return Types.EMPTY_F64
@@ -472,12 +450,12 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
             alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch.
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
             targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            both_strands: Optional override for `self.both_strands`.
-            n_shuffles: Number of deterministic target permutations per alignment (`>= 2`).
-            seed: Deterministic RNG seed for `SplitMix64` shuffling.
+            both_strands: Override for `self.both_strands`.
+            n_shuffles: Number of deterministic target permutations per alignment (at least 2).
+            seed: Deterministic RNG seed for SplitMix64 shuffling.
 
         Returns:
-            1D `float32` array of shuffled Z-scores aligned with `alignments`.
+            Shuffled Z-scores aligned with `alignments`.
         """
         eff_both = self.both_strands if both_strands is None else bool(both_strands)
         return alignments.zscores(
@@ -503,12 +481,12 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         both_strands: bool | None = None,
         split_on_zdrop: bool = True,
     ) -> PairwiseAlignments:
-        r"""Perform batched SIMD pairwise alignment of `queries` against `targets`.
+        r"""Perform batched [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) pairwise alignment of `queries` against `targets`.
 
         Dispatches across three alignment paths depending on `guide`:
 
         - `guide is None`: aligns explicit `(query_indices, target_indices)` pairs (or 1-to-1 pairs
-          when indices are omitted) using `self.mode` (`BLOCK`, `BANDED`, or `WFA`).
+          when indices are omitted) using `self.mode`.
         - `isinstance(guide, Anchors)`: aligns each anchor's `(query_index, target_index)` pair
           centered on its diagonal `offset` and pre-resolved `strand`.
         - `isinstance(guide, Chains)`: delegates to
@@ -518,14 +496,14 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
             targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            guide: Optional [`Anchors`][baclib.seq.align.anchors.Anchors] or
+            guide: [`Anchors`][baclib.seq.align.anchors.Anchors] or
                 [`Chains`][baclib.seq.align.chaining.Chains] batch restricting pair selection and
                 alignment diagonals.
-            query_indices: Optional 1D query indices (only when `guide is None`).
-            target_indices: Optional 1D target indices (only when `guide is None`).
-            emit_cigar: Optional override for `self.emit_cigar`.
-            both_strands: Optional override for `self.both_strands` (ignored when `guide` already
-                encodes per-record strands).
+            query_indices: Query indices (used when `guide is None`).
+            target_indices: Target indices (used when `guide is None`).
+            emit_cigar: Override for `self.emit_cigar`.
+            both_strands: Override for `self.both_strands` (ignored when `guide` already encodes
+                per-record strands).
             split_on_zdrop: Passed to `align_chains` when `guide` is a `Chains` batch; splits a
                 chain into multiple alignments if an inter-anchor extension hits `z_drop`.
 
@@ -539,7 +517,7 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
                 length validation.
 
         Examples:
-            Align explicit `(query_indices, target_indices)` pairs in `wfa` mode:
+            Align explicit `(query_indices, target_indices)` pairs with `mode="wfa"`:
 
             ```python
             from baclib.seq.align.pairwise import PairwiseAligner
@@ -663,34 +641,35 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         all_pairs: bool = False,
         both_strands: bool | None = None,
     ) -> Types.Int32Array:
-        r"""Compute exact local Smith-Waterman-Gotoh scores without traceback via Farrar striped SIMD.
+        r"""Compute exact local [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) scores without traceback via Farrar striped [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data).
 
-        Executes exact affine-gap local DP in $O(L_q L_t / W_{\text{SIMD}})$ per pair without
-        storing traceback matrices. When `all_pairs=True`, fills a 2D
-        `(len(queries), len(targets))` `int32` score matrix directly inside Rust without
-        materializing $N_q \times N_t$ index arrays in Python; otherwise scores explicit
-        `(query_indices, target_indices)` pairs (or 1-to-1 pairs when indices are omitted).
+        Executes exact affine-gap local DP in $O(L_q L_t / W_{\mathrm{SIMD}})$ per pair without
+        traceback storage. When `all_pairs=True`, fills a `(len(queries), len(targets))` score
+        matrix directly in [Rust](https://www.rust-lang.org/) without materializing $N_q \times N_t$
+        index arrays in Python; otherwise scores explicit `(query_indices, target_indices)` pairs
+        or 1-to-1 pairs when indices are omitted.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
             targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            query_indices: Optional 1D query indices (mutually exclusive with `all_pairs=True`).
-            target_indices: Optional 1D target indices (mutually exclusive with `all_pairs=True`).
+            query_indices: Query indices (mutually exclusive with `all_pairs=True`).
+            target_indices: Target indices (mutually exclusive with `all_pairs=True`).
             all_pairs: If `True`, compute the full Cartesian `(len(queries), len(targets))` score
                 matrix.
-            both_strands: Optional override for `self.both_strands` (takes the maximum score across
-                `+` and `-` strands).
+            both_strands: Override for `self.both_strands` (takes the maximum score across forward
+                and reverse strands).
 
         Returns:
-            2D `(len(queries), len(targets))` `int32` array when `all_pairs=True`, or 1D `int32`
-            array of pair scores otherwise.
+            Score matrix of shape `(len(queries), len(targets))` when `all_pairs=True`, or pair
+            scores otherwise.
 
         Raises:
             ValueError: If `both_strands=True` on a non-complementable alphabet, if `all_pairs=True`
                 is combined with explicit indices, or if explicit indices are invalid.
 
         Examples:
-            Compute an all-pairs `BLOSUM62` local score matrix across three protein sequences:
+            Compute an all-pairs [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM) local score
+            matrix across three protein sequences:
 
             ```python
             from baclib.seq.align.pairwise import PairwiseAligner
@@ -774,30 +753,30 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         emit_cigar: bool | None = None,
         both_strands: bool | None = None,
     ) -> PairwiseAlignments:
-        r"""Screen `queries x targets` via two-pass Farrar striped SIMD Smith-Waterman and traceback.
+        r"""Screen `queries` against `targets` via two-pass Farrar striped [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) and traceback.
 
-        Pass 1 computes exact score-only Farrar striped SIMD Smith-Waterman-Gotoh scores against
+        Pass 1 computes exact score-only Farrar striped SIMD Smith-Waterman scores against
         per-query integer score floors derived from the strictest of `min_score`, `min_bitscore`,
         and `max_evalue` (inverted analytically from $E = m N K e^{-\lambda S}$). Pass 2 runs
-        optional shuffled Z-score filtering and SIMD traceback/CIGAR reconstruction strictly on
-        surviving pairs, keeping memory proportional to hit count rather than $N_q \times N_t$.
+        optional shuffled Z-score filtering and SIMD traceback/[CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
+        reconstruction strictly on surviving pairs, keeping memory proportional to hit count rather
+        than $N_q \times N_t$.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
             targets: Target database [`Seqs`][baclib.seq.models.Seqs] batch.
-            min_score: Minimum raw alignment score (`>= 1`).
-            min_bitscore: Optional minimum Karlin-Altschul bitscore threshold.
-            max_evalue: Optional maximum Karlin-Altschul $E$-value threshold (computed against total
+            min_score: Minimum raw alignment score (at least 1).
+            min_bitscore: Minimum Karlin-Altschul bitscore threshold.
+            max_evalue: Maximum Karlin-Altschul $E$-value threshold (evaluated against total
                 database length $\sum_j L_{t_j}$).
-            max_hits: Optional cap on the highest-scoring targets retained per query (`>= 1`).
-            min_zscore: Optional minimum target-shuffled Z-score threshold evaluated on Pass 1
-                survivors.
+            max_hits: Cap on the highest-scoring targets retained per query (at least 1).
+            min_zscore: Minimum target-shuffled Z-score threshold evaluated on Pass 1 survivors.
             n_shuffles: Number of target permutations per candidate when `min_zscore` is set
-                (`>= 2`).
+                (at least 2).
             seed: Deterministic RNG seed for shuffled Z-scores.
             exclude_self: If `True`, skip diagonal pairs where `query_index == target_index`.
-            emit_cigar: Optional override for `self.emit_cigar`.
-            both_strands: Optional override for `self.both_strands`.
+            emit_cigar: Override for `self.emit_cigar`.
+            both_strands: Override for `self.both_strands`.
 
         Returns:
             [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch of surviving
@@ -901,24 +880,25 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
     ) -> PairwiseAlignments:
         r"""Perform piecewise anchor-guided base alignment across collinear `chains`.
 
-        Connects consecutive anchor seeds within each chain using banded/block affine-gap SIMD
-        alignment and extends outward from both chain termini using Z-drop termination. When
-        `split_on_zdrop=True`, any inter-anchor gap that triggers `self.z_drop` (such as a large
-        translocation or unaligned mobile island) cleanly splits the chain into separate collinear
-        alignments rather than forcing a low-identity bridge.
+        Connects consecutive anchor seeds within each chain using banded or block affine-gap
+        [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) alignment and
+        extends outward from both chain termini using Z-drop termination. When
+        `split_on_zdrop=True`, any inter-anchor gap triggering `self.z_drop` splits the chain into
+        separate collinear alignments rather than forcing a low-identity bridge.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
             targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
             chains: Input [`Chains`][baclib.seq.align.chaining.Chains] batch produced by
                 [`Chainer`][baclib.seq.align.chaining.Chainer].
-            emit_cigar: Optional override for `self.emit_cigar`.
+            emit_cigar: Override for `self.emit_cigar`.
             split_on_zdrop: If `True`, split a chain whenever an inter-anchor extension hits
                 `self.z_drop`.
 
         Returns:
             [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch carrying
-            base-level coordinates, scores, `mapq` inherited from `chains`, and optional CIGARs.
+            base-level coordinates, scores, `mapq` inherited from `chains`, and optional
+            [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) strings.
 
         Raises:
             ValueError: If `chains` contains reverse-strand intervals while `effective_matrix` uses

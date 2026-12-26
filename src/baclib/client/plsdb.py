@@ -1,18 +1,17 @@
-"""Binary-first PLSDB 2025 REST API client, SoA plasmid models, and feature/search parsers.
+"""[PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) 2025 REST API client, plasmid models, and feature/search parsers.
 
-Queries the PLSDB 2025 REST API (`https://ccb-microbe.cs.uni-saarland.de/plsdb2025/api`) for
-curated bacterial plasmid sequences (`NZ_CP009273.1`), replicon incompatibility (`Inc`) types,
-MOB-suite relaxase/MPF/oriT/mobility predictions, plasmid MLST (`pMLST`) profiles,
-coordinate-bearing [`Features`][baclib.seq.models.Features] (`AMR`, `MOB`, `BGC`), and
-server-side sequence/sketch similarity jobs (`mash_screen`, `mash_dist`, `blastn`, `tblastn`).
+Queries the PLSDB 2025 REST API for curated bacterial plasmid sequences (NZ_CP009273.1),
+replicon incompatibility (Inc) types, MOB-suite relaxase/MPF/oriT/mobility predictions, plasmid
+MLST (pMLST) profiles, coordinate-bearing [`Features`][baclib.seq.models.Features] (AMR, MOB,
+BGC), and server-side Mash and BLAST similarity jobs.
 
 Key capabilities:
 
 - **Multi-endpoint metadata filtering**:
   [`PlsdbClient.filter_accessions`][baclib.client.plsdb.PlsdbClient.filter_accessions] queries
-  `/filter_nuccore`, `/filter_biosample`, and `/filter_taxonomy` concurrently and intersects
-  the resulting `NUCCORE_ACC` sets.
-- **Ragged SoA plasmid metadata & annotations**:
+  the nuccore, biosample, and taxonomy filter endpoints concurrently and intersects the matching
+  `NUCCORE_ACC` accession sets.
+- **Ragged plasmid metadata and annotations**:
   [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] stores per-plasmid scalar metadata
   alongside ragged 0-based half-open [`Features`][baclib.seq.models.Features] and pairs
   zero-copy with [`Seqs`][baclib.seq.models.Seqs] via
@@ -20,13 +19,13 @@ Key capabilities:
 - **Asynchronous job polling**:
   [`PlsdbClient.fetch_seqs`][baclib.client.plsdb.PlsdbClient.fetch_seqs] and
   [`PlsdbClient.search_seqs`][baclib.client.plsdb.PlsdbClient.search_seqs] submit multipart
-  jobs to `/fasta` and `/sequence`, poll until completion, and emit status updates to
-  [`ProgressReporter`][baclib.client.progress.ProgressReporter].
+  [FASTA](https://en.wikipedia.org/wiki/FASTA_format) and search jobs, poll until completion,
+  and emit status updates to [`ProgressReporter`][baclib.client.progress.ProgressReporter].
 
-No API key is required. Default pacing uses `polite_delay=0.1` s and `max_concurrency=4`.
+No API key is required.
 
 Examples:
-    Parse PLSDB summary records and Mash search payloads offline into SoA batches:
+    Parse PLSDB summary records and Mash search payloads offline:
 
     ```python
     from baclib.client.plsdb import PlsdbHits, PlsdbMobility, PlsdbPlasmids, PlsdbSearchType
@@ -120,11 +119,7 @@ from baclib.types import Types
 
 # Enums ----------------------------------------------------------------------------------------------------------------
 class PlsdbSearchType(IntEnum):
-    """Supported PLSDB 2025 `/sequence` similarity search backends.
-
-    Encodes `MASH_SCREEN` (`0`), `MASH_DIST` (`1`), `BLASTN` (`2`), and `TBLASTN` (`3`) as
-    `uint8` codes in [`PlsdbHits.search_types`][baclib.client.plsdb.PlsdbHits].
-    """
+    """Supported [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) 2025 similarity search backends stored in [`PlsdbHits.search_types`][baclib.client.plsdb.PlsdbHits]."""
 
     MASH_SCREEN = 0
     MASH_DIST = 1
@@ -132,22 +127,18 @@ class PlsdbSearchType(IntEnum):
     TBLASTN = 3
 
     def to_api_str(self) -> str:
-        """Return the lowercase PLSDB API `search_type` form value.
-
-        Returns:
-            One of `"mash_screen"`, `"mash_dist"`, `"blastn"`, or `"tblastn"`.
-        """
+        """Return the lowercase [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) API `search_type` form value."""
         return self.name.lower()
 
     @classmethod
     def from_str(cls, raw: str | bytes | None) -> PlsdbSearchType:
-        """Parse a PLSDB `search_type` string or bytes token into `PlsdbSearchType`.
+        """Parse a [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) `search_type` token into `PlsdbSearchType`.
 
         Args:
-            raw: Case-insensitive backend name (e.g. `"mash_screen"`, `"blastn"`).
+            raw: Case-insensitive backend name (for example `"mash_screen"` or `"blastn"`).
 
         Returns:
-            Matching [`PlsdbSearchType`][baclib.client.plsdb.PlsdbSearchType] member.
+            Matching [`PlsdbSearchType`][baclib.client.plsdb.PlsdbSearchType].
 
         Raises:
             ValueError: If `raw` is not a recognized PLSDB search backend.
@@ -160,29 +151,22 @@ class PlsdbSearchType(IntEnum):
 
 
 class PlsdbSource(IntEnum):
-    """Primary nucleotide archive source recorded in PLSDB (`NUCCORE_Source`).
-
-    Distinguishes unknown (`0`), RefSeq (`1`), and INSDC (`2`) records.
-    """
+    """Primary nucleotide archive source recorded in [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) (`NUCCORE_Source`)."""
 
     UNKNOWN = 0
     REFSEQ = 1
     INSDC = 2
 
     def to_api_str(self) -> str:
-        """Return the `/filter_nuccore` `NUCCORE_Source` query parameter value.
-
-        Returns:
-            `"RefSeq"`, `"INSDC"`, or `""` for `PlsdbSource.UNKNOWN`.
-        """
+        """Return the [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) `NUCCORE_Source` query parameter value (`""` for `UNKNOWN`)."""
         return ("", "RefSeq", "INSDC")[self]
 
     @classmethod
     def from_str(cls, raw: str | bytes | None) -> PlsdbSource:
-        """Parse a PLSDB `NUCCORE_Source` label into a `PlsdbSource` member.
+        """Parse a [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) `NUCCORE_Source` label into `PlsdbSource`.
 
         Args:
-            raw: Case-insensitive archive label (`"refseq"`, `"insd"`, `"insdc"`), or `None`.
+            raw: Case-insensitive archive label (for example `"refseq"` or `"insdc"`), or `None`.
 
         Returns:
             Matching [`PlsdbSource`][baclib.client.plsdb.PlsdbSource], or `PlsdbSource.UNKNOWN`.
@@ -192,11 +176,7 @@ class PlsdbSource(IntEnum):
 
 
 class PlsdbMobility(IntEnum):
-    """MOB-suite predicted plasmid conjugative mobility class (`predicted_mobility`).
-
-    Encodes `UNKNOWN` (`0`), `CONJUGATIVE` (`1`), `MOBILIZABLE` (`2`), and
-    `NON_MOBILIZABLE` (`3`).
-    """
+    """MOB-suite predicted plasmid conjugative mobility class recorded in [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/)."""
 
     UNKNOWN = 0
     CONJUGATIVE = 1
@@ -205,11 +185,10 @@ class PlsdbMobility(IntEnum):
 
     @classmethod
     def from_str(cls, raw: str | bytes | None) -> PlsdbMobility:
-        """Parse a MOB-suite `predicted_mobility` string into a `PlsdbMobility` member.
+        """Parse a MOB-suite `predicted_mobility` label into `PlsdbMobility`.
 
         Args:
-            raw: Mobility label such as `"conjugative"`, `"mobilizable"`, or
-                `"non-mobilizable"`, or `None`.
+            raw: Mobility label (for example `"conjugative"` or `"non-mobilizable"`), or `None`.
 
         Returns:
             Matching [`PlsdbMobility`][baclib.client.plsdb.PlsdbMobility], or
@@ -226,39 +205,39 @@ class PlsdbMobility(IntEnum):
 
 # SoA Plasmid & Search Hit Models --------------------------------------------------------------------------------------
 class PlsdbPlasmid(View["PlsdbPlasmids"]):
-    """Zero-copy scalar cursor for a plasmid record in [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids].
+    """Row view for a [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) plasmid record in [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids].
 
     Attributes:
-        accession: INSDC/RefSeq nucleotide accession (`NUCCORE_ACC`, e.g. `b"NZ_CP009273.1"`).
-        description: Record description line bytes.
+        accession: INSDC or RefSeq nucleotide accession (for example NZ_CP009273.1).
+        description: Record description line.
         seq_length: Plasmid length in base pairs.
-        gc: Fractional GC content (`float32`, `NaN` when absent).
+        gc: Fractional GC content (NaN when absent).
         is_circular: Whether the replicon topology is circular.
-        completeness: Completeness annotation bytes (`b"complete"`, etc.).
+        completeness: Completeness annotation (for example complete).
         source: Primary archive source as [`PlsdbSource`][baclib.client.plsdb.PlsdbSource].
-        create_date: Record creation date bytes.
-        biosample: Linked BioSample accession bytes.
-        assembly: Linked genome assembly accession (`GCA_`/`GCF_`) bytes.
-        taxid: NCBI Taxonomy numeric identifier (`0` if absent).
-        taxon_name: Taxon name bytes reported in PLSDB.
+        create_date: Record creation date.
+        biosample: Linked BioSample accession.
+        assembly: Linked genome assembly accession (GCA_/GCF_).
+        taxid: NCBI Taxonomy numeric identifier (0 if absent).
+        taxon_name: Taxon name reported in PLSDB.
         taxon_rank: Rank as [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank].
-        location: Geographic location string bytes from BioSample metadata.
-        latitude: Geographic latitude in decimal degrees (`NaN` if absent).
-        longitude: Geographic longitude in decimal degrees (`NaN` if absent).
-        ecosystem_tags: BioSample ecosystem classification tags bytes.
-        disease: Associated Disease Ontology (`DOID`) term or identifier bytes.
-        rep_types: MOB-suite replicon incompatibility (`Inc`) type annotations bytes.
-        relaxase_types: MOB-suite relaxase family annotations (`MOBF`, `MOBP`, etc.).
-        mpf_types: Mate-pair formation (`MPF`) system annotations bytes.
-        orit_types: Origin-of-transfer (`oriT`) type annotations bytes.
+        location: Geographic location label from BioSample metadata.
+        latitude: Geographic latitude in decimal degrees (NaN if absent).
+        longitude: Geographic longitude in decimal degrees (NaN if absent).
+        ecosystem_tags: BioSample ecosystem classification tags.
+        disease: Associated Disease Ontology (DOID) term or identifier.
+        rep_types: MOB-suite replicon incompatibility (Inc) type annotations.
+        relaxase_types: MOB-suite relaxase family annotations (MOBF, MOBP, etc.).
+        mpf_types: Mate-pair formation (MPF) system annotations.
+        orit_types: Origin-of-transfer (oriT) type annotations.
         mobility: Predicted conjugative mobility as
             [`PlsdbMobility`][baclib.client.plsdb.PlsdbMobility].
-        primary_cluster: MOB-suite primary cluster ID bytes.
-        secondary_cluster: MOB-suite secondary cluster ID bytes.
-        pmlst_scheme: Plasmid MLST scheme identifier bytes.
-        pmlst_alleles: Plasmid MLST allele call profile bytes.
-        amr_genes: Summary resistance-gene annotation symbols bytes.
-        bgc_types: Summary antiSMASH biosynthetic gene cluster type labels bytes.
+        primary_cluster: MOB-suite primary cluster ID.
+        secondary_cluster: MOB-suite secondary cluster ID.
+        pmlst_scheme: Plasmid MLST scheme identifier.
+        pmlst_alleles: Plasmid MLST allele call profile.
+        amr_genes: Summary resistance-gene annotation symbols.
+        bgc_types: Summary antiSMASH biosynthetic gene cluster type labels.
     """
 
     __slots__ = ()
@@ -365,53 +344,51 @@ class PlsdbPlasmid(View["PlsdbPlasmids"]):
 
     @property
     def features(self) -> Features:
-        """Zero-copy slice of coordinate-bearing [`Features`][baclib.seq.models.Features] (`AMR`, `MOB`, `BGC`)."""
+        """Zero-copy slice of coordinate-bearing [`Features`][baclib.seq.models.Features] (AMR, MOB, BGC)."""
         off = int(self._batch.offsets[self._index])
         return self._batch.features[off : off + int(self._batch.lengths[self._index])]
 
 
 class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
-    """Ragged Structure-of-Arrays (SoA) batch of PLSDB 2025 plasmids and coordinate features.
+    """Ragged columnar batch of [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) 2025 plasmids and coordinate features.
 
-    Stores scalar metadata arrays aligned 1-to-1 per plasmid alongside a flattened ragged
+    Stores scalar metadata aligned 1-to-1 per plasmid alongside a flattened ragged
     [`Features`][baclib.seq.models.Features] tape indexed by `offsets` and `lengths`.
 
     Attributes:
-        accessions: 1D fixed-width byte array of `NUCCORE_ACC` accessions.
-        descriptions: 1D fixed-width byte array of plasmid descriptions.
-        seq_lengths: 1D `int32` array of plasmid lengths in base pairs.
-        gc_contents: 1D `float32` array of GC fractions.
-        circular: 1D boolean array flagging circular plasmid topologies.
-        completeness: 1D fixed-width byte array of completeness labels.
-        sources: 1D `uint8` array of [`PlsdbSource`][baclib.client.plsdb.PlsdbSource] codes.
-        create_dates: 1D fixed-width byte array of creation date strings.
-        biosamples: 1D fixed-width byte array of BioSample accessions.
-        assemblies: 1D fixed-width byte array of linked assembly accessions.
-        taxids: 1D `int32` array of NCBI Taxonomy IDs.
-        taxon_names: 1D fixed-width byte array of taxon names.
-        taxon_ranks: 1D `uint8` array of [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank]
-            codes.
-        locations: 1D fixed-width byte array of geographic location labels.
-        latitudes: 1D `float32` array of decimal latitudes.
-        longitudes: 1D `float32` array of decimal longitudes.
-        ecosystem_tags: 1D fixed-width byte array of BioSample ecosystem tags.
-        diseases: 1D fixed-width byte array of Disease Ontology (`DOID`) annotations.
-        rep_types: 1D fixed-width byte array of Inc replicon types.
-        relaxase_types: 1D fixed-width byte array of MOB relaxase families.
-        mpf_types: 1D fixed-width byte array of MPF types.
-        orit_types: 1D fixed-width byte array of `oriT` types.
-        mobilities: 1D `uint8` array of [`PlsdbMobility`][baclib.client.plsdb.PlsdbMobility]
-            codes.
-        primary_clusters: 1D fixed-width byte array of MOB-suite primary cluster IDs.
-        secondary_clusters: 1D fixed-width byte array of MOB-suite secondary cluster IDs.
-        pmlst_schemes: 1D fixed-width byte array of pMLST scheme names.
-        pmlst_alleles: 1D fixed-width byte array of pMLST allele profiles.
-        amr_genes: 1D fixed-width byte array of summary AMR gene symbols.
-        bgc_types: 1D fixed-width byte array of summary BGC types.
-        features: Flattened [`Features`][baclib.seq.models.Features] batch of `AMR`, `MOB`,
-            and `BGC` coordinate annotations across all plasmids.
-        offsets: 1D `int32` array of starting indices into `features` per plasmid.
-        lengths: 1D `int32` array of feature counts per plasmid.
+        accessions: Nucleotide accessions (`NUCCORE_ACC`).
+        descriptions: Plasmid descriptions.
+        seq_lengths: Plasmid lengths in base pairs.
+        gc_contents: Fractional GC contents.
+        circular: Flags indicating circular plasmid topologies.
+        completeness: Completeness labels.
+        sources: [`PlsdbSource`][baclib.client.plsdb.PlsdbSource] codes.
+        create_dates: Creation dates.
+        biosamples: BioSample accessions.
+        assemblies: Linked assembly accessions.
+        taxids: NCBI Taxonomy IDs.
+        taxon_names: Taxon names.
+        taxon_ranks: [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank] codes.
+        locations: Geographic location labels.
+        latitudes: Decimal latitudes.
+        longitudes: Decimal longitudes.
+        ecosystem_tags: BioSample ecosystem tags.
+        diseases: Disease Ontology (DOID) annotations.
+        rep_types: Inc replicon types.
+        relaxase_types: MOB relaxase families.
+        mpf_types: MPF types.
+        orit_types: Origin-of-transfer (oriT) types.
+        mobilities: [`PlsdbMobility`][baclib.client.plsdb.PlsdbMobility] codes.
+        primary_clusters: MOB-suite primary cluster IDs.
+        secondary_clusters: MOB-suite secondary cluster IDs.
+        pmlst_schemes: pMLST scheme names.
+        pmlst_alleles: pMLST allele profiles.
+        amr_genes: Summary AMR gene symbols.
+        bgc_types: Summary BGC types.
+        features: Flattened [`Features`][baclib.seq.models.Features] batch of AMR, MOB, and BGC
+            coordinate annotations across all plasmids.
+        offsets: Starting indices into `features` per plasmid.
+        lengths: Feature counts per plasmid.
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("features",)
@@ -602,17 +579,16 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
 
     @classmethod
     def from_raw_dicts(cls, items: Iterable[Mapping[str, Any]]) -> Self:
-        """Pack PLSDB `/summary` payloads or `/sequence` `table_result` dicts into `PlsdbPlasmids`.
+        """Pack [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) summary payloads or search `table_result` dicts into `PlsdbPlasmids`.
 
-        Handles both nested `/summary` objects (with `Metadata_annotations` and
-        `Sequence_annotations`) and flattened `PREFIX__field` rows from `/sequence` search
-        tables.
+        Handles both nested summary objects (with `Metadata_annotations` and
+        `Sequence_annotations`) and flattened `PREFIX__field` rows from sequence search tables.
 
         Args:
-            items: Iterable of JSON mappings representing PLSDB plasmid records.
+            items: JSON mappings representing PLSDB plasmid records.
 
         Returns:
-            Contiguous [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch.
+            [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch.
         """
         rows: list[tuple[Any, ...]] = []
         feat_batches: list[Features] = []
@@ -693,18 +669,16 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
         )
 
     def to_annotated_seqs(self, seqs: Seqs) -> AnnotatedSeqs:
-        """Pair this batch's `circular` topology and `features` zero-copy with matching `seqs`.
+        """Pair `circular` topology and `features` zero-copy with matching `seqs`.
 
         Reorders `seqs` by accession via [`BytesIndex`][baclib.hashing.BytesIndex] when sequence
         IDs do not already match `self.accessions` positionally.
 
         Args:
-            seqs: [`Seqs`][baclib.seq.models.Seqs] batch containing nucleotide sequences keyed
-                by `NUCCORE_ACC` accession IDs.
+            seqs: [`Seqs`][baclib.seq.models.Seqs] keyed by `NUCCORE_ACC` accession IDs.
 
         Returns:
-            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch aligned to
-            `self.accessions`.
+            [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] aligned to `self.accessions`.
 
         Raises:
             KeyError: If any accession in `self.accessions` is missing from `seqs.ids`.
@@ -728,22 +702,22 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
 
 
 class PlsdbHit(View["PlsdbHits"]):
-    """Zero-copy scalar cursor for a `/sequence` search hit in [`PlsdbHits`][baclib.client.plsdb.PlsdbHits].
+    """Row view for a [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) sequence search hit in [`PlsdbHits`][baclib.client.plsdb.PlsdbHits].
 
     Attributes:
         search_type: Backend producing this hit as
             [`PlsdbSearchType`][baclib.client.plsdb.PlsdbSearchType].
-        query_id: Query sequence identifier bytes (`qseqid` / `query`).
-        accession: Matched plasmid `NUCCORE_ACC` bytes.
-        identity: Fractional sequence identity in `[0.0, 1.0]` (BLAST `pident` scaled by `1/100`).
-        distance: Mash distance estimate (`NaN` for BLAST hits).
-        query_coverage: Fractional overall query coverage in `[0.0, 1.0]` (`NaN` for Mash hits).
-        hsp_coverage: Fractional per-HSP query coverage in `[0.0, 1.0]` (`NaN` for Mash hits).
-        pvalue: Statistical p-value (Mash) or E-value (BLAST).
-        bitscore: BLAST alignment bitscore (`NaN` for Mash hits).
-        shared_hashes: Count of shared MinHash sketches (`0` for BLAST hits).
-        sketch_size: Total MinHash sketch size reported for Mash hits (`0` for BLAST hits).
-        median_multiplicity: Median k-mer multiplicity for `mash_screen` hits.
+        query_id: Query sequence identifier.
+        accession: Matched plasmid `NUCCORE_ACC`.
+        identity: Fractional sequence identity from 0 to 1 (BLAST `pident` divided by 100).
+        distance: Mash distance estimate (NaN for BLAST hits).
+        query_coverage: Fractional overall query coverage from 0 to 1 (NaN for Mash hits).
+        hsp_coverage: Fractional per-HSP query coverage from 0 to 1 (NaN for Mash hits).
+        pvalue: Mash p-value or BLAST E-value.
+        bitscore: BLAST alignment bitscore (NaN for Mash hits).
+        shared_hashes: Count of shared MinHash sketches (0 for BLAST hits).
+        sketch_size: Total MinHash sketch size reported for Mash hits (0 for BLAST hits).
+        median_multiplicity: Median k-mer multiplicity for Mash screen hits.
         query_interval: 0-based half-open alignment [`Interval`][baclib.interval.Interval] on
             the query sequence.
         target_interval: 0-based half-open alignment [`Interval`][baclib.interval.Interval] on
@@ -811,31 +785,28 @@ class PlsdbHit(View["PlsdbHits"]):
 
 
 class PlsdbHits(Batch[PlsdbHit]):
-    """Structure-of-Arrays (SoA) batch of PLSDB `/sequence` hits paired 1-to-1 with `PlsdbPlasmids`.
+    """Columnar batch of [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) sequence search hits paired 1-to-1 with `PlsdbPlasmids`.
 
-    Unifies Mash (`mash_screen`, `mash_dist`) and BLAST (`blastn`, `tblastn`) hits under a
-    single columnar schema with 0-based half-open alignment intervals and embedded plasmid
-    metadata.
+    Unifies Mash and BLAST hits under a single schema with 0-based half-open alignment intervals
+    and embedded plasmid metadata.
 
     Attributes:
-        search_types: 1D `uint8` array of
-            [`PlsdbSearchType`][baclib.client.plsdb.PlsdbSearchType] codes.
-        query_ids: 1D fixed-width byte array of query sequence identifiers.
-        accessions: 1D fixed-width byte array of matched plasmid `NUCCORE_ACC` accessions.
-        identities: 1D `float32` array of fractional identities in `[0.0, 1.0]`.
-        distances: 1D `float32` array of Mash distances (`NaN` for BLAST).
-        query_coverages: 1D `float32` array of fractional query coverages (`NaN` for Mash).
-        hsp_coverages: 1D `float32` array of fractional HSP coverages (`NaN` for Mash).
-        pvalues: 1D `float64` array of Mash p-values or BLAST E-values.
-        bitscores: 1D `float32` array of BLAST bitscores (`NaN` for Mash).
-        shared_hashes: 1D `int32` array of shared sketch hash counts.
-        sketch_sizes: 1D `int32` array of sketch sizes.
-        median_multiplicities: 1D `int32` array of median sketch multiplicities.
-        query_intervals: [`Intervals`][baclib.interval.Intervals] batch of query hit coordinates.
-        target_intervals: [`Intervals`][baclib.interval.Intervals] batch of target plasmid
-            coordinates.
-        plasmids: Embedded [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch joined
-            1-to-1 by matched `NUCCORE_ACC`.
+        search_types: [`PlsdbSearchType`][baclib.client.plsdb.PlsdbSearchType] codes.
+        query_ids: Query sequence identifiers.
+        accessions: Matched plasmid `NUCCORE_ACC` accessions.
+        identities: Fractional sequence identities from 0 to 1.
+        distances: Mash distances (NaN for BLAST).
+        query_coverages: Fractional query coverages (NaN for Mash).
+        hsp_coverages: Fractional HSP coverages (NaN for Mash).
+        pvalues: Mash p-values or BLAST E-values.
+        bitscores: BLAST bitscores (NaN for Mash).
+        shared_hashes: Shared sketch hash counts.
+        sketch_sizes: Total sketch sizes.
+        median_multiplicities: Median sketch multiplicities.
+        query_intervals: [`Intervals`][baclib.interval.Intervals] of query hit coordinates.
+        target_intervals: [`Intervals`][baclib.interval.Intervals] of target plasmid coordinates.
+        plasmids: Embedded [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] joined 1-to-1 by
+            matched `NUCCORE_ACC`.
     """
 
     search_types: Types.UInt8Array
@@ -871,19 +842,18 @@ class PlsdbHits(Batch[PlsdbHit]):
         *,
         search_type: PlsdbSearchType | None = None,
     ) -> Self:
-        """Parse a completed PLSDB 2025 `GET /sequence` JSON payload into `PlsdbHits`.
+        """Parse a completed [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) 2025 sequence search JSON payload into `PlsdbHits`.
 
         Joins each record in `result` with its matching plasmid metadata row in `table_result`
-        and scales BLAST percentage identity/coverage fields into `[0.0, 1.0]`.
+        and scales BLAST percentage identity and coverage fields into 0 to 1.
 
         Args:
-            payload: Parsed JSON dictionary returned by `POST /sequence` or `GET /sequence`.
-            search_type: Optional explicit [`PlsdbSearchType`][baclib.client.plsdb.PlsdbSearchType]
+            payload: Parsed JSON dictionary returned by the PLSDB sequence search endpoint.
+            search_type: Explicit [`PlsdbSearchType`][baclib.client.plsdb.PlsdbSearchType]
                 overriding `payload["params"]["search_type"]`.
 
         Returns:
-            Contiguous [`PlsdbHits`][baclib.client.plsdb.PlsdbHits] batch (empty when no hits
-            are reported).
+            [`PlsdbHits`][baclib.client.plsdb.PlsdbHits] batch (empty when no hits are reported).
         """
         inner = payload["results"] if isinstance(payload.get("results"), Mapping) else payload
         if not isinstance(inner, Mapping):
@@ -979,15 +949,14 @@ class PlsdbHits(Batch[PlsdbHit]):
 
 # PLSDB 2025 REST API Client -------------------------------------------------------------------------------------------
 class PlsdbClient(Client):
-    """Rate-limited HTTP/1.1 client for the PLSDB 2025 REST API.
+    """Rate-limited HTTP/1.1 client for the [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) 2025 REST API.
 
-    Supports concurrent multi-endpoint filtering, plasmid summary hydration, asynchronous
-    FASTA archive polling, zero-copy `AnnotatedSeqs` assembly, and server-side Mash/BLAST
-    similarity searches.
+    Supports concurrent multi-endpoint filtering, plasmid summary retrieval, asynchronous
+    [FASTA](https://en.wikipedia.org/wiki/FASTA_format) archive polling, zero-copy
+    `AnnotatedSeqs` assembly, and server-side Mash and BLAST similarity searches.
 
     Attributes:
-        DEFAULT_BASE_URL: Default PLSDB 2025 REST API root URL
-            (`https://ccb-microbe.cs.uni-saarland.de/plsdb2025/api`).
+        DEFAULT_BASE_URL: Default PLSDB 2025 REST API root URL.
 
     Examples:
         <!-- live-network -->
@@ -1128,35 +1097,33 @@ class PlsdbClient(Client):
         taxon: int | str | bytes | Mapping[TaxonomicRank, int | str | bytes] | None = None,
         taxon_rank: TaxonomicRank = TaxonomicRank.SPECIES,
     ) -> Types.BytesArray:
-        """Filter PLSDB plasmids across nuccore, biosample, and taxonomy criteria.
+        """Filter [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) plasmids across nuccore, biosample, and taxonomy criteria.
 
-        Dispatches `/filter_nuccore`, `/filter_biosample`, and `/filter_taxonomy` concurrently
-        for every populated filter group and returns the ordered intersection of matching
-        `NUCCORE_ACC` accessions.
+        Queries the nuccore, biosample, and taxonomy filter endpoints concurrently for every
+        populated filter group and returns the ordered intersection of matching `NUCCORE_ACC`
+        accessions.
 
         Args:
             source: Primary archive filter (`PlsdbSource.REFSEQ` or `PlsdbSource.INSDC`).
-            circular: If specified, restrict to `"circular"` (`True`) or `"linear"` (`False`)
-                topology.
-            has_identical: If `True`, pass `NUCCORE_has_identical=yes`.
-            amr_genes: Gene symbol or sequence of resistance-gene symbols joined as CSV for
-                `AMR_genes`.
-            bgc_types: Single or multiple antiSMASH BGC type tokens joined as CSV for `BGC_types`.
-            biosample_uid: Numeric or string BioSample UID filter (`BIOSAMPLE_UID`).
+            circular: Restrict to circular (`True`) or linear (`False`) topology.
+            has_identical: If `True`, require plasmids with identical sequence entries.
+            amr_genes: One or more resistance-gene symbols joined as CSV for `AMR_genes`.
+            bgc_types: One or more antiSMASH BGC type labels joined as CSV for `BGC_types`.
+            biosample_uid: BioSample UID filter (`BIOSAMPLE_UID`).
             location: Geographic location filter (`LOCATION_name`).
             ecosystem_tags: One or more BioSample ecosystem tags (`ECOSYSTEM_tags`).
-            host_taxon: Associated BioSample ecosystem NCBI TaxID (integer/digits, mapped to
-                `ECOSYSTEM_taxid`) or taxon name (`ECOSYSTEM_taxid_name`).
+            host_taxon: Associated BioSample ecosystem NCBI TaxID (`ECOSYSTEM_taxid`) or taxon
+                name (`ECOSYSTEM_taxid_name`).
             disease: Disease Ontology identifier starting with `"DOID:"` (`DISEASE_ontid`) or
                 ontology term name (`DISEASE_ontid_name`).
-            taxon: Single NCBI TaxID / taxon name (paired with `taxon_rank`), or a mapping of
-                `{TaxonomicRank: taxid_or_name}` across multiple ranks.
+            taxon: Single NCBI TaxID or taxon name (paired with `taxon_rank`), or a mapping of
+                `TaxonomicRank` to TaxID or name across multiple ranks.
             taxon_rank: [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank] applied when `taxon`
-                is scalar (defaults to `TaxonomicRank.SPECIES`).
+                is scalar.
 
         Returns:
-            1D fixed-width `BytesArray` of intersected `NUCCORE_ACC` accessions (`EMPTY_BYTES`
-            when any active filter yields zero matches).
+            [NumPy](https://numpy.org/) byte array of intersected `NUCCORE_ACC` accessions
+            (`Types.EMPTY_BYTES` when any active filter yields zero matches).
 
         Raises:
             ValueError: If no filter criteria are provided or `taxon` specifies an unsupported
@@ -1240,19 +1207,18 @@ class PlsdbClient(Client):
         *,
         allow_missing: bool = False,
     ) -> PlsdbPlasmids:
-        """Concurrently fetch plasmid metadata and coordinate annotations via `GET /summary`.
+        """Concurrently fetch [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) plasmid metadata and coordinate annotations.
 
         Args:
-            accessions: Single `NUCCORE_ACC` accession, sequence of accessions, or 1D `BytesArray`.
-            allow_missing: If `False` (default), raise `KeyError` when any accession is not found
-                or returns HTTP 401/404; if `True`, silently skip missing accessions.
+            accessions: One or more `NUCCORE_ACC` accessions.
+            allow_missing: If `True`, skip missing accessions instead of raising `KeyError`.
 
         Returns:
-            Ragged [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch containing scalar
-            metadata and `AMR`/`MOB`/`BGC` [`Features`][baclib.seq.models.Features].
+            [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch containing scalar metadata
+            and AMR/MOB/BGC [`Features`][baclib.seq.models.Features].
 
         Raises:
-            KeyError: If one or more accessions are missing when `allow_missing=False`.
+            KeyError: If one or more accessions are missing while `allow_missing=False`.
         """
         acc_list = self._normalize_tokens(accessions)
         if not acc_list:
@@ -1284,22 +1250,21 @@ class PlsdbClient(Client):
         poll_interval: float = 2.0,
         max_wait: float = 300.0,
     ) -> Seqs:
-        """Fetch plasmid nucleotide sequences via asynchronous `POST/GET /fasta` job polling.
+        """Fetch [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) plasmid [FASTA](https://en.wikipedia.org/wiki/FASTA_format) sequences via asynchronous job polling.
 
-        Submits a multipart accession list to `POST /fasta`, polls `GET /fasta?job_id=...`
-        until the FASTA archive is ready, and parses the payload directly into `Seqs`. When
-        `allow_missing=True` and the server reports `notfound` accessions, automatically
-        resubmits the remaining valid accessions.
+        Submits a multipart accession list, polls until the FASTA archive is ready, and parses
+        the payload into `Seqs`. When `allow_missing=True` and the server reports `notfound`
+        accessions, automatically resubmits the remaining valid accessions.
 
         Args:
-            accessions: Single `NUCCORE_ACC` accession, sequence of accessions, or 1D `BytesArray`.
-            allow_missing: If `False` (default), raise `KeyError` when the server reports
-                unknown accessions; if `True`, omit missing accessions and retry.
+            accessions: One or more `NUCCORE_ACC` accessions.
+            allow_missing: If `True`, omit unknown accessions and retry instead of raising
+                `KeyError`.
             poll_interval: Seconds to sleep between polling requests while the job runs.
             max_wait: Maximum total seconds to wait before raising `TimeoutError`.
 
         Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of plasmid nucleotide sequences.
+            [`Seqs`][baclib.seq.models.Seqs] batch of plasmid nucleotide sequences.
 
         Raises:
             KeyError: If any accession is reported in `notfound` while `allow_missing=False`.
@@ -1358,22 +1323,23 @@ class PlsdbClient(Client):
         poll_interval: float = 2.0,
         max_wait: float = 300.0,
     ) -> AnnotatedSeqs:
-        """Fetch plasmid sequences, circularity flags, and `AMR`/`MOB`/`BGC` features together.
+        """Fetch [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) plasmid sequences, circularity flags, and AMR/MOB/BGC features together.
 
         Combines [`fetch_plasmids`][baclib.client.plsdb.PlsdbClient.fetch_plasmids] and
-        [`fetch_seqs`][baclib.client.plsdb.PlsdbClient.fetch_seqs] and aligns them zero-copy
-        via [`PlsdbPlasmids.to_annotated_seqs`][baclib.client.plsdb.PlsdbPlasmids.to_annotated_seqs].
+        [`fetch_seqs`][baclib.client.plsdb.PlsdbClient.fetch_seqs] and aligns them zero-copy via
+        [`PlsdbPlasmids.to_annotated_seqs`][baclib.client.plsdb.PlsdbPlasmids.to_annotated_seqs].
 
         Args:
-            accessions: Single `NUCCORE_ACC` accession, sequence of accessions, or 1D `BytesArray`.
-            allow_missing: If `True`, skip accessions missing from either `/summary` or `/fasta`.
+            accessions: One or more `NUCCORE_ACC` accessions.
+            allow_missing: If `True`, skip accessions missing from either summary or sequence
+                responses instead of raising `KeyError`.
             poll_interval: Polling interval in seconds forwarded to
                 [`fetch_seqs`][baclib.client.plsdb.PlsdbClient.fetch_seqs].
             max_wait: Maximum total polling wait in seconds forwarded to
                 [`fetch_seqs`][baclib.client.plsdb.PlsdbClient.fetch_seqs].
 
         Returns:
-            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
+            [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
         """
         plasmids = self.fetch_plasmids(accessions, allow_missing=allow_missing)
         if len(plasmids) == 0:
@@ -1408,30 +1374,30 @@ class PlsdbClient(Client):
         poll_interval: float = 2.0,
         max_wait: float = 300.0,
     ) -> PlsdbHits:
-        """Run a server-side Mash or BLAST similarity search against PLSDB 2025.
+        """Run a server-side Mash or BLAST similarity search against [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) 2025.
 
-        Uploads `queries` as multipart FASTA to `POST /sequence`, polls `GET /sequence` until
-        finished, and parses results into a unified [`PlsdbHits`][baclib.client.plsdb.PlsdbHits]
-        batch paired with matched plasmid metadata.
+        Uploads `queries` as multipart [FASTA](https://en.wikipedia.org/wiki/FASTA_format), polls
+        until finished, and parses results into [`PlsdbHits`][baclib.client.plsdb.PlsdbHits]
+        paired with matched plasmid metadata.
 
         Args:
-            queries: Query sequence(s) as a [`Seqs`][baclib.seq.models.Seqs] batch, scalar
-                [`Seq`][baclib.seq.models.Seq], raw FASTA or bare sequence `str`/`bytes`, or
-                a local FASTA `Path`.
-            search_type: Similarity backend (`MASH_SCREEN`, `MASH_DIST`, `BLASTN`, or `TBLASTN`).
-            mash_max_v: Maximum Mash p-value cutoff in `[0.0, 1.0]`.
-            mash_max_d: Maximum Mash distance cutoff in `[0.0, 1.0]`.
-            mash_min_i: Minimum `mash_screen` identity cutoff in `[0.0, 1.0]`.
+            queries: Query sequences as [`Seqs`][baclib.seq.models.Seqs],
+                [`Seq`][baclib.seq.models.Seq], raw FASTA or bare sequence text, or a local FASTA
+                `Path`.
+            search_type: Similarity search backend.
+            mash_max_v: Maximum Mash p-value cutoff (0 to 1).
+            mash_max_d: Maximum Mash distance cutoff (0 to 1).
+            mash_min_i: Minimum Mash screen identity cutoff (0 to 1).
             mash_screen_w: Enable Mash screen winner-takes-all filtering (`-w`).
             mash_dist_i: Enable Mash dist per-sequence indexing (`-i`).
-            blastn_min_i: Minimum `blastn` percent identity in `[0.0, 100.0]`.
-            blastn_min_c: Minimum `blastn` percent query coverage in `[0.0, 100.0]`.
-            tblastn_min_c: Minimum `tblastn` percent query coverage in `[0.0, 100.0]`.
+            blastn_min_i: Minimum BLASTN percent identity (0 to 100).
+            blastn_min_c: Minimum BLASTN percent query coverage (0 to 100).
+            tblastn_min_c: Minimum TBLASTN percent query coverage (0 to 100).
             poll_interval: Seconds between polling checks while the server job is running.
             max_wait: Maximum seconds to wait before raising `TimeoutError`.
 
         Returns:
-            Contiguous [`PlsdbHits`][baclib.client.plsdb.PlsdbHits] batch of search hits.
+            [`PlsdbHits`][baclib.client.plsdb.PlsdbHits] batch of search hits.
 
         Raises:
             ValueError: If `queries` is empty or any threshold lies outside its valid interval.

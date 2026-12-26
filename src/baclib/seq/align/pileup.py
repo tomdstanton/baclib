@@ -1,42 +1,23 @@
-r"""Multi-alignment `mpileup` columns (`Pileup`, `Pileups`) and canonical left-normalized `Indel` / `Indels` containers.
+r"""Multi-alignment pileup columns (`Pileup`, `Pileups`) and canonical left-normalized `Indel` / `Indels` containers.
 
-This module implements alphabet-general, base-resolution alignment pileup accumulation
+Implements alphabet-general, base-resolution alignment pileup accumulation
 ([`Pileups.from_alignments`][baclib.seq.align.pileup.Pileups.from_alignments] and
-[`AlignedBase.pileup`][baclib.seq.align.base.AlignedBase.pileup]) alongside
-ragged Structure-of-Arrays (SoA) containers for dense per-position base counts
-([`Pileup`][baclib.seq.align.pileup.Pileup], [`Pileups`][baclib.seq.align.pileup.Pileups]) and
-deduplicated, parsimony left-aligned indel alleles
+[`AlignedBase.pileup`][baclib.seq.align.base.AlignedBase.pileup]) alongside ragged containers for
+dense per-position base counts ([`Pileup`][baclib.seq.align.pileup.Pileup],
+[`Pileups`][baclib.seq.align.pileup.Pileups]) and deduplicated, left-aligned indel alleles
 ([`Indel`][baclib.seq.align.pileup.Indel], [`Indels`][baclib.seq.align.pileup.Indels]).
 
-In microbial genomics, base-resolution pileups drive bacterial consensus polishing, variant
-calling across chromosomes and plasmids (`NC_000913.3`), strand-bias quality control on
-homopolymers, detection of mixed-population allelic heterogeneity via Shannon base entropy, and
-gene/operon breadth-of-coverage profiling. The Rust builder natively performs paired-end overlap
-reconciliation (preventing mate-pair overlap double counting via `pair_ids`), alignment and
-base-quality filtering (`min_mapq`, `min_baseq`, `min_pident`, `edge_trim`), and `vt normalize`
-canonical indel left-alignment (Tan et al., 2015).
-
-Per-position statistics and consensus calling:
-    At target coordinate $i$ over an alphabet of $K$ symbols, total base-call depth $D_i$ and
-    allele frequencies $f_{i,a}$ follow directly from the strand-separated count columns:
-
-    $$
-    D_i = \sum_{a=0}^{K-1} \bigl(c_{i,a}^{+} + c_{i,a}^{-}\bigr), \qquad
-    f_{i,a} = \frac{c_{i,a}^{+} + c_{i,a}^{-}}{D_i}
-    $$
-
-    Per-site allelic heterogeneity is quantified by Shannon base entropy (in bits):
-
-    $$
-    H_i = -\sum_{a:\, f_{i,a} > 0} f_{i,a} \log_2 f_{i,a} \in [0, \log_2 K]
-    $$
-
-    Quality-weighted majority-vote consensus ([`Pileups.consensus`][baclib.seq.align.pileup.Pileups.consensus])
-    calls the symbol maximizing $1024 \cdot Q_{i,a} + (c_{i,a}^{+} + c_{i,a}^{-})$ whenever
-    $D_i \ge d_{\min}$, reverting to the reference base at lower coverage. Interval coverage
-    ([`Pileups.interval_coverage`][baclib.seq.align.pileup.Pileups.interval_coverage]) returns an
-    [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages] batch with mean depth,
-    breadth meeting $d_{\min}$, and minimum depth across arbitrary genomic intervals.
+The [Rust](https://www.rust-lang.org/) builder walks
+[CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) alignments with
+paired-end overlap reconciliation via `pair_ids`, alignment and
+[Phred](https://en.wikipedia.org/wiki/Phred_quality_score) base-quality filtering (`min_mapq`,
+`min_baseq`, `min_pident`, `edge_trim`), and parsimony indel left-alignment (Tan et al., 2015).
+Strand-separated counts and quality sums across target coordinates (for example on NC_000913.3)
+support allele-frequency and [Shannon entropy](https://en.wikipedia.org/wiki/Entropy_(information_theory))
+analysis, quality-weighted majority-vote consensus
+([`Pileups.consensus`][baclib.seq.align.pileup.Pileups.consensus]), and per-interval coverage
+depth and breadth ([`Pileups.interval_coverage`][baclib.seq.align.pileup.Pileups.interval_coverage],
+returning [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages]).
 
 References:
     - Li, H. (2011). A statistical framework for SNP calling, mutation discovery, association
@@ -104,7 +85,8 @@ class Indel(View["Indels"]):
 
     Backed by a parent [`Indels`][baclib.seq.align.pileup.Indels] batch, exposing target index,
     0-based canonical `pos`, deleted `ref_length`, zero-copy inserted `alt_allele`, strand counts
-    (`count_fwd`, `count_rev`), and Phred `qual_sum`.
+    (`count_fwd`, `count_rev`), and
+    [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) `qual_sum`.
     """
 
     __slots__ = ()
@@ -145,30 +127,31 @@ class Indel(View["Indels"]):
 
     @property
     def alt_allele(self) -> Types.UInt8Array:
-        r"""Zero-copy `uint8` inserted nucleotide/residue sequence (`len == 0` for pure deletions)."""
+        r"""Zero-copy inserted nucleotide or residue sequence (empty for pure deletions)."""
         off = int(self._batch.offsets[self._index])
         return self._batch.alt_bytes[off : off + int(self._batch.lengths[self._index])]
 
 
 class Indels(RaggedBatch[Indel], LocusBase):
-    r"""Ragged Structure-of-Arrays (SoA) batch of parsimony left-aligned indel alleles across targets.
+    r"""Ragged batch of parsimony left-aligned indel alleles across targets.
 
     Stores canonical 0-based indel alleles produced by
     [`Pileups.from_alignments`][baclib.seq.align.pileup.Pileups.from_alignments], sorted by
-    `(target_index, pos, ref_length, alt_allele)` so per-target slicing executes via binary search.
-    Pure insertions have `ref_lengths == 0` and `lengths > 0` (inserted sequence stored in
-    `alt_bytes`), whereas pure deletions have `ref_lengths > 0` and `lengths == 0`.
+    `(target_index, pos, ref_length, alt_allele)` so per-target slicing uses binary search. Pure
+    insertions have `ref_lengths == 0` and `lengths > 0` (inserted sequence in `alt_bytes`),
+    whereas pure deletions have `ref_lengths > 0` and `lengths == 0`.
 
     Attributes:
-        target_indices: 1D `uint32` target sequence index per deduplicated indel allele.
-        positions: 1D `int32` 0-based canonical left-aligned target start coordinate.
-        ref_lengths: 1D `int32` number of deleted target bases (`0` for pure insertions).
-        alt_bytes: Flat 1D `uint8` tape of inserted sequence bytes across all insertions.
-        offsets: 1D `int32` starting offset into `alt_bytes` per indel.
-        lengths: 1D `int32` inserted byte count per indel (`0` for pure deletions).
-        counts_fwd: 1D `uint32` forward-strand supporting fragment count per indel.
-        counts_rev: 1D `uint32` reverse-strand supporting fragment count per indel.
-        qual_sums: 1D `uint32` summed Phred quality across supporting observations.
+        target_indices: Target sequence index per deduplicated indel allele.
+        positions: 0-based canonical left-aligned target start coordinate.
+        ref_lengths: Number of deleted target bases (0 for pure insertions).
+        alt_bytes: Flat tape of inserted sequence bytes across all insertions.
+        offsets: Starting offset into `alt_bytes` per indel.
+        lengths: Inserted byte count per indel (0 for pure deletions).
+        counts_fwd: Forward-strand supporting fragment count per indel.
+        counts_rev: Reverse-strand supporting fragment count per indel.
+        qual_sums: Summed [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality across
+            supporting observations.
 
     Examples:
         Construct an `Indels` batch from deletion and insertion cursors and classify allele types:
@@ -203,22 +186,22 @@ class Indels(RaggedBatch[Indel], LocusBase):
 
     @property
     def intervals(self) -> Intervals:
-        r"""Synthesized unstranded 0-based target [`Intervals`][baclib.interval.Intervals] (`[pos, pos + max(ref_length, 1))`)."""
+        r"""Synthesized unstranded 0-based target [`Intervals`][baclib.interval.Intervals] from `positions` to `positions + max(ref_lengths, 1)`."""
         return Intervals.unstranded(self.positions, self.positions + np.maximum(self.ref_lengths, 1))
 
     @property
     def counts(self) -> Types.UInt32Array:
-        r"""1D `uint32` array of total fragment support (`counts_fwd + counts_rev`) per indel."""
+        r"""Total fragment support (`counts_fwd + counts_rev`) per indel."""
         return self.counts_fwd + self.counts_rev
 
     @property
     def is_insertion(self) -> Types.BoolArray:
-        r"""1D boolean mask indicating pure insertions (`ref_lengths == 0` and `lengths > 0`)."""
+        r"""Mask indicating pure insertions (`ref_lengths == 0` and `lengths > 0`)."""
         return (self.ref_lengths == 0) & (self.lengths > 0)
 
     @property
     def is_deletion(self) -> Types.BoolArray:
-        r"""1D boolean mask indicating pure deletions (`ref_lengths > 0` and `lengths == 0`)."""
+        r"""Mask indicating pure deletions (`ref_lengths > 0` and `lengths == 0`)."""
         return (self.ref_lengths > 0) & (self.lengths == 0)
 
 
@@ -252,7 +235,7 @@ class IntervalCoverage(View["IntervalCoverages"]):
 
 
 class IntervalCoverages(Batch[IntervalCoverage], LocusBase):
-    r"""Structure-of-Arrays batch of per-interval mean depth, breadth, and minimum depth metrics."""
+    r"""Batch of per-interval mean depth, breadth, and minimum depth metrics."""
 
     _input_index_fields: ClassVar[tuple[str, ...]] = ("target_indices",)
     _seq_index_field: ClassVar[str | None] = "target_indices"
@@ -267,12 +250,12 @@ class IntervalCoverages(Batch[IntervalCoverage], LocusBase):
 
 # Pileup Containers ----------------------------------------------------------------------------------------------------
 class Pileup(View["Pileups"]):
-    r"""Immutable zero-copy cursor for a single target sequence's dense `mpileup` columns.
+    r"""Immutable zero-copy cursor for a single target sequence's dense pileup columns.
 
     Backed by a parent [`Pileups`][baclib.seq.align.pileup.Pileups] batch, exposing zero-copy
-    `(L, K)` forward/reverse symbol counts (`counts_fwd`, `counts_rev`), Phred quality sums
-    (`qual_sums`), and `(L,)` deletion and spanning depth vectors (`del_fwd`, `del_rev`,
-    `span_depths`).
+    $L \times K$ forward/reverse symbol counts (`counts_fwd`, `counts_rev`),
+    [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality sums (`qual_sums`), and
+    length-$L$ deletion and spanning depth vectors (`del_fwd`, `del_rev`, `span_depths`).
     """
 
     __slots__ = ()
@@ -324,60 +307,61 @@ class Pileup(View["Pileups"]):
 
     @property
     def counts_fwd(self) -> Types.UInt32Array[int, int]:
-        r"""Zero-copy `(L, K)` `uint32` forward-strand symbol counts."""
+        r"""Zero-copy $L \times K$ forward-strand symbol counts."""
         off = int(self._batch.offsets[self._index])
         return self._batch.counts_fwd[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def counts_rev(self) -> Types.UInt32Array[int, int]:
-        r"""Zero-copy `(L, K)` `uint32` reverse-strand symbol counts."""
+        r"""Zero-copy $L \times K$ reverse-strand symbol counts."""
         off = int(self._batch.offsets[self._index])
         return self._batch.counts_rev[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def qual_sums(self) -> Types.UInt32Array[int, int]:
-        r"""Zero-copy `(L, K)` `uint32` Phred quality sums."""
+        r"""Zero-copy $L \times K$ [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality sums."""
         off = int(self._batch.offsets[self._index])
         return self._batch.qual_sums[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def del_fwd(self) -> Types.UInt32Array:
-        r"""Zero-copy `(L,)` `uint32` forward-strand spanning deletion counts."""
+        r"""Zero-copy forward-strand spanning deletion counts."""
         off = int(self._batch.offsets[self._index])
         return self._batch.del_fwd[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def del_rev(self) -> Types.UInt32Array:
-        r"""Zero-copy `(L,)` `uint32` reverse-strand spanning deletion counts."""
+        r"""Zero-copy reverse-strand spanning deletion counts."""
         off = int(self._batch.offsets[self._index])
         return self._batch.del_rev[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def span_depths(self) -> Types.UInt32Array:
-        r"""Zero-copy `(L,)` `uint32` fragment spanning depths."""
+        r"""Zero-copy fragment spanning depths."""
         off = int(self._batch.offsets[self._index])
         return self._batch.span_depths[off : off + int(self._batch.lengths[self._index])]
 
 
 class Pileups(RaggedBatch[Pileup]):
-    r"""Alphabet-general dense column SoA `mpileup` container paired with left-normalized [`Indels`][baclib.seq.align.pileup.Indels].
+    r"""Alphabet-general dense column pileup container paired with left-normalized [`Indels`][baclib.seq.align.pileup.Indels].
 
-    Packs per-position `(L, K)` forward/reverse base counts, Phred quality sums, spanning deletion
+    Packs per-position $L \times K$ forward/reverse base counts,
+    [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality sums, spanning deletion
     counts, and fragment spanning depths across all target sequences into contiguous arrays indexed
-    by `offsets` and `lengths`, alongside a target-sorted `indels` batch. Slicing (`pileups[i:j]`,
-    fancy indexing), concatenation (`concat`), and Arrow serialization automatically remap and
-    re-index `indels.target_indices` to stay synchronized with the target slice.
+    by `offsets` and `lengths`, alongside a target-sorted `indels` batch. Slicing (`pileups[i:j]`),
+    concatenation (`concat`), and [Apache Arrow](https://arrow.apache.org/) serialization keep
+    `indels.target_indices` synchronized with the target slice.
 
     Attributes:
-        counts_fwd: Flat `(total_pos, K)` `uint32` forward-strand counts per symbol in `alphabet`.
-        counts_rev: Flat `(total_pos, K)` `uint32` reverse-strand counts per symbol in `alphabet`.
-        qual_sums: Flat `(total_pos, K)` `uint32` summed Phred base qualities per symbol.
-        del_fwd: Flat `(total_pos,)` `uint32` forward-strand spanning deletion counts (`D`).
-        del_rev: Flat `(total_pos,)` `uint32` reverse-strand spanning deletion counts (`D`).
-        span_depths: Flat `(total_pos,)` `uint32` total fragment spanning depth (including base
-            calls and spanning deletions, deduplicated across overlapping read pairs).
-        offsets: 1D `int32` start row offset of each target sequence inside the flat column arrays.
-        lengths: 1D `int32` length of each target sequence in positions.
+        counts_fwd: Flat forward-strand counts per symbol in `alphabet`.
+        counts_rev: Flat reverse-strand counts per symbol in `alphabet`.
+        qual_sums: Flat summed Phred base qualities per symbol.
+        del_fwd: Flat forward-strand spanning deletion counts.
+        del_rev: Flat reverse-strand spanning deletion counts.
+        span_depths: Flat total fragment spanning depth (including base calls and spanning
+            deletions, deduplicated across overlapping read pairs).
+        offsets: Start row offset of each target sequence inside the flat column arrays.
+        lengths: Length of each target sequence in positions.
         indels: Target-sorted [`Indels`][baclib.seq.align.pileup.Indels] batch storing left-aligned
             insertion and deletion alleles observed across all targets.
 
@@ -424,10 +408,10 @@ class Pileups(RaggedBatch[Pileup]):
         r"""Construct an empty `Pileups` container for an alphabet of width `n_syms`.
 
         Args:
-            n_syms: Alphabet symbol width $K \ge 1$ (`4` for DNA/RNA, `20` for amino acids).
+            n_syms: Alphabet symbol width $K \ge 1$ (4 for DNA/RNA, 20 for amino acids).
 
         Returns:
-            Zero-length [`Pileups`][baclib.seq.align.pileup.Pileups] batch with `(0, n_syms)`
+            Zero-length [`Pileups`][baclib.seq.align.pileup.Pileups] batch with width `n_syms`
             column arrays and empty `indels`.
         """
         k = max(int(n_syms), 1)
@@ -601,7 +585,7 @@ class Pileups(RaggedBatch[Pileup]):
 
     @property
     def depths(self) -> Types.UInt32Array:
-        r"""1D `(total_elements,)` `uint32` base-call depth (`counts_fwd.sum(1) + counts_rev.sum(1)`) across active positions."""
+        r"""Base-call depth (`counts_fwd.sum(1) + counts_rev.sum(1)`) across active positions."""
         s, e = self.active_bounds
         if s >= e:
             return Types.EMPTY_U32
@@ -632,14 +616,15 @@ class Pileups(RaggedBatch[Pileup]):
     ) -> Self:
         r"""Accumulate exact `Pileups` across `targets` with paired-end overlap reconciliation and indel left-alignment.
 
-        Walks every CIGAR alignment in parallel in Rust ($O\!\left(\sum_j L_j\right)$),
-        reverse-complementing negative-strand query slices automatically, filtering alignments by
-        `min_mapq` and `min_pident`, masking `edge_trim` bases at both query termini, filtering
-        low-quality bases below `min_baseq`, reconciling overlapping mates sharing a `pair_id`
-        (retaining the higher-quality base call so paired fragments are never double-counted), and
-        canonically left-aligning every insertion and deletion via `vt normalize` (Tan et al.,
-        2015). When `queries` is a [`Reads`][baclib.seq.reads.Reads] batch, real per-base Phred
-        qualities are used; otherwise `default_qual` is applied uniformly.
+        Walks every [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
+        alignment in parallel in [Rust](https://www.rust-lang.org/) ($O\!\left(\sum_j L_j\right)$),
+        reverse-complementing negative-strand query slices, filtering alignments by `min_mapq` and
+        `min_pident`, masking `edge_trim` bases at both query termini, filtering bases below
+        `min_baseq`, reconciling overlapping mates sharing a `pair_id` (keeping the higher-quality
+        base call), and left-aligning insertions and deletions (Tan et al., 2015). When `queries` is
+        a [`Reads`][baclib.seq.reads.Reads] batch, per-base
+        [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) qualities are used; otherwise
+        `default_qual` is applied uniformly.
 
         Args:
             queries: Aligned query [`Seqs`][baclib.seq.models.Seqs] or
@@ -648,21 +633,20 @@ class Pileups(RaggedBatch[Pileup]):
             cigars: [`Cigars`][baclib.seq.align.cigar.Cigars] batch describing each alignment.
             query_intervals: Stranded aligned query [`Intervals`][baclib.interval.Intervals].
             target_intervals: Aligned target [`Intervals`][baclib.interval.Intervals].
-            query_indices: Optional 1D query indices (defaults to `0..len(cigars)-1`).
-            target_indices: Optional 1D target indices (defaults to `0..len(cigars)-1`).
-            pair_ids: Optional 1D `int32` fragment identifiers (`len == len(cigars)`); alignments
-                sharing a non-negative `pair_id` on the same target are overlap-reconciled.
-            mapq: Optional 1D `uint8` mapping qualities (`len == len(cigars)`) filtered by
-                `min_mapq`.
-            weights: Optional 1D non-negative alignment observation weights (`len == len(cigars)`),
-                such as multi-mapper posterior weights from `ReadMappings.weights`. When supplied,
-                counts and Phred quality sums accumulate in `float64` per cell before final integer
-                rounding, and base qualities are not double-penalized by `mapq == 0`.
+            query_indices: Query indices; 0 to `len(cigars) - 1` when `None`.
+            target_indices: Target indices; 0 to `len(cigars) - 1` when `None`.
+            pair_ids: Fragment identifiers aligned with `cigars`; alignments sharing a non-negative
+                `pair_id` on the same target are overlap-reconciled.
+            mapq: Mapping qualities aligned with `cigars`, filtered by `min_mapq`.
+            weights: Non-negative alignment observation weights aligned with `cigars` (such as
+                `ReadMappings.weights`). When supplied, counts and Phred quality sums accumulate in
+                double precision before final integer rounding, and base qualities are not
+                double-penalized when `mapq == 0`.
             alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] defining the $K$
                 pileup symbol columns and complement mapping.
             min_mapq: Minimum alignment `mapq` required to enter the pileup.
             min_baseq: Minimum Phred base quality required to count a residue observation.
-            min_pident: Minimum alignment identity fraction in `[0.0, 1.0]` required per alignment.
+            min_pident: Minimum alignment identity fraction in [0, 1] required per alignment.
             edge_trim: Number of bases excluded from both $5'$ and $3'$ ends of each aligned read.
             default_qual: Uniform Phred quality assigned when `queries` does not store `quals`.
 
@@ -740,18 +724,17 @@ class Pileups(RaggedBatch[Pileup]):
         r"""Compute per-interval `(mean_depth, breadth, min_depth)` as an [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages] batch.
 
         For each interval $I_k = [s_k, e_k)$ on target `target_indices[k]`, scans pileup positions
-        in parallel in Rust ($O\!\left(\sum_k |I_k|\right)$) to compute mean depth, coverage breadth
-        $\frac{1}{|I_k|} \sum_{i \in I_k} \mathbb{I}[D_i^{\mathrm{eff}} \ge d_{\min}] \in [0, 1]$,
-        and minimum depth across the interval.
+        in parallel in [Rust](https://www.rust-lang.org/) ($O\!\left(\sum_k |I_k|\right)$) to
+        compute mean depth, coverage breadth meeting $d_{\min}$ in [0, 1], and minimum depth.
 
         Args:
-            intervals: Optional query [`Intervals`][baclib.interval.Intervals] (defaults to full
-                target spans `[0, L_t)` for every target in `self`).
-            target_indices: Optional 1D target sequence index per interval (defaults to
-                `0..len(self)-1` when `intervals is None`, or all `0` when `intervals` is supplied).
+            intervals: Query [`Intervals`][baclib.interval.Intervals]; spans full targets when
+                `None`.
+            target_indices: Target sequence index per interval; uses all targets when `intervals`
+                is `None`, or 0 for every interval otherwise when `None`.
             min_depth: Minimum depth threshold $d_{\min}$ used to evaluate coverage breadth.
             include_deletions: If `True`, include spanning deletions (`del_fwd + del_rev`) in the
-                effective position depth $D_i^{\mathrm{eff}}$; if `False`, count only base calls.
+                effective position depth; if `False`, count only base calls.
 
         Returns:
             [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages] batch aligned 1-to-1
@@ -830,21 +813,21 @@ class Pileups(RaggedBatch[Pileup]):
             targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch matching `len(self)` and
                 target lengths, providing sequence IDs and low-coverage fallback bases.
             min_depth: Minimum base-call depth required to override the reference base (clamped to
-                `>= 1`).
+                at least 1).
             alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] mapping column indices
                 back to ASCII bytes.
 
         Returns:
             Two-tuple `(consensus_seqs, mean_depths)` where `consensus_seqs` is a
-            [`Seqs`][baclib.seq.models.Seqs] batch preserving `targets.ids` and `mean_depths` is a
-            1D `float32` array of mean base-call depths per target.
+            [`Seqs`][baclib.seq.models.Seqs] batch preserving `targets.ids` and `mean_depths` holds
+            per-target mean base-call depths.
 
         Raises:
             ValueError: If `len(targets) != len(self)`.
 
         Examples:
-            Polish a 4 bp reference sequence where positions with depth `< min_depth` keep the
-            reference base:
+            Polish a 4 bp reference sequence where positions below `min_depth` keep the reference
+            base:
 
             ```python
             import numpy as np

@@ -1,34 +1,35 @@
 r"""Oriented graph walk containers (`Walk`, `Walks`) and pure graph-theoretic walk-cover engines (`GraphWalker`).
 
-This module provides `baclib`'s domain-agnostic representation for oriented walks across any
-[`Graphs`][baclib.graph.models.Graphs] batch ([`Walks`][baclib.graph.walks.Walks] and its
-zero-copy scalar cursor [`Walk`][baclib.graph.walks.Walk]), together with four Rust-backed
-[`Tool`][baclib.pipeline.Tool] engines sharing the abstract base class
-[`GraphWalker`][baclib.graph.walks.GraphWalker]:
+Provides domain-agnostic oriented walks across [`Graphs`][baclib.graph.models.Graphs]
+batches ([`Walks`][baclib.graph.walks.Walks] and its zero-copy scalar cursor
+[`Walk`][baclib.graph.walks.Walk]), together with four [Rust](https://www.rust-lang.org/)-backed
+[`Tool`][baclib.pipeline.Tool] engines sharing [`GraphWalker`][baclib.graph.walks.GraphWalker]:
 
 - **[`NonBranchingWalker`][baclib.graph.walks.NonBranchingWalker]**: partitions all vertices
-  into maximal 1-to-1 non-branching walks ($d^+(u) = d^-(v) = 1$) and isolated pure cycles.
-  In sequence assembly graphs, spelling these walks yields unitigs; in synteny graphs, it
-  compacts collinear gene chains.
+  into maximal 1-to-1 non-branching walks ($d^+(u) = d^-(v) = 1$) and isolated pure cycles
+  (yielding unitigs on assembly graphs or collinear gene chains on synteny graphs).
 - **[`SafeWalker`][baclib.graph.walks.SafeWalker]**: computes maximal walk-safe walks
   (Tomescu & Medvedev, 2017; Cairo et al., 2019) guaranteed to appear as contiguous subwalks
-  of every covering tour of each strongly connected component, using macro-arc compaction and
-  an exact KMP forbidden-subwalk SCC oracle with optional virtual source-sink tip closure.
-  Spelling safe walks on assembly graphs yields omnitigs.
+  of every covering tour of each [strongly connected component](https://en.wikipedia.org/wiki/Strongly_connected_component)
+  (SCC), using macro-arc compaction and an exact
+  [Knuth-Morris-Pratt](https://en.wikipedia.org/wiki/Knuth%E2%80%93Morris%E2%80%93Pratt_algorithm)
+  (KMP) forbidden-subwalk SCC oracle with optional virtual source-sink tip closure
+  (yielding omnitigs on assembly graphs).
 - **[`EulerianWalker`][baclib.graph.walks.EulerianWalker]**: decomposes a graph into the
-  minimum number of disjoint trails via degree-balancing and Hierholzer's algorithm
-  ($K = \sum_v \max(d^+(v) - d^-(v), 0)$ open walks per imbalanced component, or one closed
-  Eulerian tour when balanced). Spelling node-covering Eulerian walks on de Bruijn graphs
-  yields eulertigs.
-- **[`PostmanWalker`][baclib.graph.walks.PostmanWalker]**: solves the Open / Multiple Chinese
-  Postman walk-cover problem via bounded generation-stamped Dijkstra shortest-path matching
-  between degree-imbalanced poles followed by Hierholzer decomposition, repeating short
-  paths whenever their traversal cost is strictly below `break_cost`. Spelling node-covering
-  Postman walks weighted by unique contig lengths yields matchtigs.
+  minimum number of disjoint [Eulerian](https://en.wikipedia.org/wiki/Eulerian_path) trails
+  via degree-balancing and Hierholzer's algorithm ($K = \sum_v \max(d^+(v) - d^-(v), 0)$
+  open walks per imbalanced component, or one closed tour when balanced; yielding eulertigs
+  on [de Bruijn graphs](https://en.wikipedia.org/wiki/De_Bruijn_graph)).
+- **[`PostmanWalker`][baclib.graph.walks.PostmanWalker]**: solves the open/multiple
+  [Chinese postman problem](https://en.wikipedia.org/wiki/Chinese_postman_problem) via
+  bounded generation-stamped [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm)
+  matching between degree-imbalanced poles followed by Hierholzer decomposition, repeating
+  short paths whose traversal cost is strictly below `break_cost` (yielding matchtigs when
+  weighted by unique contig lengths).
 
-All four walkers operate uniformly over standard directed [`Graphs`][baclib.graph.models.Graphs]
-($V$ states, strand `+1`) as well as bidirected [`Assemblies`][baclib.seq.assembly.Assemblies]
-and [`Genomes`][baclib.seq.genome.Genomes] ($2V$ skew-symmetric oriented poles with automatic
+All four walkers operate uniformly over directed [`Graphs`][baclib.graph.models.Graphs]
+($V$ states, strand +1) and bidirected [`Assemblies`][baclib.seq.assembly.Assemblies] or
+[`Genomes`][baclib.seq.genome.Genomes] ($2V$ skew-symmetric oriented poles with automatic
 reverse-complement twin deduplication), emit 0-based graph-local vertex indices, and support
 chunked streaming (`.stream()` / `.to_store()`) via `_input_index_fields = ("graph_indices",)`.
 
@@ -81,10 +82,10 @@ from baclib.types import Types
 
 # Walk Containers ------------------------------------------------------------------------------------------------------
 class Walk(View["Walks"]):
-    r"""Zero-copy scalar cursor over one oriented graph walk in [`Walks`][baclib.graph.walks.Walks].
+    """Zero-copy scalar cursor over one oriented graph walk in [`Walks`][baclib.graph.walks.Walks].
 
-    Stores a sequence of 0-based graph-local vertex indices and step orientations (`+1` forward,
-    `-1` reverse) together with owning graph index and circularity metadata.
+    Stores a sequence of 0-based graph-local vertex indices and step orientations (+1 forward,
+    -1 reverse) together with owning graph index and circularity metadata.
 
     Attributes:
         id: ASCII walk identifier bytes.
@@ -108,15 +109,14 @@ class Walk(View["Walks"]):
         graph_index: int = 0,
         is_circular: bool = False,
     ) -> None:
-        r"""Construct a 1-record [`Walks`][baclib.graph.walks.Walks] batch and bind this cursor to it.
+        """Construct a 1-record [`Walks`][baclib.graph.walks.Walks] batch and bind this cursor to it.
 
         Args:
-            id: ASCII identifier bytes for this walk (e.g., `b"w0"` or `b"chr_walk_1"`).
-            nodes: 1D sequence or `int32` array of 0-based graph-local vertex indices.
-            strands: Optional 1D sequence or `int8` array of step orientations (`+1` forward,
-                `-1` reverse). Defaults to all `+1` when `None`.
-            graph_index: Non-negative owning graph index (default `0`).
-            is_circular: Whether the walk closes into a cycle (default `False`).
+            id: ASCII identifier bytes for this walk (for example, `b"w0"` or `b"chr_walk_1"`).
+            nodes: 0-based graph-local vertex indices.
+            strands: Optional step orientations (+1 forward, -1 reverse); all +1 when `None`.
+            graph_index: Non-negative owning graph index.
+            is_circular: Whether the walk closes into a cycle.
 
         Raises:
             ValueError: If `nodes` and `strands` differ in length or `graph_index < 0`.
@@ -149,37 +149,38 @@ class Walk(View["Walks"]):
 
     @property
     def nodes(self) -> Types.Int32Array:
-        r"""Zero-copy 1D `int32` view of 0-based graph-local vertex indices visited along this walk."""
+        """Zero-copy view of 0-based graph-local vertex indices visited along this walk."""
         off = int(self._batch.offsets[self._index])
         return self._batch.nodes[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def strands(self) -> Types.Int8Array:
-        r"""Zero-copy 1D `int8` view of traversal orientations (`+1` forward, `-1` reverse) per step."""
+        """Zero-copy view of traversal orientations (+1 forward, -1 reverse) per step."""
         off = int(self._batch.offsets[self._index])
         return self._batch.strands[off : off + int(self._batch.lengths[self._index])]
 
     def __len__(self) -> int:
-        r"""Return the number of oriented vertex steps in this walk."""
+        """Return the number of oriented vertex steps in this walk."""
         return int(self._batch.lengths[self._index])
 
 
 class Walks(RaggedBatch[Walk], KeyedBase):
-    r"""Ragged Structure-of-Arrays (SoA) batch of oriented walks over [`Graphs`][baclib.graph.models.Graphs].
+    """Ragged [Structure of arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA) batch of oriented walks over [`Graphs`][baclib.graph.models.Graphs].
 
     Stores variable-length sequences of 0-based graph-local vertex indices and orientations in flat
-    contiguous NumPy tapes, serving as both the output batch of [`GraphWalker`][baclib.graph.walks.GraphWalker]
-    engines and the scaffold/haplotype path container (`Assemblies.paths`) for GFA `P` and `W` records.
+    contiguous [NumPy](https://numpy.org/) tapes, serving as both the output batch of
+    [`GraphWalker`][baclib.graph.walks.GraphWalker] engines and the scaffold/haplotype path
+    container (`Assemblies.paths`) for [GFA](https://github.com/GFA-spec/GFA-spec) P and W records.
 
     Attributes:
         ids: Fixed-width byte string array of walk identifiers.
-        nodes: Flat 1D `int32` array of 0-based graph-local vertex indices concatenated across walks.
-        strands: Flat 1D `int8` array of step orientations (`+1` forward, `-1` reverse).
-        offsets: 1D `int32` start offsets per walk into `nodes` and `strands`.
-        lengths: 1D `int32` step counts per walk.
-        graph_indices: 1D `uint32` array mapping each walk to its 0-based owning graph index.
-        is_circular: 1D `bool` array indicating closed circular walks (whose final vertex closes
-            back to the first without repeating the start vertex).
+        nodes: Concatenated 0-based graph-local vertex indices across walks.
+        strands: Concatenated step orientations (+1 forward, -1 reverse).
+        offsets: Start offsets per walk into `nodes` and `strands`.
+        lengths: Step counts per walk.
+        graph_indices: 0-based owning graph index per walk.
+        is_circular: Flags indicating closed circular walks (whose final vertex closes back
+            to the first without repeating the start vertex).
 
     Examples:
         Construct a two-walk batch and index by byte identifier:
@@ -226,11 +227,12 @@ class Walks(RaggedBatch[Walk], KeyedBase):
 
 # Abstract GraphWalker Base Class --------------------------------------------------------------------------------------
 class GraphWalker(Tool[Graphs, Walks], ABC):
-    r"""Abstract stateless graph walk-cover engine mapping [`Graphs`][baclib.graph.models.Graphs] to [`Walks`][baclib.graph.walks.Walks].
+    """Abstract stateless graph walk-cover engine mapping [`Graphs`][baclib.graph.models.Graphs] to [`Walks`][baclib.graph.walks.Walks].
 
     All concrete subclasses operate independently on each graph record in a batch (parallelized
-    via Rayon in Rust) and emit graph-local 0-based vertex indices paired with `graph_indices`,
-    so every `GraphWalker` is natively `streamable = True` across `.stream()` and `.to_store()`.
+    via [Rayon](https://github.com/rayon-rs/rayon) in [Rust](https://www.rust-lang.org/)) and
+    emit graph-local 0-based vertex indices paired with `graph_indices`, so every `GraphWalker`
+    supports `.stream()` and `.to_store()`.
     """
 
     type Cover = Literal["edges", "nodes"]
@@ -321,13 +323,14 @@ class NonBranchingWalker(GraphWalker):
     Contracts every non-branching bridge arc $(u \to v)$ satisfying $d^+(u) = 1$ and $d^-(v) = 1$
     (excluding self-conjugate hairpin arcs $u^+ \to u^-$ on bidirected graphs) so every vertex
     belongs to exactly one maximal linear chain or pure isolated circular cycle (`is_circular=True`).
-    In microbial genomics, spelling these walks on compacted de Bruijn graphs produces unitigs,
-    while running on [`Genomes`][baclib.seq.genome.Genomes] extracts maximal collinear operon chains.
+    Spelling these walks on compacted [de Bruijn graphs](https://en.wikipedia.org/wiki/De_Bruijn_graph)
+    produces unitigs, while running on [`Genomes`][baclib.seq.genome.Genomes] extracts maximal
+    collinear operon chains.
 
     Attributes:
         deduplicate_twins: On bidirected graphs ([`Assemblies`][baclib.seq.assembly.Assemblies],
-            [`Genomes`][baclib.seq.genome.Genomes]), keep one canonical representative per
-            reverse-complement twin pair $(W, \overline{W})$ (default `True`).
+            [`Genomes`][baclib.seq.genome.Genomes]), keep one representative per reverse-complement
+            twin pair $(W, \overline{W})$.
 
     Examples:
         ```python
@@ -346,7 +349,8 @@ class NonBranchingWalker(GraphWalker):
     def __call__(self, graphs: Graphs[Any], /) -> Walks:
         r"""Partition all vertices across `graphs` into maximal non-branching walks and pure cycles.
 
-        Runs in $O(V + E)$ time per graph in Rust, parallelized across multi-graph batches.
+        Runs in $O(V + E)$ time per graph in [Rust](https://www.rust-lang.org/), parallelized
+        across multi-graph batches.
 
         Args:
             graphs: Input [`Graphs`][baclib.graph.models.Graphs] batch (directed or bidirected).
@@ -359,30 +363,27 @@ class NonBranchingWalker(GraphWalker):
 
 
 class SafeWalker(GraphWalker):
-    r"""Maximal walk-safe walk enumerator (Hydrostructure / KMP forbidden-subwalk SCC oracle).
+    r"""Maximal walk-safe walk enumerator using macro-arc compaction and a [KMP](https://en.wikipedia.org/wiki/Knuth%E2%80%93Morris%E2%80%93Pratt_algorithm) forbidden-subwalk [SCC](https://en.wikipedia.org/wiki/Strongly_connected_component) oracle.
 
-    Finds every maximal walk $W$ that is guaranteed to appear as a contiguous subwalk of *every*
-    valid covering tour of each strongly connected component, extending safely beyond branching
-    vertices without introducing false chimeric joins across ambiguous repeats.
+    Finds every maximal walk $W$ guaranteed to appear as a contiguous subwalk of every valid
+    covering tour of each strongly connected component, extending safely beyond branching
+    vertices without introducing chimeric joins across ambiguous repeats.
 
-    Mathematical Model:
-        For a candidate macro-arc walk $W = (a_0, \dots, a_{k-1})$ inside a strongly connected
-        component $C$ with required arc set $A_{\text{req}}$, construct the $(|U_C| + k - 1)$-state
-        KMP prefix automaton $C_{\neg W}$ that tracks the longest matched prefix of $W$ and omits
-        the accepting $k$-th transition. Then $W$ is safe if and only if no single strongly
-        connected component of $C_{\neg W}$ covers all arcs in $A_{\text{req}}$. When
-        `close_tips=True`, dead-end sources ($d^- = 0$) and sinks ($d^+ = 0$) within each
-        component are connected through a virtual sentinel vertex so linear boundaries (such as
-        targeted `KL1` / `OCL1` cassette flanks) preserve maximal safe source-to-sink walks.
+    For a candidate macro-arc walk $W = (a_0, \dots, a_{k-1})$ inside an SCC $C$ with required
+    arc set $A_{\text{req}}$, the solver builds the $(|U_C| + k - 1)$-state KMP prefix automaton
+    $C_{\neg W}$ omitting the accepting $k$-th transition; $W$ is safe if and only if no single
+    SCC of $C_{\neg W}$ covers all arcs in $A_{\text{req}}$. When `close_tips=True`, dead-end
+    sources ($d^- = 0$) and sinks ($d^+ = 0$) are joined via a virtual sentinel vertex so
+    linear boundaries (such as targeted KL1/OCL1 cassette flanks) preserve maximal safe
+    source-to-sink walks.
 
     Attributes:
-        cover: Whether tours must cover every directed edge (`"edges"`, default) or every vertex
+        cover: Whether covering tours must cover every directed edge (`"edges"`) or every vertex
             (`"nodes"`, via entry/exit vertex splitting).
-        close_tips: When `True` (default), close dead-end source and sink tips through a virtual
-            sentinel vertex before computing safe walks; when `False`, restrict SCC safety checks
-            to strictly cyclic components and extend non-SCC arcs univocally.
-        deduplicate_twins: Deduplicate reverse-complement twin walks on bidirected graphs
-            (default `True`).
+        close_tips: When `True`, close dead-end source and sink tips through a virtual sentinel
+            vertex before computing safe walks; when `False`, restrict SCC safety checks to
+            strictly cyclic components and extend non-SCC arcs univocally.
+        deduplicate_twins: Deduplicate reverse-complement twin walks on bidirected graphs.
 
     Examples:
         ```python
@@ -401,10 +402,12 @@ class SafeWalker(GraphWalker):
     deduplicate_twins: bool = True
 
     def __call__(self, graphs: Graphs[Any], /) -> Walks:
-        r"""Enumerate all maximal walk-safe walks across every graph in `graphs`.
+        """Enumerate all maximal walk-safe walks across every graph in `graphs`.
 
-        Compacts non-branching chains into macro-arcs before testing KMP-SCC safety, then filters
-        out non-maximal subwalks and deduplicates bidirected twin walks when `deduplicate_twins=True`.
+        Compacts non-branching chains into macro-arcs before testing
+        [KMP](https://en.wikipedia.org/wiki/Knuth%E2%80%93Morris%E2%80%93Pratt_algorithm)-SCC
+        safety, then filters out non-maximal subwalks and deduplicates bidirected twin walks
+        when `deduplicate_twins=True`.
 
         Args:
             graphs: Input [`Graphs`][baclib.graph.models.Graphs] batch (directed or bidirected).
@@ -413,7 +416,7 @@ class SafeWalker(GraphWalker):
             [`Walks`][baclib.graph.walks.Walks] batch of maximal safe walks per graph.
 
         Raises:
-            ValueError: If `cover` is not `"edges"` or `"nodes"`.
+            ValueError: If `cover` is unsupported.
         """
         cover_nodes = self._resolve_cover(self.cover)
         return self._run_walk(
@@ -426,25 +429,24 @@ class SafeWalker(GraphWalker):
 
 
 class EulerianWalker(GraphWalker):
-    r"""Minimum disjoint Eulerian trail decomposer via degree-balancing and Hierholzer's algorithm.
+    r"""Minimum disjoint [Eulerian path](https://en.wikipedia.org/wiki/Eulerian_path) decomposer via degree-balancing and Hierholzer's algorithm.
 
     Decomposes each connected component into the exact minimum number of disjoint trails covering
     every required element once without duplication. On any weakly connected multigraph with
     vertex balance $\Delta(v) = d^+(v) - d^-(v)$, balanced components ($\Delta \equiv 0$) yield a
-    single closed Eulerian tour (`is_circular=True`), while imbalanced components yield exactly
+    single closed Eulerian tour (`is_circular=True`), while imbalanced components yield
     $K = \sum_v \max(\Delta(v), 0)$ open trails (`is_circular=False`) in $O(V + E)$ time.
 
-    Under `cover="nodes"`, complete bipartite transition bicliques (including all de Bruijn /
-    adjoint graphs) are contracted into junction vertices so Hierholzer produces minimum-count
-    vertex-disjoint covers (eulertigs when spelled on compacted assembly graphs), while
-    non-biclique junctions use valid degree-prioritized 1-to-1 matchings so non-existent edges
-    are never traversed.
+    Under `cover="nodes"`, complete bipartite transition bicliques (including
+    [de Bruijn](https://en.wikipedia.org/wiki/De_Bruijn_graph) and adjoint graphs) are contracted
+    into junction vertices so Hierholzer produces minimum-count vertex-disjoint covers (eulertigs
+    when spelled on compacted assembly graphs), while non-biclique junctions use degree-prioritized
+    1-to-1 matchings so non-existent edges are never traversed.
 
     Attributes:
-        cover: Cover every directed edge (`"edges"`, default, classical Hierholzer trail cover)
-            or every vertex (`"nodes"`, vertex-disjoint walk cover).
-        deduplicate_twins: Deduplicate reverse-complement twin walks on bidirected graphs
-            (default `True`).
+        cover: Cover every directed edge (`"edges"`, classical Hierholzer trail cover) or every
+            vertex (`"nodes"`, vertex-disjoint walk cover).
+        deduplicate_twins: Deduplicate reverse-complement twin walks on bidirected graphs.
 
     Examples:
         ```python
@@ -462,7 +464,7 @@ class EulerianWalker(GraphWalker):
     deduplicate_twins: bool = True
 
     def __call__(self, graphs: Graphs[Any], /) -> Walks:
-        r"""Decompose each graph in `graphs` into the minimum number of disjoint Eulerian walks.
+        """Decompose each graph in `graphs` into the minimum number of disjoint [Eulerian](https://en.wikipedia.org/wiki/Eulerian_path) walks.
 
         Args:
             graphs: Input [`Graphs`][baclib.graph.models.Graphs] batch (directed or bidirected).
@@ -472,7 +474,7 @@ class EulerianWalker(GraphWalker):
             vertices (`cover="nodes"`) without repeating covered elements.
 
         Raises:
-            ValueError: If `cover` is not `"edges"` or `"nodes"`.
+            ValueError: If `cover` is unsupported.
         """
         cover_nodes = self._resolve_cover(self.cover)
         return self._run_walk(
@@ -484,33 +486,29 @@ class EulerianWalker(GraphWalker):
 
 
 class PostmanWalker(GraphWalker):
-    r"""Open / Multiple Chinese Postman minimum-cost walk-cover engine.
+    r"""Open/multiple [Chinese postman problem](https://en.wikipedia.org/wiki/Chinese_postman_problem) minimum-cost walk-cover engine.
 
     Extends [`EulerianWalker`][baclib.graph.walks.EulerianWalker] by running generation-stamped
-    bounded Dijkstra shortest-path searches from degree-deficit vertices ($d^- > d^+$, where
-    trails terminate) to degree-surplus vertices ($d^+ > d^-$, where trails start), greedily
-    duplicating bridging paths $P: u \leadsto v$ whenever their total traversal cost satisfies
-
-    $$\sum_{a \in P} c(a) < C_{\text{break}},$$
-
-    reducing the global walk-cover objective $\sum_a \mu(a)\,c(a) + K \cdot C_{\text{break}}$
-    before decomposing the augmented multigraph via Hierholzer's algorithm. On compacted
-    assembly graphs with `cover="nodes"`, passing `node_weights = contig_lengths - (k - 1)`
-    and `break_cost = k - 1` produces greedy matchtigs without leaking sequence assumptions into
-    the graph layer.
+    bounded [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm) searches
+    from degree-deficit vertices ($d^- > d^+$, where trails terminate) to degree-surplus vertices
+    ($d^+ > d^-$, where trails start), greedily duplicating bridging paths $P: u \leadsto v$
+    whenever $\sum_{a \in P} c(a) < C_{\text{break}}$. This reduces the global walk-cover
+    objective $\sum_a \mu(a)\,c(a) + K \cdot C_{\text{break}}$ before decomposing the augmented
+    multigraph via Hierholzer's [Eulerian](https://en.wikipedia.org/wiki/Eulerian_path) algorithm.
+    On compacted assembly graphs with `cover="nodes"`, passing
+    `node_weights = contig_lengths - (k - 1)` and `break_cost = k - 1` produces greedy matchtigs.
 
     Attributes:
-        cover: Cover every directed edge (`"edges"`, default) or every vertex (`"nodes"`).
+        cover: Cover every directed edge (`"edges"`) or every vertex (`"nodes"`).
         break_cost: Optional non-negative penalty $C_{\text{break}}$ incurred when terminating a
-            walk instead of bridging across repeated edges/vertices (`None` defaults to `2` on
-            generic `Graphs`, or to the assembly overlap `k - 1` inside
-            [`WalkSpeller`][baclib.seq.assembly.WalkSpeller]).
-        max_hops: Maximum hop depth explored per bounded Dijkstra search from each deficit pole
-            (default `64`).
-        use_weights: When `True` (default), unpack integer `Edge.WEIGHT` costs under
-            `cover="edges"`; when `False`, use unit edge cost `1`.
-        deduplicate_twins: Maintain skew-symmetric multiplicities and deduplicate reverse-complement
-            twin walks on bidirected graphs (default `True`).
+            walk instead of bridging across repeated edges/vertices (resolves to 2 on generic
+            `Graphs`, or to the assembly overlap `k - 1` inside
+            [`WalkSpeller`][baclib.seq.assembly.WalkSpeller], when `None`).
+        max_hops: Maximum hop depth explored per bounded Dijkstra search from each deficit pole.
+        use_weights: When `True`, unpack integer `Edge.WEIGHT` costs under `cover="edges"`; when
+            `False`, use unit edge cost 1.
+        deduplicate_twins: Maintain skew-symmetric multiplicities and deduplicate
+            reverse-complement twin walks on bidirected graphs.
 
     Examples:
         ```python
@@ -541,25 +539,26 @@ class PostmanWalker(GraphWalker):
         *,
         node_weights: Types.Int32Array | Types.Int64Array | None = None,
     ) -> Walks:
-        r"""Compute a minimum-cost open Chinese Postman walk cover across every graph in `graphs`.
+        """Compute a minimum-cost open [Chinese postman](https://en.wikipedia.org/wiki/Chinese_postman_problem) walk cover across every graph in `graphs`.
 
-        Pairs degree-deficit poles with nearby degree-surplus poles within `(break_cost - 1,
-        max_hops)` using reusable stamp-generation Dijkstra, augments bridging paths symmetrically,
-        and decomposes the resulting multigraph via Hierholzer's algorithm.
+        Pairs degree-deficit poles with nearby degree-surplus poles within
+        `(break_cost - 1, max_hops)` using stamp-generation
+        [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm),
+        augments bridging paths symmetrically, and decomposes the resulting multigraph via
+        Hierholzer's algorithm.
 
         Args:
             graphs: Input [`Graphs`][baclib.graph.models.Graphs] batch (directed or bidirected).
-            node_weights: Optional 1D non-negative integer cost array of length
-                `graphs.total_nodes`. Under `cover="nodes"`, sets per-vertex duplication costs
-                (defaulting to `1`); under `cover="edges"`, adds target-vertex traversal cost on
-                top of edge weights.
+            node_weights: Optional non-negative integer cost array of length `graphs.total_nodes`.
+                Under `cover="nodes"`, sets per-vertex duplication costs (1 when `None`); under
+                `cover="edges"`, adds target-vertex traversal cost on top of edge weights.
 
         Returns:
             [`Walks`][baclib.graph.walks.Walks] batch minimizing total duplicated traversal cost
             plus `break_cost` per open walk.
 
         Raises:
-            ValueError: If `cover` is invalid, `break_cost < 0`, `max_hops < 0`, or
+            ValueError: If `cover` is unsupported, `break_cost < 0`, `max_hops < 0`, or
                 `node_weights` length does not match `graphs.total_nodes`.
         """
         cover_nodes = self._resolve_cover(self.cover)

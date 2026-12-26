@@ -10,7 +10,8 @@ import pytest
 
 from baclib.graph.models import Graphs
 from baclib.interval import Intervals, Strand
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.bacz import BaczWriter
+from baclib.io.store import BatchStore
 from baclib.math.sparse import CSRMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.kmers.seeds import MinimizerSeeder
@@ -221,7 +222,7 @@ class TestPaddedAndTokenizer:
         assert int(direct.values[0, int(direct.lengths[0])]) == len(Alphabet.AMINO) + 1
 
         out_path = tmp_path / "toks.bacz"
-        with BatchWriter(out_path, Padded, row_group_size=1) as w:
+        with BaczWriter(out_path, Padded, row_group_size=1) as w:
             w.write(Padded.empty())
             for chunk in pipe.stream([contigs[:1], contigs[1:]]):
                 w.write(chunk)

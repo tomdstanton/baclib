@@ -1,24 +1,37 @@
 r"""Abstract streaming I/O base classes, format registry, and transparent magic-byte decompression.
 
 This module defines the shared I/O substrate underneath every biological file parser and
-serializer in `baclib`. Microbial genomics repositories routinely mix uncompressed assemblies,
-gzipped GenBank records, and seekable Zstandard sequence archives across local disks, object
-stores, and Unix pipes (`stdin`/`stdout`). Rather than forcing callers to detect compression
-codecs manually or inflate multi-gigabyte files onto scratch disk, `_BaseIO`, `BaseReader`, and
-`BaseWriter` unify four capabilities:
+serializer in baclib. Microbial genomics repositories mix uncompressed assemblies,
+[gzip](https://www.gnu.org/software/gzip/)-compressed
+[GenBank](https://www.ncbi.nlm.nih.gov/genbank/) records, and
+[Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+sequence archives across local disks, object stores, and Unix pipes (stdin/stdout). `_BaseIO`,
+`BaseReader`, and `BaseWriter` unify four capabilities:
 
-- **Format registry & extension mapping** ([`BioFormat`][baclib.io.base.BioFormat]): maps
-  thirteen standard bioinformatics formats (`FASTA`, `FASTQ`, `GENBANK`, `GFF`, `GFA`, `MEME`,
-  `TRANSFAC`, `PAF`, `BED`, `VCF`, `HMM`, `NEWICK`, `TSV`) to their canonical file extensions
-  and auto-registers concrete `BaseReader` / `BaseWriter` subclasses via `__init_subclass__`.
-- **Magic-byte compression dispatch**: identifies `.gz` (`\x1f\x8b`), `.bz2` (`BZh`), `.xz`
-  (`\xfd7zXZ\x00`), and `.zst` (`\x28\xb5\x2f\xfd`) purely from leading stream bytes, even when
-  reading from non-seekable pipes or extensionless paths, using
-  [`PeekableReader`][baclib.io.base.PeekableReader] to preserve lookahead bytes without loss.
+- **Format registry and extension mapping** ([`BioFormat`][baclib.io.base.BioFormat]): maps
+  standard bioinformatics and binary columnar formats ([FASTA](https://en.wikipedia.org/wiki/FASTA_format),
+  [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format), GenBank,
+  [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md),
+  [GFA](https://gfa-spec.github.io/GFA-spec/), [MEME](https://meme-suite.org/),
+  [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC),
+  [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md),
+  [BED](https://samtools.github.io/hts-specs/BEDv1.pdf),
+  [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf), [HMMER](http://hmmer.org/),
+  [Newick](https://en.wikipedia.org/wiki/Newick_format), TSV, and `.bacz`) to their canonical
+  file extensions and auto-registers concrete `BaseReader` and `BaseWriter` subclasses via
+  `__init_subclass__`.
+- **Magic-byte compression dispatch**: identifies `.gz` (`b"\x1f\x8b"`),
+  [bzip2](https://sourceware.org/bzip2/) `.bz2` (`b"BZh"`), [XZ](https://tukaani.org/xz/) `.xz`
+  (`b"\xfd7zXZ\x00"`), and [Zstandard](https://facebook.github.io/zstd/) `.zst`
+  (`b"\x28\xb5\x2f\xfd"`) from leading stream bytes, even on non-seekable pipes or
+  extensionless paths, using [`PeekableReader`][baclib.io.base.PeekableReader] to preserve
+  lookahead bytes.
 - **Bounded-memory streaming**: reads arbitrarily large cohort files in fixed chunks
   ($O(\text{chunk\_size} + \text{batch\_size})$ RAM) via `iter_batches()` and scalar iteration.
 - **Zero-copy bulk loading**: when loading an unread regular file via `BaseReader.load()`,
-  `BaseReader` maps plain files via OS `mmap`, parallel-decompresses seekable `.zst` files via
+  `BaseReader` reads plain files through
+  [memory-mapped](https://en.wikipedia.org/wiki/Memory-mapped_file) I/O, parallel-decompresses
+  seekable `.zst` files via
   [`SeekableZstd.decompress_file`][baclib.io.zstd.SeekableZstd.decompress_file], or borrows
   in-memory `Buffer` objects directly without copying into intermediate Python `bytes`.
 
@@ -45,6 +58,7 @@ Examples:
     ```
 """
 
+import importlib
 import mmap
 import sys
 from abc import ABC, abstractmethod
@@ -61,39 +75,50 @@ from re import escape as re_escape
 from stat import S_ISREG
 from typing import IO, Any, ClassVar, Self, TypeIs, cast, get_args, get_origin
 
-from baclib.io.store import BatchStore
 from baclib.io.zstd import SeekableZstd, SeekableZstdFile
 from baclib.struct import Batch, View
 
 
 class BioFormat(StrEnum):
-    r"""Enumeration of biological file formats managed by [`BioIO`][baclib.io.auto.BioIO].
+    """Enumeration of biological file formats managed by [`BioIO`][baclib.io.auto.BioIO].
 
     Each member identifies a canonical bioinformatics text or binary format and exposes its
     registered file extensions, [`BaseReader`][baclib.io.base.BaseReader] subclass, and
-    optional [`BaseWriter`][baclib.io.base.BaseWriter] subclass. String values are lowercase
-    format names (for example `"fasta"` or `"genbank"`), making `BioFormat` directly usable in
-    CLI options and configuration files.
+    [`BaseWriter`][baclib.io.base.BaseWriter] subclass. String values are lowercase format names
+    (for example `"fasta"` or `"genbank"`), making `BioFormat` directly usable in CLI options
+    and configuration files.
 
     Attributes:
-        FASTA: Unaligned nucleotide or protein sequences (`.fasta`, `.fa`, `.fna`, `.ffn`,
-            `.fas`, `.faa`).
-        FASTQ: Sequencing reads with per-base Phred quality scores (`.fastq`, `.fq`).
-        GENBANK: Annotated bacterial chromosomes and plasmids in INSDC flatfile format
-            (`.gb`, `.gbk`, `.gbff`, `.genbank`). Read-only; serialize via `GFF`.
-        GFF: General Feature Format v3 / GTF genomic annotations with optional embedded
-            `##FASTA` sequences (`.gff`, `.gff3`, `.gtf`).
-        GFA: Graphical Fragment Assembly sequence and link graphs (`.gfa`).
-        MEME: Multiple EM for Motif Elicitation position probability matrices (`.meme`).
-        TRANSFAC: TRANSFAC position frequency / count matrices (`.transfac`, `.tf`, `.pfm`).
-        PAF: Pairwise mApping Format tab-delimited sequence alignments (`.paf`).
-        BED: Browser Extensible Data 0-based half-open genomic intervals (`.bed`).
-        VCF: Variant Call Format single-nucleotide and indel records (`.vcf`).
-        HMM: HMMER3 profile hidden Markov models (`.hmm`).
-        NEWICK: Parenthetic phylogenetic tree strings (`.nwk`, `.newick`, `.nhx`, `.tree`,
-            `.tre`).
+        FASTA: Unaligned nucleotide or protein sequences in
+            [FASTA](https://en.wikipedia.org/wiki/FASTA_format) format (`.fasta`, `.fa`, `.fna`,
+            `.ffn`, `.fas`, `.faa`).
+        FASTQ: Sequencing reads with per-base Phred quality scores in
+            [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) format (`.fastq`, `.fq`).
+        GENBANK: Annotated bacterial chromosomes and plasmids in
+            [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) flatfile format (`.gb`, `.gbk`,
+            `.gbff`, `.genbank`). Read-only; serialize via `BioFormat.GFF`.
+        GFF: [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)
+            or GTF genomic annotations with optional embedded `b"##FASTA"` sequences (`.gff`,
+            `.gff3`, `.gtf`).
+        GFA: [GFA](https://gfa-spec.github.io/GFA-spec/) sequence and link graphs (`.gfa`).
+        MEME: [MEME](https://meme-suite.org/) position probability matrices (`.meme`).
+        TRANSFAC: [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) position frequency / count
+            matrices (`.transfac`, `.tf`, `.pfm`).
+        PAF: [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) tab-delimited sequence
+            alignments (`.paf`).
+        BED: [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) 0-based half-open genomic
+            intervals (`.bed`).
+        VCF: [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) single-nucleotide and indel
+            variant records (`.vcf`).
+        HMM: [HMMER](http://hmmer.org/) profile hidden Markov models (`.hmm`).
+        NEWICK: [Newick](https://en.wikipedia.org/wiki/Newick_format) parenthetic phylogenetic
+            tree strings (`.nwk`, `.newick`, `.nhx`, `.tree`, `.tre`).
         TSV: Tab-separated or custom-delimited columnar tables (`.tsv`, `.tab`). Write-only
             via `BioIO`; serialize any `Batch` with [`TsvWriter`][baclib.io.tsv.TsvWriter].
+        BACZ: Binary columnar `.bacz` v2 archives (`.bacz`) supporting both sequential Row-Group
+            streaming via [`BaczReader`][baclib.io.bacz.BaczReader] /
+            [`BaczWriter`][baclib.io.bacz.BaczWriter] and random access via
+            [`BatchStore`][baclib.io.store.BatchStore].
     """
 
     FASTA = "fasta"
@@ -109,6 +134,7 @@ class BioFormat(StrEnum):
     HMM = "hmm"
     NEWICK = "newick"
     TSV = "tsv"
+    BACZ = "bacz"
 
     @property
     def extensions(self) -> tuple[str, ...]:
@@ -175,12 +201,12 @@ class BioFormat(StrEnum):
 
     @classmethod
     def from_path(cls, filepath: str | Path) -> BioFormat | None:
-        r"""Infer `BioFormat` from a file path's extension, ignoring trailing compression suffixes.
+        """Infer `BioFormat` from a file path's extension, ignoring trailing compression suffixes.
 
         Strips any recognized trailing compression suffix (`.gz`, `.gzip`, `.bz2`, `.bzip2`,
         `.xz`, `.lzma`, `.zst`, `.zstd`) before matching the remaining extension against
-        `_BaseIO.EXT_TO_FORMAT`. Returns `None` for `"-"` (`stdin`/`stdout`), extensionless
-        paths, or unrecognized extensions.
+        `_BaseIO.EXT_TO_FORMAT`. Returns `None` for `"-"` (stdin/stdout), extensionless paths,
+        or unrecognized extensions.
 
         Args:
             filepath: Filesystem path or filename string to inspect.
@@ -217,7 +243,8 @@ class PeekableReader(BufferedIOBase):
     8 KiB format grammar sniffing in a single forward pass.
 
     Examples:
-        Peek at leading bytes of an in-memory FASTA stream without advancing the read cursor:
+        Peek at leading bytes of an in-memory [FASTA](https://en.wikipedia.org/wiki/FASTA_format)
+        stream without advancing the read cursor:
 
         ```python
         from io import BytesIO
@@ -272,21 +299,29 @@ class PeekableReader(BufferedIOBase):
         """Return the logical byte position adjusted for unread lookahead buffer bytes."""
         return int(self._raw.tell()) - len(self._buf)
 
-    def peek(self, size: int = 8192) -> bytes:
-        r"""Return up to `size` upcoming bytes without advancing the logical stream position.
+    def _is_seekable_raw(self) -> bool:
+        return bool(hasattr(self._raw, "seekable") and self._raw.seekable())
 
-        Reads from the underlying stream only until at least `max(size, 1)` bytes are buffered
-        or EOF is reached.
+    def peek(self, size: int = 8192) -> bytes:
+        """Return up to `size` upcoming bytes without advancing the logical stream position.
+
+        On seekable streams, buffers up to `max(size, 1)` bytes or until EOF. On non-seekable
+        streams (pipes, sockets, stdin, or streaming decompressors), returns immediately once at
+        least `min(size, 8)` bytes are available so live IPC streams never stall waiting for
+        8 KiB of read-ahead.
 
         Args:
-            size: Minimum number of lookahead bytes requested (default `8192`).
+            size: Minimum number of lookahead bytes requested.
 
         Returns:
-            Byte slice of length `<= max(size, 1)` (shorter only at EOF).
+            Byte slice of at most `max(size, 1)` bytes.
         """
         target = max(int(size), 1)
-        while len(self._buf) < target:
-            chunk = self._raw.read(max(target - len(self._buf), 8192))
+        min_need = target if self._is_seekable_raw() else min(target, 8)
+        while len(self._buf) < min_need:
+            req = max(target - len(self._buf), 8192)
+            read1 = getattr(self._raw, "read1", None)
+            chunk = read1(req) if callable(read1) else self._raw.read(req)
             if not chunk:
                 break
             self._buf.extend(chunk)
@@ -314,6 +349,14 @@ class PeekableReader(BufferedIOBase):
             out = bytes(self._buf[:size])
             del self._buf[:size]
             return out
+        if not self._is_seekable_raw():
+            if self._buf:
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+            read1 = getattr(self._raw, "read1", None)
+            chunk = read1(size) if callable(read1) else self._raw.read(size)
+            return chunk if isinstance(chunk, bytes) else bytes(chunk)
         parts: list[bytes] = []
         rem = size
         if self._buf:
@@ -358,7 +401,7 @@ class PeekableReader(BufferedIOBase):
             b: Writable PEP 688 byte buffer (such as `bytearray` or writable `memoryview`).
 
         Returns:
-            Number of bytes copied into `b` (`0` at EOF).
+            Number of bytes copied into `b` (0 at EOF).
         """
         mv = memoryview(b).cast("B")
         data = self.read(len(mv))
@@ -386,16 +429,20 @@ class _BaseIO:
     extraction, and registration into the central `_READER_REGISTRY` / `_WRITER_REGISTRY`
     tables via `__init_subclass__`. Compression codecs are normalized to four canonical keys
     (`"gz"`, `"bz2"`, `"xz"`, `"zst"`), with `.zst` routed through
-    [`SeekableZstd`][baclib.io.zstd.SeekableZstd] so multi-frame Zstandard files support
-    parallel decompression and $O(\log F)$ random access.
+    [`SeekableZstd`][baclib.io.zstd.SeekableZstd] so multi-frame
+    [Zstandard](https://facebook.github.io/zstd/) files support parallel decompression and
+    $O(\log F)$ random access.
 
     Attributes:
         FORMAT_EXTENSIONS: Mapping from each [`BioFormat`][baclib.io.base.BioFormat] to its
             canonical lowercase filename extensions (without leading dots).
         EXT_TO_FORMAT: Reverse lookup table mapping lowercase extensions to `BioFormat`.
-        MAGIC_GZIP: Leading 2-byte gzip magic header (`b"\x1f\x8b"`).
-        MAGIC_BZIP2: Leading 3-byte bzip2 magic header (`b"BZh"`).
-        MAGIC_XZ: Leading 6-byte XZ magic header (`b"\xfd7zXZ\x00"`).
+        MAGIC_GZIP: Leading 2-byte [gzip](https://www.gnu.org/software/gzip/) magic header
+            (`b"\x1f\x8b"`).
+        MAGIC_BZIP2: Leading 3-byte [bzip2](https://sourceware.org/bzip2/) magic header
+            (`b"BZh"`).
+        MAGIC_XZ: Leading 6-byte [XZ](https://tukaani.org/xz/) magic header
+            (`b"\xfd7zXZ\x00"`).
         MAGIC_ZSTD: Leading 4-byte Zstandard frame magic (`b"\x28\xb5\x2f\xfd"`).
     """
 
@@ -419,6 +466,7 @@ class _BaseIO:
         BioFormat.HMM: ("hmm",),
         BioFormat.NEWICK: ("nwk", "newick", "nhx", "tree", "tre"),
         BioFormat.TSV: ("tsv", "tab"),
+        BioFormat.BACZ: ("bacz",),
     }
     EXT_TO_FORMAT: ClassVar[dict[str, BioFormat]] = {
         ext: fmt for fmt, exts in FORMAT_EXTENSIONS.items() for ext in exts
@@ -513,7 +561,7 @@ class _BaseIO:
 
     @classmethod
     def normalize_compression(cls, compression: str | None) -> str | None:
-        r"""Normalize a compression specifier to canonical short form (`'gz'`, `'bz2'`, `'xz'`, `'zst'`, or `None`).
+        """Normalize a compression specifier to canonical short form (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or `None`).
 
         Args:
             compression: Compression codec name or suffix (for example `".gzip"`, `"zstd"`,
@@ -592,7 +640,7 @@ class _BaseIO:
         *,
         compression: str | None = None,
     ) -> tuple[IO[bytes], bool]:
-        r"""Open a writable binary stream for a path, `stdout` (`'-'`), or existing handle.
+        """Open a writable binary stream for a path, stdout (`"-"`), or existing handle.
 
         When `dest` is a filesystem path and `compression` is `None`, compression is inferred
         from any trailing `.gz`, `.bz2`, `.xz`, or `.zst` suffix. Explicit `compression` always
@@ -601,13 +649,13 @@ class _BaseIO:
         Args:
             dest: Destination filesystem path, `"-"` for `sys.stdout.buffer`, or an open
                 writable binary handle.
-            compression: Optional explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`,
-                or `None`).
+            compression: Explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or
+                `None`).
 
         Returns:
             Tuple `(handle, close_on_exit)` indicating the opened writable binary stream and
-            whether the caller owns closing it (set `False` for raw `stdout` or caller-owned
-            handles without a newly added compressor wrapper).
+            whether the caller owns closing it (`False` for raw stdout or caller-owned handles
+            without a newly added compressor wrapper).
         """
         explicit_comp = cls.normalize_compression(compression)
         if isinstance(dest, (str, Path)):
@@ -628,8 +676,10 @@ class _BaseIO:
     def detect_compression(cls, header: bytes) -> str | None:
         r"""Identify compression codec strictly from leading magic bytes.
 
-        Checks gzip (`\x1f\x8b`), Zstandard (`\x28\xb5\x2f\xfd`), bzip2 (`BZh`), and XZ
-        (`\xfd7zXZ\x00`) signatures in at most 6 leading bytes.
+        Checks [gzip](https://www.gnu.org/software/gzip/) (`b"\x1f\x8b"`),
+        [Zstandard](https://facebook.github.io/zstd/) (`b"\x28\xb5\x2f\xfd"`),
+        [bzip2](https://sourceware.org/bzip2/) (`b"BZh"`), and [XZ](https://tukaani.org/xz/)
+        (`b"\xfd7zXZ\x00"`) signatures in at most 6 leading bytes.
 
         Args:
             header: Leading byte slice (up to 6 bytes) peeked from a stream or buffer.
@@ -649,10 +699,13 @@ class _BaseIO:
 
     @classmethod
     def wrap_decompressor(cls, handle: IO[bytes] | BufferedIOBase | RawIOBase) -> PeekableReader:
-        r"""Wrap `handle` in a `PeekableReader`, layering decompressors whenever magic bytes match.
+        """Wrap `handle` in a `PeekableReader`, layering decompressors whenever magic bytes match.
 
-        Peeks up to 6 bytes per layer and recursively wraps matching gzip, bzip2, XZ, or
-        Seekable Zstandard decompressors (up to 4 nested layers) without losing lookahead bytes.
+        Peeks up to 6 bytes per layer and recursively wraps matching
+        [gzip](https://www.gnu.org/software/gzip/), [bzip2](https://sourceware.org/bzip2/),
+        [XZ](https://tukaani.org/xz/), or
+        [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+        decompressors (up to 4 nested layers) without losing lookahead bytes.
 
         Args:
             handle: Readable binary stream (compressed or plain, seekable or non-seekable).
@@ -720,13 +773,16 @@ class _BaseIO:
 
 
 class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
-    r"""Abstract base class for chunked binary stream readers and Structure-of-Arrays batch loaders.
+    r"""Abstract base class for chunked binary stream readers and [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) batch loaders.
 
     Concrete subclasses (such as [`FastaReader`][baclib.io.fasta.FastaReader]) declare `_FORMAT`
     and implement `_iter_records()`, and may override `sniff()`, `iter_batches()`, and `load()`
-    to dispatch directly to Rust SIMD batch parsers. Unread regular files opened with
-    [`from_file`][baclib.io.base.BaseReader.from_file] automatically take a zero-copy `mmap`
-    path (or Rayon-parallel decompression for seekable `.zst` files) during bulk `load()`.
+    to dispatch directly to [Rust](https://www.rust-lang.org/)
+    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) batch parsers. Unread
+    regular files opened with [`from_file`][baclib.io.base.BaseReader.from_file] automatically
+    take a zero-copy [memory-mapped](https://en.wikipedia.org/wiki/Memory-mapped_file) path (or
+    [Rayon](https://github.com/rayon-rs/rayon)-parallel decompression for seekable `.zst` files)
+    during bulk `load()`.
 
     Examples:
         Read records either as a single contiguous `Batch` or in bounded streaming chunks:
@@ -760,8 +816,7 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
 
         Args:
             handle: Open readable binary stream positioned at the start of the payload.
-            chunk_size: Read buffer size in bytes for chunked streaming iteration (default
-                4 MiB).
+            chunk_size: Read buffer size in bytes for chunked streaming iteration.
         """
         self._handle = handle
         self._chunk_size = chunk_size
@@ -811,7 +866,7 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         return inst
 
     def _read_all_bytes(self) -> Buffer:
-        """Return the entire remaining payload as a zero-copy `Buffer` (`mmap`, `raw_bytes`, or `bytes`)."""
+        """Return the entire remaining payload as a zero-copy `Buffer` (`mmap.mmap`, `_raw_bytes`, or `bytes`)."""
         if self._raw_bytes is not None and isinstance(self._handle, BytesIO) and self._handle.tell() == 0:
             raw = self._raw_bytes
             self._handle.seek(memoryview(raw).nbytes)
@@ -882,7 +937,7 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         return self
 
     def __exit__(self, *_: object) -> None:
-        """Exit the context manager and close any `mmap` view and underlying stream."""
+        """Exit the context manager and close any [memory-mapped](https://en.wikipedia.org/wiki/Memory-mapped_file) view and underlying stream."""
         self.close()
 
     @property
@@ -891,7 +946,7 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         return bool(getattr(self._handle, "closed", False))
 
     def close(self) -> None:
-        """Release any memory-mapped view and close the underlying binary stream."""
+        """Release any [memory-mapped](https://en.wikipedia.org/wiki/Memory-mapped_file) view and close the underlying binary stream."""
         if self._mmap is not None:
             mm = self._mmap
             self._mmap = None
@@ -918,21 +973,21 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         """Stateful generator yielding scalar view records across chunk boundaries."""
 
     def iter_batches(self, batch_size: int = 4096) -> Iterator[B]:
-        r"""Stream contiguous Structure-of-Arrays `Batch` chunks of up to `batch_size` records.
+        r"""Stream contiguous [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch` chunks of at most `batch_size` records.
 
         Keeps peak memory proportional to `batch_size` ($O(\text{batch\_size})$ RAM) rather than
         total file size, allowing cohort-scale streaming into downstream
-        [`Tool`][baclib.pipeline.Tool] pipelines or [`BatchWriter`][baclib.io.store.BatchWriter]
+        [`Tool`][baclib.pipeline.Tool] pipelines or [`BaczWriter`][baclib.io.bacz.BaczWriter]
         stores.
 
         Args:
-            batch_size: Maximum number of records per yielded `Batch` (must be `>= 1`).
+            batch_size: Maximum number of records per yielded `Batch` (at least 1).
 
         Yields:
-            Contiguous Structure-of-Arrays `Batch` instances of length `<= batch_size`.
+            Contiguous Structure of Arrays `Batch` instances of at most `batch_size` records.
 
         Raises:
-            ValueError: If `batch_size < 1`.
+            ValueError: If `batch_size` is less than 1.
             TypeError: If the subclass neither parameterizes `BaseReader[T, B]` nor overrides
                 `iter_batches()`.
         """
@@ -948,11 +1003,12 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         """Load remaining records from the stream into a single contiguous `Batch`.
 
         Args:
-            limit: Optional maximum number of records to read. When `None`, reads until EOF;
-                when `<= 0`, returns an empty `Batch`.
+            limit: Maximum number of records to read. When `None`, reads until EOF; non-positive
+                values return an empty `Batch`.
 
         Returns:
-            Contiguous Structure-of-Arrays `Batch` containing the loaded records.
+            Contiguous [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch`
+            containing the loaded records.
 
         Raises:
             TypeError: If the subclass neither parameterizes `BaseReader[T, B]` nor overrides
@@ -970,13 +1026,15 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
 
     Concrete subclasses declare `_FORMAT` and implement `_format_scalar()`, and may also
     implement `_header()` for one-time header emission and `_format_batch_buffer()` for
-    zero-copy Rust SIMD batch serialization. File outputs opened through
-    [`from_file`][baclib.io.base.BaseWriter.from_file] or
+    zero-copy [Rust](https://www.rust-lang.org/)
+    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) batch serialization.
+    File outputs opened through [`from_file`][baclib.io.base.BaseWriter.from_file] or
     [`to_file`][baclib.io.base.BaseWriter.to_file] automatically apply `.gz`, `.bz2`, `.xz`, or
     seekable `.zst` compression based on the destination suffix.
 
     Examples:
-        Serialize a `Seqs` batch to FASTA bytes via `FastaWriter`:
+        Serialize a `Seqs` batch to [FASTA](https://en.wikipedia.org/wiki/FASTA_format) bytes via
+        `FastaWriter`:
 
         ```python
         from baclib.io.fasta import FastaWriter
@@ -1016,14 +1074,16 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         """Construct a writer backed by an in-memory `BytesIO` buffer.
 
         Args:
-            buf: Optional existing `BytesIO` buffer to append into. Allocates a fresh buffer
-                when `None`.
+            buf: Existing `BytesIO` buffer to append into, or `None` to allocate a fresh buffer.
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:
             Initialized writer targeting the in-memory `BytesIO` buffer.
         """
-        return cls(buf if buf is not None else BytesIO(), **kwargs)
+        target = buf if buf is not None else BytesIO()
+        writer = cls(target, **kwargs)
+        writer._close_handle = False
+        return writer
 
     @classmethod
     def from_file(
@@ -1033,17 +1093,17 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         compression: str | None = None,
         **kwargs: Any,
     ) -> Self:
-        """Open a plain file, compressed file, `stdout` (`'-'`), or binary stream for writing.
+        """Open a plain file, compressed file, stdout (`"-"`), or binary stream for writing.
 
-        Routes through `open_output_stream`,
-        automatically wrapping `.gz`, `.bz2`, `.xz`, or Seekable Zstandard (`.zst`) compressors
-        from the filename suffix or explicit `compression` override while accepting arbitrary
-        destination paths and `"-"` (`stdout`).
+        Routes through `open_output_stream`, automatically wrapping `.gz`, `.bz2`, `.xz`, or
+        [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+        (`.zst`) compressors from the filename suffix or explicit `compression` override while
+        accepting arbitrary destination paths and `"-"` (stdout).
 
         Args:
-            filepath: Destination file path, `"-"` for `stdout`, or open writable binary handle.
-            compression: Optional explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`,
-                or `None`). Overrides any extension-derived codec.
+            filepath: Destination file path, `"-"` for stdout, or open writable binary handle.
+            compression: Explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or
+                `None`), overriding any extension-derived codec.
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:
@@ -1077,7 +1137,7 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         return bool(getattr(self._handle, "closed", False))
 
     def close(self) -> None:
-        """Close owned output streams or flush borrowed streams such as `stdout`."""
+        """Close owned output streams or flush borrowed streams such as stdout."""
         if self._close_handle:
             self._handle.close()
         else:
@@ -1105,15 +1165,15 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         """Format a single scalar view record as `bytes` (including trailing newline)."""
 
     def _format_scalar_buffer(self, item: T) -> Buffer:
-        """Format a single scalar view record as a `Buffer` when backed by Rust `BlBuf`."""
+        """Format a single scalar view record as a zero-copy `Buffer` when backed by [Rust](https://www.rust-lang.org/)."""
         return self._format_scalar(item)
 
     def _format_batch(self, batch: B) -> bytes:
-        """Format a Structure-of-Arrays `Batch` of records as `bytes`."""
+        """Format a [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch` of records as `bytes`."""
         return b"".join(self._format_scalar(item) for item in batch)
 
     def _format_batch_buffer(self, batch: B) -> Buffer:
-        """Format a Structure-of-Arrays `Batch` as a zero-copy `Buffer` when backed by Rust `BlBuf`."""
+        """Format a [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch` as a zero-copy `Buffer` when backed by [Rust](https://www.rust-lang.org/)."""
         return self._format_batch(batch)
 
     def _is_batch(self, data: object) -> TypeIs[B]:
@@ -1122,14 +1182,16 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
     def _is_scalar(self, data: object) -> TypeIs[T]:
         return isinstance(data, type(self)._scalar_cls or View)
 
-    def write(self, data: T | B | Iterable[T]) -> int:
-        """Write a scalar record, a `Batch`, or an iterable of records to the stream.
+    def write(self, data: T | B | Iterable[T | B]) -> int:
+        """Write a scalar record, a `Batch`, or an iterable of records or batches to the stream.
 
         Emits the format header once on the first call if `_header()` is non-empty, then
-        dispatches `Batch` inputs to the vectorized zero-copy `_format_batch_buffer()` path.
+        dispatches `Batch` inputs to the vectorized zero-copy `_format_batch_buffer()` path and
+        streams iterables of `Batch` chunks one chunk at a time in bounded RAM.
 
         Args:
-            data: Single scalar `View` record, full `Batch`, or iterable of scalar records.
+            data: Single scalar `View` record, full `Batch`, or iterable of scalar records or
+                `Batch` chunks.
 
         Returns:
             Total number of bytes written to the underlying stream in this call.
@@ -1145,7 +1207,18 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         elif self._is_scalar(data):
             payload = self._format_scalar_buffer(data)
         else:
-            payload = b"".join(self._format_scalar(item) for item in data)
+            it = iter(data)
+            first = next(it, None)
+            if first is None:
+                return written
+            if self._is_batch(first):
+                written += self.write(first)
+                for chunk in it:
+                    written += self.write(chunk)
+                return written
+            chunks: list[bytes] = [bytes(self._format_scalar_buffer(first))]
+            chunks.extend(self._format_scalar(cast(T, item)) for item in it)
+            payload = b"".join(chunks)
 
         if memoryview(payload).nbytes > 0:
             written += self._handle.write(payload)
@@ -1154,28 +1227,28 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
     @classmethod
     def to_bytes(
         cls,
-        data: T | B | Iterable[T],
+        data: T | B | Iterable[T | B],
         **kwargs: Any,
     ) -> bytes:
-        """Serialize a scalar record, `Batch`, or iterable of records directly to `bytes`.
+        """Serialize a scalar record, `Batch`, or iterable of records/batches directly to `bytes`.
 
         Args:
-            data: Record, `Batch`, or iterable of records to serialize.
+            data: Record, `Batch`, or iterable of records or batches to serialize.
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:
             Serialized payload as a `bytes` object.
         """
         buf = BytesIO()
-        writer = cls(buf, **kwargs)
-        writer.write(data)
+        with cls.from_bytes(buf, **kwargs) as writer:
+            writer.write(data)
         return buf.getvalue()
 
     @classmethod
     def to_file(
         cls,
         filepath: str | Path,
-        data: T | B | Iterable[T],
+        data: T | B | Iterable[T | B],
         *,
         compression: str | None = None,
         **kwargs: Any,
@@ -1183,11 +1256,11 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         """Serialize a scalar record, `Batch`, or iterable of records to a plain or compressed file.
 
         Args:
-            filepath: Output file path or `"-"` (`stdout`). Compression is inferred
-                automatically from `.gz`, `.bz2`, `.xz`, or `.zst` suffix unless overridden.
-            data: Record, `Batch`, or iterable of records to serialize.
-            compression: Optional explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`,
-                or `None`).
+            filepath: Output file path or `"-"` (stdout). Compression is inferred automatically
+                from `.gz`, `.bz2`, `.xz`, or `.zst` suffix unless overridden.
+            data: Record, `Batch`, or iterable of records or batches to serialize.
+            compression: Explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or
+                `None`).
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:
@@ -1200,42 +1273,46 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
     @classmethod
     def from_store(
         cls,
-        source: str | Path | BatchStore[Any],
+        source: str | Path | Any,
         dest: str | Path | IO[bytes] | BufferedIOBase | RawIOBase,
         *,
         compression: str | None = None,
         **kwargs: Any,
     ) -> int:
-        r"""Stream batches from a seekable `.bacz` `BatchStore` directly through this writer.
+        """Stream batches from a `.bacz` archive or open `BatchStore` directly through this writer.
 
-        Reads Row Groups sequentially in bounded memory via `store.iter_batches()` and writes
-        them to `dest` (supporting filesystem paths, `"-"` for `stdout`, open binary streams,
-        and transparent `.gz`/`.bz2`/`.xz`/`.zst` compression). When the store contains zero
-        rows, invokes `writer.write(store.to_batch())` once so format headers are still emitted.
+        Reads Row Groups sequentially in bounded memory and writes them to `dest` (supporting
+        filesystem paths, `"-"` for stdout, open binary streams, and transparent
+        `.gz`/`.bz2`/`.xz`/`.zst` compression). When the source contains zero rows, writes the
+        empty `Batch` once so format headers are still emitted.
 
         Args:
             source: Path to a `.bacz` archive or an already-open
                 [`BatchStore`][baclib.io.store.BatchStore] (borrowed without closing).
-            dest: Destination file path, `"-"` (`stdout`), or open writable binary stream.
-            compression: Optional explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`,
-                or `None`).
+            dest: Destination file path, `"-"` (stdout), or open writable binary stream.
+            compression: Explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or
+                `None`).
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:
             Total number of bytes written to `dest`.
         """
-        owned = not isinstance(source, BatchStore)
-        store = BatchStore.open(source) if owned else source
-        try:
-            total = 0
-            wrote_any = False
-            with cls.from_file(dest, compression=compression, **kwargs) as writer:
-                for chunk in store.iter_batches():
+        total = 0
+        wrote_any = False
+        with cls.from_file(dest, compression=compression, **kwargs) as writer:
+            if isinstance(source, (str, Path)):
+                if BioFormat.BACZ not in _BaseIO._READER_REGISTRY:
+                    importlib.import_module("baclib.io.bacz")
+                with BioFormat.BACZ.reader_cls.from_file(source) as rdr:
+                    for chunk in cast(Any, rdr).iter_batches(batch_size=None):
+                        wrote_any = True
+                        total += writer.write(chunk)
+                    if not wrote_any:
+                        total += writer.write(rdr.load(limit=0))
+            else:
+                for chunk in source.iter_batches():
                     wrote_any = True
                     total += writer.write(chunk)
                 if not wrote_any:
-                    total += writer.write(store.to_batch())
-            return total
-        finally:
-            if owned:
-                store.close()
+                    total += writer.write(source.to_batch())
+        return total

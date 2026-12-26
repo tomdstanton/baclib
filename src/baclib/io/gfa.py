@@ -1,9 +1,9 @@
-r"""Graphical Fragment Assembly (`GFA` v1.0 / v1.1) streaming readers and writers for `Assemblies`.
+r"""Graphical Fragment Assembly ([GFA](https://gfa-spec.github.io/GFA-spec/) v1.0/v1.1) streaming readers and writers for `Assemblies`.
 
-GFA v1 is the standard tab-delimited assembly graph format emitted by microbial de Bruijn
-and overlap-layout-consensus assemblers (e.g., Unicycler, Flye, SPAdes, Bifrost) and
-visualized in Bandage to represent unitig sequences, circular plasmids, repeat tangles, and
-colored pangenome graphs.
+GFA v1 is the standard tab-delimited assembly graph format emitted by microbial
+[de Bruijn](https://en.wikipedia.org/wiki/De_Bruijn_graph) and overlap-layout-consensus
+assemblers to represent unitig sequences, circular plasmids, repeat tangles, and colored
+pangenome graphs.
 
 Record & bidirected graph conventions:
     - **`H` (Header)**: Declares GFA version (`VN:Z:1.0` / `VN:Z:1.1`). A subsequent `H` line
@@ -14,12 +14,13 @@ Record & bidirected graph conventions:
       omitted), alongside optional `LN:i:` (length), `KC:i:` ($k$-mer count), `dp:f:` (read
       depth), and `CL:Z:` (colored de Bruijn graph color-class membership into
       [`CSRMatrix`][baclib.math.sparse.CSRMatrix]).
-    - **`L` (Link)**: Encodes bidirected `+/-` overlap edges between segment ends with CIGAR
-      overlaps (e.g., `0M` for blunt/adjacent unitigs or `31M` for $k$-mer overlaps). When
-      `expand_twins=True` (default), [`GfaReader`][baclib.io.gfa.GfaReader] adds the canonical
+    - **`L` (Link)**: Encodes bidirected `+/-` overlap edges between segment ends with
+      [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) overlaps (for
+      example, `0M` for blunt/adjacent unitigs or `31M` for $k$-mer overlaps). When
+      `expand_twins=True`, [`GfaReader`][baclib.io.gfa.GfaReader] adds the canonical
       reverse-complement twin edge $(v, \neg s_2) \to (u, \neg s_1)$ for each link
       $(u, s_1) \to (v, s_2)$; [`GfaWriter`][baclib.io.gfa.GfaWriter] deduplicates twin edges
-      by default (`deduplicate_twins=True`).
+      when `deduplicate_twins=True`.
     - **`P` / `W` (Paths & Walks)**: GFA v1.0 `P` paths and GFA v1.1 `W` walks are loaded into
       [`Walks`][baclib.graph.walks.Walks].
 
@@ -62,26 +63,28 @@ from baclib.types import Types
 
 
 class _BaseGfaIO:
-    """Shared `BioFormat.GFA` format binding for GFA readers and writers."""
+    """Shared `BioFormat.GFA` format binding for [GFA](https://gfa-spec.github.io/GFA-spec/) readers and writers."""
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.GFA
     __slots__ = ()
 
 
 class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
-    r"""Rust-accelerated GFA v1.0 / v1.1 stream iterator and `Assemblies` batch loader.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [GFA](https://gfa-spec.github.io/GFA-spec/) v1.0/v1.1 stream iterator and `Assemblies` batch loader.
 
-    Parses `H`, `S`, `L`, `P`, and `W` records in Rust into CSR-backed
+    Parses `H`, `S`, `L`, `P`, and `W` records in Rust into
+    [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))-backed
     [`Assemblies`][baclib.seq.assembly.Assemblies] batches (or scalar
     [`Assembly`][baclib.seq.assembly.Assembly] graph views), extracting segment metadata
-    (`LN:i:`, `KC:i:`, `dp:f:`), colored unitig classes (`CL:Z:`), link CIGAR overlaps, and
+    (`LN:i:`, `KC:i:`, `dp:f:`), colored unitig classes (`CL:Z:`), link
+    [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) overlaps, and
     contig paths/walks.
 
-    Concatenated GFA streams separated by new `H\t` headers after body records are
+    Concatenated GFA streams separated by new `b"H\t"` headers after body records are
     automatically split into individual graphs within the returned `Assemblies` batch.
 
     Examples:
-        Parse a circular single-contig plasmid graph (`s1+ -> s1+`) without twin expansion:
+        Parse a circular single-contig plasmid graph (s1+ -> s1+) without twin expansion:
 
         ```python
         from baclib.io.gfa import GfaReader
@@ -103,13 +106,13 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
         expand_twins: bool = True,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        r"""Initialize the stateful GFA stream reader.
+        r"""Initialize the stateful [GFA](https://gfa-spec.github.io/GFA-spec/) stream reader.
 
         Args:
             handle: Open binary stream yielding uncompressed GFA v1.0/v1.1 bytes.
-            uppercase: When `True`, normalize `S` segment sequences to uppercase ASCII.
-            expand_twins: When `True`, insert the canonical reverse-complement twin edge
-                for every `L` link so bidirectional traversals see symmetric adjacency.
+            uppercase: Normalize `S` segment sequences to uppercase ASCII.
+            expand_twins: Insert the canonical reverse-complement twin edge for every `L` link
+                so bidirectional traversals see symmetric adjacency.
             chunk_size: Read buffer size in bytes for streaming chunk reads.
         """
         self._uppercase = bool(uppercase)
@@ -118,14 +121,14 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes begin with a valid GFA v1 record tag.
+        r"""Check whether leading uncompressed bytes begin with a valid [GFA](https://gfa-spec.github.io/GFA-spec/) v1 record tag.
 
         Args:
             peek: Leading uncompressed byte slice sampled from the input stream.
 
         Returns:
-            `True` when the first non-empty, non-comment line begins with `H\t`, `S\t`,
-            `L\t`, `P\t`, `W\t`, `C\t`, or `J\t`.
+            `True` when the first non-empty, non-comment line begins with `b"H\t"`, `b"S\t"`,
+            `b"L\t"`, `b"P\t"`, `b"W\t"`, `b"C\t"`, or `b"J\t"`.
         """
         for raw_ln in peek.splitlines()[:32]:
             ln = raw_ln.lstrip(b" \r")
@@ -290,23 +293,23 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
         expand_twins: bool = True,
         limit: int | None = None,
     ) -> Assemblies:
-        r"""Parse an in-memory GFA v1.0 / v1.1 byte buffer into an `Assemblies` batch.
+        r"""Parse an in-memory [GFA](https://gfa-spec.github.io/GFA-spec/) v1.0/v1.1 byte buffer into an `Assemblies` batch.
 
         Args:
             raw: Uncompressed GFA byte buffer containing one or more graphs (multi-graph
-                buffers are split on subsequent `H\t` headers after body records).
-            uppercase: When `True`, normalize segment sequences to uppercase.
-            expand_twins: When `True`, expand each `L` link with its reverse-complement twin.
-            limit: Maximum number of assembly graphs to parse, or `None` to parse all graphs.
+                buffers are split on subsequent `b"H\t"` headers after body records).
+            uppercase: Normalize segment sequences to uppercase.
+            expand_twins: Expand each `L` link with its reverse-complement twin.
+            limit: Maximum number of assembly graphs to parse (`None` parses all graphs).
 
         Returns:
-            Contiguous [`Assemblies`][baclib.seq.assembly.Assemblies] Structure-of-Arrays
-            batch.
+            Contiguous [`Assemblies`][baclib.seq.assembly.Assemblies] batch.
 
         Raises:
             ValueError: If an `L` link references an unknown segment identifier, carries a
-                malformed CIGAR overlap string, or a `P`/`W` record references an unknown
-                segment or malformed walk step.
+                malformed [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
+                overlap string, or a `P`/`W` record references an unknown segment or malformed
+                walk step.
 
         Examples:
             Parse two concatenated GFA graphs into a single `Assemblies` batch:
@@ -348,17 +351,18 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
                 yield parsed[0] if len(parsed) > 0 else Assembly()
 
     def load(self, limit: int | None = None) -> Assemblies:
-        r"""Load the GFA stream into a contiguous `Assemblies` batch.
+        r"""Load the [GFA](https://gfa-spec.github.io/GFA-spec/) stream into a contiguous `Assemblies` batch.
 
         Args:
-            limit: Maximum number of assembly graphs to load, or `None` to load all graphs.
+            limit: Maximum number of assembly graphs to load (`None` loads all graphs).
 
         Returns:
             Contiguous [`Assemblies`][baclib.seq.assembly.Assemblies] batch.
 
         Raises:
             ValueError: If any graph block contains unknown segment references or malformed
-                link CIGAR / path records.
+                link [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
+                or path records.
         """
         if limit is not None and limit <= 0:
             return Assemblies.empty()
@@ -372,13 +376,13 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
 
 
 class GfaWriter(_BaseGfaIO, BaseWriter[Assembly, Assemblies]):
-    r"""Rust-accelerated GFA v1.0 / v1.1 stream writer and `Assemblies` serializer.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [GFA](https://gfa-spec.github.io/GFA-spec/) v1.0/v1.1 stream writer and `Assemblies` serializer.
 
     Serializes each [`Assembly`][baclib.seq.assembly.Assembly] in an
     [`Assemblies`][baclib.seq.assembly.Assemblies] batch as an `H` header followed by `S`
     segments (with `LN:i:`, `KC:i:`, `dp:f:`, and optional `CL:Z:` color tags), `L` bidirected
-    overlap links (deduplicating symmetric reverse-complement twins by default), and `P` paths
-    (or GFA v1.1 `W` walks when `write_walks=True`).
+    overlap links (deduplicating symmetric reverse-complement twins when `deduplicate_twins=True`),
+    and `P` paths (or GFA v1.1 `W` walks when `write_walks=True`).
 
     Examples:
         Serialize an `Assemblies` graph built from contigs into GFA v1.1 bytes:
@@ -405,16 +409,15 @@ class GfaWriter(_BaseGfaIO, BaseWriter[Assembly, Assemblies]):
         deduplicate_twins: bool = True,
         write_walks: bool = False,
     ) -> None:
-        r"""Initialize the stateful GFA stream writer.
+        r"""Initialize the stateful [GFA](https://gfa-spec.github.io/GFA-spec/) stream writer.
 
         Args:
             handle: Open writable binary stream for formatted GFA output.
-            version: GFA header version tag written in `H\tVN:Z:<version>` (defaults to
-                `b"1.1"`).
-            deduplicate_twins: When `True`, emit only one canonical `L` record for each
-                symmetric pair of reverse-complement twin edges.
-            write_walks: When `True`, serialize [`Walks`][baclib.graph.walks.Walks]
-                as GFA v1.1 `W` walk records instead of GFA v1.0 `P` path records.
+            version: GFA header version tag written in `H\tVN:Z:<version>`.
+            deduplicate_twins: Emit only one canonical `L` record for each symmetric pair of
+                reverse-complement twin edges.
+            write_walks: Serialize [`Walks`][baclib.graph.walks.Walks] as GFA v1.1 `W` walk
+                records instead of GFA v1.0 `P` path records.
         """
         super().__init__(handle)
         self._version = bytes(version)

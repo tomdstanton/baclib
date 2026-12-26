@@ -1,27 +1,28 @@
-r"""Zero-copy Structure-of-Arrays (SoA) core primitives (`Struct`, `Batch`, `RaggedBatch`, `View`, `Column`).
+r"""Zero-copy [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) core primitives (`Struct`, `Batch`, `RaggedBatch`, `View`, `Column`).
 
-Traditional Python bioinformatics libraries store genomic records as Lists of Objects
-(Array-of-Structures, AoS), incurring hundreds of bytes of heap overhead per gene or sequence and
-preventing SIMD vectorization. `baclib` instead organizes entire bacterial chromosomes
-(`NC_000913.3`), pan-genome gene annotations, sequencing reads, and assembly graphs into flat,
-immutable, cache-aligned **Structure-of-Arrays (SoA)** containers backed by five composable base
-classes:
+Organizes chromosomes (such as NC_000913.3), gene annotations, sequencing reads, and assembly
+graphs into flat, immutable, cache-aligned Structure of Arrays (SoA) containers rather than
+per-record Python object lists, avoiding heap overhead and enabling
+[SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) vectorization across five
+composable base classes:
 
 - [`Struct`][baclib.struct.Struct]: Root metaclass-synthesized `@dataclass(frozen=True, slots=True)`
-  base that automatically coerces every `Types.*Array`-annotated field to C-contiguous,
-  native-endian, rank-validated, read-only NumPy memory, bridges directly to Rust `BlBuf` buffers,
-  and persists losslessly to Seekable-Zstandard `.bacz` archives (`save`/`load`/`to_bytes`/`from_bytes`).
+  base that coerces every `Types.*Array`-annotated field to C-contiguous, native-endian,
+  rank-validated, read-only [NumPy](https://numpy.org/) memory, bridges directly to
+  [Rust](https://www.rust-lang.org/) `BlBuf` buffers, and persists losslessly to
+  [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+  `.bacz` archives (`save`, `load`, `to_bytes`, `from_bytes`).
 - [`Batch`][baclib.struct.Batch]: Fixed-length columnar container of $N$ records with $O(1)$
-  zero-copy indexing (`batch[i]` $\to$ `View`), boolean/fancy/slice filtering, concatenation, and
-  zero-copy Apache Arrow C Stream exchange (`__arrow_c_stream__`, `from_arrow`).
+  zero-copy indexing (`batch[i]` returning a `View`), boolean/fancy/slice filtering, concatenation,
+  and zero-copy [Arrow C Stream Interface](https://arrow.apache.org/docs/format/CStreamInterface.html)
+  exchange (`__arrow_c_stream__`, `from_arrow`).
 - [`RaggedBatch`][baclib.struct.RaggedBatch]: Variable-length columnar container pairing per-record
-  `offsets` and `lengths` (`Int32Array`) with flat element tapes (`_ragged_fields`). Record $i$
-  occupies $\text{tape}[\text{offsets}[i] : \text{offsets}[i] + \text{lengths}[i]]$, so contiguous
-  slices `batch[a:b]` are $O(1)$ zero-copy views over the shared tape with active window
+  `offsets` and `lengths` with flat element tapes (`_ragged_fields`). Record $i$ occupies
+  `tape[offsets[i] : offsets[i] + lengths[i]]`, so contiguous slices `batch[a:b]` are $O(1)$
+  zero-copy views over the shared tape with active window
   $[\text{offsets}[0],\; \text{offsets}[-1] + \text{lengths}[-1])$.
-- [`View`][baclib.struct.View] and [`Column`][baclib.struct.Column]: Lightweight standalone
-  `(_batch, _index)` cursors and typed descriptors providing ergonomic scalar access over a single
-  row without copying underlying columns.
+- [`View`][baclib.struct.View] and [`Column`][baclib.struct.Column]: Standalone `(_batch, _index)`
+  cursors and typed descriptors providing scalar access over one row without copying columns.
 
 Examples:
     Define a custom fixed-width `Batch` and a variable-length `RaggedBatch`, slice them without
@@ -52,7 +53,7 @@ Examples:
     assert len(loci) == 3 and not loci.gc_pcts.flags.writeable
     assert loci[1].name == b"recA" and loci.filter(loci.gc_pcts > 51.0)[0].name == b"dnaA"
 
-    # Lossless Seekable-Zstandard (.bacz) round-trip on any importable Batch
+    # Lossless Seekable Zstandard (.bacz) round-trip on any importable Batch
     iv = Intervals(
         starts=np.array([100, 500], dtype=np.int32),
         ends=np.array([400, 900], dtype=np.int32),
@@ -81,7 +82,7 @@ import numpy as np
 from baclib._native.loader import Native
 from baclib._native.zstd import NativeZstd
 from baclib.arrow import Arrow
-from baclib.io.bacz import BaczCodec
+from baclib.io.codec import BaczCodec
 from baclib.tensor import Tensors
 from baclib.types import Types
 
@@ -145,19 +146,21 @@ class _StructMeta(ABCMeta):
 
 @dataclass_transform(frozen_default=True, field_specifiers=(field,))
 class Struct(ABC, metaclass=_StructMeta):
-    r"""Root base class for immutable, slotted, C-ABI-aligned structures and SoA batches.
+    r"""Root base class for immutable, slotted, C-ABI-aligned structures and [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) batches.
 
-    Subclassing `Struct` automatically synthesizes `@dataclass(frozen=True, slots=True)` via
-    `_StructMeta` (never apply `@dataclass` manually) and inspects every field annotation through
-    [`Types.extract_array_specs`][baclib.types.Types.extract_array_specs]. Upon initialization, all
-    annotated NumPy array fields are coerced to native-endian, C-contiguous memory of exact rank
-    and locked read-only (`arr.flags.writeable = False`) so raw data pointers can cross the Rust
-    C-ABI safely without defensive copies.
+    Subclassing `Struct` synthesizes `@dataclass(frozen=True, slots=True)` via `_StructMeta` (do
+    not apply `@dataclass` manually) and inspects field annotations through
+    [`Types.extract_array_specs`][baclib.types.Types.extract_array_specs]. On initialization, all
+    annotated [NumPy](https://numpy.org/) array fields are coerced to native-endian, C-contiguous
+    memory of exact rank and locked read-only (`arr.flags.writeable = False`) so raw data pointers
+    cross the [Rust](https://www.rust-lang.org/) C ABI safely without defensive copies.
 
-    Provides NaN-aware deep array equality (`==`), functional copy-on-write updates via
-    [`replace`][baclib.struct.Struct.replace], and Seekable-Zstandard `.bacz` binary serialization
-    via [`to_bytes`][baclib.struct.Struct.to_bytes], [`from_bytes`][baclib.struct.Struct.from_bytes],
-    [`save`][baclib.struct.Struct.save], and [`load`][baclib.struct.Struct.load].
+    Provides NaN-aware deep array equality (`==`), copy-on-write updates via
+    [`replace`][baclib.struct.Struct.replace], and
+    [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+    `.bacz` binary serialization via [`to_bytes`][baclib.struct.Struct.to_bytes],
+    [`from_bytes`][baclib.struct.Struct.from_bytes], [`save`][baclib.struct.Struct.save], and
+    [`load`][baclib.struct.Struct.load].
 
     Examples:
         Declare a custom `Struct` with automatic read-only array locking and functional `replace`:
@@ -280,7 +283,7 @@ class Struct(ABC, metaclass=_StructMeta):
 
     @classmethod
     def _from_native(cls, **slots: Any) -> Self:
-        r"""Bind C-contiguous, read-only Rust `BlBuf` arrays directly to slots without `__init__` or `__post_init__`."""
+        r"""Bind C-contiguous, read-only [Rust](https://www.rust-lang.org/) `BlBuf` arrays directly to slots without `__init__` or `__post_init__`."""
         obj = object.__new__(cls)
         for name, val in slots.items():
             object.__setattr__(obj, name, val)
@@ -392,20 +395,19 @@ class Struct(ABC, metaclass=_StructMeta):
     def to_bytes(self, *, compress: bool = True, level: int = 3, frame_size: int = 65_536) -> bytes:
         r"""Serialize this `Struct` or `Batch` to an in-memory `.bacz` binary payload.
 
-        Encodes the full schema and raw contiguous NumPy buffers into `baclib`'s binary `.bacz`
-        format, optionally wrapped in Seekable-Zstandard independent frames for fast parallel
-        decompression.
+        Encodes the full schema and contiguous [NumPy](https://numpy.org/) buffers into baclib's
+        `.bacz` format, optionally wrapped in
+        [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+        frames for parallel decompression.
 
         Args:
-            compress: If `True` (default), compress the payload using Seekable-Zstandard frames; if
-                `False`, emit raw uncompressed `.bacz` bytes.
-            level: Zstandard compression level (default `3`, balancing speed and ratio on DNA/index
-                tables).
-            frame_size: Target uncompressed byte size per independent Seekable-Zstandard frame
-                (default `65_536`).
+            compress: If `True`, compress using Seekable Zstandard frames; if `False`, emit raw
+                uncompressed `.bacz` bytes.
+            level: [Zstandard](https://facebook.github.io/zstd/) compression level.
+            frame_size: Target uncompressed byte size per Seekable Zstandard frame.
 
         Returns:
-            Serialized `.bacz` binary `bytes` buffer.
+            Serialized `.bacz` binary payload.
         """
         return BaczCodec.encode_bytes(self, compress=compress, level=level, frame_size=frame_size)
 
@@ -414,32 +416,36 @@ class Struct(ABC, metaclass=_StructMeta):
         r"""Deserialize a `Struct` or `Batch` of type `cls` from an in-memory `.bacz` buffer.
 
         Args:
-            data: Readable bytes-like `Buffer` (`bytes`, `bytearray`, `memoryview`) containing a
-                `.bacz` payload created by [`to_bytes`][baclib.struct.Struct.to_bytes].
-            compressed: Explicitly specify whether `data` is Zstandard-compressed (`True`), raw
-                uncompressed (`False`), or auto-detected from the Zstandard magic header (`None`).
+            data: Readable bytes-like buffer containing a `.bacz` payload created by
+                [`to_bytes`][baclib.struct.Struct.to_bytes].
+            compressed: Specify whether `data` is [Zstandard](https://facebook.github.io/zstd/)-compressed
+                (`True`), uncompressed (`False`), or auto-detected from the Zstandard magic header
+                (`None`).
 
         Returns:
-            Reconstructed immutable instance of `cls` with read-only C-contiguous NumPy arrays.
+            Reconstructed immutable instance of `cls` with read-only C-contiguous
+            [NumPy](https://numpy.org/) arrays.
         """
         return BaczCodec.decode_bytes(data, cls, compressed=compressed)  # type: ignore[no-any-return]
 
     def save(self, path: str | Path, *, compress: bool = True) -> None:
-        r"""Write this `Struct` or `Batch` to disk as a `.bacz` archive.
+        r"""Write this `Struct` or `Batch` to disk atomically as a `.bacz` archive.
 
         Args:
             path: Destination filesystem path (conventionally ending in `.bacz`).
-            compress: If `True` (default), write Seekable-Zstandard compressed frames; if `False`,
-                write uncompressed `.bacz` bytes.
+            compress: If `True`, write
+                [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+                compressed frames; if `False`, write uncompressed `.bacz` bytes.
         """
-        Path(path).write_bytes(self.to_bytes(compress=compress))
+        BaczCodec.write_bytes_atomic(path, self.to_bytes(compress=compress))
 
     @classmethod
     def load(cls, path: str | Path) -> Self:
         r"""Read and deserialize a `Struct` or `Batch` of type `cls` from a `.bacz` file on disk.
 
-        Detects Seekable-Zstandard archives via their 4-byte magic header and decompresses them in
-        parallel in Rust before binding zero-copy read-only buffers.
+        Detects [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+        archives via their 4-byte magic header and decompresses them in parallel in
+        [Rust](https://www.rust-lang.org/) before binding zero-copy read-only buffers.
 
         Args:
             path: Path to an existing `.bacz` file written by [`save`][baclib.struct.Struct.save].
@@ -455,11 +461,11 @@ class Struct(ABC, metaclass=_StructMeta):
         return cls.from_bytes(in_path.read_bytes(), compressed=False)
 
     def to_jax(self, *, device: Any = None) -> Any:
-        r"""Export this `Struct` or `Batch` to a cached `NamedTuple` PyTree of `jax.Array` leaves.
+        r"""Export this `Struct` or `Batch` to a cached `NamedTuple` [PyTree](https://docs.jax.dev/en/latest/pytrees.html) of [JAX](https://docs.jax.dev/) arrays.
 
-        Views fixed-width `|S_k` byte columns as `(*shape, k)` `uint8` arrays and, when JAX runs in
-        default 32-bit mode (`jax_enable_x64=False`), views `uint64` columns as `(*shape, 2)`
-        `uint32` little-endian pairs so 64-bit k-mer hashes never truncate.
+        Views fixed-width byte columns of width $k$ as `(*shape, k)` unsigned 8-bit arrays and,
+        when JAX runs in 32-bit mode (`jax_enable_x64=False`), views unsigned 64-bit columns as
+        `(*shape, 2)` unsigned 32-bit little-endian pairs so 64-bit hashes do not truncate.
 
         Args:
             device: Optional JAX device or `Sharding` forwarded to `jax.device_put`.
@@ -470,10 +476,11 @@ class Struct(ABC, metaclass=_StructMeta):
         return Tensors.to_jax(self, device=device)
 
     def to_torch(self, *, device: Any = None) -> Any:
-        r"""Export this `Struct` or `Batch` to a cached `NamedTuple` PyTree of `torch.Tensor` leaves.
+        r"""Export this `Struct` or `Batch` to a cached `NamedTuple` PyTree of [PyTorch](https://pytorch.org/) tensors.
 
-        Views `|S_k` byte columns as `(*shape, k)` `uint8`, widens `uint16` to `int32` and `uint32`
-        to `int64` for PyTorch indexing compatibility, and bit-preserves `uint64` as `int64`.
+        Views fixed-width byte columns of width $k$ as `(*shape, k)` unsigned 8-bit tensors, widens
+        unsigned 16-bit to signed 32-bit and unsigned 32-bit to signed 64-bit for PyTorch indexing
+        compatibility, and bit-preserves unsigned 64-bit values as signed 64-bit.
 
         Args:
             device: Optional PyTorch device (`"cpu"`, `"cuda"`, `"mps"`, or `torch.device`).
@@ -484,11 +491,11 @@ class Struct(ABC, metaclass=_StructMeta):
         return Tensors.to_torch(self, device=device)
 
     def to_mlx(self, *, device: Any = None) -> Any:
-        r"""Export this `Struct` or `Batch` to a cached `NamedTuple` PyTree of `mlx.core.array` leaves.
+        r"""Export this `Struct` or `Batch` to a cached `NamedTuple` PyTree of [MLX](https://ml-explore.github.io/mlx/) arrays.
 
-        Views `|S_k` byte columns as `(*shape, k)` `uint8`, retains native unsigned integer widths
-        (`uint8`..`uint64`), and downcasts `float64` to `float32` by default for Metal GPU execution
-        (pass `device="cpu"` or `device=mx.cpu` to preserve `float64`).
+        Views fixed-width byte columns of width $k$ as `(*shape, k)` unsigned 8-bit arrays, retains
+        native unsigned integer widths, and downcasts 64-bit floats to 32-bit floats by default for
+        Metal GPU execution (pass `device="cpu"` or `device=mx.cpu` to preserve 64-bit floats).
 
         Args:
             device: Optional MLX device selector (`None`, `"gpu"`, `"cpu"`, `mx.gpu`, or `mx.cpu`).
@@ -500,14 +507,15 @@ class Struct(ABC, metaclass=_StructMeta):
 
     @classmethod
     def from_tensors(cls, tree: Any) -> Self:
-        r"""Reconstruct an immutable `cls` instance from a JAX, PyTorch, MLX, or DLPack tensor tree.
+        r"""Reconstruct an immutable `cls` instance from a [JAX](https://docs.jax.dev/), [PyTorch](https://pytorch.org/), [MLX](https://ml-explore.github.io/mlx/), or [DLPack](https://dmlc.github.io/dlpack/latest/) tensor tree.
 
-        Accepts the `NamedTuple` returned by `to_jax`/`to_torch`/`to_mlx`, any `Mapping[str, Any]`
-        keyed by field name, or another `cls` instance, using zero-copy CPU DLPack views when
-        available and automatically reversing `|S_k`, 64-bit hash, and unsigned integer mappings.
+        Accepts the `NamedTuple` returned by `to_jax`, `to_torch`, or `to_mlx`, any `Mapping` keyed
+        by field name, or another `cls` instance, using zero-copy CPU DLPack views when available
+        and reversing fixed-width byte, 64-bit hash, and unsigned integer mappings.
 
         Args:
-            tree: `NamedTuple`, `Mapping`, or `Struct` whose leaves are ML tensors or NumPy arrays.
+            tree: `NamedTuple`, `Mapping`, or `Struct` whose leaves are ML tensors or
+                [NumPy](https://numpy.org/) arrays.
 
         Returns:
             Reconstructed immutable `cls` instance backed by locked C-contiguous CPU arrays.
@@ -519,13 +527,14 @@ class Struct(ABC, metaclass=_StructMeta):
 class Column[T]:
     r"""Typed descriptor binding a 1-to-1 [`Batch`][baclib.struct.Batch] array column to a [`View`][baclib.struct.View] attribute.
 
-    Reads `getattr(view._batch, name)[view._index]` in $O(1)$ time and converts NumPy scalar
-    values to native Python primitives (or applies an explicit `cast` callable such as `Strand`).
+    Reads `getattr(view._batch, name)[view._index]` in $O(1)$ time and converts
+    [NumPy](https://numpy.org/) scalar values to native Python primitives (or applies an explicit
+    `cast` callable such as `Strand`).
 
     Attributes:
-        name: Backing column attribute name on the parent `Batch` (defaults to the descriptor's
-            attribute name on the `View` class).
-        cast: Optional callable converting the indexed NumPy scalar into target type `T`.
+        name: Backing column attribute name on the parent `Batch` (uses the descriptor's attribute
+            name on the `View` class when `None`).
+        cast: Optional callable converting the indexed scalar into target type `T`.
     """
 
     __slots__ = ("name", "cast", "_attr_name")
@@ -700,12 +709,14 @@ class View[B: Batch[Any] = Any](ABC):
         r"""Serialize this single-record `View` as a 1-element `.bacz` payload in memory.
 
         Args:
-            compress: Whether to apply Seekable-Zstandard compression (default `True`).
-            level: Zstandard compression level (default `3`).
-            frame_size: Target uncompressed byte size per Seekable-Zstandard frame.
+            compress: Whether to apply
+                [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+                compression.
+            level: [Zstandard](https://facebook.github.io/zstd/) compression level.
+            frame_size: Target uncompressed byte size per Seekable Zstandard frame.
 
         Returns:
-            Serialized `.bacz` binary `bytes` payload.
+            Serialized `.bacz` binary payload.
         """
         return self.to_batch().to_bytes(compress=compress, level=level, frame_size=frame_size)
 
@@ -714,8 +725,9 @@ class View[B: Batch[Any] = Any](ABC):
         r"""Deserialize a single-record `View` from a 1-element `.bacz` buffer in memory.
 
         Args:
-            data: Bytes-like `Buffer` containing a serialized 1-record batch.
-            compressed: Compression override (`True`, `False`, or `None` for magic-header detection).
+            data: Bytes-like buffer containing a serialized 1-record batch.
+            compressed: Compression override (`True`, `False`, or `None` for magic-header
+                detection).
 
         Returns:
             Reconstructed `View` cursor over the deserialized 1-record batch.
@@ -732,7 +744,9 @@ class View[B: Batch[Any] = Any](ABC):
 
         Args:
             path: Destination file path.
-            compress: Whether to apply Seekable-Zstandard compression (default `True`).
+            compress: Whether to apply
+                [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+                compression.
         """
         self.to_batch().save(path, compress=compress)
 
@@ -756,14 +770,15 @@ class View[B: Batch[Any] = Any](ABC):
 
 # Structure-of-Arrays Batch & RaggedBatch ------------------------------------------------------------------------------
 class Batch[T: View[Any] = View[Any]](Struct, ABC):
-    r"""Abstract generic base class for columnar Structure-of-Arrays (SoA) record batches.
+    r"""Abstract generic base class for columnar [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) record batches.
 
-    Every init field of a concrete `Batch[T]` subclass must be either a `Types.*Array` column or a
-    nested `Batch` (or batch-wide shared `Struct` listed in `_shared_fields`). At class-definition
-    time, `Batch` automatically binds the paired cursor class `T` (`_view_type` $\leftrightarrow$
-    `_batch_type`), registers all array dtypes/ranks, and wires uniform indexing, slicing,
-    concatenation, equality, `.bacz` persistence, and zero-copy Apache Arrow C Stream export/import
-    for Polars, DuckDB, and PyArrow.
+    Every init field of a concrete `Batch[T]` subclass must be a `Types.*Array` column, a nested
+    `Batch`, or a batch-wide shared `Struct` listed in `_shared_fields`. At class definition time,
+    `Batch` binds the paired cursor class `T` (`_view_type` and `_batch_type`), registers array
+    dtypes and ranks, and wires indexing, slicing, concatenation, equality, `.bacz` persistence,
+    and zero-copy [Arrow C Stream Interface](https://arrow.apache.org/docs/format/CStreamInterface.html)
+    exchange for [Polars](https://pola.rs/), [DuckDB](https://duckdb.org/), and
+    [PyArrow](https://arrow.apache.org/docs/python/).
 
     Examples:
         Slice, filter, concatenate, and round-trip a custom `Batch` through Arrow C Streams:
@@ -957,13 +972,14 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
         - Integer index (`batch[i]`): $O(1)$ zero-copy `View` cursor supporting negative indices.
         - Byte key (`batch[b"id"]`, on [`KeyedBase`][baclib.hashing.KeyedBase] batches): $O(1)$
           hash-indexed `View` lookup.
-        - Contiguous step-1 slice (`batch[a:b]`): $O(1)$ zero-copy NumPy view across all columns.
+        - Contiguous step-1 slice (`batch[a:b]`): $O(1)$ zero-copy [NumPy](https://numpy.org/) view
+          across all columns.
         - Stepped slice, boolean mask, integer sequence/array, or byte-key sequence/array (on
           `KeyedBase` batches): gathers selected rows across all columns and nested batches while
           preserving `_shared_fields`.
 
         Args:
-            item: Integer position, byte key (`KeyedBase`), `slice`, 1D boolean mask, or 1D
+            item: Integer position, byte key (`KeyedBase`), slice, 1D boolean mask, or 1D
                 integer/byte-key sequence or array.
 
         Returns:
@@ -971,7 +987,7 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
             `Self` for slices, masks, and sequences.
 
         Raises:
-            IndexError: If an integer index falls outside `[-len(self), len(self))`.
+            IndexError: If an integer index falls outside $[-\text{len}(\text{self}), \text{len}(\text{self}))$.
             KeyError: If a byte key is absent from a `KeyedBase` batch.
             TypeError: If `item` is a byte key on a non-`KeyedBase` batch or an unsupported type.
         """
@@ -992,12 +1008,12 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
         return self._get_slice(list(item) if isinstance(item, Sequence) and not isinstance(item, list) else item)
 
     def __iter__(self) -> Iterator[T]:
-        r"""Yield zero-copy [`View`][baclib.struct.View] cursors in row order `0..len(self)-1`."""
+        r"""Yield zero-copy [`View`][baclib.struct.View] cursors in row order 0 to `len(self) - 1`."""
         for i in range(len(self)):
             yield self._get_view(i)
 
     def _normalize_indices(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Types.Int32Array:
-        r"""Normalize a slice, boolean mask, or integer index sequence into a 1D `int32` index array."""
+        r"""Normalize a slice, boolean mask, or integer index sequence into a 1D index array."""
         n = len(self)
         match item:
             case slice():
@@ -1026,16 +1042,16 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
 
     @classmethod
     def from_row(cls, **scalars: Any) -> Self:
-        r"""Construct a 1-record Structure-of-Arrays batch from scalar field values.
+        r"""Construct a 1-record [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) batch from scalar field values.
 
         Matches each keyword against exact column names, paired [`Column`][baclib.struct.Column]
-        descriptor names on `_view_type`, or singularized names (e.g. `start` $\to$ `starts`).
+        descriptor names on `_view_type`, or singularized names (for example `start` to `starts`).
 
         Args:
             **scalars: Scalar column values or nested-batch dicts for the single record.
 
         Returns:
-            1-element immutable batch of type `cls`.
+            Single-record immutable batch of type `cls`.
         """
         kwargs: dict[str, Any] = {}
         for f in cls._all_fields:
@@ -1086,7 +1102,7 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
 
     @classmethod
     def empty(cls) -> Self:
-        r"""Create an empty 0-record batch with correctly typed NumPy columns and nested batches.
+        r"""Create an empty 0-record batch with typed [NumPy](https://numpy.org/) columns and nested batches.
 
         Returns:
             Empty immutable batch of type `cls` with `len(batch) == 0`.
@@ -1171,7 +1187,7 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
         )
 
     def _shift_index_fields(self, shifts: Mapping[str, int]) -> Self:
-        r"""Return a batch with specified input-index `uint32` columns incremented by non-zero chunk offsets."""
+        r"""Return a batch with specified unsigned input-index columns incremented by non-zero chunk offsets."""
         if len(self) == 0:
             return self
         active = {f: int(d) for f, d in shifts.items() if int(d) != 0 and f in self._field_dtypes}
@@ -1180,18 +1196,18 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
         return self.replace(**{f: getattr(self, f) + np.uint32(d) for f, d in active.items()})
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
-        r"""Export this batch as a zero-copy Apache Arrow `arrow_array_stream` PyCapsule.
+        r"""Export this batch as a zero-copy [Arrow C Stream Interface](https://arrow.apache.org/docs/format/CStreamInterface.html) PyCapsule.
 
-        Implements the Arrow PyCapsule Interface so Polars (`pl.from_arrow(batch)`), DuckDB
-        (`duckdb.from_arrow(batch)`), and PyArrow (`pa.table(batch)`) consume `baclib` columns
-        directly without copying numeric or byte tapes.
+        Implements the [Arrow PyCapsule Interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html)
+        so [Polars](https://pola.rs/) (`pl.from_arrow(batch)`), [DuckDB](https://duckdb.org/)
+        (`duckdb.from_arrow(batch)`), and [PyArrow](https://arrow.apache.org/docs/python/)
+        (`pa.table(batch)`) consume baclib columns without copying numeric or byte tapes.
 
         Args:
-            requested_schema: Optional target Arrow schema capsule (currently unsupported; must be
-                `None`).
+            requested_schema: Optional target Arrow schema capsule (unsupported; must be `None`).
 
         Returns:
-            `PyCapsule` named `b"arrow_array_stream"` wrapping an `ArrowArrayStream` struct.
+            PyCapsule named `b"arrow_array_stream"` wrapping an `ArrowArrayStream` struct.
 
         Raises:
             NotImplementedError: If `requested_schema` is not `None`.
@@ -1202,15 +1218,16 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
 
     @classmethod
     def from_arrow(cls, source: Any) -> Self:
-        r"""Reconstruct a `Batch` of type `cls` from any Apache Arrow C Stream provider or column mapping.
+        r"""Reconstruct a `Batch` of type `cls` from any [Arrow C Stream Interface](https://arrow.apache.org/docs/format/CStreamInterface.html) provider or column mapping.
 
-        Consumes `__arrow_c_stream__` providers (such as Polars `DataFrame`, DuckDB relations,
-        PyArrow `Table`, or another `Batch`) with zero-copy read-only views for numeric buffers.
+        Consumes `__arrow_c_stream__` providers (such as [Polars](https://pola.rs/) DataFrame,
+        [DuckDB](https://duckdb.org/) relations, [PyArrow](https://arrow.apache.org/docs/python/)
+        Table, or another `Batch`) with zero-copy read-only views for numeric buffers.
 
         Args:
-            source: Object implementing `__arrow_c_stream__`, an `arrow_array_stream` `PyCapsule`,
-                or a pre-imported `Mapping[str, Any]` of column names to NumPy / `Arrow.Column`
-                values.
+            source: Object implementing `__arrow_c_stream__`, a `b"arrow_array_stream"` PyCapsule,
+                or a pre-imported `Mapping` of column names to [NumPy](https://numpy.org/) arrays or
+                `Arrow.Column` values.
 
         Returns:
             Reconstructed immutable `Batch` instance of type `cls`.
@@ -1220,24 +1237,20 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
 
 
 class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
-    r"""Abstract generic base class for variable-length Structure-of-Arrays (SoA) tape containers.
+    r"""Abstract generic base class for variable-length [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) tape containers.
 
-    Models ragged genomics data, such as variable-length bacterial chromosomes and sequencing reads
-    (`Seqs`) or variable-length alignment CIGAR operations (`Cigars`), by packing all elements
-    contiguously into one or more flat backing tapes (`_ragged_fields`) indexed by parallel 1D
-    `offsets` and `lengths` (`Int32Array`):
-
-    $$
-    \text{record } i \;\longleftrightarrow\; \text{tape}\bigl[\text{offsets}[i] : \text{offsets}[i] + \text{lengths}[i]\bigr],
-    \qquad
-    \text{offsets}[0] \le \text{offsets}[1] \le \dots \le \text{offsets}[N - 1].
-    $$
+    Models variable-length genomics data, such as chromosomes and sequencing reads (`Seqs`) or
+    [CIGAR](https://samtools.github.io/hts-specs/SAMv1.pdf) alignment operations (`Cigars`), by
+    packing elements contiguously into flat backing tapes (`_ragged_fields`) indexed by parallel
+    monotonic `offsets` and `lengths`: record $i$ spans
+    `tape[offsets[i] : offsets[i] + lengths[i]]`.
 
     Contiguous step-1 slices (`batch[a:b]`) slice only `offsets`, `lengths`, and fixed per-record
     fields in $O(1)$ without copying the underlying tape; `active_bounds` tracks the live tape
     window $[\text{offsets}[0],\; \text{offsets}[-1] + \text{lengths}[-1])$. Non-contiguous fancy
-    indexing and boolean filtering compact only selected spans via a parallel Rust `ragged_gather`
-    kernel in $O\!\left(\sum_{i \in S} \ell_i\right)$ time.
+    indexing and boolean filtering compact selected spans via a parallel
+    [Rust](https://www.rust-lang.org/) `ragged_gather` kernel in
+    $O\!\left(\sum_{i \in S} \ell_i\right)$ time.
 
     Examples:
         Compute ragged prefix offsets, expand per-element record indices, and bucket keys into CSR
@@ -1340,7 +1353,7 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
 
     @property
     def active_bounds(self) -> tuple[int, int]:
-        r"""Active `[start, end)` slice bounds into ragged backing tapes (`(0, 0)` when empty)."""
+        r"""Active [start, end) slice bounds into ragged backing tapes (`(0, 0)` when empty)."""
         if len(self.offsets) == 0:
             return 0, 0
         return int(self.offsets[0]), int(self.offsets[-1]) + int(self.lengths[-1])
@@ -1353,7 +1366,7 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
 
     @property
     def segment_ids(self) -> Types.UInt32Array:
-        r"""1D `uint32` array of length `total_elements` mapping each active element to its 0-based record index."""
+        r"""Array of length `total_elements` mapping each active element to its 0-based record index."""
         return self.expand_offsets_u32(self.offsets, self.lengths)
 
     def pad(
@@ -1363,21 +1376,21 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
         max_len: int | None = None,
         pad_value: float | bool = 0,
     ) -> Padded:
-        r"""Pack a 1D ragged field into a static-shape 2D [`Padded`][baclib.struct.Padded] batch in Rust.
+        r"""Pack a 1D ragged field into a static-shape 2D [`Padded`][baclib.struct.Padded] batch in [Rust](https://www.rust-lang.org/).
 
         Right-pads records shorter than `max_len` with `pad_value` and right-truncates longer
-        records in a single Rayon-parallel pass, emitting a `(B, width)` value matrix, boolean
-        attention/validity mask, and clipped length vector ready for `.to_jax()`, `.to_torch()`,
-        or `.to_mlx()`.
+        records in a [Rayon](https://github.com/rayon-rs/rayon)-parallel pass, emitting a 2D value
+        matrix, boolean validity mask, and clipped length vector ready for `.to_jax()`,
+        `.to_torch()`, or `.to_mlx()`.
 
         Args:
-            field: Name of a 1D ragged array field in `_ragged_array_fields` (optional when this
-                `RaggedBatch` defines exactly one ragged array field, such as `Seqs.seqs`).
-            max_len: Static target width `>= 0`. Defaults to `max(self.lengths)` (or `0` when empty).
-            pad_value: Scalar fill value cast to the selected field's dtype (default `0`).
+            field: Name of a 1D ragged array field in `_ragged_array_fields` (inferred when the
+                batch defines exactly one ragged array field, such as `Seqs.seqs`).
+            max_len: Static target width $\ge 0$ (`max(self.lengths)` when `None`, or 0 when empty).
+            pad_value: Scalar fill value cast to the selected field's dtype.
 
         Returns:
-            Immutable [`Padded`][baclib.struct.Padded] batch with `(len(self), width)` arrays.
+            Immutable [`Padded`][baclib.struct.Padded] batch of shape `(len(self), width)`.
 
         Raises:
             ValueError: If `field` is ambiguous or not a 1D ragged array field, or `max_len < 0`.
@@ -1407,15 +1420,15 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
 
     @staticmethod
     def lengths_to_offsets(lengths: Types.Int32Array) -> Types.Int32Array:
-        r"""Compute 0-based exclusive prefix-sum offsets from per-record element lengths in $O(N)$ time.
+        r"""Compute 0-based exclusive [prefix-sum](https://en.wikipedia.org/wiki/Prefix_sum) offsets from per-record element lengths in $O(N)$ time.
 
         Evaluates $o_0 = 0$ and $o_i = \sum_{j=0}^{i-1} \ell_j$ for $1 \le i < N$.
 
         Args:
-            lengths: 1D `int32` array of $N$ non-negative per-record element lengths.
+            lengths: Non-negative per-record element lengths of length $N$.
 
         Returns:
-            1D `int32` array of length $N$ giving the packed start offset of each record.
+            Packed start offsets of length $N$.
         """
         n = len(lengths)
         offsets = np.empty(n, dtype=np.int32)
@@ -1428,18 +1441,18 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
 
     @staticmethod
     def expand_offsets_u32(offsets: Types.Int32Array, lengths: Types.Int32Array) -> Types.UInt32Array:
-        r"""Expand per-record `(offsets, lengths)` into a flat `uint32` record-index tape in $O(M)$ time.
+        r"""Expand per-record `(offsets, lengths)` into a flat record-index tape in $O(M)$ time.
 
-        Maps every active tape position $p \in [0, M)$ to its owning 0-based record index $i$ via a
-        Rust kernel, enabling vectorized elementwise reductions by record (such as contig ID lookup
-        per base or gene ID lookup per residue).
+        Maps every active tape position $p \in [0, M)$ to its owning 0-based record index via a
+        [Rust](https://www.rust-lang.org/) kernel, enabling vectorized elementwise reductions by
+        record.
 
         Args:
-            offsets: 1D `int32` array of $N$ monotonic start offsets.
-            lengths: 1D `int32` array of $N$ per-record element counts summing to $M$.
+            offsets: Monotonic start offsets for $N$ records.
+            lengths: Per-record element counts summing to $M$.
 
         Returns:
-            1D `uint32` array of length $M$ where entry $p$ equals the record index owning element $p$.
+            Array of length $M$ where entry $p$ equals the record index owning element $p$.
         """
         return Native.ragged_expand_offsets_u32(offsets, lengths)
 
@@ -1447,20 +1460,19 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
     def bucket_by_u32(
         keys: Types.UInt32Array | Sequence[int], n_buckets: int
     ) -> tuple[Types.Int32Array, Types.UInt32Array]:
-        r"""Group integer bucket keys in `[0, n_buckets)` into Compressed Sparse Row `(indptr, order)` in $O(N + K)$ time.
+        r"""Group integer bucket keys in $[0, K)$ into [Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) `(indptr, order)` in $O(N + K)$ time.
 
-        Performs a stable linear-time counting-sort scatter in Rust so items belonging to bucket
-        $b \in \{0, \dots, K - 1\}$ appear at `order[indptr[b] : indptr[b + 1]]`. Commonly used to
-        group CDS features by replicon ID or alignments by query index without sorting.
+        Performs a stable linear-time [counting-sort](https://en.wikipedia.org/wiki/Counting_sort)
+        scatter in [Rust](https://www.rust-lang.org/) so items belonging to bucket
+        $b \in \{0, \dots, K - 1\}$ appear at `order[indptr[b] : indptr[b + 1]]`.
 
         Args:
-            keys: 1D sequence or `uint32` array of $N$ bucket IDs in `[0, n_buckets)`.
+            keys: $N$ bucket IDs in $[0, K)$.
             n_buckets: Total number of buckets $K \ge 0$.
 
         Returns:
-            Tuple `(indptr, order)` where `indptr` is an `int32` array of length $K + 1$ giving
-            CSR bucket boundaries and `order` is a `uint32` permutation of `0..N-1` grouped by
-            bucket ID.
+            Tuple `(indptr, order)` where `indptr` has length $K + 1$ giving CSR bucket boundaries
+            and `order` is a permutation of $0 \dots N - 1$ grouped by bucket ID.
         """
         return Native.bucket_by_u32(np.ascontiguousarray(keys, dtype=np.uint32), int(n_buckets))
 
@@ -1531,11 +1543,11 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
         r"""Concatenate multiple ragged containers into a single compacted contiguous batch.
 
         Slices each input's ragged tapes strictly to its `active_bounds`, re-bases `offsets`
-        sequentially from `0`, concatenates fixed per-record columns and nested batches, and
+        sequentially from 0, concatenates fixed per-record columns and nested batches, and
         preserves `_shared_fields` from the first non-empty batch in $O(\sum M_i)$ time.
 
         Args:
-            batches: Iterable of `RaggedBatch` instances of type `cls`.
+            batches: `RaggedBatch` instances of type `cls`.
 
         Returns:
             Single compacted `RaggedBatch` of type `cls` (or `cls.empty()` if empty).
@@ -1622,14 +1634,14 @@ class Padded(Batch[PaddedRow]):
 
     Produced by [`RaggedBatch.pad`][baclib.struct.RaggedBatch.pad],
     [`Seqs.tokenize`][baclib.seq.models.Seqs.tokenize], and
-    [`Tokenizer`][baclib.seq.tokenize.Tokenizer]. Because `Padded` is a first-class
-    [`Batch`][baclib.struct.Batch], it chains directly into `.to_jax()`, `.to_torch()`,
+    [`Tokenizer`][baclib.seq.tokenize.Tokenizer]. Chains directly into `.to_jax()`, `.to_torch()`,
     `.to_mlx()`, `.save(".bacz")`, `BatchStore`, and `__arrow_c_stream__`.
 
     Attributes:
-        values: 2D `(B, W)` padded numeric or token matrix.
-        mask: 2D `(B, W)` boolean mask where `True` marks real positions and `False` marks padding.
-        lengths: 1D `(B,)` `int32` vector of clipped valid lengths in `[0, W]`.
+        values: Padded numeric or token matrix of shape $(B, W)$.
+        mask: Boolean validity mask of shape $(B, W)$ (`True` for real positions, `False` for
+            padding).
+        lengths: Clipped valid element counts in $[0, W]$ of length $B$.
     """
 
     values: (
@@ -1656,5 +1668,5 @@ class Padded(Batch[PaddedRow]):
 
     @property
     def width(self) -> int:
-        r"""Static padded sequence/row width `W = values.shape[1]`."""
+        r"""Static padded row width (`values.shape[1]`)."""
         return int(self.values.shape[1])

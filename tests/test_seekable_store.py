@@ -12,8 +12,9 @@ from baclib.hashing import BloomFilter, KeyedBase
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.array import NpyReader, NpyWriter
 from baclib.io.auto import BioIO
+from baclib.io.bacz import BaczWriter
 from baclib.io.fastq import FastqReader
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.store import BatchStore
 from baclib.io.zstd import SeekableZstd, SeekableZstdFile
 from baclib.seq.align.hmm import HmmProfiles
 from baclib.seq.alphabet import Alphabet, GeneticCode
@@ -199,13 +200,13 @@ def test_single_file_batch_store_multi_row_group_seqs(tmp_path: Path) -> None:
     expected = Seqs.concat(chunks)
 
     store_path = tmp_path / "seqs.bacz"
-    with BatchWriter(store_path, Seqs, row_group_size=12, frame_size=1024) as bw:
+    with BaczWriter(store_path, Seqs, row_group_size=12, frame_size=1024) as bw:
         for ch in chunks:
             bw.write(ch)
         bw.write(Seqs.empty())
 
     assert store_path.is_file()
-    assert zstd.decompress(store_path.read_bytes())[:8] == b"BACZ\x01\x00\x00\x00"
+    assert zstd.decompress(store_path.read_bytes())[:8] == b"BACZ\x02\x00\x00\x00"
     assert Seqs.load(store_path) == expected
     assert Struct.load(store_path) == expected
 
@@ -276,7 +277,7 @@ def test_batch_store_nested_ragged_shared_and_records(tmp_path: Path) -> None:
         assert h_store.n_row_groups == 2
         assert h_store[[2, 0, 2]] == hmms[[2, 0, 2]]
         assert h_store[b"h2"] == hmms[1]
-    with BatchWriter(tmp_path / "empty_hmms.bacz", HmmProfiles) as ehw:
+    with BaczWriter(tmp_path / "empty_hmms.bacz", HmmProfiles) as ehw:
         assert ehw.n_rows == 0
     with BatchStore.open(tmp_path / "empty_hmms.bacz", HmmProfiles) as eh_store:
         assert eh_store.to_batch() == HmmProfiles.empty()
@@ -314,11 +315,11 @@ def test_batch_store_nested_ragged_shared_and_records(tmp_path: Path) -> None:
         assert c_store[2] == cat[2]
         assert c_store[[b"NF007792", b"PF00001"]] == cat[[b"NF007792", b"PF00001"]]
 
-    # 0-row batches with custom `_shared_fields` must retain shared metadata across `.to_bytes()` and `BatchWriter`.
+    # 0-row batches with custom `_shared_fields` must retain shared metadata across `.to_bytes()` and `BaczWriter`.
     empty_aa = Motifs.empty(alphabet=Alphabet.AMINO)
     assert Motifs.from_bytes(empty_aa.to_bytes()) == empty_aa
     empty_aa_path = tmp_path / "empty_aa_motifs.bacz"
-    with BatchWriter(empty_aa_path, Motifs) as writer:
+    with BaczWriter(empty_aa_path, Motifs) as writer:
         assert writer.write(empty_aa) == 0
     with BatchStore.open(empty_aa_path, Motifs) as empty_aa_store:
         assert empty_aa_store.to_batch() == empty_aa

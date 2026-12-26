@@ -12,10 +12,10 @@ import pytest
 
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.auto import BioIO
+from baclib.io.bacz import BaczWriter
 from baclib.io.base import BioFormat, _BaseIO
 from baclib.io.bed import BedReader, BedWriter
 from baclib.io.paf import PafReader, PafWriter
-from baclib.io.store import BatchWriter
 from baclib.io.tsv import TsvWriter
 from baclib.io.vcf import VcfReader, VcfWriter
 from baclib.io.zstd import SeekableZstd
@@ -182,7 +182,7 @@ class TestTsvWriterCore:
         ivs2 = Intervals(np.array([30], dtype=np.int32), np.array([45], dtype=np.int32), np.array([0], dtype=np.int8))
 
         store_path = tmp_path / "loci.bacz"
-        with BatchWriter(store_path, Intervals) as bw:
+        with BaczWriter(store_path, Intervals) as bw:
             bw.write(ivs1)
             bw.write(ivs2)
 
@@ -197,7 +197,7 @@ class TestTsvWriterCore:
 
         # Empty 0-row store still emits TSV header via from_store.
         empty_store = tmp_path / "empty.bacz"
-        with BatchWriter(empty_store, Intervals):
+        with BaczWriter(empty_store, Intervals):
             pass
         empty_out = tmp_path / "empty.tsv"
         TsvWriter.from_store(empty_store, empty_out)
@@ -279,7 +279,7 @@ class TestTabularWriterSubclasses:
         # SNP-only fast path & from_store streaming.
         snps = Variants.from_list([Variant(0, 9, b"G", b"A", qual=80.0, frequency=1.0, depth=25, alt_depth=25)])
         store_path = tmp_path / "vars.bacz"
-        with BatchWriter(store_path, Variants) as bw:
+        with BaczWriter(store_path, Variants) as bw:
             bw.write(snps)
         vcf_out = tmp_path / "vars.vcf"
         VcfWriter.from_store(store_path, vcf_out, contig_ids=[b"NC_000913.3"])

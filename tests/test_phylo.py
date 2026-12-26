@@ -5,7 +5,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.bacz import BaczWriter
+from baclib.io.store import BatchStore
 from baclib.phylo.inference import UPGMA, NeighborJoining, RobinsonFoulds
 from baclib.phylo.models import DistanceMatrices, PhyloEdge, PhyloNode, PhyloTrees
 from baclib.phylo.ranks import TaxonomicRank
@@ -164,9 +165,9 @@ class TestPhyloModelsAndInference:
         t_sparse_nj = NeighborJoining(missing_distance=1.5)(sparse)
         assert len(t_sparse_u) == 1 and len(t_sparse_nj) == 1
 
-        # .bacz BatchWriter / BatchStore random-access persistence
+        # .bacz BaczWriter / BatchStore random-access persistence
         bacz_path = tmp_path / "dists.bacz"
-        with BatchWriter(bacz_path, DistanceMatrices, row_group_size=1) as writer:
+        with BaczWriter(bacz_path, DistanceMatrices, row_group_size=1) as writer:
             writer.write(dm_u)
             writer.write(dm_a)
         with BatchStore.open(bacz_path) as store:

@@ -1,33 +1,33 @@
 r"""Ragged Structure-of-Arrays partition containers and external clustering comparison metrics.
 
-This module defines `baclib`'s canonical representation for flat partitions of sequences,
-orthologs, genomes, or graph vertices, [`Clusters`][baclib.math.clustering.Clusters]
-(with scalar cursor [`Cluster`][baclib.math.clustering.Cluster]), alongside vectorized
-contingency-table partition evaluation in
-[`PartitionComparisons`][baclib.math.clustering.PartitionComparisons]
-(and cursor [`PartitionComparison`][baclib.math.clustering.PartitionComparison]).
+Defines flat partition containers [`Clusters`][baclib.math.clustering.Clusters] (with scalar
+cursor [`Cluster`][baclib.math.clustering.Cluster]) in
+[Structure of arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA) layout, alongside
+vectorized contingency-table evaluation in
+[`PartitionComparisons`][baclib.math.clustering.PartitionComparisons] (and cursor
+[`PartitionComparison`][baclib.math.clustering.PartitionComparison]).
 
-In microbial genomics, comparing two partitions $T = \{T_1, \dots, T_{K_T}\}$ and
-$P = \{P_1, \dots, P_{K_P}\}$ over $N$ items arises constantly when benchmarking
-pangenome gene-family clustering (e.g., ortholog groups for `dnaA`, `recA`, `wzy`),
-comparing Leiden/MCL graph communities against reference COG/KEGG families, or measuring
-concordance between k-mer genome clusters and taxonomic species boundaries.
+In microbial genomics, comparing two partitions $T$ and $P$ over $N$ items benchmarks
+pangenome gene-family clustering (such as ortholog groups for dnaA, recA, and wzy),
+compares [Leiden](https://en.wikipedia.org/wiki/Leiden_algorithm) and
+[MCL](https://en.wikipedia.org/wiki/Markov_cluster_algorithm) graph communities against
+reference COG/[KEGG](https://www.genome.jp/kegg/) families, or measures concordance between
+k-mer genome clusters and taxonomic species boundaries.
 
-From the sparse contingency table $m_{ij} = |T_i \cap P_j|$ with marginals
-$a_i = |T_i|$ and $b_j = |P_j|$, [`Clusters.compare_labels`][baclib.math.clustering.Clusters.compare_labels]
-and [`Clusters.compare`][baclib.math.clustering.Clusters.compare] evaluate four
-complementary families of external metrics in $O(N \log N)$ time without constructing a
-dense $K_T \times K_P$ matrix:
+From the sparse contingency table $m_{ij} = |T_i \cap P_j|$,
+[`Clusters.compare_labels`][baclib.math.clustering.Clusters.compare_labels] and
+[`Clusters.compare`][baclib.math.clustering.Clusters.compare] evaluate four metric families
+in $O(N \log N)$ time without constructing a dense $K_T \times K_P$ matrix:
 
 - **Set-matching / split-join distances**: over-splitting error, over-joining error,
-  van Dongen split-join distance $\text{SJ}(T, P)$, purity, and inverse purity.
-- **Item-level precision/recall**: BCubed precision, recall, and $F_1$.
-- **Information-theoretic agreement**: homogeneity $h = I(T; P) / H(T)$, completeness
-  $c = I(T; P) / H(P)$, and V-measure $V = \frac{2 I(T; P)}{H(T) + H(P)}$ (identical to
-  arithmetic-mean Normalized Mutual Information $\text{NMI}$, complementing Variation of
-  Information $\text{VI}(T, P) = H(T \mid P) + H(P \mid T)$).
-- **Pair-counting indices**: chance-corrected Adjusted Rand Index ($\text{ARI}$) and
-  Fowlkes–Mallows Index ($\text{FMI}$).
+  van Dongen split-join distance, purity, and inverse purity.
+- **Item-level precision and recall**: BCubed precision, recall, and $F_1$.
+- **Information-theoretic agreement**: homogeneity, completeness, and V-measure (equal to
+  arithmetic-mean Normalized Mutual Information, complementing
+  [Variation of information](https://en.wikipedia.org/wiki/Variation_of_information)).
+- **Pair-counting indices**: [Adjusted Rand index](https://en.wikipedia.org/wiki/Rand_index#Adjusted_Rand_index)
+  (ARI) and [Fowlkes-Mallows index](https://en.wikipedia.org/wiki/Fowlkes%E2%80%93Mallows_index)
+  (FMI).
 
 Examples:
     ```python
@@ -56,11 +56,11 @@ from baclib.types import Types
 
 
 class PartitionComparison(View["PartitionComparisons"]):
-    r"""Zero-copy scalar cursor for one partition-pair row in [`PartitionComparisons`][baclib.math.clustering.PartitionComparisons].
+    """Zero-copy scalar cursor for one partition-pair row in [`PartitionComparisons`][baclib.math.clustering.PartitionComparisons].
 
-    Exposes all 18 contingency-table evaluation metrics (counts, split-join errors,
-    purity, BCubed, homogeneity/completeness/V-measure, ARI, and FMI) as zero-copy
-    `Column` descriptors backed by the parent batch.
+    Exposes contingency-table evaluation metrics (counts, split-join errors, purity,
+    BCubed, homogeneity, completeness, V-measure, ARI, and FMI) as zero-copy `Column`
+    descriptors backed by the parent batch.
     """
 
     __slots__ = ()
@@ -86,35 +86,18 @@ class PartitionComparison(View["PartitionComparisons"]):
 
 
 class PartitionComparisons(Batch[PartitionComparison]):
-    r"""Structure-of-Arrays batch of external clustering validation metrics across partition pairs.
+    r"""[Structure of arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) batch of external clustering validation metrics across partition pairs.
 
-    Each row $k$ compares a reference partition $T = \{T_1, \dots, T_{K_T}\}$ against a
-    predicted partition $P = \{P_1, \dots, P_{K_P}\}$ over $N$ items using the sparse
-    contingency counts $m_{ij} = |T_i \cap P_j|$, row sums $a_i = |T_i|$, and column sums
-    $b_j = |P_j|$.
-
-    Key mathematical definitions:
-
-    - **Split-join errors** (van Dongen, 2000):
-      $\text{split} = N - \sum_i \max_j m_{ij}$,
-      $\text{join} = N - \sum_j \max_i m_{ij}$,
-      $\text{SJ} = \text{split} + \text{join}$,
-      with $\text{purity} = 1 - \text{join}/N$ and $\text{inverse\_purity} = 1 - \text{split}/N$.
-    - **BCubed** (Amigó et al., 2009):
-      $P_{\text{B}^3} = \frac{1}{N} \sum_{i,j} \frac{m_{ij}^2}{b_j}$,
-      $R_{\text{B}^3} = \frac{1}{N} \sum_{i,j} \frac{m_{ij}^2}{a_i}$, and
-      $F_{1,\text{B}^3} = \frac{2 P_{\text{B}^3} R_{\text{B}^3}}{P_{\text{B}^3} + R_{\text{B}^3}}$.
-    - **Information-theoretic V-measure / NMI** (Rosenberg & Hirschberg, 2007; Meilă, 2007):
-      with Shannon entropies $H(T), H(P)$ and mutual information $I(T; P)$,
-      $h = I(T; P) / H(T)$, $c = I(T; P) / H(P)$, and
-      $V = \frac{2hc}{h + c} = \frac{2 I(T; P)}{H(T) + H(P)}$ (the harmonic mean equals
-      arithmetic-mean $\text{NMI}$, complementing Variation of Information
-      $\text{VI}(T, P) = H(T \mid P) + H(P \mid T) = H(T) + H(P) - 2 I(T; P)$).
-    - **Adjusted Rand Index & Fowlkes–Mallows Index** (Hubert & Arabie, 1985; Fowlkes & Mallows, 1983):
-      with $\text{TP} = \sum_{i,j} \binom{m_{ij}}{2}$, $A = \sum_i \binom{a_i}{2}$,
-      $B = \sum_j \binom{b_j}{2}$, and $E = AB / \binom{N}{2}$:
-
-      $$\text{ARI} = \frac{\text{TP} - E}{\frac{1}{2}(A + B) - E}, \qquad \text{FMI} = \frac{\text{TP}}{\sqrt{A \cdot B}}.$$
+    Each row compares a reference partition $T$ against a predicted partition $P$ over $N$
+    items using sparse contingency counts $m_{ij} = |T_i \cap P_j|$, covering van Dongen
+    split-join distances and purity (van Dongen, 2000), BCubed precision/recall/$F_1$
+    (Amigó et al., 2009), conditional-entropy homogeneity, completeness, and V-measure
+    (Rosenberg & Hirschberg, 2007; Meilă, 2007, related to
+    [Variation of information](https://en.wikipedia.org/wiki/Variation_of_information)),
+    [Adjusted Rand index](https://en.wikipedia.org/wiki/Rand_index#Adjusted_Rand_index)
+    (Hubert & Arabie, 1985), and
+    [Fowlkes-Mallows index](https://en.wikipedia.org/wiki/Fowlkes%E2%80%93Mallows_index)
+    (Fowlkes & Mallows, 1983).
 
     Attributes:
         n_items: Number of compared items $N$ per pair.
@@ -122,39 +105,34 @@ class PartitionComparisons(Batch[PartitionComparison]):
         n_pred: Number of distinct predicted clusters $K_P$ per pair.
         split_errors: Number of items misplaced by over-splitting reference clusters.
         join_errors: Number of items misplaced by over-joining distinct reference clusters.
-        split_joins: van Dongen split-join distance $\text{split} + \text{join}$.
+        split_joins: van Dongen split-join distance ($\text{split} + \text{join}$).
         van_dongen_fracs: Fractional split-join error $\text{SJ} / N \in [0, 2)$.
         normalized_split_joins: Normalized split-join distance $\text{SJ} / (2N) \in [0, 1)$.
         purities: Cluster purity $1 - \text{join} / N \in (0, 1]$.
         inverse_purities: Inverse purity (collocation) $1 - \text{split} / N \in (0, 1]$.
-        bcubed_precisions: BCubed precision $P_{\text{B}^3} \in (0, 1]$.
-        bcubed_recalls: BCubed recall $R_{\text{B}^3} \in (0, 1]$.
-        bcubed_f1s: BCubed harmonic mean $F_{1,\text{B}^3} \in [0, 1]$.
+        bcubed_precisions: BCubed precision in $(0, 1]$.
+        bcubed_recalls: BCubed recall in $(0, 1]$.
+        bcubed_f1s: BCubed harmonic mean $F_1 \in [0, 1]$.
         homogeneities: Conditional-entropy homogeneity $h \in [0, 1]$.
         completenesses: Conditional-entropy completeness $c \in [0, 1]$.
-        v_measures: V-measure (arithmetic-mean $\text{NMI}$) $V \in [0, 1]$.
-        aris: Chance-adjusted Rand Index $\text{ARI} \in [-1, 1]$.
-        fmis: Fowlkes–Mallows Index $\text{FMI} \in [0, 1]$.
+        v_measures: V-measure (arithmetic-mean NMI) $V \in [0, 1]$.
+        aris: Chance-adjusted Rand index $\text{ARI} \in [-1, 1]$.
+        fmis: Fowlkes-Mallows index $\text{FMI} \in [0, 1]$.
 
     References:
-        Hubert, L., & Arabie, P. (1985). Comparing partitions. *Journal of
-        Classification*, 2(1), 193–218.
-
-        Fowlkes, E. B., & Mallows, C. L. (1983). A method for comparing two hierarchical
-        clusterings. *Journal of the American Statistical Association*, 78(383), 553–569.
-
-        van Dongen, S. (2000). *Performance criteria for graph clustering and Markov
-        cluster experiments* (Technical Report INS-R0012). CWI.
-
-        Meilă, M. (2007). Comparing clusterings, an information based distance. *Journal
-        of Multivariate Analysis*, 98(5), 873–895.
-
-        Rosenberg, A., & Hirschberg, J. (2007). V-measure: A conditional entropy-based
-        external cluster evaluation measure. *Proceedings of EMNLP-CoNLL*, 410–420.
-
-        Amigó, E., Gonzalo, J., Artiles, J., & Verdejo, F. (2009). A comparison of
-        extrinsic clustering evaluation metrics based on formal constraints. *Information
-        Retrieval*, 12(4), 461–486.
+        - Hubert, L., & Arabie, P. (1985). Comparing partitions. *Journal of
+          Classification*, 2(1), 193-218.
+        - Fowlkes, E. B., & Mallows, C. L. (1983). A method for comparing two hierarchical
+          clusterings. *Journal of the American Statistical Association*, 78(383), 553-569.
+        - van Dongen, S. (2000). *Performance criteria for graph clustering and Markov
+          cluster experiments* (Technical Report INS-R0012). CWI.
+        - Meilă, M. (2007). Comparing clusterings, an information based distance. *Journal
+          of Multivariate Analysis*, 98(5), 873-895.
+        - Rosenberg, A., & Hirschberg, J. (2007). V-measure: A conditional entropy-based
+          external cluster evaluation measure. *Proceedings of EMNLP-CoNLL*, 410-420.
+        - Amigó, E., Gonzalo, J., Artiles, J., & Verdejo, F. (2009). A comparison of
+          extrinsic clustering evaluation metrics based on formal constraints. *Information
+          Retrieval*, 12(4), 461-486.
 
     Examples:
         ```python
@@ -221,28 +199,24 @@ class Cluster(View["Clusters"]):
 
 
 class Clusters(RaggedBatch[Cluster]):
-    r"""Ragged Structure-of-Arrays (SoA) container for disjoint partitions of items or vertices.
+    r"""Ragged [Structure of arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA) container for disjoint partitions of items or vertices.
 
-    Stores $C$ clusters contiguously in flat `int32` buffers: cluster $c \in [0, C-1]$
+    Stores $C$ clusters contiguously in flat integer buffers: cluster $c \in [0, C - 1]$
     has designated `representatives[c]` and member indices
-    `members[offsets[c] : offsets[c] + lengths[c]]`. Produced uniformly by sequence
-    clusterers and graph community detectors
-    ([`LeidenClusterer`][baclib.graph.clustering.LeidenClusterer],
+    `members[offsets[c] : offsets[c] + lengths[c]]`. Produced by sequence clusterers and
+    graph community detectors ([`LeidenClusterer`][baclib.graph.clustering.LeidenClusterer],
     [`MarkovClusterer`][baclib.graph.clustering.MarkovClusterer],
     [`GreedyCoverClusterer`][baclib.graph.clustering.GreedyCoverClusterer]).
 
-    In microbial genomics, `Clusters` represents ortholog/paralog gene families,
-    dereplicated genome or plasmid clusters, and synteny-graph communities while enabling
-    zero-copy conversion back to dense cluster-ID vectors via
+    Supports conversion to dense cluster-ID vectors via
     [`cluster_ids`][baclib.math.clustering.Clusters.cluster_ids] and batch validation via
     [`compare`][baclib.math.clustering.Clusters.compare].
 
     Attributes:
-        representatives: `int32` representative item/vertex index per cluster (length $C$).
-        members: Flat concatenated `int32` tape of member item/vertex indices across all
-            clusters.
-        offsets: `int32` starting index of each cluster inside `members` (length $C$).
-        lengths: `int32` member count of each cluster (length $C$).
+        representatives: Representative item/vertex index per cluster (length $C$).
+        members: Concatenated tape of member item/vertex indices across all clusters.
+        offsets: Starting index of each cluster inside `members` (length $C$).
+        lengths: Member count of each cluster (length $C$).
 
     Examples:
         ```python
@@ -270,7 +244,7 @@ class Clusters(RaggedBatch[Cluster]):
 
     @property
     def cluster_ids(self) -> Types.Int32Array:
-        r"""Dense 1D `int32` vector mapping each item index $u$ to its cluster ID $c \in [0, C-1]$ (or `-1` if unassigned)."""
+        r"""Dense vector mapping each item index $u$ to its cluster ID $c \in [0, C - 1]$ (or -1 if unassigned)."""
         m_start, m_end = self.active_bounds
         if len(self.offsets) == 0 or m_end <= m_start:
             return Types.EMPTY_I32
@@ -289,15 +263,14 @@ class Clusters(RaggedBatch[Cluster]):
     ) -> Clusters:
         r"""Build a ragged [`Clusters`][baclib.math.clustering.Clusters] partition from a 1D integer label vector in $O(N)$ time.
 
-        Compacts arbitrary integer cluster labels into contiguous cluster IDs `0 .. C-1`
-        in first-appearance order via a native Rust counting pass and packs member indices
-        into contiguous ragged arrays.
+        Compacts arbitrary integer cluster labels into contiguous cluster IDs $0 \dots C - 1$
+        in first-appearance order via a [Rust](https://www.rust-lang.org/) counting pass and
+        packs member indices into contiguous ragged arrays.
 
         Args:
-            labels: 1D sequence or `int32` array of length $N$ giving each item's cluster
-                label.
-            representatives: Optional 1D sequence of per-cluster representative item
-                indices (length $C$); defaults to the first member of each cluster.
+            labels: Length-$N$ cluster label sequence or array.
+            representatives: Optional length-$C$ per-cluster representative item indices
+                (uses the first member of each cluster when `None`).
 
         Returns:
             Ragged [`Clusters`][baclib.math.clustering.Clusters] partition covering all
@@ -457,24 +430,24 @@ class Clusters(RaggedBatch[Cluster]):
     ) -> PartitionComparisons:
         r"""Compare one or more predicted integer label arrays against reference labels.
 
-        Evaluates all 18 external clustering validation metrics in
+        Evaluates all external clustering validation metrics in
         [`PartitionComparisons`][baclib.math.clustering.PartitionComparisons] (split-join
         errors, purity/inverse purity, BCubed precision/recall/$F_1$, homogeneity,
-        completeness, V-measure/NMI, $\text{ARI}$, and $\text{FMI}$) via sparse 64-bit
-        keyed contingency aggregation in $O(M N \log N)$ time. Accepts 1D `(N,)` arrays
-        for a single pair or 2D `(M, N)` arrays for $M$ comparisons in one batch (a 1D
-        array broadcasts automatically against a 2D array with matching $N$).
+        completeness, V-measure/NMI, ARI, and FMI) via sparse 64-bit keyed contingency
+        aggregation in $O(M N \log N)$ time. Accepts 1D `(N,)` arrays for a single pair or
+        2D `(M, N)` arrays for $M$ comparisons in one batch (a 1D array broadcasts
+        automatically against a 2D array with matching $N$).
 
         Args:
             true_labels: Reference cluster labels with shape `(N,)` or `(M, N)`.
             pred_labels: Predicted cluster labels with shape `(N,)` or `(M, N)`.
-            unassigned_as_singletons: When `True`, expand every negative label (`< 0`)
+            unassigned_as_singletons: When `True`, expand every negative label ($< 0$)
                 into its own unique 1-item singleton cluster before scoring; when `False`,
                 identical negative labels are grouped together like any other label.
 
         Returns:
             A [`PartitionComparisons`][baclib.math.clustering.PartitionComparisons] batch
-            of length `M` (`1` for two 1D inputs).
+            of length $M$ (1 for two 1D inputs).
 
         Raises:
             ValueError: If either input is not 1D/2D or their shapes cannot broadcast.
@@ -595,11 +568,11 @@ class Clusters(RaggedBatch[Cluster]):
         r"""Compare one or more predicted [`Clusters`][baclib.math.clustering.Clusters] partitions against `self`.
 
         Converts `self` and each partition in `other` into dense cluster-ID vectors over
-        `n_items` items, treating any omitted/unassigned item indices (`-1`) as distinct
+        `n_items` items, treating any omitted/unassigned item indices (-1) as distinct
         singleton clusters, and delegates to
-        [`compare_labels`][baclib.math.clustering.Clusters.compare_labels]. Ideal for
-        comparing gene-family or graph-clustering runs across parameter sweeps (e.g.,
-        Leiden resolution or MCL inflation grids).
+        [`compare_labels`][baclib.math.clustering.Clusters.compare_labels] (for example,
+        comparing [Leiden](https://en.wikipedia.org/wiki/Leiden_algorithm) resolution or
+        [MCL](https://en.wikipedia.org/wiki/Markov_cluster_algorithm) inflation sweeps).
 
         Args:
             other: A single predicted [`Clusters`][baclib.math.clustering.Clusters]

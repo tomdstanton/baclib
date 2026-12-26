@@ -1,35 +1,36 @@
-r"""Rust-accelerated delimited-text (`TSV` / `CSV`) writer for arbitrary `Batch`es and tabular domain subclasses.
+r"""[Rust](https://www.rust-lang.org/)-accelerated delimited-text (TSV / CSV) writer for `Batch` containers and tabular subclasses.
 
-Microbial genomics workflows frequently export Structure-of-Arrays [`Batch`][baclib.struct.Batch]
-results—predicted [`Genes`][baclib.seq.gene.Genes], [`Variants`][baclib.seq.variants.Variants],
-[`Consequences`][baclib.seq.variants.Consequences], [`HmmHits`][baclib.seq.align.hmm.HmmHits],
-[`Clusters`][baclib.math.clustering.Clusters], and downstream domain tables—into tab-delimited
-files or Unix pipelines (`stdout`) for downstream inspection, spreadsheet review, or integration
-with R/Polars/awk tooling.
+Microbial genomics workflows export [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA)
+[`Batch`][baclib.struct.Batch] results (predicted [`Genes`][baclib.seq.gene.Genes],
+[`Variants`][baclib.seq.variants.Variants], [`Consequences`][baclib.seq.variants.Consequences],
+[`HmmHits`][baclib.seq.align.hmm.HmmHits], [`Clusters`][baclib.math.clustering.Clusters], and
+downstream domain tables) into tab-delimited files or Unix pipelines (stdout) for inspection or
+downstream tabular analysis.
 
 [`TsvWriter`][baclib.io.tsv.TsvWriter] pairs automatic 1D column discovery (recursively flattening
-nested non-ragged `Batch`es as `<field>_<subcol>` and serializing 1-to-1
+nested non-ragged `Batch` objects as `<field>_<subcol>` and serializing 1-to-1
 [`Alleles`][baclib.seq.variants.Alleles] and [`Cigars`][baclib.seq.align.cigar.Cigars] directly)
-with a Rayon-parallel Rust columnar formatter (`bl_tsv_format_batch`) that writes typed NumPy
-arrays, fixed-width `|S*` byte arrays, zero-copy ragged byte tapes, and $O(1)$-memory broadcast
-constants directly into a single zero-copy `BlBuf` buffer in $O(N \cdot K)$ time.
+with a [Rayon](https://github.com/rayon-rs/rayon)-parallel Rust columnar formatter that writes
+typed [NumPy](https://numpy.org/) arrays, fixed-width byte-string arrays, zero-copy ragged byte
+tapes, and $O(1)$-memory broadcast constants directly into a single zero-copy buffer in
+$O(N \cdot K)$ time.
 
-Domain-specific delimited formats—[`BedWriter`][baclib.io.bed.BedWriter],
-[`VcfWriter`][baclib.io.vcf.VcfWriter], and [`PafWriter`][baclib.io.paf.PafWriter]—as well as
+Domain-specific delimited formats ([`BedWriter`][baclib.io.bed.BedWriter],
+[`VcfWriter`][baclib.io.vcf.VcfWriter], and [`PafWriter`][baclib.io.paf.PafWriter]) as well as
 downstream multi-row projection writers subclass `TsvWriter` by declaring `COLUMNS` (or overriding
 `_default_columns`) and overriding `_extract_columns(batch, names)`.
 
 Formatting conventions:
-    - **Booleans**: lowercase `true` / `false`.
-    - **Integers**: base-10 ASCII digits (`int8`–`int64`, `uint8`–`uint64`).
-    - **Floats**: `na_rep` (default `NA`) for `NaN` / `±inf`, otherwise fixed-point ASCII with
-      `float_precision` decimal digits (default `6`).
-    - **Bytes & strings**: `na_rep` for `None`, trailing `\x00` padding stripped, and embedded
-      `\t`, `\r`, `\n`, or interior `\x00` bytes replaced with ASCII space (`0x20`) so rows never
-      break column alignment.
+    - **Booleans**: lowercase `b"true"` or `b"false"`.
+    - **Integers**: base-10 ASCII digits for 8- to 64-bit signed and unsigned integers.
+    - **Floats**: `na_rep` for NaN and infinity, otherwise fixed-point ASCII with
+      `float_precision` decimal digits.
+    - **Bytes and strings**: `na_rep` for `None`, trailing `b"\x00"` padding stripped, and embedded
+      `b"\t"`, `b"\r"`, `b"\n"`, or interior `b"\x00"` bytes replaced with ASCII space (`b" "`) so
+      rows preserve column alignment.
     - **Bitmasks**: [`TsvWriter.format_flags`][baclib.io.tsv.TsvWriter.format_flags] renders
-      `IntFlag` arrays as pipe-joined flag names (`FLAG_A|FLAG_B` or `NONE`) via a cached
-      256-entry lookup table.
+      `IntFlag` arrays as pipe-joined flag names (for example `b"FLAG_A|FLAG_B"` or `b"NONE"`)
+      via a cached 256-entry [lookup table](https://en.wikipedia.org/wiki/Lookup_table).
 
 Examples:
     Serialize an `Intervals` batch directly to TSV bytes, select a reordered column subset, and
@@ -39,7 +40,7 @@ Examples:
     from pathlib import Path
     import numpy as np
     from baclib.interval import Intervals, Strand
-    from baclib.io.store import BatchWriter
+    from baclib.io.bacz import BaczWriter
     from baclib.io.tsv import TsvWriter
 
     ivs = Intervals(
@@ -51,7 +52,7 @@ Examples:
     assert raw == b"ends\tstarts\n95\t10\n450\t200\n"
 
     store_path = Path("loci.bacz")
-    with BatchWriter(store_path, Intervals) as bw:
+    with BaczWriter(store_path, Intervals) as bw:
         bw.write(ivs)
     tsv_path = Path("loci.tsv.zst")
     n_bytes = TsvWriter.from_store(store_path, tsv_path)
@@ -64,7 +65,7 @@ from collections.abc import Buffer, Iterable, Mapping, Sequence
 from dataclasses import field, fields
 from enum import IntFlag
 from io import BufferedIOBase, RawIOBase
-from typing import IO, Any, ClassVar
+from typing import IO, Any, ClassVar, cast
 
 import numpy as np
 
@@ -83,16 +84,18 @@ class TsvColumn(Struct):
     ([`TsvWriter.const_column`][baclib.io.tsv.TsvWriter.const_column]), zero-copy ragged byte
     tapes ([`TsvWriter.ragged_column`][baclib.io.tsv.TsvWriter.ragged_column]), or optional
     trailing columns ([`TsvWriter.optional_trailing`][baclib.io.tsv.TsvWriter.optional_trailing])
-    directly to the Rust `bl_tsv_format_batch` formatter without per-row Python allocations.
+    directly to the [Rust](https://www.rust-lang.org/) columnar formatter without per-row Python
+    allocations.
 
     Attributes:
-        kind: Numeric `NativeIO.TSV_KIND_*` column tag (`RAGGED_BYTES` or `CONST_BYTES`).
+        kind: Numeric `NativeIO.TSV_KIND_*` column tag (`NativeIO.TSV_KIND_RAGGED_BYTES` or
+            `NativeIO.TSV_KIND_CONST_BYTES`).
         n_rows: Number of logical rows represented by this column.
-        values: Contiguous 1D `uint8` payload buffer.
-        offsets: Per-row 0-based `int32` start offsets into `values` (empty for constant columns).
-        lengths: Per-row `int32` byte lengths (`-1` marks `NA`; empty for constant columns).
+        values: Contiguous 1D byte payload buffer.
+        offsets: Per-row 0-based start offsets into `values` (empty for constant columns).
+        lengths: Per-row byte lengths (-1 marks missing values; empty for constant columns).
         omit_if_empty: When `True`, omit both the preceding column separator and cell bytes
-            whenever a row is empty or missing (`NA`).
+            whenever a row is empty or missing.
     """
 
     kind: int
@@ -108,14 +111,13 @@ class TsvColumn(Struct):
 
 
 class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B]):
-    r"""Rust-accelerated delimited-text (`TSV` / `CSV`) writer for any `Batch` or domain subclass.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated delimited-text (TSV / CSV) writer for any `Batch` or domain subclass.
 
-    Works out of the box on any [`Batch`][baclib.struct.Batch] or
-    [`RaggedBatch`][baclib.struct.RaggedBatch] by auto-discovering flat 1D columns, recursively
-    flattening nested non-ragged `Batch` fields as `<field>_<subcol>`, and formatting 1-to-1
-    [`Alleles`][baclib.seq.variants.Alleles] and [`Cigars`][baclib.seq.align.cigar.Cigars] columns
-    directly while skipping raw `_ragged_fields`, `offsets`, `_shared_fields`, and `ndim != 1`
-    arrays.
+    Works on any [`Batch`][baclib.struct.Batch] or [`RaggedBatch`][baclib.struct.RaggedBatch] by
+    auto-discovering flat 1D columns, recursively flattening nested non-ragged `Batch` fields as
+    `<field>_<subcol>`, and formatting 1-to-1 [`Alleles`][baclib.seq.variants.Alleles] and
+    [`Cigars`][baclib.seq.align.cigar.Cigars] columns directly while skipping raw
+    `_ragged_fields`, `offsets`, `_shared_fields`, and `ndim != 1` arrays.
 
     Domain subclasses (including [`BedWriter`][baclib.io.bed.BedWriter],
     [`VcfWriter`][baclib.io.vcf.VcfWriter], [`PafWriter`][baclib.io.paf.PafWriter], and custom
@@ -125,12 +127,11 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
     secondary-table projections.
 
     Attributes:
-        COLUMNS: Optional fixed default column schema for subclasses (empty tuple triggers
-            automatic field discovery on the input `Batch`).
-        sep: Column delimiter bytes (defaults to `b"\t"`).
-        na_rep: Missing/non-finite value placeholder bytes (defaults to `b"NA"`).
-        float_precision: Number of fixed-point decimal places for floating-point columns
-            (`0..15`, defaults to `6`).
+        COLUMNS: Fixed default column schema for subclasses (empty tuple triggers automatic
+            field discovery on the input `Batch`).
+        sep: Column delimiter bytes.
+        na_rep: Missing or non-finite value placeholder bytes.
+        float_precision: Number of fixed-point decimal places for floating-point columns (0 to 15).
         include_header: Whether to emit a delimited header row before data rows.
         columns: Resolved or configured output column names, or `None` before auto-discovery on
             the first batch.
@@ -211,22 +212,19 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         na_rep: bytes | str = b"NA",
         float_precision: int = 6,
     ) -> None:
-        r"""Initialize the stateful delimited-text stream writer.
+        """Initialize the stateful delimited-text stream writer.
 
         Args:
             handle: Open writable binary stream receiving serialized tabular bytes.
-            columns: Optional ordered subset of column names to emit. Validated against
-                `_default_columns` on initialization (when `COLUMNS` is static) or on the first
-                batch.
+            columns: Ordered subset of column names to emit. Validated against `_default_columns`
+                on initialization (when `COLUMNS` is static) or on the first batch.
             header: When `True`, emit a delimited column header line once before data rows.
-            sep: Column delimiter as `bytes` or UTF-8 `str` (must be non-empty; defaults to
-                `b"\t"`).
-            na_rep: Placeholder token for `None`, `NaN`, and `±inf` cells (defaults to `b"NA"`).
-            float_precision: Number of fixed-point decimal places for floats in `0..15`
-                (defaults to `6`).
+            sep: Non-empty column delimiter as bytes or UTF-8 string.
+            na_rep: Placeholder token for `None`, NaN, and infinite cells.
+            float_precision: Number of fixed-point decimal places for floats (0 to 15).
 
         Raises:
-            ValueError: If `sep` is empty, `float_precision` is outside `0..15`, or `columns`
+            ValueError: If `sep` is empty, `float_precision` is outside 0 to 15, or `columns`
                 contains an unknown column name for a fixed-schema subclass.
         """
         super().__init__(handle)
@@ -253,7 +251,7 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
 
     @property
     def na_rep(self) -> bytes:
-        r"""ASCII/UTF-8 placeholder bytes emitted for `None`, `NaN`, and `±inf` cells."""
+        """ASCII/UTF-8 placeholder bytes emitted for `None`, NaN, and infinite cells."""
         return self._na_rep
 
     @property
@@ -294,7 +292,8 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
             omit_if_empty: When `True` and `value` is empty, omit separator and cell on output.
 
         Returns:
-            [`TsvColumn`][baclib.io.tsv.TsvColumn] descriptor backed by `CONST_BYTES`.
+            [`TsvColumn`][baclib.io.tsv.TsvColumn] descriptor backed by
+            `NativeIO.TSV_KIND_CONST_BYTES`.
         """
         raw = cls._norm_bytes(value)
         arr = np.frombuffer(raw, dtype=np.uint8).copy() if raw else Types.EMPTY_U8
@@ -314,16 +313,17 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         *,
         omit_if_empty: bool = False,
     ) -> TsvColumn:
-        r"""Wrap pre-packed ragged UTF-8/ASCII byte buffers into a zero-copy `TsvColumn`.
+        """Wrap pre-packed ragged UTF-8/ASCII byte buffers into a zero-copy `TsvColumn`.
 
         Args:
-            values: Flat 1D `uint8` buffer containing concatenated cell bytes.
-            offsets: 1D `int32` 0-based start offsets into `values` per row.
-            lengths: 1D `int32` byte lengths per row (`-1` marks `NA`).
+            values: Flat 1D byte buffer containing concatenated cell bytes.
+            offsets: Per-row 0-based start offsets into `values`.
+            lengths: Per-row byte lengths (-1 marks missing values).
             omit_if_empty: When `True`, omit separator and cell wherever `lengths[i] <= 0`.
 
         Returns:
-            [`TsvColumn`][baclib.io.tsv.TsvColumn] descriptor backed by `RAGGED_BYTES`.
+            [`TsvColumn`][baclib.io.tsv.TsvColumn] descriptor backed by
+            `NativeIO.TSV_KIND_RAGGED_BYTES`.
         """
         return TsvColumn(
             kind=NativeIO.TSV_KIND_RAGGED_BYTES,
@@ -339,10 +339,10 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         cls,
         items: Sequence[bytes | str | None] | Types.BytesArray,
     ) -> TsvColumn:
-        r"""Pack an optional trailing column whose empty or `None` cells omit both separator and value.
+        """Pack an optional trailing column whose empty or `None` cells omit both separator and value.
 
         Used by formats such as [`PafWriter`][baclib.io.paf.PafWriter] to emit optional trailing
-        SAM tags (e.g. `cg:Z:...`) only on rows carrying a non-empty tag value.
+        SAM tags (such as `b"cg:Z:..."`) only on rows carrying a non-empty tag value.
 
         Args:
             items: Sequence of optional byte/string tokens or a 1D `BytesArray`.
@@ -381,19 +381,19 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         empty: bytes = b"NONE",
         sep: bytes = b"|",
     ) -> list[bytes]:
-        r"""Format integer bitmasks as `sep`-joined `IntFlag` member names using a cached 256-entry LUT.
+        r"""Format integer bitmasks as `sep`-joined `IntFlag` member names using a cached 256-entry [lookup table](https://en.wikipedia.org/wiki/Lookup_table).
 
-        Values in `0..255` resolve via $O(1)$ lookup in a per-`(flag_cls, empty, sep)` table;
-        wider masks (`>= 256`) fall back cleanly to iterating canonical `flag_cls` members.
+        Values from 0 to 255 resolve in $O(1)$ time via a per-`(flag_cls, empty, sep)` table;
+        masks of 256 or greater fall back to iterating canonical `flag_cls` members.
 
         Args:
-            values: 1D integer NumPy array or sequence of integer bitmasks.
+            values: 1D integer [NumPy](https://numpy.org/) array or sequence of bitmasks.
             flag_cls: `IntFlag` subclass defining canonical named bit positions.
-            empty: Byte token emitted when a mask is `0` (defaults to `b"NONE"`).
-            sep: Byte delimiter placed between active flag names (defaults to `b"|"`).
+            empty: Byte token emitted when a mask is 0.
+            sep: Byte delimiter placed between active flag names.
 
         Returns:
-            List of formatted ASCII `bytes` labels aligned with `values`.
+            Formatted ASCII `bytes` labels aligned with `values`.
 
         Examples:
             ```python
@@ -515,18 +515,19 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         return avail
 
     def _extract_columns(self, batch: B, names: tuple[str, ...]) -> Mapping[str, Any]:
-        r"""Extract only the requested `names` columns from `batch` for Rust formatting.
+        """Extract only the requested `names` columns from `batch` for [Rust](https://www.rust-lang.org/) formatting.
 
         Subclasses override this hook to compute domain-specific or derived columns lazily and
         may return more or fewer rows than `len(batch)` for secondary-table projections.
 
         Args:
-            batch: Input Structure-of-Arrays `Batch` to project into tabular columns.
+            batch: Input [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch`
+                to project into tabular columns.
             names: Resolved ordered tuple of requested column names.
 
         Returns:
-            Mapping from each column name in `names` to a 1D NumPy array, `TsvColumn`,
-            `Alleles`, `Cigars`, or Python `Sequence` of equal row length.
+            Mapping from each column name in `names` to a 1D [NumPy](https://numpy.org/) array,
+            `TsvColumn`, `Alleles`, `Cigars`, or Python `Sequence` of equal row length.
         """
         out: dict[str, Any] = {}
         self._extract_batch_columns_into(batch, set(names), out)
@@ -692,16 +693,17 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
             written += self._handle.write(payload)
         return written
 
-    def write(self, data: T | B | Iterable[T]) -> int:
-        r"""Write a `Batch`, scalar `View`, or iterable of `View` records as delimited rows.
+    def write(self, data: T | B | Iterable[T | B]) -> int:
+        """Write a `Batch`, scalar `View`, or iterable of `View` or `Batch` items as delimited rows.
 
-        Emits any preamble and column header once on the first call—even when `data` contains
-        zero records—and formats all columns through the Rayon-parallel Rust
-        `bl_tsv_format_batch` kernel into a zero-copy buffer.
+        Emits any preamble and column header once on the first call (even when `data` contains zero
+        records), streams iterables of `Batch` chunks in bounded memory, and formats all columns
+        through the [Rayon](https://github.com/rayon-rs/rayon)-parallel
+        [Rust](https://www.rust-lang.org/) formatter into a zero-copy buffer.
 
         Args:
-            data: Structure-of-Arrays `Batch`, single `View` cursor, or iterable of `View`
-                cursors.
+            data: [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch`, single
+                `View` cursor, or iterable of `View` cursors or `Batch` chunks.
 
         Returns:
             Total number of bytes written to the underlying binary stream.
@@ -712,16 +714,22 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
             batch = data._batch[data._index : data._index + 1] if hasattr(data, "_batch") else data.to_batch()
             return self._write_batch(batch)
 
-        items = list(data)
-        if not items:
+        it = iter(data)
+        first = next(it, None)
+        if first is None:
             if not self._wrote_header:
                 self._wrote_header = True
                 names = self._resolve_columns(None)
                 if hdr := self._format_header_bytes(names):
                     return self._handle.write(hdr)
             return 0
-        first = items[0]
+        if self._is_batch(first) or isinstance(first, Batch):
+            total = self._write_batch(first)
+            for chunk in it:
+                total += self.write(chunk)
+            return total
         if isinstance(first, View):
+            items = [first, *(cast(Any, x) for x in it)]
             batch_cls = type(first._batch)
             return self._write_batch(batch_cls.from_list(items))
         raise TypeError(f"Unsupported iterable element type for {type(self).__name__}: {type(first).__name__}.")

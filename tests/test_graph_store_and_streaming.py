@@ -1,4 +1,4 @@
-r"""Tests for two-level CSR `BatchWriter[Graphs]` / `BatchStore[Graphs]` and stateful streaming `BioIO` / `BaseReader` APIs."""
+r"""Tests for two-level CSR `BaczWriter[Graphs]` / `BatchStore[Graphs]` and stateful streaming `BioIO` / `BaseReader` APIs."""
 
 from pathlib import Path
 
@@ -11,13 +11,14 @@ from baclib.graph.pathway import MetaboliteNode, Pathways, ReactionCatalog, Reac
 from baclib.graph.walks import Walks
 from baclib.interval import Intervals
 from baclib.io.auto import BioIO
+from baclib.io.bacz import BaczWriter
 from baclib.io.bed import BedReader
 from baclib.io.fasta import FastaReader
 from baclib.io.fastq import FastqReader
 from baclib.io.genbank import GenBankReader
 from baclib.io.gff import GffReader
 from baclib.io.newick import NewickReader
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.store import BatchStore
 from baclib.io.zstd import SeekableZstdFile
 from baclib.phylo.models import PhyloTrees
 from baclib.seq.align.cigar import Cigars
@@ -77,7 +78,7 @@ def test_batch_writer_and_store_graphs_and_genomes(tmp_path: Path) -> None:
     all_g = Graphs.concat([empty_g, iso_g, rand_g])
 
     g_path = tmp_path / "graphs.bacz"
-    with BatchWriter(g_path, Graphs, row_group_size=3, frame_size=1024) as bw:
+    with BaczWriter(g_path, Graphs, row_group_size=3, frame_size=1024) as bw:
         bw.write(all_g[:4])
         bw.write(all_g[4:])  # lazy slice with non-zero node_offsets[0]
         bw.write(Graphs.empty())
@@ -100,7 +101,7 @@ def test_batch_writer_and_store_graphs_and_genomes(tmp_path: Path) -> None:
     g_orf = _make_sample_genomes(9, with_features=False)
     g_feat = _make_sample_genomes(6, with_features=True)
     orf_path = tmp_path / "genomes_orf.bacz"
-    with BatchWriter(orf_path, Genomes, row_group_size=4, frame_size=1024) as bw:
+    with BaczWriter(orf_path, Genomes, row_group_size=4, frame_size=1024) as bw:
         bw.write(g_orf[:3])
         bw.write(g_orf[3:7])
         bw.write(g_orf[7:])
@@ -230,7 +231,7 @@ def test_end_to_end_streaming_fasta_to_genomes_store_and_faq(tmp_path: Path) -> 
 
     store_path = tmp_path / "plasmids.bacz"
     finder = GeneFinder(meta=True)
-    with BatchWriter(store_path, Genomes, row_group_size=4, frame_size=1024) as writer:
+    with BaczWriter(store_path, Genomes, row_group_size=4, frame_size=1024) as writer:
         for batch in BioIO.iter_batches(fna_zst, Seqs, batch_size=3):
             genomes = finder(batch, circular=True).to_genomes(batch, circular=True, per_contig=True)
             writer.write(genomes)

@@ -692,7 +692,7 @@ pub unsafe extern "C" fn bl_zstd_encoder_flush_frame(
     match h.inner.as_mut() {
         Some(EncoderInner::File(enc)) => u8::from(enc.end_frame().is_ok() && enc.flush().is_ok()),
         Some(EncoderInner::Mem { enc, sink }) => {
-            if enc.end_frame().is_err() {
+            if enc.end_frame().is_err() || enc.flush().is_err() {
                 return 0;
             }
             if !out_chunk.is_null() {

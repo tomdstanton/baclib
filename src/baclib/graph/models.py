@@ -1,32 +1,21 @@
-r"""CSR-native batched graph representations, bit-packed node/edge words, and vectorized SoA containers.
+r"""Batched CSR graph representations, bit-packed node/edge words, and vectorized SoA containers.
 
-This module implements `baclib`'s foundational graph data model, a zero-copy, block-diagonal
-Compressed Sparse Row (CSR) layout storing an entire dataset of graphs inside five
-contiguous `uint32` arrays (`node_types`, `node_offsets`, `edge_indptr`, `edge_targets`,
-`edge_types`), paired with bit-packed integer primitives ([`Node`][baclib.graph.models.Node],
-[`Edge`][baclib.graph.models.Edge]), zero-copy scalar views
-([`Graph`][baclib.graph.models.Graph], [`QuotientGraph`][baclib.graph.models.QuotientGraph]),
-and columnar batches ([`Graphs`][baclib.graph.models.Graphs],
+Stores multi-graph datasets in a zero-copy, block-diagonal
+[Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+(CSR) layout backed by five contiguous unsigned 32-bit arrays (`node_types`,
+`node_offsets`, `edge_indptr`, `edge_targets`, `edge_types`), paired with bit-packed
+primitives ([`Node`][baclib.graph.models.Node], [`Edge`][baclib.graph.models.Edge]),
+zero-copy scalar views ([`Graph`][baclib.graph.models.Graph],
+[`QuotientGraph`][baclib.graph.models.QuotientGraph]), and
+[Structure of arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA) batches
+([`Graphs`][baclib.graph.models.Graphs],
 [`QuotientGraphs`][baclib.graph.models.QuotientGraphs]).
 
-Because every graph batch is a flat, read-only Structure-of-Arrays container, domain
-subclasses, such as metabolic [`Pathways`][baclib.graph.pathway.Pathways], phylogenetic
-[`PhyloTrees`][baclib.phylo.models.PhyloTrees], and symmetric
-[`DistanceMatrices`][baclib.phylo.models.DistanceMatrices], share one zero-copy C-ABI
-surface for connected components, induced subgraphs, quotient collapse, sparse matrix
-export, community detection, and attributed graph matching.
-
-In bacterial genomics, this layout directly models:
-
-- **Assembly & pangenome graphs**: contigs or ortholog nodes packed with 32-bit
-  attributes and adjacency edges encoded in CSR for rapid subgraph extraction and
-  connected-component analysis.
-- **Gene-neighborhood & synteny graphs**: operon/plasmid neighborhoods batched across
-  thousands of isolates, collapsed into species- or cluster-level pangenome graphs via
-  [`Graphs.quotient`][baclib.graph.models.Graphs.quotient].
-- **Graph neural networks & sparse algebra**: direct export via
-  [`Graphs.to_csr`][baclib.graph.models.Graphs.to_csr] into
-  [`CSRMatrix`][baclib.math.sparse.CSRMatrix] without per-graph Python loops.
+Domain subclasses such as metabolic [`Pathways`][baclib.graph.pathway.Pathways],
+phylogenetic [`PhyloTrees`][baclib.phylo.models.PhyloTrees], and symmetric
+[`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] share this C-ABI layout for
+connected components, induced subgraphs, quotient collapse, sparse matrix export,
+community detection, and attributed graph matching.
 
 Examples:
     ```python
@@ -79,18 +68,19 @@ class Node(BitPacked, total_bits=32):
 class Edge(BitPacked, total_bits=64):
     r"""64-bit bit-packed integer representing an edge `(source, target)` plus 32-bit attribute payload.
 
-    Packs the low 32 bits as the CSR `edge_types` payload (`DIRECTED` at bit `0` and
-    31-bit `WEIGHT` at bits `1..31` by default) and the high 32 bits as local 16-bit
-    endpoint indices (`SOURCE` at bits `32..47`, `TARGET` at bits `48..63`). Domain
-    subclasses such as [`ReactionEdge`][baclib.graph.pathway.ReactionEdge] and
+    Packs the low 32 bits as the [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+    `edge_types` payload (`DIRECTED` at bit 0 and 31-bit `WEIGHT` at bits 1 to 31) and
+    the high 32 bits as local 16-bit endpoint indices (`SOURCE` at bits 32 to 47,
+    `TARGET` at bits 48 to 63). Domain subclasses such as
+    [`ReactionEdge`][baclib.graph.pathway.ReactionEdge] and
     [`PhyloEdge`][baclib.phylo.models.PhyloEdge] subdivide the low 32-bit payload while
     preserving `DIRECTED`, `SOURCE`, and `TARGET`.
 
     Attributes:
-        DIRECTED: 1-bit flag at bit `0` (`1` = directed, `0` = undirected).
-        WEIGHT: 31-bit unsigned integer weight field at bits `1..31`.
-        SOURCE: 16-bit local source vertex index at bits `32..47`.
-        TARGET: 16-bit local target vertex index at bits `48..63`.
+        DIRECTED: 1-bit orientation flag at bit 0 (1 for directed, 0 for undirected).
+        WEIGHT: 31-bit unsigned integer weight field at bits 1 to 31.
+        SOURCE: 16-bit local source vertex index at bits 32 to 47.
+        TARGET: 16-bit local target vertex index at bits 48 to 63.
     """
 
     __slots__ = ()
@@ -141,12 +131,12 @@ class Edge(BitPacked, total_bits=64):
 
     @property
     def source(self) -> int:
-        """Local 0-based source vertex index unpacked from bits `32..47`."""
+        """Local 0-based source vertex index unpacked from bits 32 to 47."""
         return Edge.SOURCE.extract(int(self))
 
     @property
     def target(self) -> int:
-        """Local 0-based target vertex index unpacked from bits `48..63`."""
+        """Local 0-based target vertex index unpacked from bits 48 to 63."""
         return Edge.TARGET.extract(int(self))
 
     @property
@@ -156,7 +146,7 @@ class Edge(BitPacked, total_bits=64):
 
     @property
     def weight(self) -> int:
-        """Unsigned integer edge weight unpacked from `WEIGHT` (or `1` if absent)."""
+        """Unsigned integer edge weight unpacked from `WEIGHT` (or 1 if absent)."""
         return 1 if (bf := type(self)._fields.get("WEIGHT")) is None else bf.extract(int(self))
 
     @property
@@ -169,7 +159,7 @@ class Edge(BitPacked, total_bits=64):
 
 
 class Graph[B: Graphs[Any] = Any](View[B]):
-    r"""Zero-copy CSR-backed scalar cursor view of a single graph inside a [`Graphs`][baclib.graph.models.Graphs] batch.
+    r"""Zero-copy [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))-backed scalar cursor view of a single graph inside a [`Graphs`][baclib.graph.models.Graphs] batch.
 
     Provides local 0-based views of `node_types`, `edge_indptr`, `edge_targets`, and
     `edge_types` without duplicating batch buffers, and can be instantiated directly from
@@ -263,7 +253,7 @@ class Graph[B: Graphs[Any] = Any](View[B]):
 
     @property
     def node_types(self) -> Types.UInt32Array:
-        """Zero-copy 1D `uint32` slice of packed vertex words for this graph."""
+        """Zero-copy slice of packed vertex words for this graph."""
         return self._node_slice(self._batch.node_types)
 
     @property
@@ -285,35 +275,32 @@ class Graph[B: Graphs[Any] = Any](View[B]):
 
     @property
     def edge_types(self) -> Types.UInt32Array:
-        """Zero-copy 1D `uint32` slice of packed edge attribute payloads of length `nnz`."""
+        """Zero-copy slice of packed edge attribute payloads of length `nnz`."""
         n_s, n_e = self._node_span()
         b = self._batch
         return b.edge_types[int(b.edge_indptr[n_s]) : int(b.edge_indptr[n_e])]
 
 
 class Graphs[T: Graph = Graph](Batch[T]):
-    r"""CSR-native Structure-of-Arrays (SoA) batch container for multi-graph datasets.
+    r"""[Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) [Structure of arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) (SoA) batch container for multi-graph datasets.
 
-    Packs $B$ graphs into a single disjoint block-diagonal Compressed Sparse Row (CSR)
-    representation over global vertex indices `0 .. total_nodes - 1`. Graph $g \in
-    [0, B-1]$ owns vertex span `[node_offsets[g], node_offsets[g + 1])`, and each vertex
-    $u$ owns outgoing CSR edge slice `[edge_indptr[u], edge_indptr[u + 1])` targeting
-    global vertex indices in `edge_targets` with packed 32-bit payloads in `edge_types`.
+    Packs $B$ graphs into a single disjoint block-diagonal CSR representation over global
+    vertex indices $0 \dots \text{total\_nodes} - 1$. Graph $g \in [0, B-1]$ owns vertex
+    span `node_offsets[g] : node_offsets[g + 1]`, and each vertex $u$ owns outgoing CSR
+    edge slice `edge_indptr[u] : edge_indptr[u + 1]` targeting global vertex indices in
+    `edge_targets` with packed 32-bit payloads in `edge_types`.
 
     Slicing a `Graphs` batch (`batch[i:j]`) is $O(1)$ zero-copy: it slices only
-    `node_offsets` (and per-record fields), leaving the underlying node and edge tapes
-    untouched while active properties (`active_node_types`, `active_edge_targets`,
-    `total_nodes`, etc.) automatically project to the sliced span.
+    `node_offsets` and per-record fields while active properties (`active_node_types`,
+    `active_edge_targets`, `total_nodes`) project to the sliced span.
 
     Attributes:
-        node_types: `uint32` array of packed vertex attribute words across all nodes.
-        node_offsets: `uint32` monotonic prefix-sum array of length $B + 1$ delimiting
-            each graph's vertex range in `node_types` and `edge_indptr`.
-        edge_indptr: `uint32` CSR row-pointer array of length `len(node_types) + 1`.
-        edge_targets: `uint32` array of global target vertex indices for every stored
-            CSR edge.
-        edge_types: `uint32` array of packed 32-bit edge attribute words aligned with
-            `edge_targets`.
+        node_types: Packed 32-bit vertex attribute words across all nodes.
+        node_offsets: Monotonic prefix-sum array of length $B + 1$ delimiting each
+            graph's vertex range in `node_types` and `edge_indptr`.
+        edge_indptr: CSR row-pointer array of length `len(node_types) + 1`.
+        edge_targets: Global target vertex indices for every stored CSR edge.
+        edge_types: Packed 32-bit edge attribute words aligned with `edge_targets`.
 
     Examples:
         ```python
@@ -515,14 +502,14 @@ class Graphs[T: Graph = Graph](Batch[T]):
 
     @property
     def active_node_types(self) -> Types.UInt32Array:
-        """Zero-copy 1D `uint32` slice of packed `node_types` for the active batch span."""
+        """Zero-copy slice of packed `node_types` for the active batch span."""
         if len(self.node_offsets) <= 1:
             return Types.EMPTY_U32
         return self.node_types[int(self.node_offsets[0]) : int(self.node_offsets[-1])]
 
     @property
     def active_edge_types(self) -> Types.UInt32Array:
-        """Zero-copy 1D `uint32` slice of packed `edge_types` for the active batch span."""
+        """Zero-copy slice of packed `edge_types` for the active batch span."""
         if len(self.node_offsets) <= 1:
             return Types.EMPTY_U32
         n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
@@ -530,7 +517,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
 
     @property
     def active_edge_targets(self) -> Types.UInt32Array:
-        r"""1D `uint32` array of active target vertex indices (`0 .. total_nodes - 1`) aligned with `active_edge_types`."""
+        r"""Active target vertex indices in $[0, \text{total\_nodes})$ aligned with `active_edge_types`."""
         if len(self.node_offsets) <= 1:
             return Types.EMPTY_U32
         n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
@@ -542,7 +529,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
 
     @property
     def edge_sources(self) -> Types.UInt32Array:
-        r"""1D `uint32` array of active source vertex indices (`0 .. total_nodes - 1`) aligned with `active_edge_types`."""
+        r"""Active source vertex indices in $[0, \text{total\_nodes})$ aligned with `active_edge_types`."""
         if len(self.node_offsets) <= 1 or self.total_nodes == 0:
             return Types.EMPTY_U32
         n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
@@ -550,7 +537,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
 
     @property
     def graph_indices(self) -> Types.UInt32Array:
-        r"""1D `uint32` array mapping each active vertex (`0 .. total_nodes - 1`) to its 0-based graph index."""
+        r"""0-based owning graph index for each active vertex in $[0, \text{total\_nodes})$."""
         if len(self.node_offsets) <= 1 or self.total_nodes == 0:
             return Types.EMPTY_U32
         n_lens = self.node_lengths.astype(np.int32, copy=False)
@@ -558,17 +545,17 @@ class Graphs[T: Graph = Graph](Batch[T]):
 
     @property
     def node_lengths(self) -> Types.UInt32Array:
-        """1D `uint32` array giving the vertex count of each graph in the batch."""
+        """Vertex count of each graph in the batch."""
         return np.diff(self.node_offsets)
 
     @property
     def nnz_lengths(self) -> Types.UInt32Array:
-        """1D `uint32` array giving the stored CSR entry count (`nnz`) of each graph."""
+        """Stored CSR entry count (`nnz`) of each graph in the batch."""
         return Types.EMPTY_U32 if len(self.node_offsets) <= 1 else np.diff(self.edge_indptr[self.node_offsets])
 
     @property
     def edge_lengths(self) -> Types.UInt32Array:
-        """1D `uint32` array giving the logical edge count of each graph (deduplicating undirected pairs)."""
+        """Logical edge count of each graph, deduplicating symmetric undirected pairs."""
         if len(self.node_offsets) <= 1:
             return Types.EMPTY_U32
         return NativeGraph.logical_edge_lengths(self.node_offsets, self.edge_indptr, self.edge_targets, self.edge_types)
@@ -592,13 +579,12 @@ class Graphs[T: Graph = Graph](Batch[T]):
         r"""Compute weakly connected components for every graph in the batch in $O(V + E)$ time.
 
         Treats directed and undirected edges as symmetric connectivity and assigns each
-        graph its own 0-based local component IDs, useful for splitting assembly graphs
-        into replicons (chromosomes vs. plasmids) or separating disjoint synteny blocks.
+        graph its own 0-based local component IDs (for example, splitting assembly graphs
+        into chromosomes and plasmids or separating disjoint synteny blocks).
 
         Returns:
-            Tuple `(n_components, local_labels)` where `n_components` is a length-`len(self)`
-            `int32` array of component counts per graph and `local_labels` is a
-            length-`total_nodes` `int32` array of per-graph 0-based component IDs.
+            Tuple `(n_components, local_labels)` with component counts per graph (length
+            `len(self)`) and per-graph 0-based component IDs (length `total_nodes`).
 
         Examples:
             ```python
@@ -614,16 +600,16 @@ class Graphs[T: Graph = Graph](Batch[T]):
         return self._local_components(strong=False)
 
     def strongly_connected_components(self) -> tuple[Types.Int32Array, Types.Int32Array]:
-        r"""Compute directed strongly connected components (SCCs) for every graph in the batch in $O(V + E)$ time.
+        r"""Compute directed [strongly connected components](https://en.wikipedia.org/wiki/Strongly_connected_component) (SCCs) for every graph in $O(V + E)$ time.
 
-        Executes iterative Tarjan's algorithm across directed CSR adjacency, returning
-        per-graph 0-based SCC identifiers ordered topologically (`local_labels[u] <=
-        local_labels[v]` for every directed edge `u -> v` within each graph).
+        Executes iterative [Tarjan's algorithm](https://en.wikipedia.org/wiki/Tarjan%27s_strongly_connected_components_algorithm)
+        across directed [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+        adjacency, returning per-graph 0-based SCC identifiers ordered topologically
+        (`local_labels[u] <= local_labels[v]` for every directed edge `u -> v`).
 
         Returns:
-            Tuple `(n_components, local_labels)` where `n_components` is a length-`len(self)`
-            `int32` array of SCC counts per graph and `local_labels` is a length-`total_nodes`
-            `int32` array of per-graph 0-based topological SCC IDs.
+            Tuple `(n_components, local_labels)` with SCC counts per graph (length
+            `len(self)`) and per-graph 0-based topological SCC IDs (length `total_nodes`).
 
         Examples:
             ```python
@@ -644,19 +630,22 @@ class Graphs[T: Graph = Graph](Batch[T]):
         max_hops: int | None = None,
         use_weights: bool = True,
     ) -> tuple[Types.Float64Array, Types.Int32Array, Types.Int32Array]:
-        r"""Compute single- or multi-source shortest paths across this batched CSR graph container.
+        r"""Compute single- or multi-source shortest paths across this batched [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) graph container.
 
         Delegates to [`CSRMatrix.shortest_paths`][baclib.math.sparse.CSRMatrix.shortest_paths]
-        over the block-diagonal directed CSR matrix of active vertices (`0 .. total_nodes - 1`),
-        so paths never cross between distinct graphs in the batch.
+        over the block-diagonal directed CSR matrix of active vertices
+        ($0 \dots \text{total\_nodes} - 1$), so paths never cross between distinct graphs
+        in the batch.
 
         Args:
             sources: Single 0-based batch vertex index or sequence/array of batch vertex
-                indices in `[0, total_nodes)`.
-            max_cost: Maximum cumulative path cost to explore (default `inf`).
+                indices in $[0, \text{total\_nodes})$.
+            max_cost: Maximum cumulative path cost to explore.
             max_hops: Optional maximum edge-hop budget (`None` disables the hop limit).
-            use_weights: When `True`, unpack integer `Edge.WEIGHT` costs and run Dijkstra;
-                when `False`, treat every edge as unit cost `1.0` and run linear-time BFS.
+            use_weights: When `True`, unpack integer `Edge.WEIGHT` costs and run
+                [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm);
+                when `False`, treat every edge as unit cost and run linear-time
+                [BFS](https://en.wikipedia.org/wiki/Breadth-first_search).
 
         Returns:
             Tuple `(distances, predecessors, roots)` of length-`total_nodes` arrays.
@@ -716,14 +705,13 @@ class Graphs[T: Graph = Graph](Batch[T]):
         return type(self)(**kw)
 
     def filter_edges(self, keep_mask: Types.BoolArray | Sequence[bool]) -> Self:
-        r"""Return a new batch retaining only stored CSR edges where `keep_mask` is `True`.
+        r"""Return a new batch retaining only stored [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) edges where `keep_mask` is `True`.
 
         Preserves all vertices, node attributes, and per-graph boundaries while pruning
         edges and any aligned subclass edge-level fields in $O(V + E)$ time.
 
         Args:
-            keep_mask: 1D boolean mask of length `total_nnz` aligned with
-                `active_edge_types`.
+            keep_mask: Mask of length `total_nnz` aligned with `active_edge_types`.
 
         Returns:
             New batch of the same concrete `Graphs` subclass containing only the retained
@@ -758,15 +746,16 @@ class Graphs[T: Graph = Graph](Batch[T]):
     ) -> Self:
         r"""Merge additional intra-graph edges `(sources, targets)` into a new batch.
 
-        Appends edges indexed relative to the active batch (`0 .. total_nodes - 1`),
-        stably re-sorts CSR adjacency lists, and preserves all vertex and record fields.
-        Every edge must connect two vertices belonging to the same graph in `self`.
+        Appends edges indexed relative to the active batch ($0 \dots \text{total\_nodes} - 1$),
+        stably re-sorts [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+        adjacency lists, and preserves all vertex and record fields. Every edge must
+        connect two vertices belonging to the same graph in `self`.
 
         Args:
-            sources: 1D sequence of active source vertex indices (`0 .. total_nodes - 1`).
-            targets: 1D sequence of active target vertex indices matching `sources`.
-            edge_types: Optional 1D `uint32` packed edge payloads; defaults to unit-weight
-                directed (or undirected when `expand_undirected=True`) edges.
+            sources: Active source vertex indices in $[0, \text{total\_nodes})$.
+            targets: Active target vertex indices matching `sources`.
+            edge_types: Optional packed 32-bit edge payloads (unit-weight directed edges,
+                or undirected when `expand_undirected=True`, if `None`).
             expand_undirected: When `True`, duplicate any undirected edge (`DIRECTED == 0`
                 with `u != v`) into both `(u, v)` and `(v, u)` CSR entries.
 
@@ -776,7 +765,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
 
         Raises:
             ValueError: If array lengths mismatch or an edge spans two distinct graphs.
-            IndexError: If any vertex index lies outside `[0, total_nodes)`.
+            IndexError: If any vertex index lies outside $[0, \text{total\_nodes})$.
         """
         src = np.ascontiguousarray(sources, dtype=np.int64).ravel()
         dst = np.ascontiguousarray(targets, dtype=np.int64).ravel()
@@ -828,14 +817,14 @@ class Graphs[T: Graph = Graph](Batch[T]):
     ) -> CSRMatrix:
         r"""Export the active batch as a block-diagonal `(total_nodes, total_nodes)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
 
-        Unpacks edge weights according to `self._edge_cls.weight_spec` into `float64`
-        CSR entries in $O(V + E \log \bar{d})$ time via a native Rust pass, bridging graph
-        containers directly to sparse linear algebra and GraphBLAS semirings.
+        Unpacks edge weights according to `self._edge_cls.weight_spec` in
+        $O(V + E \log \bar{d})$ time via a [Rust](https://www.rust-lang.org/) pass for
+        sparse linear algebra and [GraphBLAS](https://graphblas.org/) semirings.
 
         Args:
             symmetrize: When `True`, mirror every edge `(u, v)` to `(v, u)`.
             use_weights: When `True`, unpack integer weights from `edge_types`; when
-                `False`, emit `1.0` per edge.
+                `False`, emit weight 1.0 per edge.
             sum_duplicates: When `True`, sum weights of parallel edges `(u, v)`; when
                 `False`, keep the maximum weight.
             drop_self_loops: When `True`, omit diagonal entries `u == v`.
@@ -868,20 +857,19 @@ class Graphs[T: Graph = Graph](Batch[T]):
     ) -> Self:
         r"""Construct a 1-graph `Graphs` batch from a square positive-weight [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
 
-        Quantizes positive `float64` entries via `round(value * weight_scale)` into the
-        packed `Edge.WEIGHT` bitfield (clamped to `[1, Edge.WEIGHT.max_val]`), making it
-        straightforward to pass sparse k-mer or gene-similarity matrices into
-        [`LeidenClusterer`][baclib.graph.clustering.LeidenClusterer] or
+        Quantizes positive entries via `round(value * weight_scale)` into the packed
+        `Edge.WEIGHT` bitfield (clamped to $[1, \text{Edge.WEIGHT.max\_val}]$) for graph
+        clustering with [`LeidenClusterer`][baclib.graph.clustering.LeidenClusterer] or
         [`MarkovClusterer`][baclib.graph.clustering.MarkovClusterer].
 
         Args:
             csr: Square `(N, N)` sparse adjacency matrix.
-            node_types: Optional length-`N` `uint32` vertex attribute words (defaults to
-                all `1`).
+            node_types: Optional length-`N` packed vertex attribute words (all 1 when
+                `None`).
             directed: When `True`, preserve edge orientation; when `False`, symmetrize
-                via `max` and expand undirected edges into symmetric CSR pairs.
-            weight_scale: Multiplicative scale applied before rounding `float64` weights
-                to integer bitfield weights (e.g., `1000.0` for similarities in `[0, 1]`).
+                by taking the maximum and expand undirected edges into symmetric CSR pairs.
+            weight_scale: Multiplicative scale applied before rounding weights to integer
+                bitfield values (for example, 1000.0 for similarities in $[0, 1]$).
 
         Returns:
             1-graph batch of type `cls` (or `cls.empty()` if `csr.n_rows == 0`).
@@ -927,19 +915,20 @@ class Graphs[T: Graph = Graph](Batch[T]):
         directed: bool = True,
         expand_undirected: bool = True,
     ) -> Self:
-        r"""Construct a 1-graph `Graphs` batch from a Coordinate (COO) edge list in $O(E \log E)$ time.
+        r"""Construct a 1-graph `Graphs` batch from a [Coordinate list](https://en.wikipedia.org/wiki/Sparse_matrix#Coordinate_list_(COO)) (COO) edge list in $O(E \log E)$ time.
 
         Args:
             num_nodes: Number of vertices $V \ge 0$.
-            sources: 1D sequence of source vertex indices in `[0, num_nodes)`.
-            targets: 1D sequence of target vertex indices matching `sources`.
-            edge_types: Optional 1D `uint32` packed edge payloads matching `sources`;
-                defaults to unit-weight edges with `DIRECTED` set from `directed`.
-            node_types: Optional 1D `uint32` packed vertex words of length `num_nodes`
-                (defaults to all `1`).
-            directed: Default orientation flag when `edge_types` is omitted.
+            sources: Source vertex indices in $[0, \text{num\_nodes})$.
+            targets: Target vertex indices matching `sources`.
+            edge_types: Optional packed 32-bit edge payloads matching `sources`
+                (unit-weight edges oriented by `directed` when `None`).
+            node_types: Optional packed 32-bit vertex words of length `num_nodes` (all 1
+                when `None`).
+            directed: Default orientation flag when `edge_types` is `None`.
             expand_undirected: When `True`, mirror undirected edges (`DIRECTED == 0` and
-                `u != v`) into both CSR directions.
+                `u != v`) into both [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+                directions.
 
         Returns:
             1-graph batch of type `cls` (or `cls.empty()` if `num_nodes == 0`).
@@ -1019,7 +1008,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
 
     @classmethod
     def concat(cls, batches: Iterable[Self], *, _copy_single: bool = False) -> Self:
-        r"""Concatenate an iterable of `Graphs` batches into one contiguous CSR batch.
+        r"""Concatenate an iterable of `Graphs` batches into one contiguous [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) batch.
 
         Rebases `node_offsets`, `edge_indptr`, and global `edge_targets` across all
         non-empty input batches while concatenating aligned per-node, per-edge, and
@@ -1081,31 +1070,28 @@ class Graphs[T: Graph = Graph](Batch[T]):
         allow_self_loops: bool = False,
         rng: np.random.Generator | int | None = None,
     ) -> Self:
-        r"""Sample a batch of Erdős–Rényi random graphs $G(n, p)$ with random node types and edge weights.
-
-        Useful for benchmarking clustering/matching kernels, testing graph pipelines, and
-        constructing degree-matched null models.
+        r"""Sample a batch of [Erdős-Rényi](https://en.wikipedia.org/wiki/Erd%C5%91s%E2%80%93R%C3%A9nyi_model) random graphs $G(n, p)$ with random node types and edge weights.
 
         Args:
             n_graphs: Number of random graphs to generate.
             n_nodes: Fixed vertex count per graph or inclusive `(min_nodes, max_nodes)`
                 uniform range.
             p: Independent edge inclusion probability $p \in [0, 1]$.
-            n_node_types: Number of discrete positive node-type IDs (`1 .. n_node_types`).
-            n_edge_types: Maximum random integer edge weight (`1 .. n_edge_types`).
+            n_node_types: Number of discrete positive node-type IDs ($1 \dots \text{n\_node\_types}$).
+            n_edge_types: Maximum random integer edge weight ($1 \dots \text{n\_edge\_types}$).
             directed: Whether generated edges are directed (`True`) or undirected (`False`).
             allow_self_loops: When `True`, permit diagonal edges `u == u`.
-            rng: Optional NumPy `Generator`, integer seed, or `None`.
+            rng: Optional [NumPy](https://numpy.org/) `Generator`, integer seed, or `None`.
 
         Returns:
             Batch of `n_graphs` sampled graphs of type `cls`.
 
         Raises:
-            ValueError: If `n_graphs < 0`, `p` is outside `[0, 1]`, type counts are `< 1`,
-                or `n_nodes` bounds are invalid.
+            ValueError: If `n_graphs < 0`, `p` is outside $[0, 1]$, type counts are less
+                than 1, or `n_nodes` bounds are invalid.
         """
         if n_graphs < 0 or not (0.0 <= p <= 1.0) or n_node_types < 1 or n_edge_types < 1:
-            raise ValueError("Invalid Erdős–Rényi parameters.")
+            raise ValueError("Invalid Erdős-Rényi parameters.")
         if n_graphs == 0:
             return cls.empty()
         gen = np.random.default_rng(rng)
@@ -1188,15 +1174,15 @@ class Graphs[T: Graph = Graph](Batch[T]):
     ) -> Self:
         r"""Extract the vertex-induced subgraph over `nodes` across all graphs in the batch.
 
-        Retains vertices selected by `nodes` and all intra-graph edges whose both
-        endpoints are retained, remaps vertex indices and CSR pointers compactly in
-        $O(V + E)$ time, and slices all subclass per-node and per-edge fields in lockstep.
-        Ideal for carving out genomic islands, operon neighborhoods, or high-confidence
-        core subgraphs from assembly and synteny batches.
+        Retains vertices selected by `nodes` and all intra-graph edges whose endpoints are
+        retained, remaps vertex indices and
+        [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+        pointers compactly in $O(V + E)$ time, and slices aligned subclass per-node and
+        per-edge fields in lockstep.
 
         Args:
-            nodes: Either a 1D boolean mask of length `total_nodes` or a 1D integer
-                sequence of active vertex indices (`0 .. total_nodes - 1`) to keep.
+            nodes: Boolean mask of length `total_nodes` or sequence of active vertex
+                indices in $[0, \text{total\_nodes})$ to keep.
             remove_self_loops: When `True`, exclude edges with `u == v`.
             min_edge_weight: Minimum unpacked integer edge weight required to retain an
                 edge.
@@ -1208,7 +1194,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
 
         Raises:
             ValueError: If a boolean mask is not 1D or does not match `total_nodes`.
-            IndexError: If any integer vertex index is outside `[0, total_nodes)`.
+            IndexError: If any integer vertex index is outside $[0, \text{total\_nodes})$.
         """
         if len(self) == 0:
             return self._empty_preserving_shared()
@@ -1277,21 +1263,20 @@ class Graphs[T: Graph = Graph](Batch[T]):
         return np.uint32(m & 0xFFFFFFFF)
 
     def quotient(self, node_mask: int | None = None, *, accumulate_weights: bool = False) -> QuotientGraphs:
-        r"""Collapse all graphs in `self` into a single quotient graph $G / {\sim}$ grouped by masked node types.
+        r"""Collapse all graphs in `self` into a single [quotient graph](https://en.wikipedia.org/wiki/Quotient_graph) $G / {\sim}$ grouped by masked node types.
 
         Equivalence classes are formed by `node_type & node_mask`, merging every occurrence
-        of the same gene family, metabolite species, or taxon ID across the entire batch
-        into one quotient vertex and aggregating multi-edges into edge weights, directly
-        building pan-genome gene-order graphs or consensus metabolic networks.
+        of the same gene family, metabolite species, or taxon ID across the batch into one
+        quotient vertex and aggregating parallel edges into edge weights.
 
         Args:
             node_mask: Optional 32-bit bitmask applied to `node_types` to define vertex
-                equivalence classes; defaults to the batch's canonical `_type_mask`.
+                equivalence classes (uses the batch `_type_mask` when `None`).
             accumulate_weights: When `True`, sum unpacked edge weights across merged edges;
-                when `False`, count distinct merged edge occurrences (`1` per edge).
+                when `False`, count distinct merged edge occurrences.
 
         Returns:
-            A 1-graph [`QuotientGraphs`][baclib.graph.models.QuotientGraphs] batch with
+            1-graph [`QuotientGraphs`][baclib.graph.models.QuotientGraphs] batch with
             per-vertex occurrence counts (`node_counts`), distinct source-graph prevalence
             (`graph_counts`), and total collapsed graph count (`source_counts`).
 
@@ -1486,7 +1471,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
 
 
 class QuotientGraph[B: QuotientGraphs[Any] = Any](Graph[B]):
-    r"""Zero-copy CSR-backed scalar cursor view of a collapsed quotient graph $G / {\sim}$ in [`QuotientGraphs`][baclib.graph.models.QuotientGraphs].
+    r"""Zero-copy [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))-backed scalar cursor view of a collapsed [quotient graph](https://en.wikipedia.org/wiki/Quotient_graph) $G / {\sim}$ in [`QuotientGraphs`][baclib.graph.models.QuotientGraphs].
 
     Exposes zero-copy per-equivalence-class occurrence counts (`node_counts`) and
     distinct source-graph prevalence counts (`graph_counts`) alongside standard CSR arrays.
@@ -1506,20 +1491,18 @@ class QuotientGraph[B: QuotientGraphs[Any] = Any](Graph[B]):
 
 
 class QuotientGraphs[T: QuotientGraph = QuotientGraph](Graphs[T]):
-    r"""CSR-native Structure-of-Arrays batch for collapsed quotient graphs produced by [`Graphs.quotient`][baclib.graph.models.Graphs.quotient].
+    r"""[CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) [Structure of arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) batch for collapsed [quotient graphs](https://en.wikipedia.org/wiki/Quotient_graph) produced by [`Graphs.quotient`][baclib.graph.models.Graphs.quotient].
 
-    Stores a consensus/pan-graph where each vertex represents a unique masked `node_type`
+    Stores a consensus graph where each vertex represents a unique masked `node_type`
     equivalence class across one or more input graphs, tracking both total occurrence
-    multiplicity and graph-level prevalence (e.g., core vs. accessory gene frequency in a
-    pangenome synteny graph).
+    multiplicity and graph-level prevalence (such as core versus accessory gene frequency
+    in a pangenome synteny graph).
 
     Attributes:
-        node_counts: `uint32` total number of source vertices merged into each quotient
-            vertex.
-        graph_counts: `uint32` number of distinct source graphs contributing to each
-            quotient vertex.
-        source_counts: `uint32` per-record total number of source graphs collapsed into
-            each quotient graph.
+        node_counts: Total number of source vertices merged into each quotient vertex.
+        graph_counts: Number of distinct source graphs contributing to each quotient vertex.
+        source_counts: Per-record total number of source graphs collapsed into each
+            quotient graph.
     """
 
     _node_fields: ClassVar[tuple[str, ...]] = ("node_counts", "graph_counts")

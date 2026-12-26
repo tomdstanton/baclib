@@ -1,30 +1,30 @@
-r"""Read-only INSDC GenBank (`.gb`, `.gbk`, `.gbff`) flat-file reader for `AnnotatedSeqs`.
+r"""Read-only [INSDC](https://www.insdc.org/) [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) (`.gb`, `.gbk`, `.gbff`) flat-file reader for `AnnotatedSeqs`.
 
 GenBank flat files are the primary archival format distributed by INSDC databases (NCBI
-GenBank, ENA, DDBJ) for complete microbial chromosomes, plasmids, and annotated assemblies,
-combining header metadata (`LOCUS`, `ACCESSION`, `VERSION`, `ORGANISM`), structured
-`FEATURES` location/qualifier tables, and `ORIGIN` nucleotide sequences in `//`-delimited
-records.
+GenBank, [ENA](https://www.ebi.ac.uk/ena/), [DDBJ](https://www.ddbj.nig.ac.jp/)) for complete
+microbial chromosomes, plasmids, and annotated assemblies, combining header metadata (`LOCUS`,
+`ACCESSION`, `VERSION`, `ORGANISM`), structured `FEATURES` location/qualifier tables, and
+`ORIGIN` nucleotide sequences in `//`-delimited records.
 
 Coordinate & format notes:
     - **1-based closed $\to$ 0-based half-open**: Feature locations `a..b` convert into
-      `baclib` 0-based half-open intervals `[a - 1, b)` (single-base `a` $\to$ `[a - 1, a)`).
+      baclib 0-based half-open intervals $[a - 1, b)$ (single-base `a` $\to$ $[a - 1, a)$).
     - **Strand & compound locations**: `complement(...)` maps to
-      [`Strand.REVERSE`][baclib.interval.Strand] (`-1`), while uncomplemented locations use
-      [`Strand.FORWARD`][baclib.interval.Strand] (`+1`). Collinear `join(...)` / `order(...)`
-      expressions and circular origin-wrapping features (e.g., `join(16..20,1..4)` on a 20 bp
-      circular replicon) are represented directly as `Interval(start, seq_len + wrap_end)`
-      (`[15, 24)`).
+      [`Strand.REVERSE`][baclib.interval.Strand] (-1), while uncomplemented locations use
+      [`Strand.FORWARD`][baclib.interval.Strand] (+1). Collinear `join(...)` / `order(...)`
+      expressions and circular origin-wrapping features (for example, `join(16..20,1..4)` on a
+      20 bp circular replicon) are represented directly as `Interval(start, seq_len + wrap_end)`
+      ([15, 24)).
     - **Topology & record scope**: `LOCUS` circular vs. linear topology is preserved in
-      `AnnotatedSeqs.circular`. Only nucleotide records are supported; amino-acid GenPept
-      (`aa`) records raise `ValueError`.
-    - **Read-only format**: `baclib` provides [`GenBankReader`][baclib.io.genbank.GenBankReader]
-      for high-throughput ingestion; use [`GffWriter`][baclib.io.gff.GffWriter] to export
-      annotated replicons with embedded sequences.
+      `AnnotatedSeqs.circular`. Only nucleotide records are supported; protein (aa) GenPept
+      records raise `ValueError`.
+    - **Read-only format**: baclib provides [`GenBankReader`][baclib.io.genbank.GenBankReader]
+      for ingestion; use [`GffWriter`][baclib.io.gff.GffWriter] to export annotated replicons
+      with embedded sequences.
 
 Examples:
     Parse a circular microbial replicon containing forward, reverse-strand, and
-    origin-wrapping `CDS` features:
+    origin-wrapping CDS features:
 
     ```python
     from baclib.interval import Strand
@@ -68,24 +68,25 @@ from baclib.seq.genome import AnnotatedSeq, AnnotatedSeqs
 
 
 class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
-    r"""Read-only nucleotide INSDC GenBank stream iterator and 1-pass Rust `AnnotatedSeqs` loader.
+    r"""Read-only nucleotide [INSDC](https://www.insdc.org/) [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) stream iterator and 1-pass [Rust](https://www.rust-lang.org/) `AnnotatedSeqs` loader.
 
-    Implements a high-throughput subset of the INSDC GenBank flat-file specification in Rust:
+    Implements a subset of the INSDC GenBank flat-file specification in Rust:
 
     - **Multi-record streaming**: Delimited by column-0 `//` terminators with transparent
       `.gz`/`.bz2`/`.xz`/`.zst` decompression via [`BaseReader`][baclib.io.base.BaseReader].
     - **Header & topology parsing**: Tokenized `LOCUS` (`circular` vs. `linear`; rejects
-      amino-acid GenPept `aa` records with `ValueError`), identifier priority
+      protein (aa) GenPept records with `ValueError`), identifier priority
       (`VERSION` $\to$ `ACCESSION` $\to$ `LOCUS`), and `ORGANISM` / taxonomy lineage /
-      `PUBMED` / `BioSample` promotion onto `FeatureKey.SOURCE` qualifiers.
-    - **Locations**: 1-based closed `a..b` converted to 0-based half-open `[a - 1, b)`,
+      `PUBMED` / [BioSample](https://www.ncbi.nlm.nih.gov/biosample/) promotion onto
+      `FeatureKey.SOURCE` qualifiers.
+    - **Locations**: 1-based closed `a..b` converted to 0-based half-open $[a - 1, b)$,
       single-base `a`, `complement(...)`, `<`/`>` partial boundary indicators, collinear
       `join(...)` / `order(...)`, and circular origin-wrapping `join(...)` encoded as
       `Interval(start, seq_len + wrap_end)`.
     - **Qualifiers & `ORIGIN`**: Column-5/21 state machine (`""` quote unescaping, whitespace
       stripping on `/translation`, single-space prose continuation joining, and `b""` on bare
-      flags such as `/pseudo`) plus SIMD `ORIGIN` digit/whitespace stripping and optional
-      uppercase normalization.
+      flags such as `/pseudo`) plus [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+      `ORIGIN` digit/whitespace stripping and optional uppercase normalization.
 
     Note:
         GenBank I/O is intentionally read-only. To write annotated replicons to disk, serialize
@@ -131,11 +132,12 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         uppercase: bool = True,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        r"""Initialize the stateful nucleotide GenBank stream reader.
+        r"""Initialize the stateful nucleotide [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) stream reader.
 
         Args:
-            handle: Open binary stream yielding uncompressed INSDC GenBank bytes.
-            uppercase: When `True`, normalize `ORIGIN` nucleotide bases to uppercase ASCII.
+            handle: Open binary stream yielding uncompressed [INSDC](https://www.insdc.org/)
+                GenBank bytes.
+            uppercase: Normalize `ORIGIN` nucleotide bases to uppercase ASCII.
             chunk_size: Read buffer size in bytes for streaming chunk reads.
         """
         self._uppercase = bool(uppercase)
@@ -143,14 +145,14 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes match an INSDC GenBank `LOCUS` header.
+        r"""Check whether leading uncompressed bytes match an [INSDC](https://www.insdc.org/) [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) `LOCUS` header.
 
         Args:
             peek: Leading uncompressed byte slice sampled from the input stream.
 
         Returns:
-            `True` when `peek` starts with `LOCUS ` / `LOCUS\t` (after optional whitespace) or
-            contains `\nLOCUS ` within its first 2048 bytes.
+            `True` when `peek` starts with `b"LOCUS "` or `b"LOCUS\t"` (after optional
+            whitespace) or contains `b"\nLOCUS "` within its first 2048 bytes.
         """
         s = peek.lstrip(b" \t\r\n")
         return s.startswith((b"LOCUS ", b"LOCUS\t")) or b"\nLOCUS " in peek[:2048]
@@ -179,20 +181,20 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         uppercase: bool = True,
         limit: int | None = None,
     ) -> AnnotatedSeqs:
-        r"""Parse an in-memory GenBank byte buffer into a contiguous `AnnotatedSeqs` batch.
+        r"""Parse an in-memory [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) byte buffer into a contiguous `AnnotatedSeqs` batch.
 
         Args:
-            raw: Uncompressed INSDC GenBank flat-file bytes containing one or more
-                `//`-delimited nucleotide records.
-            uppercase: When `True`, normalize `ORIGIN` nucleotide bases to uppercase.
-            limit: Maximum number of GenBank records to parse, or `None` to parse all records.
+            raw: Uncompressed [INSDC](https://www.insdc.org/) GenBank flat-file bytes containing
+                one or more `//`-delimited nucleotide records.
+            uppercase: Normalize `ORIGIN` nucleotide bases to uppercase.
+            limit: Maximum number of GenBank records to parse (`None` parses all records).
 
         Returns:
-            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] Structure-of-Arrays
-            batch with 0-based half-open feature intervals.
+            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch with 0-based
+            half-open feature intervals.
 
         Raises:
-            ValueError: If any record declares a protein (`aa`) `LOCUS` line.
+            ValueError: If any record declares a protein (aa) `LOCUS` line.
 
         Examples:
             Parse a single nucleotide GenBank record and inspect its normalized sequence:
@@ -247,17 +249,17 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
                 yield batch[0]
 
     def load(self, limit: int | None = None) -> AnnotatedSeqs:
-        r"""Load the GenBank stream into a contiguous `AnnotatedSeqs` batch.
+        r"""Load the [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) stream into a contiguous `AnnotatedSeqs` batch.
 
         Args:
-            limit: Maximum number of GenBank records to load, or `None` to load all remaining
-                records in a single Rust pass when the stream has not yet been iterated.
+            limit: Maximum number of GenBank records to load (`None` loads all remaining
+                records in a single [Rust](https://www.rust-lang.org/) pass when unread).
 
         Returns:
             Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
 
         Raises:
-            ValueError: If any record declares a protein (`aa`) `LOCUS` line.
+            ValueError: If any record declares a protein (aa) `LOCUS` line.
         """
         if limit is not None and limit <= 0:
             return AnnotatedSeqs.empty()

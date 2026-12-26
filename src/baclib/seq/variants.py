@@ -1,34 +1,37 @@
-r"""Genomic variant containers, prokaryotic Phred-likelihood CIGAR variant calling, and haplotype-aware consequences.
+r"""Genomic variant containers, prokaryotic [Phred](https://en.wikipedia.org/wiki/Phred_quality_score)-likelihood [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) variant calling, and haplotype-aware consequences.
 
 This module pairs Structure-of-Arrays (SoA) genomic variant containers
 ([`Alleles`][baclib.seq.variants.Alleles], [`Variants`][baclib.seq.variants.Variants],
-[`Consequences`][baclib.seq.variants.Consequences]) with two parallel Rust SIMD kernels:
+[`Consequences`][baclib.seq.variants.Consequences]) with two parallel
+[Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+kernels:
 
-1. **Prokaryotic weighted CIGAR variant calling** ([`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments]):
-   scans CIGAR alignment strings in parallel across Rayon workers, reconciles overlapping paired-end
-   mates sharing `pair_ids`, accumulates posterior alignment `weights` in `float64`, applies
-   parsimonious VCF-style left-normalization to indels (Tan, Abecasis & Kang, 2015), computes
-   Phred-scaled posterior variant quality under a per-base sequencing error likelihood (Li, 2011;
-   Deatherage & Barrick, 2014) for clonal haploid (`mode="haploid"`, $f \in \{0, 1\}$) or continuous
-   polymorphism (`mode="continuous"`, $f \in [0, 1]$) calling, and performs read/pair-backed
-   micro-haplotype phasing (`phasing="micro"`).
-2. **Compound haplotype functional consequence calling** ([`Variants.csq`][baclib.seq.variants.Variants.csq]
-   and [`Variants.mutated_proteins`][baclib.seq.variants.Variants.mutated_proteins]): implements
-   `bcftools csq`-style compound CDS splicing (Danecek & McCarthy, 2017). In bacterial genomics,
-   evaluating co-occurring variants jointly on the same haplotype is essential because two nearby
-   substitutions inside a single codon can yield a different residue than either SNP alone (or
-   suppress a nonsense codon), and compensatory `+1`/`-1` indels in phase-variable bacterial loci
-   restore the downstream reading frame. The engine handles reverse-strand CDSs, circular replicon
-   wrap-around across `oriC`, `/codon_start` phase offsets, and configurable 3' stop-loss
-   readthrough (`readthrough_bp`), trimming exact unchanged N-/C-terminal amino-acid runs via
-   16-byte word comparisons.
+- **Prokaryotic weighted CIGAR variant calling** ([`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments]):
+  scans CIGAR alignment strings in parallel across [Rayon](https://github.com/rayon-rs/rayon)
+  workers, reconciles overlapping paired-end mates sharing `pair_ids`, accumulates posterior
+  alignment `weights` in double precision, applies parsimonious
+  [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf)-style left-normalization to indels
+  (Tan, Abecasis & Kang, 2015), computes Phred-scaled posterior variant quality under a per-base
+  sequencing error likelihood (Li, 2011; [breseq](https://barricklab.org/breseq), Deatherage &
+  Barrick, 2014) for clonal haploid (`mode="haploid"`, $f \in \{0, 1\}$) or continuous
+  polymorphism (`mode="continuous"`, $f \in [0, 1]$) calling, and performs read/pair-backed
+  micro-haplotype phasing (`phasing="micro"`).
+- **Compound haplotype functional consequence calling** ([`Variants.csq`][baclib.seq.variants.Variants.csq]
+  and [`Variants.mutated_proteins`][baclib.seq.variants.Variants.mutated_proteins]): implements
+  [BCFtools](https://samtools.github.io/bcftools/) csq-style compound CDS splicing (Danecek &
+  McCarthy, 2017). Evaluating co-occurring variants jointly on the same haplotype captures
+  multi-SNP codon changes (including nonsense suppression) and compensatory +1/-1 indels in
+  phase-variable bacterial loci that restore the downstream reading frame. The engine handles
+  reverse-strand CDSs, circular replicon wrap-around across oriC, codon_start phase offsets, and
+  configurable 3' stop-loss readthrough (`readthrough_bp`), trimming unchanged N-/C-terminal
+  amino-acid runs via 16-byte word comparisons.
 
 References:
     - Li, H. (2011). A statistical framework for SNP calling, mutation discovery, association
       mapping and population genetical parameter estimation from sequencing data. *Bioinformatics*,
       27(21), 2987-2993.
     - Deatherage, D. E., & Barrick, J. E. (2014). Identification of mutations in laboratory-evolved
-      microbes from next-generation sequencing data using `breseq`. *Methods in Molecular Biology*,
+      microbes from next-generation sequencing data using breseq. *Methods in Molecular Biology*,
       1151, 165-188.
     - Tan, A., Abecasis, G. R., & Kang, H. M. (2015). Unified representation of genetic variants.
       *Bioinformatics*, 31(13), 2202-2204.
@@ -87,7 +90,7 @@ from baclib.types import Types
 
 # Enums ----------------------------------------------------------------------------------------------------------------
 class ConsequenceKind(IntFlag):
-    r"""Bitmask of functional coding and non-coding variant consequences (`bcftools csq` ontology).
+    r"""Bitmask of functional coding and non-coding variant consequences ([BCFtools](https://samtools.github.io/bcftools/) csq ontology).
 
     Multiple flags can be bitwise-ORed on a single compound haplotype consequence (for example,
     `FRAMESHIFT | STOP_GAINED` or `MISSENSE | STOP_LOST`). The composite flag `LOSS_OF_FUNCTION`
@@ -130,7 +133,7 @@ class Allele(View["Alleles"]):
 
     @property
     def values(self) -> Types.UInt8Array:
-        r"""Zero-copy 1D `uint8` slice for this allele/residue span."""
+        r"""Zero-copy byte slice for this allele or residue span."""
         off = int(self._batch.offsets[self._index])
         return self._batch.values[off : off + int(self._batch.lengths[self._index])]
 
@@ -140,16 +143,16 @@ class Allele(View["Alleles"]):
 
 
 class Alleles(RaggedBatch[Allele]):
-    r"""Ragged Structure-of-Arrays (SoA) batch of variable-length `uint8` allele or amino-acid spans.
+    r"""Ragged Structure-of-Arrays (SoA) batch of variable-length allele or amino-acid byte spans.
 
     Packs reference alleles, alternate alleles, and trimmed wild-type/mutant amino-acid slices into
-    a contiguous `uint8` tape indexed by `int32` `offsets` and `lengths`, avoiding fixed-width
-    padding overhead when long indels or protein truncations are mixed with 1-bp SNPs.
+    a contiguous byte tape indexed by `offsets` and `lengths`, avoiding fixed-width padding
+    overhead when long indels or protein truncations are mixed with 1-bp SNPs.
 
     Attributes:
-        values: Flat contiguous 1D `uint8` buffer containing all concatenated ASCII allele bytes.
-        offsets: 1D `int32` array of 0-based start offsets into `values`.
-        lengths: 1D `int32` array of byte lengths in `values` per record.
+        values: Flat contiguous buffer containing all concatenated ASCII allele bytes.
+        offsets: 0-based start offsets into `values`.
+        lengths: Byte lengths in `values` per record.
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("values",)
@@ -160,10 +163,10 @@ class Alleles(RaggedBatch[Allele]):
 
     @classmethod
     def from_parts(cls, parts: Sequence[bytes | Types.UInt8Array]) -> Self:
-        r"""Pack a sequence of `bytes` or `uint8` arrays into a contiguous `Alleles` batch.
+        r"""Pack a sequence of byte buffers or [NumPy](https://numpy.org/) arrays into a contiguous `Alleles` batch.
 
         Args:
-            parts: Sequence of raw `bytes`, `bytearray`, `memoryview`, or `uint8` NumPy arrays.
+            parts: Sequence of raw `bytes`, `bytearray`, `memoryview`, or byte NumPy arrays.
 
         Returns:
             Packed [`Alleles`][baclib.seq.variants.Alleles] batch (or `cls.empty()` if `parts` is empty).
@@ -245,37 +248,37 @@ class Consequence(View["Consequences"]):
 
     @property
     def variant_indices(self) -> Types.Int32Array:
-        r"""Zero-copy 1D `int32` indices into the source `Variants` batch contributing to this consequence."""
+        r"""Zero-copy indices into the source `Variants` batch contributing to this consequence."""
         off = int(self._batch.offsets[self._index])
         return self._batch.variant_indices[off : off + int(self._batch.lengths[self._index])]
 
 
 class Consequences(RaggedBatch[Consequence]):
-    r"""Ragged Structure-of-Arrays (SoA) batch of `bcftools csq`-style functional variant consequences.
+    r"""Ragged Structure-of-Arrays (SoA) batch of [BCFtools](https://samtools.github.io/bcftools/) csq-style functional variant consequences.
 
     Produced by [`Variants.csq`][baclib.seq.variants.Variants.csq] and
     [`Variants.mutated_proteins`][baclib.seq.variants.Variants.mutated_proteins]. Each record links a
-    genomic feature (or `-1` for intergenic variants) and optional haplotype to its
+    genomic feature (or -1 for intergenic variants) and optional haplotype to its
     [`ConsequenceKind`][baclib.seq.variants.ConsequenceKind] bitmask, trimmed amino-acid edit
     (`ref_aa` $\to$ `alt_aa` at 0-based `aa_positions`), wild-type vs. mutant protein lengths,
     fractional retained coding length, and the ragged slice of contributing source `variant_indices`.
 
     Attributes:
-        feature_indices: 1D `int32` 0-based indices into `annotated_seqs.features` (`-1` if intergenic).
-        haplotype_ids: 1D `int32` haplotype identifiers (`-1` for unphased standalone consequences).
-        kinds: 1D `uint32` array of [`ConsequenceKind`][baclib.seq.variants.ConsequenceKind] bitmasks.
-        aa_positions: 1D `int32` 0-based amino-acid start coordinates of the trimmed protein change
-            (`-1` for non-coding or intergenic records).
-        wt_lengths_aa: 1D `int32` wild-type translated protein lengths in residues (excluding terminal `*`).
-        mut_lengths_aa: 1D `int32` mutant translated protein lengths in residues (excluding terminal `*`).
-        retained_fractions: 1D `float32` fraction of wild-type protein length retained in the mutant
-            product (useful for distinguishing distal C-terminal truncations from early loss-of-function).
+        feature_indices: 0-based indices into `annotated_seqs.features` (-1 if intergenic).
+        haplotype_ids: Haplotype identifiers (-1 for unphased standalone consequences).
+        kinds: [`ConsequenceKind`][baclib.seq.variants.ConsequenceKind] bitmasks.
+        aa_positions: 0-based amino-acid start coordinates of the trimmed protein change (-1 for
+            non-coding or intergenic records).
+        wt_lengths_aa: Wild-type translated protein lengths in residues (excluding terminal *).
+        mut_lengths_aa: Mutant translated protein lengths in residues (excluding terminal *).
+        retained_fractions: Fraction of wild-type protein length retained in the mutant product
+            (distinguishing distal C-terminal truncations from early loss-of-function).
         ref_aa: 1-to-1 [`Alleles`][baclib.seq.variants.Alleles] batch of trimmed wild-type amino-acid spans.
         alt_aa: 1-to-1 [`Alleles`][baclib.seq.variants.Alleles] batch of trimmed mutant amino-acid spans.
-        variant_indices: Flat concatenated 1D `int32` indices into the source [`Variants`][baclib.seq.variants.Variants]
-            batch contributing to each consequence.
-        offsets: 1D `int32` start offsets into `variant_indices` per consequence.
-        lengths: 1D `int32` counts of contributing variants per consequence.
+        variant_indices: Flat concatenated indices into the source
+            [`Variants`][baclib.seq.variants.Variants] batch contributing to each consequence.
+        offsets: Start offsets into `variant_indices` per consequence.
+        lengths: Counts of contributing variants per consequence.
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("variant_indices",)
@@ -362,21 +365,22 @@ class Variants(Batch[Variant], LocusBase):
     r"""Structure-of-Arrays (SoA) batch of genomic SNPs, MNVs, and left-normalized indels.
 
     Stores 0-based reference coordinates (`seq_indices`, `positions`), symmetrical variable-length
-    [`Alleles`][baclib.seq.variants.Alleles] (`refs`, `alts`), Phred-scaled call qualities, allele
+    [`Alleles`][baclib.seq.variants.Alleles] (`refs`, `alts`),
+    [Phred](https://en.wikipedia.org/wiki/Phred_quality_score)-scaled call qualities, allele
     frequencies ($\mathrm{AF} = D_{\mathrm{alt}} / D$), total/alternate read depths, and optional
-    integer `haplotype_ids` (`-1` when unphased) for compound bacterial CDS consequence calling.
+    integer `haplotype_ids` (-1 when unphased) for compound bacterial CDS consequence calling.
 
     Attributes:
-        seq_indices: 1D `uint32` 0-based reference sequence indices into the target `Seqs` batch.
-        positions: 1D `int32` 0-based reference start positions of each variant allele.
+        seq_indices: 0-based reference sequence indices into the target `Seqs` batch.
+        positions: 0-based reference start positions of each variant allele.
         refs: 1-to-1 [`Alleles`][baclib.seq.variants.Alleles] batch of reference nucleotide alleles.
         alts: 1-to-1 [`Alleles`][baclib.seq.variants.Alleles] batch of alternate nucleotide alleles.
-        qualities: 1D `float32` variant quality scores.
-        frequencies: 1D `float32` observed alternate allele frequencies in `[0.0, 1.0]`.
-        depths: 1D `uint32` total aligned coverage depth $D$ spanning each variant locus.
-        alt_depths: 1D `uint32` supporting alternate allele read/contig count $D_{\mathrm{alt}}$.
-        haplotype_ids: 1D `int32` phasing group identifiers (`-1` for unphased variants evaluated
-            independently during [`csq`][baclib.seq.variants.Variants.csq]).
+        qualities: Phred-scaled variant quality scores.
+        frequencies: Observed alternate allele frequencies in [0, 1].
+        depths: Total aligned coverage depth $D$ spanning each variant locus.
+        alt_depths: Supporting alternate allele read/contig count $D_{\mathrm{alt}}$.
+        haplotype_ids: Phasing group identifiers (-1 for unphased variants evaluated independently
+            during [`csq`][baclib.seq.variants.Variants.csq]).
 
     Examples:
         Partition a mixed variant batch into SNPs vs. indels and compute the empirical Ti/Tv ratio:
@@ -455,21 +459,18 @@ class Variants(Batch[Variant], LocusBase):
         phasing: Phasing = "micro",
         phase_window: int = 300,
     ) -> Self:
-        r"""Call SNPs and VCF-style left-normalized indels from CIGAR `alignments` with Phred likelihoods and phasing.
+        r"""Call SNPs and [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf)-style left-normalized indels from [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) `alignments` with [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) likelihoods and phasing.
 
-        Walks CIGAR operations in parallel across Rayon workers, filters alignments by `min_mapq`
-        and `min_pident`, trims `edge_trim` terminal query bases, reconciles overlapping paired-end
-        mates sharing `pair_ids` (summing concordant Phred qualities up to `Q=60` and penalizing
-        discordant overlaps to $|Q_1 - Q_2|$), left-normalizes indels (Tan, Abecasis & Kang, 2015),
-        accumulates optional posterior `weights` in `float64`, and scores Phred-scaled variant
-        quality under the prokaryotic per-base error likelihood (Li, 2011; Deatherage & Barrick,
-        2014):
-
-        $$\Delta\ell(f) = \sum_{i \in \mathrm{alt}} w_i \ln\!\left(\frac{f(1 - \epsilon_i) + (1 - f)\epsilon_{\mathrm{alt},i}}{\epsilon_{\mathrm{alt},i}}\right) + W_{\mathrm{ref}} \ln\!\left(\frac{(1 - f)(1 - \epsilon_{\mathrm{ref}}) + f\epsilon_{\mathrm{back}}}{1 - \epsilon_{\mathrm{ref}}}\right)$$
-
-        where `mode="haploid"` evaluates $f = 1$ vs. $f = 0$ for clonal isolates and
-        `mode="continuous"` maximizes $\Delta\ell(f)$ over $f \in [0, 1]$ for multi-copy plasmid
-        heteroplasmy, experimental evolution, phase variation, and metagenomic mixtures.
+        Walks CIGAR operations in parallel across [Rayon](https://github.com/rayon-rs/rayon)
+        workers, filters alignments by `min_mapq` and `min_pident`, trims `edge_trim` terminal
+        query bases, reconciles overlapping paired-end mates sharing `pair_ids` (summing
+        concordant Phred qualities up to Q = 60 and penalizing discordant overlaps to $|Q_1 - Q_2|$),
+        left-normalizes indels (Tan, Abecasis & Kang, 2015), accumulates optional posterior
+        `weights` in double precision, and scores Phred-scaled variant quality under a per-base
+        sequencing error likelihood (Li, 2011; [breseq](https://barricklab.org/breseq), Deatherage
+        & Barrick, 2014). Under `mode="haploid"`, compares $f = 1$ vs. $f = 0$ for clonal isolates;
+        under `mode="continuous"`, maximizes the log-likelihood over $f \in [0, 1]$ for multi-copy
+        plasmid heteroplasmy, experimental evolution, phase variation, and metagenomic mixtures.
 
         When `alignments` is a [`ReadMappings`][baclib.seq.align.mapper.ReadMappings] batch,
         `pair_ids`, `mapq`, and posterior `weights` are extracted automatically unless explicitly
@@ -482,40 +483,36 @@ class Variants(Batch[Variant], LocusBase):
             targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch aligned against `queries`.
             alignments: [`AlignedBase`][baclib.seq.align.base.AlignedBase] batch
                 (`PairwiseAlignments`, `ReadMappings`, or `HmmHits`) with populated `cigars`.
-            pair_ids: Optional 1D `int32` fragment identifiers (`len == len(alignments)`) used to
-                deduplicate overlapping paired-end mates and link paired variants during phasing
-                (defaults to `alignments.pair_ids` when available).
-            weights: Optional 1D non-negative alignment observation weights (`len == len(alignments)`,
-                defaulting to `alignments.weights` when available).
-            alphabet: Nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet] used for base validation
-                and reverse-strand extraction. Defaults to `Alphabet.DNA`.
-            min_mapq: Minimum alignment `mapq` required to enter variant calling. Defaults to `0`.
+            pair_ids: Fragment identifiers (`len(pair_ids) == len(alignments)`) used to deduplicate
+                overlapping paired-end mates and link paired variants during phasing (uses
+                `alignments.pair_ids` when `None` and available).
+            weights: Non-negative alignment observation weights (`len(weights) == len(alignments)`;
+                uses `alignments.weights` when `None` and available).
+            alphabet: Nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet] used for base
+                validation and reverse-strand extraction.
+            min_mapq: Minimum alignment `mapq` required to enter variant calling.
             min_baseq: Minimum numeric Phred base quality required when `queries` is `Reads`.
-                Defaults to `13`.
-            min_pident: Minimum alignment percent identity (`0.0` to `100.0`) required per
-                alignment. Defaults to `0.0`.
+            min_pident: Minimum alignment percent identity (0 to 100) required per alignment.
             edge_trim: Number of bases excluded from both 5' and 3' ends of each aligned query.
-                Defaults to `0`.
             default_qual: Default Phred quality assigned when `queries` lacks per-base Phred
-                scores. Defaults to `30`.
+                scores.
             mode: Prokaryotic calling regime (`"haploid"` for clonal $f \in \{0, 1\}$ or
-                `"continuous"` for polymorphic $f \in [0, 1]$). Defaults to `"haploid"`.
-            prior: Prior polymorphism probability $\theta \in (0, 1)$ used to convert log-likelihood
-                ratios into posterior Phred `qualities`. Defaults to `1e-3`.
+                `"continuous"` for polymorphic $f \in [0, 1]$).
+            prior: Prior polymorphism probability $\theta \in (0, 1)$ used to convert
+                log-likelihood ratios into posterior Phred `qualities`.
             min_qual: Minimum Phred-scaled posterior variant quality required to emit a call.
-                Defaults to `0.0`.
             min_alt_count: Minimum weighted alternate-supporting observation count $W_{\mathrm{alt}}$
-                required to emit a variant. Defaults to `1.0`.
-            min_af: Minimum weighted alternate allele frequency $\mathrm{AF} \in [0.0, 1.0]$ required
-                to emit a variant. Defaults to `0.0`.
+                required to emit a variant.
+            min_af: Minimum weighted alternate allele frequency $\mathrm{AF} \in [0, 1]$ required
+                to emit a variant.
             phasing: Haplotype assignment strategy: `"micro"` resolves read/pair-backed local
-                micro-haplotypes within `phase_window` (leaving isolated singletons as `-1` and
-                splitting shared alleles across distinct `haplotype_id`s when co-occurring strains
-                carry different combinations), `"alignment"` tags every template's calls with its
-                originating alignment index (ideal for contig-vs-reference alignments), and `"none"`
-                emits unphased site-level calls (`haplotype_id = -1`). Defaults to `"micro"`.
+                micro-haplotypes within `phase_window` (leaving isolated singletons as -1 and
+                splitting shared alleles across distinct `haplotype_id` values when co-occurring
+                strains carry different combinations), `"alignment"` tags every template's calls
+                with its originating alignment index (for contig-vs-reference alignments), and
+                `"none"` emits unphased site-level calls (`haplotype_id = -1`).
             phase_window: Maximum base-pair gap between adjacent surviving alleles clustered into
-                one local micro-haplotype window when `phasing="micro"`. Defaults to `300`.
+                one local micro-haplotype window when `phasing="micro"`.
 
         Returns:
             Extracted [`Variants`][baclib.seq.variants.Variants] batch sorted by target sequence and
@@ -622,25 +619,28 @@ class Variants(Batch[Variant], LocusBase):
         code: GeneticCode = GeneticCode.BACTERIAL,
         readthrough_bp: int = 300,
     ) -> Consequences:
-        r"""Evaluate `bcftools csq`-style haplotype-aware compound consequences across `annotated_seqs`.
+        r"""Evaluate [BCFtools](https://samtools.github.io/bcftools/) csq-style haplotype-aware compound consequences across `annotated_seqs`.
 
         Overlaps `self` against all annotated features in `annotated_seqs` via interval sweep, groups
         co-phased variants sharing the same non-negative `haplotype_id` per CDS (evaluating unphased
         `haplotype_id < 0` variants individually), splices edits directly onto each oriented bacterial
-        CDS (respecting circular replicon wrap-around and `/codon_start` phase shifts), translates
-        wild-type and mutant sequences via Rust SIMD, and emits trimmed amino-acid diffs and
-        [`ConsequenceKind`][baclib.seq.variants.ConsequenceKind] bitmasks.
+        CDS (respecting circular replicon wrap-around and codon_start phase shifts), translates
+        wild-type and mutant sequences via [Rust](https://www.rust-lang.org/)
+        [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data), and emits trimmed
+        amino-acid diffs and [`ConsequenceKind`][baclib.seq.variants.ConsequenceKind] bitmasks.
 
         Args:
             annotated_seqs: [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] pairing reference
-                contigs/replicons with annotated `Features` (typically parsed from GenBank or GFF3).
+                contigs/replicons with annotated `Features` (for example, parsed from
+                [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) or
+                [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)).
             alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
-                Defaults to `Alphabet.DNA`.
-            code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] used for bacterial CDS translation
-                and start-codon recognition (`START_RETAINED` vs. `START_LOST`). Defaults to
-                `GeneticCode.BACTERIAL` (NCBI Table 11).
+            code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode]
+                ([NCBI genetic code table](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/))
+                used for bacterial CDS translation and start-codon recognition (`START_RETAINED`
+                vs. `START_LOST`).
             readthrough_bp: Maximum downstream nucleotide extension scanned past a disrupted terminal
-                stop codon (`STOP_LOST`) to find the next in-frame stop codon. Defaults to `300`.
+                stop codon (`STOP_LOST`) to find the next in-frame stop codon.
 
         Returns:
             [`Consequences`][baclib.seq.variants.Consequences] batch describing every coding,
@@ -690,18 +690,15 @@ class Variants(Batch[Variant], LocusBase):
         Performs the same haplotype-aware CDS splicing as [`csq`][baclib.seq.variants.Variants.csq]
         while returning the full translated mutant amino-acid sequence for each consequence record
         (empty sequence for intergenic or non-coding rows). Protein IDs are resolved from feature
-        qualifiers (`protein_id` $\to$ `locus_tag` $\to$ `gene` $\to$ `ID`) with a `#h<id>` suffix
-        appended whenever `haplotype_id >= 0`.
+        qualifiers (protein_id, locus_tag, gene, ID) with a `b"#h"` + haplotype ID suffix appended
+        whenever `haplotype_id >= 0`.
 
         Args:
             annotated_seqs: [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] carrying reference
                 sequences and annotated CDS features.
             alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
-                Defaults to `Alphabet.DNA`.
-            code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] used for translation. Defaults to
-                `GeneticCode.BACTERIAL`.
+            code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] used for translation.
             readthrough_bp: Maximum downstream base pairs translated past a `STOP_LOST` codon.
-                Defaults to `300`.
 
         Returns:
             Two-tuple `(consequences, mutant_proteins)` pairing the
@@ -769,25 +766,24 @@ class Variants(Batch[Variant], LocusBase):
         haplotype_id: int | None = None,
         verify_ref: bool = True,
     ) -> Seqs[Any]:
-        r"""Patch non-overlapping SNPs, MNVs, and indels from `self` onto `targets` in parallel in Rust.
+        r"""Patch non-overlapping SNPs, MNVs, and indels from `self` onto `targets` in parallel in [Rust](https://www.rust-lang.org/).
 
         Filters candidate alleles by `min_qual`, `min_af`, and optional `haplotype_id`, verifies
         reference allele spans against `targets` when `verify_ref=True`, resolves competing or
         overlapping edits greedily by `(frequency, qual, alt_depth)` descending in $O(k \log k)$
-        time per target, and splices the surviving edits directly into contiguous output `Seqs`
-        preserving `targets.ids`. Returns a zero-copy `Seqs` view when no variants apply.
+        time per target, and splices the surviving edits into contiguous output `Seqs` preserving
+        `targets.ids`. Returns a zero-copy `Seqs` view when no variants apply.
 
         Args:
             targets: Target nucleotide [`Seqs`][baclib.seq.models.Seqs] batch to patch.
-            min_qual: Minimum Phred-scaled variant quality required to apply a call. Defaults to
-                `0.0`.
-            min_af: Minimum alternate allele frequency in `[0.0, 1.0]` required to apply a call.
-                Defaults to `0.0`.
-            haplotype_id: Optional exact `haplotype_id` filter restricting edits to a single
-                phased haplotype (`None` considers all variants).
-            verify_ref: If `True` (default), verify that every surviving variant's `ref_allele`
-                matches `targets[seq_index][pos : pos + len(ref_allele)]` case-insensitively and
-                raise `ValueError` on mismatch.
+            min_qual: Minimum [Phred](https://en.wikipedia.org/wiki/Phred_quality_score)-scaled
+                variant quality required to apply a call.
+            min_af: Minimum alternate allele frequency in [0, 1] required to apply a call.
+            haplotype_id: Exact `haplotype_id` filter restricting edits to a single phased
+                haplotype (`None` considers all variants).
+            verify_ref: If `True`, verify that every surviving variant's `ref_allele` matches
+                `targets[seq_index][pos : pos + len(ref_allele)]` case-insensitively and raise
+                `ValueError` on mismatch.
 
         Returns:
             Patched [`Seqs`][baclib.seq.models.Seqs] batch aligned 1-to-1 with `targets`.
@@ -796,10 +792,11 @@ class Variants(Batch[Variant], LocusBase):
             ValueError: If `min_qual` or `min_af` is out of range, if a surviving variant falls
                 outside its target sequence bounds, or if `verify_ref=True` detects a reference
                 allele mismatch.
-            IndexError: If any variant's `seq_index` is outside `[0, len(targets))`.
+            IndexError: If any variant's `seq_index` is out of bounds for `targets`.
 
         Examples:
-            Patch a SNP, a pure insertion, and a VCF-anchored deletion onto a reference contig:
+            Patch a SNP, a pure insertion, and a [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf)-anchored
+            deletion onto a reference contig:
 
             ```python
             from baclib.seq.models import Seqs
@@ -849,41 +846,38 @@ class Variants(Batch[Variant], LocusBase):
 
 # Iterative Read-Based Consensus Polisher Pipeline ---------------------------------------------------------------------
 class Polisher(Pipeline[tuple[Seqs[Any], Seqs], Seqs]):
-    r"""Iterative read-to-contig SNP and indel consensus polisher (`Pipeline[tuple[Seqs[Any], Seqs], Seqs]`).
+    r"""Iterative read-to-contig SNP and indel consensus polisher pipeline.
 
     Composes [`MapIndexer`][baclib.seq.align.mapper.MapIndexer],
     [`ReadMapper`][baclib.seq.align.mapper.ReadMapper],
-    [`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments] (haploid Phred
-    likelihood mode with paired-end overlap reconciliation and Polypolish-style multi-mapper
-    softmax weighting), and [`Variants.apply`][baclib.seq.variants.Variants.apply] across up to
-    `rounds` polishing iterations, stopping early as soon as zero variants apply.
+    [`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments] (haploid
+    [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) likelihood mode with paired-end
+    overlap reconciliation and [Polypolish](https://github.com/rrwick/Polypolish)-style
+    multi-mapper softmax weighting), and [`Variants.apply`][baclib.seq.variants.Variants.apply]
+    across up to `rounds` polishing iterations, stopping early as soon as zero variants apply.
 
-    Bind reads via `.bind_queries(reads)` to pipe directly after
-    [`WalkSpeller`][baclib.seq.assembly.WalkSpeller] (`Assembler() | WalkSpeller() | Polisher().bind_queries(reads)`),
-    or bind draft targets via `.bind_targets(contigs)` to pipe directly after
-    [`ReadTrimmer`][baclib.seq.reads.ReadTrimmer].
+    Bind reads via `.bind_queries(reads)` to pipe after
+    [`WalkSpeller`][baclib.seq.assembly.WalkSpeller]
+    (`Assembler() | WalkSpeller() | Polisher().bind_queries(reads)`), or bind draft targets via
+    `.bind_targets(contigs)` to pipe after [`ReadTrimmer`][baclib.seq.reads.ReadTrimmer].
 
     Attributes:
         indexer: [`MapIndexer`][baclib.seq.align.mapper.MapIndexer] re-indexing target contigs at
             the start of each round.
         mapper: [`ReadMapper`][baclib.seq.align.mapper.ReadMapper] aligning reads to the current
             draft contigs (`aligner.emit_cigar` must be `True`).
-        rounds: Maximum number of map, call, and patch iterations (`>= 1`, early-stops on
-            convergence). Defaults to `1`.
-        min_mapq: Minimum alignment `mapq` forwarded to `Variants.from_alignments`. Defaults to
-            `0` so weighted multi-mappers can polish repeated loci.
-        min_baseq: Minimum numeric Phred base quality when `queries` is `Reads`. Defaults to `13`.
+        rounds: Maximum number of map, call, and patch iterations ($\ge 1$, early-stops on
+            convergence).
+        min_mapq: Minimum alignment `mapq` forwarded to `Variants.from_alignments` (0 allows
+            weighted multi-mappers to polish repeated loci).
+        min_baseq: Minimum numeric Phred base quality when `queries` is `Reads`.
         min_qual: Minimum Phred-scaled posterior variant quality required to patch a site.
-            Defaults to `20.0`.
         min_alt_count: Minimum weighted alternate observation count required to patch a site.
-            Defaults to `2.0`.
-        min_af: Minimum weighted alternate allele frequency required to patch a site. Defaults to
-            `0.5`.
+        min_af: Minimum weighted alternate allele frequency required to patch a site.
         deconvolve: If `True`, reweight multi-mapper alignments via length-normalized EM/VB
             deconvolution (`ReadMappings.deconvolve`) before calling variants on mixed-strain
-            targets. Defaults to `False`.
+            targets.
         alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
-            Defaults to `Alphabet.DNA`.
 
     Examples:
         Polish a draft locus containing a point error and a 1-bp deletion back to the true sequence:

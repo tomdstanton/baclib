@@ -1,10 +1,12 @@
-r"""RFC-8878 multi-frame Seekable Zstandard streams (`SeekableZstdFile`) and parallel codecs (`SeekableZstd`).
+r"""RFC 8878 multi-frame [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) streams (`SeekableZstdFile`) and parallel codecs (`SeekableZstd`).
 
-Conventional gzip or single-frame Zstandard archives compress an entire genome catalog as one
+Conventional [gzip](https://www.gnu.org/software/gzip/) or single-frame
+[Zstandard](https://facebook.github.io/zstd/) archives compress an entire genome catalog as one
 monolithic stream, forcing $O(N)$ sequential decompression from byte 0 even when extracting a
-single 1 kb gene or a single column from a multi-gigabyte bacterial cohort. This module
-implements the official Zstandard Seekable Format (`zeekstd`, RFC-8878 + skippable Seek Table
-frame `0x184D2A5E` / footer magic `0x8F92EAB1`) backed by Rust `zstd-safe` and Rayon:
+single 1 kb gene or one column from a multi-gigabyte bacterial cohort. This module implements
+the Seekable Zstandard format (RFC 8878 with skippable Seek Table frame `0x184D2A5E` and footer
+magic `0x8F92EAB1`) backed by [Rust](https://www.rust-lang.org/) and
+[Rayon](https://github.com/rayon-rs/rayon):
 
 ```text
 +---------------+---------------+-----+---------------+----------------------------------+
@@ -16,25 +18,25 @@ frame `0x184D2A5E` / footer magic `0x8F92EAB1`) backed by Rust `zstd-safe` and R
 
 Key properties:
 
-- **100% RFC-8878 interoperability**: Standard tools (`zstd -d`, Python's `compression.zstd`)
+- **RFC 8878 interoperability**: Standard tools (`zstd -d`, Python's `compression.zstd`)
   automatically skip the trailing `0x184D2A5E` skippable frame and decode the concatenated
   frames as a normal `.zst` file.
 - **$O(\log F)$ random byte-offset reads**: Opening a seekable `.zst` file reads only the
   trailing seek table ($O(F)$ metadata for $F$ frames) without inflating any payload frames.
   `seek()` updates the logical position in $O(1)$, and subsequent `read()` calls locate the
   enclosing frame via binary search over cumulative uncompressed frame boundaries and issue
-  lock-free positional reads (`pread` on Unix).
+  lock-free positional reads (pread on Unix).
 - **Rayon-parallel multi-frame decoding**: [`SeekableZstdFile.read_ranges`][baclib.io.zstd.SeekableZstdFile.read_ranges],
   [`SeekableZstd.decompress`][baclib.io.zstd.SeekableZstd.decompress], and
   [`SeekableZstd.decompress_file`][baclib.io.zstd.SeekableZstd.decompress_file] decompress
-  independent frames concurrently across worker threads, each touched frame is inflated at most
+  independent frames concurrently across worker threads; each touched frame is inflated at most
   once per gather batch.
-- **Compression ratio vs. random-access latency**: Smaller `frame_size` values (default
-  `65_536` bytes = 64 KiB) keep per-seek inflation latency low at a slight ratio penalty;
-  larger frames (`256 KiB`–`1 MiB`) approach monolithic compression ratios while preserving
-  multi-threaded decoding. Call [`flush_frame`][baclib.io.zstd.SeekableZstdFile.flush_frame]
-  to place explicit seek boundaries (used by [`BatchWriter`][baclib.io.store.BatchWriter] to
-  isolate individual columns).
+- **Compression ratio vs. random-access latency**: Smaller `frame_size` values (64 KiB by
+  default) keep per-seek inflation latency low at a slight ratio penalty; larger frames
+  (256 KiB to 1 MiB) approach monolithic compression ratios while preserving multi-threaded
+  decoding. Call [`flush_frame`][baclib.io.zstd.SeekableZstdFile.flush_frame] to place explicit
+  seek boundaries (used by [`BaczWriter`][baclib.io.bacz.BaczWriter] to isolate individual
+  columns).
 - **Transparent fallback**: Legacy single-frame `.zst` files lacking a `0x8F92EAB1` seek table
   transparently fall back to `compression.zstd.ZstdFile`.
 
@@ -82,19 +84,20 @@ from baclib.types import Types
 
 
 class SeekableZstdFile(BufferedIOBase):
-    r"""Binary stream supporting `bgzip`-style random-access Seekable Zstandard reading and writing.
+    r"""Binary stream supporting block-compressed random-access [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) reading and writing.
 
-    In write mode (`'wb'` / `'xb'`), buffers incoming bytes into independent Zstandard frames
-    (default `64 KiB` uncompressed per frame, or terminated early via
-    [`flush_frame`][baclib.io.zstd.SeekableZstdFile.flush_frame]) and emits the RFC-8878
-    skippable Seek Table frame (`0x184D2A5E` / `0x8F92EAB1`) on
+    In write mode (`"wb"` / `"xb"`), buffers incoming bytes into independent
+    [Zstandard](https://facebook.github.io/zstd/) frames (64 KiB uncompressed per frame by
+    default, or terminated early via [`flush_frame`][baclib.io.zstd.SeekableZstdFile.flush_frame])
+    and emits the RFC 8878 skippable Seek Table frame (`0x184D2A5E` / `0x8F92EAB1`) on
     [`close`][baclib.io.zstd.SeekableZstdFile.close].
 
-    In read mode (`'rb'`), parses the trailing seek table in $O(1)$ disk seeks to support
+    In read mode (`"rb"`), parses the trailing seek table in $O(1)$ disk seeks to support
     $O(1)$ logical [`seek`][baclib.io.zstd.SeekableZstdFile.seek], $O(\log F)$ random frame
-    lookup with a 64 KiB read-ahead cache, and Rayon-parallel batch span gathering via
-    [`read_ranges`][baclib.io.zstd.SeekableZstdFile.read_ranges]. Standard single-frame `.zst`
-    inputs without a seek table automatically fall back to `compression.zstd.ZstdFile`.
+    lookup with a 64 KiB read-ahead cache, and [Rayon](https://github.com/rayon-rs/rayon)-parallel
+    batch span gathering via [`read_ranges`][baclib.io.zstd.SeekableZstdFile.read_ranges].
+    Standard single-frame `.zst` inputs without a seek table automatically fall back to
+    `compression.zstd.ZstdFile`.
     """
 
     _READ_BUF_BYTES: ClassVar[int] = 65_536
@@ -122,20 +125,21 @@ class SeekableZstdFile(BufferedIOBase):
         level: int = 3,
         frame_size: int = 65_536,
     ) -> None:
-        """Open a Seekable Zstandard file path or binary stream for reading or writing.
+        """Open a [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) file path or binary stream for reading or writing.
 
         Args:
-            file: Filesystem path or open binary stream (`IO[bytes]`, `BytesIO`, etc.).
-            mode: Binary stream mode: `'rb'` (or `'r'`) for reading, `'wb'` (or `'w'`) for
-                creating/overwriting, or `'xb'` (or `'x'`) for exclusive creation.
-            level: Zstandard compression level used in write mode (default `3`).
-            frame_size: Target uncompressed byte budget per independent Zstandard frame in
-                write mode (default `65_536`, minimum `1024`).
+            file: Filesystem path or open binary stream.
+            mode: Binary stream mode (`"rb"`/`"r"` for reading, `"wb"`/`"w"` for creating or
+                overwriting, or `"xb"`/`"x"` for exclusive creation).
+            level: [Zstandard](https://facebook.github.io/zstd/) compression level used in write
+                mode.
+            frame_size: Target uncompressed byte budget per independent Zstandard frame in write
+                mode (minimum 1,024).
 
         Raises:
-            ValueError: If `mode` is invalid or `frame_size < 1024`.
-            FileExistsError: If `mode='xb'` and `file` already exists.
-            FileNotFoundError: If `mode='rb'` and `file` path does not exist.
+            ValueError: If `mode` is invalid or `frame_size` is less than 1,024.
+            FileExistsError: If `mode="xb"` and `file` already exists.
+            FileNotFoundError: If `mode="rb"` and `file` path does not exist.
             TypeError: If `file` is neither a path nor a compatible binary stream object.
         """
         if not isinstance(mode, str):
@@ -235,17 +239,17 @@ class SeekableZstdFile(BufferedIOBase):
 
     @property
     def is_seekable_zstd(self) -> bool:
-        r"""Whether this stream is backed by an indexed multi-frame `0x8F92EAB1` Seekable Zstandard archive."""
+        """Whether this stream is backed by an indexed multi-frame `0x8F92EAB1` [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) archive."""
         return self._rdr is not None or self._enc is not None
 
     @property
     def n_frames(self) -> int:
-        r"""Number of independent Zstandard frames recorded in the seek table (`0` for fallback streams)."""
+        """Number of independent [Zstandard](https://facebook.github.io/zstd/) frames recorded in the seek table (0 for fallback streams)."""
         return self._rdr.n_frames if self._rdr is not None else 0
 
     @property
     def uncompressed_size(self) -> int:
-        r"""Exact total uncompressed byte length from the seek table (`-1` for non-seekable fallback streams)."""
+        """Exact total uncompressed byte length from the seek table (-1 for non-seekable fallback streams)."""
         return self._rdr.uncomp_size if self._rdr is not None else -1
 
     def readable(self) -> bool:
@@ -310,14 +314,16 @@ class SeekableZstdFile(BufferedIOBase):
         return self._pos
 
     def read(self, size: int | None = -1) -> bytes:
-        r"""Read and decompress up to `size` uncompressed bytes from the current position.
+        """Read and decompress up to `size` uncompressed bytes from the current position.
 
-        Small reads (`< 64 KiB`) populate a 64 KiB read-ahead window to amortize frame
-        decompression across sequential scans; reading the full stream from offset `0`
-        (`size=-1` or `None`) dispatches to Rayon-parallel multi-frame decompression.
+        Reads under 64 KiB populate a 64 KiB read-ahead window to amortize frame decompression
+        across sequential scans; reading the full stream from offset 0 (`size=-1` or `None`)
+        dispatches to [Rayon](https://github.com/rayon-rs/rayon)-parallel multi-frame
+        decompression.
 
         Args:
-            size: Maximum number of uncompressed bytes to read (`None` or `< 0` reads to EOF).
+            size: Maximum number of uncompressed bytes to read (`None` or negative values read
+                to EOF).
 
         Returns:
             Decompressed byte slice (empty `b""` at EOF or when `size == 0`).
@@ -365,10 +371,10 @@ class SeekableZstdFile(BufferedIOBase):
         return self._rbuf[:take]
 
     def read1(self, size: int = -1) -> bytes:
-        """Read up to `size` uncompressed bytes (defaulting to a 64 KiB window when negative).
+        """Read up to `size` uncompressed bytes (using a 64 KiB window when negative).
 
         Args:
-            size: Maximum uncompressed bytes to return (`< 0` defaults to `65_536`).
+            size: Maximum uncompressed bytes to return (negative values read up to 64 KiB).
 
         Returns:
             Decompressed byte chunk.
@@ -383,10 +389,11 @@ class SeekableZstdFile(BufferedIOBase):
         """Decompress bytes directly into a pre-allocated writable buffer `b`.
 
         Args:
-            b: Writable PEP 688 byte buffer (`bytearray`, writable `memoryview`, NumPy array).
+            b: Writable PEP 688 byte buffer (`bytearray`, writable `memoryview`, or
+                [NumPy](https://numpy.org/) array).
 
         Returns:
-            Number of uncompressed bytes written into `b` (`0` at EOF).
+            Number of uncompressed bytes written into `b` (0 at EOF).
 
         Raises:
             io.UnsupportedOperation: If the stream is not open for reading.
@@ -420,7 +427,7 @@ class SeekableZstdFile(BufferedIOBase):
         """Return upcoming uncompressed bytes without advancing the logical read position.
 
         Args:
-            size: Minimum number of uncompressed lookahead bytes requested (default `8192`).
+            size: Minimum number of uncompressed lookahead bytes requested.
 
         Returns:
             Non-consuming byte slice starting at the current stream offset (empty at EOF).
@@ -447,13 +454,13 @@ class SeekableZstdFile(BufferedIOBase):
         return self._rbuf
 
     def readline(self, size: int | None = -1) -> bytes:
-        r"""Read and return a single `\n`-terminated line of uncompressed bytes.
+        r"""Read and return a single `b"\n"`-terminated line of uncompressed bytes.
 
         Args:
-            size: Optional maximum number of bytes to read (`None` or `< 0` for unlimited).
+            size: Maximum number of bytes to read (`None` or negative values for unlimited).
 
         Returns:
-            Next line including the trailing `\n` (unless EOF or `size` is reached first).
+            Next line including the trailing `b"\n"` (unless EOF or `size` is reached first).
 
         Raises:
             io.UnsupportedOperation: If the stream is not open for reading.
@@ -499,20 +506,20 @@ class SeekableZstdFile(BufferedIOBase):
         offsets: Types.UInt64Array | Sequence[int],
         lengths: Types.UInt32Array | Sequence[int],
     ) -> Types.UInt8Array:
-        r"""Gather multiple uncompressed `(offset, length)` spans in parallel across Rayon threads.
+        r"""Gather multiple uncompressed `(offset, length)` spans in parallel across [Rayon](https://github.com/rayon-rs/rayon) threads.
 
         Maps every requested byte span onto the seek table in $O(K \log F)$ time, deduplicates
         touched frames so each compressed frame is inflated at most once across threads, and
-        copies the concatenated slices into a contiguous read-only `uint8` array without
-        altering the stream's `tell()` cursor.
+        copies the concatenated slices into a contiguous read-only byte array without altering
+        the stream's `tell()` cursor.
 
         Args:
-            offsets: 1D sequence or `uint64` array of uncompressed start byte offsets.
-            lengths: 1D sequence or `uint32` array of byte lengths matching `offsets`.
+            offsets: 1D sequence or integer array of uncompressed start byte offsets.
+            lengths: 1D sequence or integer array of byte lengths matching `offsets`.
 
         Returns:
-            Contiguous `uint8` NumPy array of length `sum(lengths)` containing all gathered
-            spans in the exact order requested.
+            Contiguous [NumPy](https://numpy.org/) byte array of length `sum(lengths)`
+            containing all gathered spans in the exact order requested.
 
         Raises:
             io.UnsupportedOperation: If the stream is not backed by an indexed `0x8F92EAB1`
@@ -537,7 +544,7 @@ class SeekableZstdFile(BufferedIOBase):
         return NativeZstd.reader_gather_ranges(self._rdr, offs, lens)
 
     def write(self, data: Buffer, /) -> int:
-        """Compress and write `data` into the active Zstandard frame stream.
+        """Compress and write `data` into the active [Zstandard](https://facebook.github.io/zstd/) frame stream.
 
         Automatically rolls over into a new independent frame whenever uncompressed bytes in
         the current frame reach `frame_size`.
@@ -564,11 +571,11 @@ class SeekableZstdFile(BufferedIOBase):
         return n
 
     def flush_frame(self) -> None:
-        r"""Terminate the current Zstandard frame immediately to place an explicit seek boundary.
+        """Terminate the current [Zstandard](https://facebook.github.io/zstd/) frame immediately to place an explicit seek boundary.
 
         Subsequent writes begin a fresh independent frame recorded as its own entry in the
         trailing `0x8F92EAB1` seek table. Columnar writers such as
-        [`BatchWriter`][baclib.io.store.BatchWriter] call `flush_frame()` between column blocks
+        [`BaczWriter`][baclib.io.bacz.BaczWriter] call `flush_frame()` between column blocks
         so column projection never inflates adjacent columns. No-op in read mode.
         """
         self._check_open()
@@ -620,11 +627,12 @@ class SeekableZstdFile(BufferedIOBase):
 
 @final
 class SeekableZstd:
-    r"""Static namespace for opening, compressing, and parallel-decompressing Seekable Zstandard streams.
+    """Static namespace for opening, compressing, and parallel-decompressing [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) streams.
 
-    Provides one-shot helpers over the Rust `zeekstd` / `zstd-safe` + Rayon engine so callers
-    can create RFC-8878 multi-frame `0x8F92EAB1` archives or inflate entire files into
-    zero-copy PEP 688 buffers without instantiating a file wrapper manually.
+    Provides one-shot helpers over the [Rust](https://www.rust-lang.org/) and
+    [Rayon](https://github.com/rayon-rs/rayon) engine so callers can create RFC 8878 multi-frame
+    `0x8F92EAB1` archives or inflate entire files into zero-copy PEP 688 buffers without
+    instantiating a file wrapper manually.
     """
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Never:
@@ -639,14 +647,14 @@ class SeekableZstd:
         level: int = 3,
         frame_size: int = 65_536,
     ) -> SeekableZstdFile:
-        r"""Open a `SeekableZstdFile` stream in `'rb'`, `'wb'`, or `'xb'` mode.
+        """Open a `SeekableZstdFile` stream in `"rb"`, `"wb"`, or `"xb"` mode.
 
         Args:
             file: Filesystem path or binary file object.
-            mode: Stream mode (`'rb'`, `'wb'`, or `'xb'`).
-            level: Zstandard compression level for write modes (default `3`).
-            frame_size: Uncompressed bytes per independent frame for write modes (default
-                `65_536`).
+            mode: Stream mode (`"rb"`, `"wb"`, or `"xb"`).
+            level: [Zstandard](https://facebook.github.io/zstd/) compression level for write
+                modes.
+            frame_size: Uncompressed bytes per independent frame for write modes.
 
         Returns:
             Open [`SeekableZstdFile`][baclib.io.zstd.SeekableZstdFile] handle.
@@ -655,15 +663,15 @@ class SeekableZstd:
 
     @staticmethod
     def compress(data: Buffer, *, level: int = 3, frame_size: int = 65_536) -> bytes:
-        r"""Compress `data` into a multi-frame RFC-8878 Seekable Zstandard (`0x8F92EAB1`) payload.
+        """Compress `data` into a multi-frame RFC 8878 [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) (`0x8F92EAB1`) payload.
 
         Args:
             data: Uncompressed PEP 688 byte buffer to compress.
-            level: Zstandard compression level (default `3`).
-            frame_size: Uncompressed bytes per independent Zstandard frame (default `65_536`).
+            level: [Zstandard](https://facebook.github.io/zstd/) compression level.
+            frame_size: Uncompressed bytes per independent Zstandard frame.
 
         Returns:
-            Compressed `bytes` ending with a `0x184D2A5E` / `0x8F92EAB1` skippable Seek Table
+            Compressed bytes ending with a `0x184D2A5E` / `0x8F92EAB1` skippable Seek Table
             frame.
 
         Examples:
@@ -680,7 +688,7 @@ class SeekableZstd:
 
     @staticmethod
     def decompress(data: Buffer) -> bytes:
-        r"""Decompress a single-frame or multi-frame Zstandard buffer in parallel across Rayon threads.
+        """Decompress a single-frame or multi-frame [Zstandard](https://facebook.github.io/zstd/) buffer in parallel across [Rayon](https://github.com/rayon-rs/rayon) threads.
 
         When `data` carries a `0x8F92EAB1` seek table, decodes independent frames concurrently;
         otherwise falls back to streaming single-frame decompression.
@@ -689,17 +697,18 @@ class SeekableZstd:
             data: Compressed Zstandard PEP 688 byte buffer.
 
         Returns:
-            Decompressed payload as `bytes`.
+            Decompressed payload.
         """
         return NativeZstd.decompress_bytes(data)
 
     @staticmethod
     def decompress_file(path: str | Path) -> Buffer:
-        r"""Read and parallel-decompress an entire `.zst` file into a zero-copy PEP 688 `Buffer`.
+        """Read and parallel-decompress an entire `.zst` file into a zero-copy PEP 688 `Buffer`.
 
-        Returns a Rust-owned `BlBuf` memory buffer directly to Python (avoiding an extra
-        `bytes` allocation), used by [`BaseReader`][baclib.io.base.BaseReader] to feed Rust
-        SIMD parsers directly from disk.
+        Returns a [Rust](https://www.rust-lang.org/)-owned memory buffer directly to Python
+        (avoiding an extra `bytes` allocation), used by [`BaseReader`][baclib.io.base.BaseReader]
+        to feed Rust [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+        parsers directly from disk.
 
         Args:
             path: Path to the `.zst` file on disk.

@@ -17,19 +17,19 @@
 ---
 
 > [!CAUTION]
-> `baclib` is currently under alpha-phase construction, whilst everything is tested before commit,
-> the API may experience frequent breaking changes before `1.0`.
+> baclib is currently under alpha-phase construction. Whilst everything is tested before commit,
+> the API may experience frequent breaking changes before 1.0.
 
 Writing microbial genomics tools in Python has usually forced an annoying trade-off:
 
-- **Pure-Python bioinformatics libraries** (like Biopython) wrap every sequence, base, and feature in its own heavy Python object. That is fine for a handful of genes, yet it burns gigabytes of RAM and slows to a crawl once you load a few thousand bacterial genomes.
-- **Subprocess glue scripts** stitch together external command-line tools (`prodigal`, `hmmer`, `minimap2`, `mash`, `mcl`), dumping temporary FASTA and TSV files to disk and re-parsing text back into Python at every step.
+- **Pure-Python bioinformatics libraries** (like [Biopython](https://biopython.org/)) wrap every sequence, base, and feature in its own heavy Python object. That is fine for a handful of genes, yet it burns gigabytes of RAM and slows to a crawl once you load a few thousand bacterial genomes.
+- **Subprocess glue scripts** stitch together external command-line tools ([Prodigal](https://github.com/hyattpd/Prodigal), [HMMER](http://hmmer.org/), [Minimap2](https://github.com/lh3/minimap2), [Mash](https://github.com/marbl/Mash), [MCL](https://micans.org/mcl/)), dumping temporary [FASTA](https://en.wikipedia.org/wiki/FASTA_format) and TSV files to disk and re-parsing text back into Python at every step.
 
-`baclib` gives you both speed and clean Python ergonomics in a single install. Your data stays in compact, read-only `numpy` columns, while all the heavy lifting (gene prediction, sequence alignment, Profile-HMM searches, k-mer sketching, motif scanning, sparse graphs, phylogenetics, and compressed streaming I/O) runs inside compiled Rust and C engines across all your CPU cores. Even better, `numpy` is the **only** runtime Python dependency.
+baclib gives you both speed and clean Python ergonomics in a single install. Your data stays in compact, read-only [NumPy](https://numpy.org/) columns, while all the heavy lifting (gene prediction, sequence alignment, read mapping, de Bruijn assembly, [Profile-HMM](https://en.wikipedia.org/wiki/Hidden_Markov_model) searches, [k-mer](https://en.wikipedia.org/wiki/K-mer) sketching, motif scanning, sparse graphs, phylogenetics, and compressed streaming I/O) runs inside compiled [Rust](https://www.rust-lang.org/) and C engines across all your CPU cores. Even better, NumPy is the **only** runtime Python dependency.
 
 ## Quickstart
 
-Requires **Python 3.14+**. Install `baclib` from PyPI:
+Requires **Python 3.14+**. Install baclib from PyPI:
 
 ```shell
 uv add baclib
@@ -60,27 +60,27 @@ proteins.save("proteins.bacz")
 ```
 
 > [!TIP]
-> **Explicit submodule imports:** `baclib` keeps every `__init__.py` file empty (`0` bytes) on purpose, so importing one class never drags in the whole library on startup. Import classes directly from their defining module, like `from baclib.seq.models import Seqs` or `from baclib.io.auto import BioIO`.
+> **Explicit submodule imports:** baclib keeps every `__init__.py` file empty (0 bytes) on purpose, so importing one class never drags in the whole library on startup. Import classes directly from their defining module, like `from baclib.seq.models import Seqs` or `from baclib.io.auto import BioIO`.
 
 ## Core Concepts, Plain and Simple
 
 <img align="right" src="https://i.imgflip.com/b8ax0h.jpg" alt="arrays everywhere" width="360">
 
-`baclib` is designed around a batched, **array-first** architecture. Think of every dataset as an immutable collection of columns, implemented as plain `numpy` arrays.
+baclib is designed around a batched, **array-first** architecture ([Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA)). Think of every dataset as an immutable collection of columns, implemented as plain NumPy arrays.
 
-This lets us run the same operation across thousands of sequences, genes, or graphs at once, a trick called **vectorisation**. It fits microbial genomics like a glove, because most analyses run the exact same calculation over thousands of small chromosomes, plasmids, or coding sequences rather than one giant genome at a time.
+This lets us run the same operation across thousands of sequences, genes, or graphs at once, a trick called [vectorisation](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data). It fits microbial genomics like a glove, because most analyses run the exact same calculation over thousands of small chromosomes, plasmids, or coding sequences rather than one giant genome at a time.
 
-Everything in `baclib` is built from four simple ideas.
+Everything in baclib is built from four simple ideas.
 
 <br clear="right"/>
 
-### 1. `Struct`, frozen array containers that talk straight to Rust
+### `Struct`, frozen array containers that talk straight to Rust
 
-Think of [`Struct`](https://tomdstanton.github.io/baclib/reference/baclib/struct/) as a supercharged, read-only Python `@dataclass` made for `numpy` arrays. When you build one, `baclib` checks its array types and shapes, lays the bytes out contiguously, and locks every array against accidental mutation. Because the memory is guaranteed not to move or change under its feet, Python can hand the raw pointer straight into our Rust kernels with **zero copying**. Every `Struct` also knows how to save and reload itself via `.save()`, `.load()`, `.to_bytes()`, and `.from_bytes()`.
+Think of [`Struct`](https://tomdstanton.github.io/baclib/reference/baclib/struct/) as a read-only Python `@dataclass` built for NumPy arrays. When you build one, baclib checks its array types and shapes, lays the bytes out contiguously, and locks every array against accidental mutation. Because the memory is guaranteed not to move or change under its feet, Python can hand the raw pointer straight into our Rust kernels with **zero copying**. Every `Struct` also knows how to save and reload itself via `.save()`, `.load()`, `.to_bytes()`, and `.from_bytes()`.
 
-### 2. `Batch` and `RaggedBatch`, spreadsheets and tapes instead of millions of tiny boxes
+### `Batch` and `RaggedBatch`, spreadsheets and tapes instead of millions of tiny boxes
 
-Instead of storing 100,000 intervals or genes as a Python `list` of 100,000 tiny objects, a `Batch` (like `Intervals` or `Features`) stores one contiguous `numpy` column per field, just like a spreadsheet.
+Instead of storing 100,000 intervals or genes as a Python `list` of 100,000 tiny objects, a `Batch` (like `Intervals` or `Features`) stores one contiguous NumPy column per field, just like a spreadsheet.
 
 Biological sequences have different lengths, so a `RaggedBatch` (like `Seqs`, `Reads`, `Genes`, or `Sketches`) packs all the letters end-to-end onto one long byte tape alongside two bookmark columns, `offsets` and `lengths`:
 
@@ -90,24 +90,24 @@ subset = contigs[100:500]
 long_contigs = contigs.filter(contigs.lengths >= 1_000)
 ```
 
-### 3. `View`, a tiny window into a single row
+### `View`, a tiny window into a single row
 
-Indexing one record (`seq = contigs[0]` or `gene = genes[42]`) does **not** copy bytes out into a fresh Python object. Instead, it hands you a tiny 48-byte `View` cursor pointing straight at row `42` of the parent `Batch`, so you still get friendly per-record properties (`seq.id`, `len(seq)`, `gene.interval`) without paying per-record memory overhead.
+Indexing one record (`seq = contigs[0]` or `gene = genes[42]`) does **not** copy bytes out into a fresh Python object. Instead, it hands you a tiny 48-byte `View` cursor pointing straight at row 42 of the parent `Batch`, so you still get friendly per-record properties (`seq.id`, `len(seq)`, `gene.interval`) without paying per-record memory overhead.
 
-### 4. `Tool` and `Pipeline`, snap-together engines that stream past RAM
+### `Tool` and `Pipeline`, snap-together engines that stream past RAM
 
-Every algorithm in `baclib` (`GeneFinder`, `PairwiseAligner`, `HmmAligner`, `MotifScanner`, `FracMinHashSketcher`, `LeidenClusterer`, `UPGMA`) is an immutable, callable `Tool` that takes a `Batch` in and returns a `Batch` out.
+Every algorithm in baclib (`GeneFinder`, `PairwiseAligner`, `ReadMapper`, `HmmAligner`, `MotifScanner`, `FracMinHashSketcher`, `LeidenClusterer`, `UPGMA`) is an immutable, callable `Tool` that takes a `Batch` in and returns a `Batch` out.
 
 - **Chain stages with `|`:** `pipe = GeneFinder(meta=True) | Translator()` checks that stage outputs match the next stage's inputs before touching a single sequence.
 - **Pin a reference database:** two-input tools support `.bind_targets(...)` or `.bind_queries(...)`, turning a search against a fixed reference or HMM library into a reusable single-input tool.
 - **Process datasets larger than RAM:** call `.stream(source)` or `.to_store(source, "out.bacz")` to run any streamable tool or pipeline chunk by chunk in bounded memory, like `pipe.to_store(BioIO.iter_batches("huge.fna.gz", Seqs), "proteins.bacz")`.
 
 > [!NOTE]
-> **Zero-copy handoff to Polars, PyArrow, JAX, PyTorch, and MLX:** every `Batch` implements the Apache Arrow C Stream protocol (`__arrow_c_stream__`), so `polars.from_arrow(genes)` and `pyarrow.table(genes)` work out of the box without copying columns. Every `Struct` and `Batch` also exports cached `NamedTuple` PyTrees via `.to_jax()`, `.to_torch()`, and `.to_mlx()` and imports DLPack tensors back via `Cls.from_tensors(...)` (see the [Machine Learning tutorial](https://tomdstanton.github.io/baclib/tutorials/ml/)).
+> **Zero-copy handoff to Polars, PyArrow, JAX, PyTorch, and MLX:** every `Batch` implements the [Apache Arrow C Stream Interface](https://arrow.apache.org/docs/format/CStreamInterface.html) (`__arrow_c_stream__`), so [Polars](https://pola.rs/) (`polars.from_arrow(genes)`) and [PyArrow](https://arrow.apache.org/docs/python/) (`pyarrow.table(genes)`) work out of the box without copying columns. Every `Struct` and `Batch` also exports cached `NamedTuple` PyTrees via `.to_jax()`, `.to_torch()`, and `.to_mlx()` for [JAX](https://docs.jax.dev/), [PyTorch](https://pytorch.org/), and [MLX](https://ml-explore.github.io/mlx/), and imports [DLPack](https://dmlc.github.io/dlpack/latest/) tensors back via `Cls.from_tensors(...)` (see the [Machine Learning tutorial](https://tomdstanton.github.io/baclib/tutorials/ml/)).
 
 ## The `.bacz` File Format
 
-[`.bacz`](https://tomdstanton.github.io/baclib/reference/baclib/io/bacz/) is `baclib`'s single-file save format, tailored for microbial genomics.
+[`.bacz`](https://tomdstanton.github.io/baclib/reference/baclib/io/bacz/) is baclib's single-file save format, tailored for microbial genomics.
 
 It saves `Struct`s and large columnar datasets in their exact ready-to-use array layout, compressed in independent chunks with a table of contents at the end so you can jump straight to any record or column without unpacking the whole file.
 
@@ -117,26 +117,27 @@ A `.bacz` file is like a **book with an index in the back**:
 
 ```text
 +---------------+-------------------------------------+--------------------+-------------------+
-| Header (8 B)  | Independent Compressed Chapters     | Back-of-Book Index | Zstd Seek Table   |
-| BACZ v1 magic | (Row Groups, 1 column per frame)    | schema + offsets   | frame byte map    |
+| Header + Meta | Independent Compressed Chapters     | Back-of-Book Index | Zstd Seek Table   |
+| BACZ v2 + hdr | (Row Groups, 1 column per frame)    | row-group offsets  | frame byte map    |
 +---------------+-------------------------------------+--------------------+-------------------+
 ```
 
-- **Works on datasets bigger than your RAM:** open a 50 GB archive on a normal laptop with [`BatchStore.open`](https://tomdstanton.github.io/baclib/reference/baclib/io/store/), grab a single item (`store[42_000]`), look up by ID (`store[b"NC_000913.3_cirA"]`), pull just one column (`store.read_column("lengths")`), or loop through manageable chunks (`store.iter_batches()`) without ever loading the whole file into memory.
-- **No slow text re-parsing:** unlike FASTA, GFF, or CSV, where loading means splitting lines and turning text characters back into numbers, `.bacz` stores the exact binary arrays `Struct` and Rust already use. If saved uncompressed (`compress=False`), the operating system can memory-map it almost instantly in place without copying bytes into RAM.
-- **Safe to share (no pickle):** Python's built-in `.pkl` files can execute hidden malicious code when loaded and often break when code moves around. `.bacz` stores only raw array data and a plain field table, so opening an untrusted file can never execute code.
-- **Small files using standard Zstandard:** compressed `.bacz` files use standard multi-frame Zstandard (`zstd`) under the hood, giving you smaller files and much faster decompression than `.gz` whilst keeping random access intact.
+- **Streamable and random-access:** because each `.bacz` v2 archive puts its schema header up front and self-delimits every Row Group, you can stream it through [`BioIO`](https://tomdstanton.github.io/baclib/reference/baclib/io/auto/), pipes, or `stdin`/`stdout` in constant memory, and open the exact same file on disk with [`BatchStore.open`](https://tomdstanton.github.io/baclib/reference/baclib/io/store/) to grab a single item (`store[42_000]`), look up by ID (`store[b"NC_000913.3_cirA"]`), pull just one column (`store.read_column("lengths")`), or loop through chunks (`store.iter_batches()`) without ever loading the whole file into memory.
+- **No slow text re-parsing:** unlike FASTA, [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md), or CSV, where loading means splitting lines and turning text characters back into numbers, `.bacz` stores the exact binary arrays `Struct` and Rust already use. If saved uncompressed (`compress=False`), the operating system can [memory-map](https://en.wikipedia.org/wiki/Memory-mapped_file) it almost instantly in place without copying bytes into RAM.
+- **Safe to share (no pickle):** Python's built-in [pickle](https://docs.python.org/3/library/pickle.html) (`.pkl`) files can execute hidden malicious code when loaded and often break when code moves around. `.bacz` stores only raw array data and a plain field table, so opening an untrusted file can never execute code.
+- **Small files using standard Zstandard:** compressed `.bacz` files use standard multi-frame [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) ([Zstandard](https://facebook.github.io/zstd/)) under the hood, giving you smaller files and much faster decompression than `.gz` whilst keeping random access intact.
 
 ```python
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.bacz import BaczWriter
+from baclib.io.store import BatchStore
 from baclib.seq.models import Seqs
 
-# Simple one-liner for a single batch in memory
+# Simple one-liner for a single batch in memory (atomic file write)
 seqs.save("cohort.bacz")
 reloaded = Seqs.load("cohort.bacz")
 
 # Or stream arbitrarily large cohorts into an indexed, out-of-core store
-with BatchWriter("big_cohort.bacz", Seqs, row_group_size=10_000) as writer:
+with BaczWriter("big_cohort.bacz", Seqs, row_group_size=10_000) as writer:
     writer.write(seqs)
 
 with BatchStore.open("big_cohort.bacz", Seqs) as store:
@@ -145,19 +146,19 @@ with BatchStore.open("big_cohort.bacz", Seqs) as store:
     window = store[100:200]  # decompresses only touched chunks
 ```
 
-| Feature | `.bacz` (`baclib`) | `.fasta.gz` / `.gff.gz` | `pickle` (`.pkl`) | Parquet | HDF5 |
+| Feature | `.bacz` (baclib) | `.fasta.gz` / `.gff.gz` | pickle (`.pkl`) | [Parquet](https://parquet.apache.org/) | [HDF5](https://www.hdfgroup.org/solutions/hdf5/) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Random row access while compressed | **Yes** | No | No | Yes | Partial |
 | Read a single column without full unpack | **Yes** | No | No | Yes | Yes |
 | Native ragged seqs, graphs & `Struct`s | **Yes** | Text only | Fragile | Manual | Manual |
 | Safe to open untrusted files | **Yes** | Yes | **No** | Yes | Yes |
-| Extra Python dependencies | **None** (`numpy` only) | None | None | `pyarrow` | `h5py` + C lib |
+| Extra Python dependencies | **None** (NumPy only) | None | None | PyArrow | h5py + C lib |
 
 ## What You Can Build
 
-### 1. Auto-sniffing file I/O and out-of-core streaming
+### Auto-sniffing file I/O and out-of-core streaming
 
-[`BioIO`](https://tomdstanton.github.io/baclib/reference/baclib/io/auto/) peeks magic bytes to strip `.gz`, `.zst`, `.bz2`, or `.xz` compression and auto-detects FASTA, FASTQ, GenBank, GFF, PAF, VCF, GFA, HMM, MEME, and Newick files automatically. Pair a streaming reader with a `|` pipeline to process files larger than RAM directly into `.bacz`:
+[`BioIO`](https://tomdstanton.github.io/baclib/reference/baclib/io/auto/) peeks magic bytes to strip `.gz`, `.zst`, `.bz2`, or `.xz` compression and auto-detects `.bacz`, FASTA, [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format), [GenBank](https://www.ncbi.nlm.nih.gov/genbank/), GFF3, [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md), [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf), [GFA](https://gfa-spec.github.io/GFA-spec/), HMMER, [MEME](https://meme-suite.org/), and [Newick](https://en.wikipedia.org/wiki/Newick_format) files automatically. Pair a streaming reader with a `|` pipeline to process files larger than RAM directly into `.bacz`:
 
 ```python
 from baclib.io.auto import BioIO
@@ -175,9 +176,34 @@ with pipe.to_store(chunks, "all_proteins.bacz") as store:
     print(f"Streamed {len(store)} proteins into all_proteins.bacz")
 ```
 
-### 2. Fast k-mer sketching, ANI, and phylogenetic trees
+### Paired-end read mapping, variant calling, and de Bruijn assembly
 
-Estimate pairwise Average Nucleotide Identity (`sourmash`-style FracMinHash or `Mash`-style MinHash) and pipe straight from raw sequences to a phylogenetic tree in three chained stages:
+Load paired or long reads with bit-packed chemistry and [Phred quality](https://en.wikipedia.org/wiki/Phred_quality_score) metadata, filter low-quality reads, map against a pre-indexed reference, call phased prokaryotic variants (exportable to VCF), or assemble reads through a compacted [de Bruijn graph](https://en.wikipedia.org/wiki/De_Bruijn_graph):
+
+```python
+from baclib.graph.walks import SafeWalker
+from baclib.io.auto import BioIO
+from baclib.seq.align.mapper import MapIndexer, ReadMapper
+from baclib.seq.assembly import Assembler, WalkSpeller
+from baclib.seq.models import Seqs
+from baclib.seq.reads import ReadTrimmer
+from baclib.seq.variants import Variants
+
+reads = BioIO.read_reads("sample_R1.fq.gz", r2="sample_R2.fq.gz")
+clean_reads = ReadTrimmer(min_mean_qual=20.0)(reads)
+
+# Pre-index a reference, map paired reads, and call phased prokaryotic variants
+ref = BioIO.read("reference.fna.gz", Seqs)
+mappings = ReadMapper()(clean_reads, MapIndexer()(ref))
+variants = Variants.from_alignments(clean_reads, ref, mappings)
+
+# Or assemble reads into a compacted de Bruijn graph and spell safe omnitigs
+omnitigs = (Assembler(k=31, min_count=2, max_tip_len=62) | WalkSpeller(walker=SafeWalker()))(clean_reads)
+```
+
+### Fast k-mer sketching, ANI, and phylogenetic trees
+
+Estimate pairwise [Average Nucleotide Identity](https://en.wikipedia.org/wiki/Average_nucleotide_identity) ([sourmash](https://sourmash.readthedocs.io/)-style FracMinHash or Mash-style [MinHash](https://en.wikipedia.org/wiki/MinHash)) and pipe straight from raw sequences to a phylogenetic tree with [UPGMA](https://en.wikipedia.org/wiki/UPGMA) in three chained stages:
 
 ```python
 from baclib.phylo.inference import UPGMA
@@ -192,9 +218,9 @@ tree_pipe = sketcher | SketchDistancer(k=15) | UPGMA()
 trees = tree_pipe(genomes)
 ```
 
-### 3. SIMD sequence alignment, Profile-HMMs, and motif scanning
+### SIMD sequence alignment, Profile-HMMs, and motif scanning
 
-Run exact gap-affine wavefront alignment (`WFA2`), adaptive `block-aligner`, striped Smith-Waterman searches, vendored HMMER 3.4 Plan-7 Profile-HMM domain annotation, and two-strand `FIMO`-grade PWM motif scanning from the same `Seqs` batch:
+Run exact gap-affine wavefront alignment ([WFA2](https://github.com/smarco/WFA2-lib)), adaptive [block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner), striped [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) searches, vendored HMMER 3.4 Plan-7 Profile-HMM domain annotation, and two-strand [FIMO](https://meme-suite.org/meme/doc/fimo.html)-grade [PWM](https://en.wikipedia.org/wiki/Position_weight_matrix) motif scanning from the same `Seqs` batch:
 
 ```python
 from baclib.seq.align.hmm import HmmAligner, HmmProfiles
@@ -214,9 +240,9 @@ domains = hmm_hits.to_domains(len(proteins))
 motif_hits = MotifScanner(pvalue=1e-4, both_strands=True)(contigs, motifs)
 ```
 
-### 4. Pan-genome protein clustering and graph communities
+### Pan-genome protein clustering and graph communities
 
-Cluster homologous genes or proteins (in the style of CD-HIT and MMseqs2) by combining fast prefiltering, `BLOSUM62` SIMD alignment verification, and either parallel greedy cover or multi-level Leiden graph clustering:
+Cluster homologous genes or proteins (in the style of [CD-HIT](https://sites.google.com/view/cd-hit) and [MMseqs2](https://github.com/soedinglab/MMseqs2)) by combining fast prefiltering, [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM) SIMD alignment verification, and either parallel greedy cover or multi-level [Leiden](https://en.wikipedia.org/wiki/Leiden_algorithm) graph clustering:
 
 ```python
 from baclib.graph.clustering import LeidenClusterer
@@ -234,9 +260,9 @@ clusters = clusterer(proteins)
 print(f"Grouped {len(proteins)} proteins into {len(clusters)} gene families")
 ```
 
-### 5. Public database clients and zero-copy Polars / Arrow handoff
+### Public database clients and zero-copy Polars / Arrow handoff
 
-Pull bacterial assemblies, plasmids, or annotations directly from NCBI Datasets, Entrez, PLSDB 2025, Pathogenwatch, KEGG, UniProt, or InterPro into ready-to-use `baclib` batches, then hand any batch straight to Polars or PyArrow with zero copies:
+Pull bacterial assemblies, plasmids, or annotations directly from [NCBI Datasets](https://www.ncbi.nlm.nih.gov/datasets/), [Entrez](https://www.ncbi.nlm.nih.gov/books/NBK25501/), [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/), [Pathogenwatch](https://pathogen.watch/), [KEGG](https://www.genome.jp/kegg/), [UniProt](https://www.uniprot.org/), or [InterPro](https://www.ebi.ac.uk/interpro/) into ready-to-use baclib batches, then hand any batch straight to Polars or PyArrow with zero copies:
 
 ```python
 import polars as pl
@@ -255,8 +281,8 @@ df = pl.from_arrow(genes)
 
 ## Where to Go Next
 
-- **[Architecture & Invariants](https://tomdstanton.github.io/baclib/architecture/):** how `Struct`, `Batch`, `View`, and the Rust C-ABI fit together under the hood.
-- **[Performance Benchmarks](https://tomdstanton.github.io/baclib/benchmarks/):** interactive throughput, latency, and shallow wrapper memory footprint benchmarks across all 17 core kernels.
-- **[Machine Learning with `baclib`](https://tomdstanton.github.io/baclib/tutorials/ml/):** out-of-core sequence tokenizers, DataLoaders, strobemer bags, synteny GNNs, and zero-copy JAX, PyTorch, and Apple MLX bridges.
+- **[Architecture](https://tomdstanton.github.io/baclib/architecture/):** how `Struct`, `Batch`, `View`, `.bacz`, and the Rust C-ABI fit together under the hood.
+- **[Performance Benchmarks](https://tomdstanton.github.io/baclib/benchmarks/):** interactive throughput, latency, and shallow wrapper memory footprint benchmarks across baclib's core kernels.
+- **[Machine Learning with baclib](https://tomdstanton.github.io/baclib/tutorials/ml/):** out-of-core sequence tokenizers, DataLoaders, strobemer bags, synteny GNNs, and zero-copy JAX, PyTorch, and Apple MLX bridges.
 - **[Python API Reference](https://tomdstanton.github.io/baclib/reference/baclib/)** and **[Rust Core API (`baclib_core`)](https://tomdstanton.github.io/baclib/rust/baclib_core/index.html):** full auto-generated module documentation.
 - **[Contributing](https://tomdstanton.github.io/baclib/contributing/)** and **[Releases](https://tomdstanton.github.io/baclib/releases/):** local dev setup and changelog.

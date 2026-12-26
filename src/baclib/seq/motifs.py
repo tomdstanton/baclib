@@ -1,61 +1,46 @@
-r"""Position-weight sequence motifs and gapped alignment profiles in Ragged Structure-of-Arrays layout.
+r"""[Position weight matrix (PWM)](https://en.wikipedia.org/wiki/Position_weight_matrix) sequence motifs and gapped alignment profiles in Ragged Structure-of-Arrays layout.
 
-Regulatory motifs in bacterial genomes, including transcription factor binding sites (e.g., Fur, LexA,
-CRP, LacI operators), $\sigma^{70}$ `-35`/`-10` promoter boxes, and restriction-modification (RM)
-recognition motifs, as well as homologous protein family profiles (`MMseqs2` / `PSI-BLAST` / `HHsuite`
-style) are collections of variable-length $(L_m, K)$ matrices. Packing all matrices into contiguous
-`(L_tot, K)` `float32` ragged arrays ([`Motifs`][baclib.seq.motifs.Motifs],
-[`Profiles`][baclib.seq.motifs.Profiles]) lets Rust SIMD scanners (`NEON vqtbl1q_u8` / `AVX2
-_mm256_shuffle_epi8`) tile multiple motifs in L1 cache and short-circuit low-scoring windows using
-information-content-ordered superblocks.
+Regulatory motifs in bacterial genomes (such as transcription factor binding sites, sigma-70
+-35/-10 promoter boxes, and restriction-modification recognition sites) and homologous protein
+family profiles ([MMseqs2](https://github.com/soedinglab/MMseqs2) /
+[PSI-BLAST](https://blast.ncbi.nlm.nih.gov/) / [HH-suite](https://github.com/soedinglab/hh-suite)
+style) are collections of variable-length $L_m \times K$ matrices. Packing them into contiguous
+ragged arrays ([`Motifs`][baclib.seq.motifs.Motifs], [`Profiles`][baclib.seq.motifs.Profiles]) lets
+[Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+scanners tile multiple motifs and short-circuit low-scoring windows using information-content
+ordering.
 
-Mathematical foundation:
-    - **Dirichlet-smoothed Position Probability Matrix (PPM)** from column counts $c_{i,a}$ with
-      background distribution $f_a$ and pseudocount $\alpha > 0$:
-
-      $$
-      p_{i,a} = \frac{c_{i,a} + \alpha f_a}{\sum_{b=1}^{K} c_{i,b} + \alpha}
-      $$
-
-    - **Position-Specific Log-Odds Matrix (PSSM)** in nats (with floor $\epsilon = 10^{-9}$):
-
-      $$
-      W_{i,a} = \ln \frac{\max(p_{i,a}, \epsilon)}{\max(f_a, \epsilon)}
-      $$
-
-    - **Column Information Content (Kullback-Leibler divergence)** in bits (Schneider & Stephens, 1990):
-
-      $$
-      I_i = D_{\mathrm{KL}}(p_i \parallel f) = \sum_{a=1}^{K} p_{i,a} \log_2 \frac{p_{i,a}}{f_a}
-      $$
-
-      which simplifies under uniform DNA background ($f_b = \frac{1}{4}$) to Shannon information
-      content $I_i = 2 + \sum_{b \in \{A,C,G,T\}} p_{i,b} \log_2 p_{i,b}$ bits, with sequence-logo
-      letter heights $h_{i,a} = p_{i,a} \cdot I_i$.
-    - **Exact null-distribution thresholds & P-values (`TFM-PVALUE`)**: iterative granularity-refinement
-      dynamic programming (Touzet & Varré, 2007) computes exact $\Pr(S \ge s \mid H_0)$ and inverse
-      score cutoffs without Monte Carlo variance.
-    - **Gapped sequence profiles (`Profiles`)**: extend `Motifs` with Henikoff position-based MSA
+Core representations:
+    - **Position Probability Matrix (PPM) and log-odds PSSM**: Smooths column counts with a
+      Dirichlet prior scaled by background frequencies $f_a$ and stores natural-log-odds scores
+      $\ln(p_{i,a} / f_a)$ in nats.
+    - **Information content and sequence logos**: Column information content is the
+      [Kullback-Leibler divergence](https://en.wikipedia.org/wiki/Kullback%E2%80%93Leibler_divergence)
+      $D_{\mathrm{KL}}(p_i \parallel f)$ in bits (Schneider & Stephens, 1990), with
+      [sequence logo](https://en.wikipedia.org/wiki/Sequence_logo) heights $p_{i,a} \cdot I_i$.
+    - **Exact null-distribution thresholds and p-values (TFM-PVALUE)**: Iterative
+      granularity-refinement [dynamic programming](https://en.wikipedia.org/wiki/Dynamic_programming)
+      (Touzet & Varré, 2007) computes exact upper-tail probabilities and inverse score cutoffs.
+    - **Gapped sequence profiles (`Profiles`)**: Extend `Motifs` with Henikoff position-based MSA
       sequence weights (Henikoff & Henikoff, 1994), substitution-matrix conditional pseudocounts
-      weighted by $\tau_i = \frac{\beta}{\max(N_{\mathrm{eff}, i} - 1, 0) + \beta}$ where
-      $N_{\mathrm{eff}, i} = \exp\!\bigl(-\sum_a p_{i,a} \ln p_{i,a}\bigr)$, composition bias
-      correction, position-specific `gap_open_del` / `gap_open_ins` penalties, and Karlin-Altschul
+      scaled by effective sequence diversity $N_{\mathrm{eff}}$, composition bias correction,
+      position-specific `gap_open_del` and `gap_open_ins` penalties, and Karlin-Altschul
       extreme-value parameters $(\lambda, K)$ (Altschul et al., 1997).
 
 References:
     - Schneider, T. D., & Stephens, R. M. (1990). Sequence logos: a new way to display consensus
-      sequences. *Nucleic Acids Research*, 18(20), 6097–6100.
+      sequences. *Nucleic Acids Research*, 18(20), 6097-6100.
     - Henikoff, S., & Henikoff, J. G. (1994). Position-based sequence weights. *Journal of Molecular
-      Biology*, 243(4), 574–578.
+      Biology*, 243(4), 574-578.
     - Altschul, S. F., Madden, T. L., Schäffer, A. A., Zhang, J., Zhang, Z., Miller, W., & Lipman,
       D. J. (1997). Gapped BLAST and PSI-BLAST: a new generation of protein database search programs.
-      *Nucleic Acids Research*, 25(17), 3389–3402.
+      *Nucleic Acids Research*, 25(17), 3389-3402.
     - Touzet, H., & Varré, J.-S. (2007). Efficient and accurate P-value computation for Position
       Weight Matrices. *Algorithms for Molecular Biology*, 2, 15.
 
 Examples:
-    Construct a bacterial $\sigma^{70}$ `-10` Pribnow box DNA motif from aligned sites, inspect
-    consensus, information content, reverse complement, and exact `TFM-PVALUE` thresholds:
+    Construct a bacterial sigma-70 -10 Pribnow box DNA motif from aligned sites, inspect
+    consensus, information content, reverse complement, and exact TFM-PVALUE thresholds:
 
     ```python
     import numpy as np
@@ -95,10 +80,10 @@ from baclib.types import Types
 
 # Ungapped Motifs ------------------------------------------------------------------------------------------------------
 class Motif[B: Motifs[Any] = Any](View[B]):
-    r"""Immutable zero-copy cursor over a single `(L, K)` motif in a [`Motifs`][baclib.seq.motifs.Motifs] batch.
+    r"""Zero-copy cursor over a single $L \times K$ motif in a [`Motifs`][baclib.seq.motifs.Motifs] batch.
 
-    Exposes the motif identifier (`id`) alongside zero-copy `(L, K)` `float32` views of its
-    position-probability matrix (`probs`) and natural-log-odds PSSM (`log_odds`).
+    Exposes the motif identifier (`id`) and zero-copy $L \times K$ views of its position-probability
+    matrix (`probs`) and natural-log-odds PSSM (`log_odds`).
     """
 
     __slots__ = ()
@@ -151,13 +136,13 @@ class Motif[B: Motifs[Any] = Any](View[B]):
 
     @property
     def probs(self) -> Types.Float32Array[int, int]:
-        r"""Zero-copy `(L, K)` `float32` position-probability matrix view."""
+        r"""Zero-copy $L \times K$ position-probability matrix view."""
         off = int(self._batch.offsets[self._index])
         return self._batch.probs[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def log_odds(self) -> Types.Float32Array[int, int]:
-        r"""Zero-copy `(L, K)` `float32` log-odds matrix $\ln(p_{i,a} / f_a)$ in nats."""
+        r"""Zero-copy $L \times K$ log-odds matrix $\ln(p_{i,a} / f_a)$ in nats."""
         off = int(self._batch.offsets[self._index])
         return self._batch.log_odds[off : off + int(self._batch.lengths[self._index])]
 
@@ -167,24 +152,25 @@ class Motif[B: Motifs[Any] = Any](View[B]):
 
 
 class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
-    r"""Ragged Structure-of-Arrays (SoA) batch of ungapped position-weight motifs (PPM / PSSM).
+    r"""Ragged Structure-of-Arrays (SoA) batch of ungapped [position weight matrix](https://en.wikipedia.org/wiki/Position_weight_matrix) motifs.
 
     Concatenates $M$ variable-length motifs over a shared $K$-symbol alphabet into contiguous
-    `(L_tot, K)` `float32` `probs` ($p_{i,a}$) and `log_odds` ($W_{i,a} = \ln(p_{i,a} / f_a)$ in
-    nats) matrices indexed by `offsets` and `lengths`. Supports Shannon / Kullback-Leibler
-    information content $I_i = \sum_a p_{i,a} \log_2(p_{i,a} / f_a)$ in bits, sequence-logo heights,
-    exact parallel `TFM-PVALUE` threshold and tail-probability evaluation, Watson-Crick reverse
-    complementation for scanning double-stranded bacterial chromosomes, and reduced-alphabet
-    projection (e.g., onto `Alphabet.MMSEQS` or `Alphabet.MURPHY`).
+    $L_{\mathrm{tot}} \times K$ `probs` and natural-log-odds `log_odds` (in nats) matrices
+    indexed by `offsets` and `lengths`. Supports
+    [Kullback-Leibler divergence](https://en.wikipedia.org/wiki/Kullback%E2%80%93Leibler_divergence)
+    information content in bits, [sequence logo](https://en.wikipedia.org/wiki/Sequence_logo)
+    heights, exact parallel TFM-PVALUE thresholds and tail probabilities, Watson-Crick reverse
+    complementation, and reduced-alphabet projection (such as `Alphabet.MMSEQS` or
+    `Alphabet.MURPHY`).
 
     Attributes:
-        ids: 1D fixed-width byte-string array of motif identifiers (e.g., TFBS or RM motif names).
-        probs: Contiguous `(L_tot, K)` `float32` concatenated position-probability matrices.
-        log_odds: Contiguous `(L_tot, K)` `float32` concatenated natural-log-odds matrices in nats.
-        offsets: 1D `int32` column start offsets into `probs` and `log_odds` per motif.
-        lengths: 1D `int32` motif widths (number of columns) per motif.
-        symbols: Shared 1D `uint8` array of $K$ uppercase primary alphabet symbols.
-        background: Shared 1D `float32` array of $K$ normalized background symbol frequencies $f_a$.
+        ids: Fixed-width byte-string motif identifiers.
+        probs: Concatenated $L_{\mathrm{tot}} \times K$ position-probability matrices.
+        log_odds: Concatenated $L_{\mathrm{tot}} \times K$ natural-log-odds matrices in nats.
+        offsets: Column start offsets into `probs` and `log_odds` per motif.
+        lengths: Motif widths (number of columns) per motif.
+        symbols: Shared uppercase primary alphabet symbol bytes of length $K$.
+        background: Shared length-$K$ normalized background symbol frequencies $f_a$.
 
     Examples:
         Build a bacterial palindrome-like RM motif from raw base counts and compute exact P-values:
@@ -259,7 +245,7 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
         return np.log(p64 / bg64).astype(np.float32)
 
     def __post_init__(self) -> None:
-        r"""Normalize empty shapes, infer default `symbols`/`background`, and validate `(L_tot, K)` alignment.
+        r"""Normalize empty shapes, infer default `symbols`/`background`, and validate $L_{\mathrm{tot}} \times K$ alignment.
 
         Raises:
             ValueError: If `probs`/`log_odds` widths or `background` length disagree with `len(symbols)`.
@@ -298,7 +284,7 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
 
     @property
     def information_content(self) -> Types.Float32Array:
-        r"""Active per-column Kullback-Leibler divergence $I_i = \sum_a p_{i,a} \log_2(p_{i,a} / f_a)$ in bits, shape `(L_act,)`."""
+        r"""Active per-column [Kullback-Leibler divergence](https://en.wikipedia.org/wiki/Kullback%E2%80%93Leibler_divergence) $I_i = \sum_a p_{i,a} \log_2(p_{i,a} / f_a)$ in bits."""
         s, e = self.active_bounds
         if s >= e:
             return np.empty(0, dtype=np.float32)
@@ -309,7 +295,7 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
 
     @property
     def logo_heights(self) -> Types.Float32Array[int, int]:
-        r"""Sequence-logo residue heights $p_{i,a} \cdot D_{\mathrm{KL}}(p_i \parallel f)$ in bits, shape `(L_act, K)`."""
+        r"""Active [sequence logo](https://en.wikipedia.org/wiki/Sequence_logo) residue heights $p_{i,a} \cdot D_{\mathrm{KL}}(p_i \parallel f)$ in bits."""
         s, e = self.active_bounds
         if s >= e:
             return np.empty((0, len(self.symbols)), dtype=np.float32)
@@ -335,14 +321,15 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
         return Seqs(ids=self.ids, seqs=cons_bytes, offsets=norm_offs, lengths=self.lengths)
 
     def reverse_complement(self) -> Self:
-        r"""Return a reverse-complemented motif/profile batch for complement-capable alphabets (`DNA`, `RNA`).
+        r"""Return a reverse-complemented motif or profile batch for complement-capable alphabets (DNA, RNA).
 
-        Reverses the column order of every motif and permutes columns along the symbol axis according
-        to Watson-Crick complementation (`A<->T/U`, `C<->G`), updating `probs`, `log_odds`,
-        `background`, and any subclass per-column ragged fields (such as `gap_open_del`/`gap_open_ins`).
+        Reverses the column order of every motif and permutes columns along the symbol axis
+        according to Watson-Crick complementation (A/T or A/U and C/G), updating `probs`,
+        `log_odds`, `background`, and any subclass per-column ragged fields (such as
+        `gap_open_del` and `gap_open_ins`).
 
         Returns:
-            New batch of the same concrete class containing reverse-complemented motifs/profiles.
+            New batch of the same concrete class containing reverse-complemented motifs or profiles.
 
         Raises:
             ValueError: If `self.alphabet` does not define a nucleotide complement table.
@@ -389,22 +376,22 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
         self,
         pvalue: float | Sequence[float] | Types.Float32Array = 1e-4,
     ) -> Types.Float32Array:
-        r"""Compute exact `TFM-PVALUE` log-odds score thresholds for target $p$-values in parallel.
+        r"""Compute exact TFM-PVALUE log-odds score thresholds for target $p$-values in parallel.
 
-        Uses iterative granularity-refinement dynamic programming over the exact i.i.d. background
-        score distribution $H_0$ (Touzet & Varré, 2007) to find, for each motif $m$, the smallest
-        log-odds score threshold $t_m$ (in nats) satisfying $\Pr(S_m \ge t_m \mid H_0) \le p_m$.
+        Uses iterative granularity-refinement dynamic programming over the i.i.d. background score
+        distribution $H_0$ (Touzet & Varré, 2007) to find the smallest log-odds cutoff (in nats)
+        per motif whose upper-tail probability does not exceed `pvalue`.
 
         Args:
-            pvalue: Scalar target $p$-value in `(0, 1]` applied to every motif, or a 1D sequence/array
-                of length `len(self)` providing per-motif $p$-values. Defaults to `1e-4`.
+            pvalue: Scalar target $p$-value in (0, 1] applied to every motif, or a sequence of
+                length `len(self)` giving per-motif $p$-values.
 
         Returns:
-            1D `float32` array of length `len(self)` containing exact log-odds score cutoffs in nats.
+            Exact log-odds score cutoffs in nats of length `len(self)`.
 
         Raises:
             ValueError: If a sequence `pvalue` length mismatches `len(self)` or any value lies
-                outside `(0, 1]`.
+                outside (0, 1].
 
         References:
             - Touzet, H., & Varré, J.-S. (2007). Efficient and accurate P-value computation for
@@ -428,23 +415,24 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
         scores: float | Sequence[float] | Types.Float32Array,
         motif_indices: int | Sequence[int] | Types.UInt32Array | None = None,
     ) -> Types.Float32Array:
-        r"""Evaluate exact `TFM-PVALUE` upper-tail probabilities $\Pr(S \ge s \mid H_0)$ for `scores`.
+        r"""Evaluate exact TFM-PVALUE upper-tail probabilities $\Pr(S \ge s \mid H_0)$ for `scores`.
 
-        Computes exact null-model tail probabilities in parallel across Rayon workers via iterative
-        granularity-refinement dynamic programming (Touzet & Varré, 2007).
+        Computes exact null-model tail probabilities in parallel across
+        [Rayon](https://github.com/rayon-rs/rayon) workers via iterative granularity-refinement
+        dynamic programming (Touzet & Varré, 2007).
 
         Args:
-            scores: Scalar log-odds score (in nats) or 1D sequence/array of candidate match scores.
-            motif_indices: Optional scalar or 1D array of 0-based motif indices into `self` matching
-                each entry in `scores`. May be omitted when `len(self) == 1` or `len(scores) == len(self)`.
+            scores: Scalar log-odds score (in nats) or sequence of candidate match scores.
+            motif_indices: 0-based motif indices into `self` matching each entry in `scores`. May
+                be omitted when `len(self) == 1` or `len(scores) == len(self)`.
 
         Returns:
-            1D `float32` array of exact upper-tail $p$-values aligned with `scores`.
+            Exact upper-tail $p$-values aligned with `scores`.
 
         Raises:
             ValueError: If `motif_indices` is omitted when `len(scores) != len(self)` and
                 `len(self) > 1`, or if `len(motif_indices) != len(scores)`.
-            IndexError: If any motif index is `>= len(self)`.
+            IndexError: If any motif index is out of bounds.
         """
         n_m = len(self)
         sc_arr = (
@@ -475,10 +463,10 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
         return NativeAlign.motifs_pvalues(self, sc_arr, mi_arr)
 
     def project_alphabet(self, target_alphabet: Alphabet) -> Self:
-        r"""Project probabilities, background, and log-odds onto `target_alphabet` (e.g., `Alphabet.MMSEQS`).
+        r"""Project probabilities, background, and log-odds onto `target_alphabet` (such as `Alphabet.MMSEQS`).
 
         Sums symbol probabilities and background frequencies across each equivalence class of
-        `target_alphabet`, renormalizes each column to sum to `1.0`, and recomputes natural
+        `target_alphabet`, renormalizes each column to sum to 1.0, and recomputes natural
         log-odds $W'_{i,c} = \ln(p'_{i,c} / f'_c)$.
 
         Args:
@@ -547,10 +535,10 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
 
         Args:
             alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] defining the column
-                width $K$ and uniform default background. Defaults to `Alphabet.AMINO`.
+                width $K$ and uniform default background.
 
         Returns:
-            Empty `Motifs` container with `(0, K)` `probs` and `log_odds` matrices.
+            Empty `Motifs` container with $0 \times K$ `probs` and `log_odds` matrices.
         """
         k = len(alphabet)
         z2 = np.empty((0, k), dtype=np.float32)
@@ -576,27 +564,27 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
         alphabet: Alphabet = Alphabet.DNA,
         background: Types.Float32Array | Sequence[float] | None = None,
     ) -> Self:
-        r"""Construct `Motifs` from normalized/unnormalized probability matrices and compute log-odds.
+        r"""Construct `Motifs` from probability matrices and compute natural log-odds.
 
-        Clamps probabilities below `1e-9`, normalizes each column row to sum to `1.0`, and evaluates
+        Clamps probabilities below 1e-9, normalizes each column row to sum to 1.0, and evaluates
         natural log-odds $W_{i,a} = \ln(p_{i,a} / f_a)$ in nats.
 
         Args:
-            ids: Sequence of motif byte identifiers aligned 1-to-1 with the motifs.
-            probs: Either a single stacked 2D `(L_tot, K)` matrix (paired with `lengths` and optional
-                `offsets`) or a sequence of per-motif `(L_m, K)` matrices.
-            offsets: Optional 1D `int32` start offsets when `probs` is a pre-stacked 2D array.
-            lengths: Optional 1D `int32` motif widths when `probs` is a pre-stacked 2D array.
+            ids: Motif byte identifiers aligned 1-to-1 with the motifs.
+            probs: Stacked $L_{\mathrm{tot}} \times K$ matrix (paired with `lengths` and optional
+                `offsets`) or sequence of per-motif $L_m \times K$ matrices.
+            offsets: Start offsets when `probs` is a pre-stacked 2D array.
+            lengths: Motif widths when `probs` is a pre-stacked 2D array.
             alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] of size $K$.
-                Defaults to `Alphabet.DNA`.
-            background: Optional length-$K$ background distribution $f_a$ (normalized automatically;
-                defaults to uniform $1 / K$).
+            background: Length-$K$ background distribution $f_a$ (normalized automatically; `None`
+                uses uniform $1 / K$).
 
         Returns:
             Packed [`Motifs`][baclib.seq.motifs.Motifs] container.
 
         Raises:
-            ValueError: If `len(ids)` mismatches the number of motifs or `len(background) != K`.
+            ValueError: If `len(ids)` mismatches the number of motifs or `len(background)`
+                mismatches `len(alphabet)`.
         """
         k = len(alphabet)
         bg = cls._resolve_background(k, background)
@@ -647,19 +635,18 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
     ) -> Self:
         r"""Construct `Motifs` from raw residue count matrices with Dirichlet prior `pseudocount * background`.
 
-        Smooths non-negative counts $c_{i,a}$ via $p_{i,a} = \frac{c_{i,a} + \alpha f_a}{\sum_b c_{i,b} + \alpha}$
-        before computing log-odds $W_{i,a} = \ln(p_{i,a} / f_a)$.
+        Smooths non-negative counts with the Dirichlet prior before computing natural log-odds
+        $W_{i,a} = \ln(p_{i,a} / f_a)$.
 
         Args:
-            ids: Sequence of motif byte identifiers.
-            counts: Stacked 2D `(L_tot, K)` count matrix or sequence of `(L_m, K)` count matrices.
-            offsets: Optional 1D `int32` start offsets when `counts` is a stacked 2D array.
-            lengths: Optional 1D `int32` motif widths when `counts` is a stacked 2D array.
+            ids: Motif byte identifiers.
+            counts: Stacked $L_{\mathrm{tot}} \times K$ count matrix or sequence of $L_m \times K$
+                count matrices.
+            offsets: Start offsets when `counts` is a stacked 2D array.
+            lengths: Motif widths when `counts` is a stacked 2D array.
             alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] of size $K$.
-                Defaults to `Alphabet.DNA`.
-            background: Optional length-$K$ background distribution $f_a$ (defaults to uniform $1 / K$).
-            pseudocount: Total Dirichlet prior mass $\alpha > 0$ distributed proportionally to
-                `background`. Defaults to `1.0`.
+            background: Length-$K$ background distribution $f_a$ (`None` uses uniform $1 / K$).
+            pseudocount: Positive Dirichlet prior mass distributed proportionally to `background`.
 
         Returns:
             Packed [`Motifs`][baclib.seq.motifs.Motifs] container with Dirichlet-smoothed `probs`
@@ -688,15 +675,16 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
     ) -> Self:
         r"""Build a single ungapped `Motifs` batch from equal-length aligned site instances in `seqs`.
 
-        Tallies column-wise symbol occurrences in $O(N L)$ via vectorized `np.bincount` (ignoring
-        wildcard/out-of-alphabet bytes) and delegates to [`from_counts`][baclib.seq.motifs.Motifs.from_counts].
+        Tallies column-wise symbol occurrences in $O(N L)$ via vectorized
+        [NumPy](https://numpy.org/) `np.bincount` (ignoring wildcard and out-of-alphabet bytes) and
+        delegates to [`from_counts`][baclib.seq.motifs.Motifs.from_counts].
 
         Args:
             seqs: [`Seqs`][baclib.seq.models.Seqs] batch of equal-length aligned binding sites.
-            id: Byte identifier assigned to the constructed motif. Defaults to `b"motif"`.
-            alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet]. Defaults to `Alphabet.DNA`.
-            background: Optional length-$K$ background distribution (defaults to uniform $1 / K$).
-            pseudocount: Dirichlet prior weight $\alpha > 0$. Defaults to `0.5`.
+            id: Byte identifier assigned to the constructed motif.
+            alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet].
+            background: Length-$K$ background distribution (`None` uses uniform $1 / K$).
+            pseudocount: Positive Dirichlet prior weight.
 
         Returns:
             Single-record [`Motifs`][baclib.seq.motifs.Motifs] batch (or `cls.empty(alphabet)` if
@@ -737,10 +725,11 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
 
 # Gapped Sequence Profiles ---------------------------------------------------------------------------------------------
 class Profile(Motif["Profiles"]):
-    r"""Immutable zero-copy cursor over a single gapped `(L, K)` profile in a [`Profiles`][baclib.seq.motifs.Profiles] batch.
+    r"""Zero-copy cursor over a single gapped $L \times K$ profile in a [`Profiles`][baclib.seq.motifs.Profiles] batch.
 
     Extends [`Motif`][baclib.seq.motifs.Motif] with effective sequence diversity (`neff`) and
-    zero-copy per-column deletion/insertion gap-open penalty slices (`gap_open_del`, `gap_open_ins`).
+    zero-copy per-column deletion and insertion gap-open penalty slices (`gap_open_del`,
+    `gap_open_ins`).
     """
 
     __slots__ = ()
@@ -798,47 +787,44 @@ class Profile(Motif["Profiles"]):
 
     @property
     def gap_open_del(self) -> Types.Int8Array:
-        r"""Zero-copy `(L,)` `int8` per-column profile-deletion gap-open penalties."""
+        r"""Zero-copy per-column profile-deletion gap-open penalties."""
         off = int(self._batch.offsets[self._index])
         return self._batch.gap_open_del[off : off + int(self._batch.lengths[self._index])]
 
     @property
     def gap_open_ins(self) -> Types.Int8Array:
-        r"""Zero-copy `(L,)` `int8` per-column target-insertion gap-open penalties."""
+        r"""Zero-copy per-column target-insertion gap-open penalties."""
         off = int(self._batch.offsets[self._index])
         return self._batch.gap_open_ins[off : off + int(self._batch.lengths[self._index])]
 
 
 class Profiles(Motifs[Profile]):
-    r"""Ragged Structure-of-Arrays (SoA) batch of gapped sequence profiles (`MMseqs2` / `PSI-BLAST` / `HHsuite`-style).
+    r"""Ragged Structure-of-Arrays (SoA) batch of gapped sequence profiles ([MMseqs2](https://github.com/soedinglab/MMseqs2) / [PSI-BLAST](https://blast.ncbi.nlm.nih.gov/) / [HH-suite](https://github.com/soedinglab/hh-suite) style).
 
     Subclasses [`Motifs`][baclib.seq.motifs.Motifs] with position-specific gap-open penalties
     (`gap_open_del`, `gap_open_ins`), per-profile effective sequence counts (`neff`), and shared
-    Karlin-Altschul extreme-value statistics (`karlin_stats = [1/lambda, lambda, K]`) for sensitive
-    remote bacterial protein homology search and iterative profile-sequence alignment.
+    Karlin-Altschul extreme-value statistics (`karlin_stats`) for remote protein homology search
+    and iterative profile-sequence alignment.
 
     During construction from MSAs or pairwise alignments, columns are regularized using Henikoff
-    position-based sequence weights, Shannon-perplexity effective sequence counts
-    $N_{\mathrm{eff}, i} = \exp(-\sum_a p_{i,a} \ln p_{i,a})$, substitution-matrix conditional
-    pseudocount mixing $\tau_i = \frac{\beta}{\max(N_{\mathrm{eff}, i} - 1, 0) + \beta}$, and
-    optional composition bias correction.
+    position-based sequence weights, Shannon-perplexity effective sequence counts $N_{\mathrm{eff}}$,
+    substitution-matrix conditional pseudocount mixing, and optional composition bias correction.
 
     Attributes:
-        gap_open_del: Flat `(L_tot,)` `int8` per-column profile-deletion gap-open penalties.
-        gap_open_ins: Flat `(L_tot,)` `int8` per-column target-insertion gap-open penalties.
-        neff: 1D `float32` array of average column effective sequence diversity $N_{\mathrm{eff}}$
-            per profile.
-        karlin_stats: Shared 3-element `float32` array `[score_scale, lambda_, karlin_k]` defining
-            integer DP quantization $1/\lambda$ and Karlin-Altschul $E$-value scaling.
+        gap_open_del: Concatenated per-column profile-deletion gap-open penalties.
+        gap_open_ins: Concatenated per-column target-insertion gap-open penalties.
+        neff: Average column effective sequence diversity $N_{\mathrm{eff}}$ per profile.
+        karlin_stats: Shared 3-element array `[score_scale, lambda_, karlin_k]` defining integer DP
+            quantization $1 / \lambda$ and Karlin-Altschul $E$-value scaling.
 
     References:
         - Henikoff, S., & Henikoff, J. G. (1994). Position-based sequence weights. *Journal of
-          Molecular Biology*, 243(4), 574–578.
+          Molecular Biology*, 243(4), 574-578.
         - Altschul, S. F., Madden, T. L., Schäffer, A. A., Zhang, J., Zhang, Z., Miller, W., &
           Lipman, D. J. (1997). Gapped BLAST and PSI-BLAST: a new generation of protein database
-          search programs. *Nucleic Acids Research*, 25(17), 3389–3402.
+          search programs. *Nucleic Acids Research*, 25(17), 3389-3402.
         - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching
-          for the analysis of massive data sets. *Nature Biotechnology*, 35(11), 1026–1028.
+          for the analysis of massive data sets. *Nature Biotechnology*, 35(11), 1026-1028.
 
     Examples:
         Build a regularized protein profile from a small gapped bacterial RecA-like MSA:
@@ -871,7 +857,7 @@ class Profiles(Motifs[Profile]):
         r"""Validate `karlin_stats` length, backfill omitted `neff`, and delegate to `Motifs.__post_init__`.
 
         Raises:
-            ValueError: If `karlin_stats` is non-empty and its length is not `3`.
+            ValueError: If `karlin_stats` is non-empty and its length is not 3.
         """
         if len(self.karlin_stats) == 0:
             object.__setattr__(self, "karlin_stats", SubstitutionMatrix.BLOSUM62.karlin_stats)
@@ -927,10 +913,10 @@ class Profiles(Motifs[Profile]):
 
         Args:
             alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] defining the column
-                width $K$. Defaults to `Alphabet.AMINO`.
-            matrix: Optional [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix]
-                supplying `background` and `karlin_stats` (defaults to `SubstitutionMatrix.DNA` for
-                DNA and `SubstitutionMatrix.BLOSUM62` otherwise).
+                width $K$.
+            matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] supplying
+                `background` and `karlin_stats` (`None` uses `SubstitutionMatrix.DNA` for DNA and
+                `SubstitutionMatrix.BLOSUM62` otherwise).
 
         Returns:
             Empty [`Profiles`][baclib.seq.motifs.Profiles] container.
@@ -969,14 +955,14 @@ class Profiles(Motifs[Profile]):
         r"""Promote an ungapped `Motifs` batch into `Profiles` with uniform gap-open penalties.
 
         Args:
-            motifs: Source [`Motifs`][baclib.seq.motifs.Motifs] batch (returned unchanged if already
-                an instance of `cls`).
-            gap_open: Uniform `int8` gap-open penalty clamped to `[1, 127]` assigned to every column
-                for both deletions and insertions. Defaults to `11`.
-            neff: Uniform effective sequence count assigned to each promoted profile. Defaults to `1.0`.
-            matrix: Optional [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix]
-                supplying `karlin_stats`. Defaults to `None` (`DNA` for 4-symbol motifs, `BLOSUM62`
-                otherwise).
+            motifs: Source [`Motifs`][baclib.seq.motifs.Motifs] batch (returned unchanged if
+                already an instance of `cls`).
+            gap_open: Uniform gap-open penalty clamped to [1, 127] assigned to every column for
+                both deletions and insertions.
+            neff: Uniform effective sequence count assigned to each promoted profile.
+            matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] supplying
+                `karlin_stats` (`None` uses `SubstitutionMatrix.DNA` for 4-symbol motifs and
+                `SubstitutionMatrix.BLOSUM62` otherwise).
 
         Returns:
             Promoted [`Profiles`][baclib.seq.motifs.Profiles] batch.
@@ -1020,18 +1006,17 @@ class Profiles(Motifs[Profile]):
 
         Converts each sequence into a position-specific profile in parallel using conditional
         substitution probabilities derived from `matrix`, useful for bootstrapping iterative
-        PSI-BLAST/MMseqs2 searches from unaligned bacterial proteins.
+        [PSI-BLAST](https://blast.ncbi.nlm.nih.gov/) or
+        [MMseqs2](https://github.com/soedinglab/MMseqs2) searches from unaligned proteins.
 
         Args:
             seqs: Input [`Seqs`][baclib.seq.models.Seqs] batch of unaligned sequences.
             matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] supplying
                 background frequencies, conditional pseudocounts, and Karlin-Altschul statistics.
-                Defaults to `SubstitutionMatrix.BLOSUM62`.
-            gap_open: Base `int8` gap-open penalty (`1..127`). Defaults to `11`.
-            pseudocount_beta: Pseudocount strength $\beta \ge 0$ controlling smoothing toward `matrix`
-                conditional probabilities. Defaults to `10.0`.
+            gap_open: Base gap-open penalty in [1, 127].
+            pseudocount_beta: Non-negative pseudocount strength controlling smoothing toward
+                `matrix` conditional probabilities.
             comp_bias: If `True`, subtract per-column mean composition bias from `log_odds`.
-                Defaults to `False`.
 
         Returns:
             [`Profiles`][baclib.seq.motifs.Profiles] batch aligned 1-to-1 with `seqs.ids`.
@@ -1081,7 +1066,7 @@ class Profiles(Motifs[Profile]):
         use_henikoff: bool = True,
         comp_bias: bool = True,
     ) -> Self:
-        r"""Build gapped `Profiles` from one or more aligned MSAs in parallel via Rust.
+        r"""Build gapped `Profiles` from one or more aligned MSAs in parallel via [Rust](https://www.rust-lang.org/).
 
         Filters out sparse insertion columns with non-gap occupancy below `min_col_occupancy`,
         computes Henikoff sequence weights (when `use_henikoff=True`), blends observed weighted
@@ -1090,21 +1075,20 @@ class Profiles(Motifs[Profile]):
         columns, and optionally applies composition bias correction.
 
         Args:
-            msa: Single gapped MSA [`Seqs`][baclib.seq.models.Seqs] batch or a sequence of gapped MSA
-                batches processed in parallel across Rayon workers.
-            ids: Optional byte identifiers for each constructed profile. Defaults to the first
-                sequence ID of each MSA (or `b"msa_0"`, ... if an MSA is empty).
+            msa: Single gapped MSA [`Seqs`][baclib.seq.models.Seqs] batch or sequence of MSA
+                batches processed in parallel across [Rayon](https://github.com/rayon-rs/rayon)
+                workers.
+            ids: Byte identifiers for each constructed profile (`None` uses the first sequence ID
+                of each MSA, or `b"msa_0"`, ... if an MSA is empty).
             matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] defining the
-                alphabet, conditional pseudocounts, and Karlin-Altschul statistics. Defaults to
-                `SubstitutionMatrix.BLOSUM62`.
-            gap_open: Base `int8` gap-open penalty (`1..127`) modulated per column by local gap
-                density. Defaults to `11`.
-            pseudocount_beta: Conditional pseudocount weight $\beta \ge 0$. Defaults to `10.0`.
-            min_col_occupancy: Minimum fraction of non-gap residues in `[0.0, 1.0]` required to keep
-                an MSA column as a match state. Defaults to `0.5`.
+                alphabet, conditional pseudocounts, and Karlin-Altschul statistics.
+            gap_open: Base gap-open penalty in [1, 127] modulated per column by local gap density.
+            pseudocount_beta: Non-negative conditional pseudocount weight.
+            min_col_occupancy: Minimum fraction of non-gap residues in [0.0, 1.0] required to keep
+                an MSA column as a match state.
             use_henikoff: If `True`, apply Henikoff position-based sequence weights to down-weight
-                redundant conspecific bacterial strains in the MSA. Defaults to `True`.
-            comp_bias: If `True`, apply composition bias adjustment to `log_odds`. Defaults to `True`.
+                redundant sequences in the MSA.
+            comp_bias: If `True`, apply composition bias adjustment to `log_odds`.
 
         Returns:
             Compiled [`Profiles`][baclib.seq.motifs.Profiles] batch with one profile per input MSA.
@@ -1174,25 +1158,29 @@ class Profiles(Motifs[Profile]):
     ) -> Self:
         r"""Reconstruct query-anchored `Profiles` directly from pairwise CIGAR `alignments`.
 
-        Stacks all target hits aligned to each query in `queries` (PSI-BLAST / MMseqs2 jump-start
-        profile construction) in parallel without materializing an intermediate text MSA, deriving
-        column counts, position-specific gap-open penalties, $N_{\mathrm{eff}}$, and regularized
-        log-odds matrices directly from `alignments.cigars`.
+        Stacks all target hits aligned to each query in `queries`
+        ([PSI-BLAST](https://blast.ncbi.nlm.nih.gov/) /
+        [MMseqs2](https://github.com/soedinglab/MMseqs2) jump-start profile construction) in
+        parallel without materializing an intermediate text MSA, deriving column counts,
+        position-specific gap-open penalties, $N_{\mathrm{eff}}$, and regularized log-odds matrices
+        directly from `alignments.cigars`.
 
         Args:
-            queries: Anchor query [`Seqs`][baclib.seq.models.Seqs] batch (one output profile per query).
-            targets: Database target [`Seqs`][baclib.seq.models.Seqs] batch referenced by `alignments`.
+            queries: Anchor query [`Seqs`][baclib.seq.models.Seqs] batch (one output profile per
+                query).
+            targets: Database target [`Seqs`][baclib.seq.models.Seqs] batch referenced by
+                `alignments`.
             alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch
                 carrying populated `cigars`.
             matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] supplying
                 background frequencies, conditional pseudocounts, and Karlin-Altschul statistics.
-                Defaults to `SubstitutionMatrix.BLOSUM62`.
-            gap_open: Base `int8` gap-open penalty (`1..127`). Defaults to `11`.
-            pseudocount_beta: Conditional pseudocount weight $\beta \ge 0$. Defaults to `10.0`.
-            comp_bias: If `True`, apply composition bias adjustment to `log_odds`. Defaults to `True`.
+            gap_open: Base gap-open penalty in [1, 127].
+            pseudocount_beta: Non-negative conditional pseudocount weight.
+            comp_bias: If `True`, apply composition bias adjustment to `log_odds`.
 
         Returns:
-            Query-anchored [`Profiles`][baclib.seq.motifs.Profiles] batch aligned 1-to-1 with `queries.ids`.
+            Query-anchored [`Profiles`][baclib.seq.motifs.Profiles] batch aligned 1-to-1 with
+            `queries.ids`.
         """
         alph = matrix.alphabet
         if len(queries) == 0:

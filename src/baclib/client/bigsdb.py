@@ -1,17 +1,16 @@
-r"""Binary-first BIGSdb REST API client (PubMLST & Institut Pasteur) and SoA typing models.
+r"""[BIGSdb](https://bigsdb.readthedocs.io/) REST API client ([PubMLST](https://pubmlst.org/) and [Institut Pasteur](https://bigsdb.pasteur.fr/)) and typing models.
 
-Queries BIGSdb-powered sequence-definition (`seqdef`) and isolate databases, including
-PubMLST (`https://rest.pubmlst.org`) and Institut Pasteur (`https://bigsdb.pasteur.fr/api`),
-for database catalogs ([`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases]), MLST/cgMLST/rMLST
-typing schemes ([`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes]), locus definitions
-([`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci]), streaming and batched allele FASTA files
-([`Seqs`][baclib.seq.models.Seqs]), 2D allelic profile matrices
-([`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles]), isolate provenance and genome
-contigs ([`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates]), and server-side sequence
-or allele-designation typing ([`AlleleHits`][baclib.client.bigsdb.AlleleHits]).
+Queries BIGSdb sequence-definition (seqdef) and isolate databases, including PubMLST and
+Institut Pasteur instances, for database catalogs
+([`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases]), MLST/cgMLST/rMLST typing schemes
+([`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes]), locus definitions
+([`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci]), streaming and batched allele
+[FASTA](https://en.wikipedia.org/wiki/FASTA_format) files ([`Seqs`][baclib.seq.models.Seqs]),
+2D allelic profile matrices ([`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles]), isolate
+provenance and genome contigs ([`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates]), and
+server-side sequence or allele-designation typing ([`AlleleHits`][baclib.client.bigsdb.AlleleHits]).
 
-No API key is required for public BIGSdb REST endpoints. [`BIGSdbClient`][baclib.client.bigsdb.BIGSdbClient]
-applies conservative default pacing (`polite_delay=0.34` s, `max_concurrency=4`).
+No API key is required for public BIGSdb REST endpoints.
 
 Examples:
     Parse a BIGSdb allelic profile TSV and sequence-query hit payload offline:
@@ -69,13 +68,13 @@ from baclib.types import Types
 
 
 class BigsdbDatabase(View["BigsdbDatabases"]):
-    """Zero-copy scalar cursor for a BIGSdb database in [`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases].
+    """Row view for a [BIGSdb](https://bigsdb.readthedocs.io/) database in [`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases].
 
     Attributes:
-        name: BIGSdb database configuration slug (e.g. `b"pubmlst_rmlst_seqdef"`).
-        description: Human-readable database description bytes.
-        db_type: Inferred or explicit database type (`b"seqdef"`, `b"isolates"`, or `b""`).
-        href: Canonical REST URI bytes for the database resource.
+        name: BIGSdb database configuration slug (for example pubmlst_rmlst_seqdef).
+        description: Human-readable database description.
+        db_type: Inferred or explicit database role (seqdef, isolates, or `b""`).
+        href: Canonical REST URI for the database resource.
     """
 
     __slots__ = ()
@@ -91,13 +90,13 @@ class BigsdbDatabase(View["BigsdbDatabases"]):
 
 
 class BigsdbDatabases(Batch[BigsdbDatabase], KeyedBase):
-    """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb database configurations.
+    """Columnar batch of [BIGSdb](https://bigsdb.readthedocs.io/) database configurations.
 
     Attributes:
-        names: 1D fixed-width byte array of database configuration slugs.
-        descriptions: 1D fixed-width byte array of database descriptions.
-        db_types: 1D fixed-width byte array of database roles (`b"seqdef"`, `b"isolates"`).
-        hrefs: 1D fixed-width byte array of REST endpoint URIs.
+        names: Database configuration slugs.
+        descriptions: Human-readable database descriptions.
+        db_types: Database roles (seqdef or isolates).
+        hrefs: REST endpoint URIs.
     """
 
     _key_field: ClassVar[str] = "names"
@@ -134,16 +133,16 @@ class BigsdbDatabases(Batch[BigsdbDatabase], KeyedBase):
 
     @classmethod
     def from_raw_dicts(cls, items: Iterable[Mapping[str, Any]]) -> Self:
-        """Pack flat or resource-grouped BIGSdb `/db` JSON dictionaries into `BigsdbDatabases`.
+        """Pack flat or resource-grouped [BIGSdb](https://bigsdb.readthedocs.io/) database JSON mappings.
 
         Flattens nested `"databases"` lists returned by organism-grouped endpoints and infers
-        `db_types` (`b"seqdef"` / `b"isolates"`) when omitted by the server.
+        `db_types` (seqdef or isolates) when omitted by the server.
 
         Args:
-            items: Iterable of JSON mappings representing resource groups or database entries.
+            items: JSON mappings representing resource groups or database entries.
 
         Returns:
-            Contiguous [`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases] batch.
+            [`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases] batch.
         """
         name_list: list[bytes] = []
         desc_list: list[bytes] = []
@@ -182,26 +181,26 @@ class BigsdbDatabases(Batch[BigsdbDatabase], KeyedBase):
 
     @classmethod
     def from_raw_payload(cls, payload: Any) -> Self:
-        """Parse a raw `/db` JSON response object or list into `BigsdbDatabases`.
+        """Parse a raw [BIGSdb](https://bigsdb.readthedocs.io/) database catalog JSON payload.
 
         Args:
-            payload: Raw JSON payload returned by `GET /db`.
+            payload: Raw JSON payload returned by the database catalog endpoint.
 
         Returns:
-            Contiguous [`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases] batch.
+            [`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases] batch.
         """
         return cls.from_raw_dicts(cls._extract_payload_items(payload, "databases"))
 
 
 class BigsdbScheme(View["BigsdbSchemes"]):
-    """Zero-copy scalar cursor for a typing scheme in [`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes].
+    """Row view for a typing scheme in [`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes].
 
     Attributes:
-        scheme_id: Non-negative BIGSdb scheme numeric identifier.
-        description: Scheme title bytes (e.g. `b"MLST"`, `b"rMLST"`, `b"cgMLST"`).
+        scheme_id: Non-negative [BIGSdb](https://bigsdb.readthedocs.io/) scheme identifier.
+        description: Scheme title (for example MLST, rMLST, or cgMLST).
         locus_count: Number of loci belonging to the scheme.
         profile_count: Number of curated allelic profiles (STs) in the scheme.
-        has_primary_key: Whether the scheme defines a primary key field such as `ST`.
+        has_primary_key: Whether the scheme defines a primary key field such as ST.
     """
 
     __slots__ = ()
@@ -231,14 +230,14 @@ class BigsdbScheme(View["BigsdbSchemes"]):
 
 
 class BigsdbSchemes(Batch[BigsdbScheme]):
-    """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb sequence-typing schemes.
+    """Columnar batch of [BIGSdb](https://bigsdb.readthedocs.io/) sequence-typing schemes.
 
     Attributes:
-        scheme_ids: 1D `int32` array of scheme numeric IDs.
-        descriptions: 1D fixed-width byte array of scheme descriptions.
-        locus_counts: 1D `int32` array of locus counts per scheme.
-        profile_counts: 1D `int32` array of defined profile counts per scheme.
-        has_primary_key: 1D boolean array flagging schemes with primary keys.
+        scheme_ids: Numeric scheme identifiers.
+        descriptions: Scheme descriptions.
+        locus_counts: Number of loci per scheme.
+        profile_counts: Number of defined profiles per scheme.
+        has_primary_key: Flags indicating schemes with a primary key.
     """
 
     scheme_ids: Types.Int32Array
@@ -257,13 +256,13 @@ class BigsdbSchemes(Batch[BigsdbScheme]):
 
     @classmethod
     def from_raw_dicts(cls, items: Iterable[Mapping[str, Any]]) -> Self:
-        """Pack BIGSdb `/schemes` JSON dictionaries into a `BigsdbSchemes` SoA batch.
+        """Pack [BIGSdb](https://bigsdb.readthedocs.io/) scheme JSON mappings into `BigsdbSchemes`.
 
         Args:
-            items: Iterable of JSON mappings from `/db/{database}/schemes`.
+            items: JSON mappings returned by a BIGSdb schemes endpoint.
 
         Returns:
-            Contiguous [`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes] batch.
+            [`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes] batch.
         """
         sid_list: list[int] = []
         desc_list: list[bytes] = []
@@ -318,25 +317,25 @@ class BigsdbSchemes(Batch[BigsdbScheme]):
 
     @classmethod
     def from_raw_payload(cls, payload: Any) -> Self:
-        """Parse a raw BIGSdb `/schemes` JSON response into `BigsdbSchemes`.
+        """Parse a raw [BIGSdb](https://bigsdb.readthedocs.io/) schemes JSON response into `BigsdbSchemes`.
 
         Args:
-            payload: Raw JSON object or list returned by `/db/{database}/schemes`.
+            payload: Raw JSON object or list returned by a BIGSdb schemes endpoint.
 
         Returns:
-            Contiguous [`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes] batch.
+            [`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes] batch.
         """
         return cls.from_raw_dicts(BigsdbDatabases._extract_payload_items(payload, "schemes"))
 
 
 class BigsdbLocus(View["BigsdbLoci"]):
-    """Zero-copy scalar cursor for a locus definition in [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci].
+    """Row view for a locus definition in [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci].
 
     Attributes:
-        id: Locus name bytes (e.g. `b"adk"`, `b"BACT000001"`).
-        data_type: Sequence alphabet label bytes (`b"DNA"` or `b"peptide"`).
-        allele_count: Number of defined alleles for this locus (`0` if summary-only).
-        length: Expected allele length in residues/bp (`0` if variable or unreported).
+        id: Locus name (for example adk or BACT000001).
+        data_type: Sequence alphabet label (DNA or peptide).
+        allele_count: Number of defined alleles for this locus (0 if summary-only).
+        length: Expected allele length in residues or base pairs (0 if variable or unreported).
         length_varies: Whether allele lengths vary across sequences at this locus.
     """
 
@@ -362,14 +361,14 @@ class BigsdbLocus(View["BigsdbLoci"]):
 
 
 class BigsdbLoci(Batch[BigsdbLocus], KeyedBase):
-    """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb locus metadata records.
+    """Columnar batch of [BIGSdb](https://bigsdb.readthedocs.io/) locus metadata records.
 
     Attributes:
-        ids: 1D fixed-width byte array of locus identifiers.
-        data_types: 1D fixed-width byte array of sequence types (`b"DNA"` / `b"peptide"`).
-        allele_counts: 1D `int32` array of allele counts per locus.
-        lengths: 1D `int32` array of expected sequence lengths.
-        length_varies: 1D boolean array indicating variable-length loci.
+        ids: Locus identifiers.
+        data_types: Sequence types (DNA or peptide).
+        allele_counts: Allele counts per locus.
+        lengths: Expected sequence lengths.
+        length_varies: Flags indicating variable-length loci.
     """
 
     ids: Types.BytesArray
@@ -380,13 +379,13 @@ class BigsdbLoci(Batch[BigsdbLocus], KeyedBase):
 
     @classmethod
     def from_raw_items(cls, items: Iterable[Any]) -> Self:
-        """Pack BIGSdb locus dictionaries or locus URI strings into `BigsdbLoci`.
+        """Pack [BIGSdb](https://bigsdb.readthedocs.io/) locus mappings or URI strings into `BigsdbLoci`.
 
         Args:
-            items: Iterable of locus JSON mappings or trailing-token locus URI strings.
+            items: Locus JSON mappings or trailing-token locus URI strings.
 
         Returns:
-            Contiguous [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch.
+            [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch.
         """
         rows: list[tuple[bytes, bytes, int, int, bool]] = []
         for item in items:
@@ -427,22 +426,22 @@ class BigsdbLoci(Batch[BigsdbLocus], KeyedBase):
 
     @classmethod
     def from_raw_payload(cls, payload: Any) -> Self:
-        """Parse a BIGSdb `/loci` or `/schemes/{id}/loci` JSON payload into `BigsdbLoci`.
+        """Parse a [BIGSdb](https://bigsdb.readthedocs.io/) loci JSON payload into `BigsdbLoci`.
 
         Args:
             payload: Raw JSON response returned by a BIGSdb loci endpoint.
 
         Returns:
-            Contiguous [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch.
+            [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch.
         """
         return cls.from_raw_items(BigsdbDatabases._extract_payload_items(payload, "loci"))
 
 
 class SchemeProfile(View["SchemeProfiles"]):
-    """Zero-copy scalar cursor for a single allelic profile row in [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles].
+    """Row view for a single allelic profile in [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles].
 
     Attributes:
-        profile_id: Primary profile identifier bytes (e.g. sequence type `b"131"`).
+        profile_id: Primary profile identifier (for example sequence type 131).
     """
 
     __slots__ = ()
@@ -485,41 +484,40 @@ class SchemeProfile(View["SchemeProfiles"]):
 
     @property
     def alleles(self) -> Types.BytesArray:
-        """Zero-copy 1D `(L,)` `bytes` slice of allele designations aligned with `self.loci`."""
+        """Allele designations aligned with `self.loci`."""
         return self._batch.alleles[self._index]
 
     @property
     def field_values(self) -> Types.BytesArray:
-        """Zero-copy 1D `(F,)` `bytes` slice of scheme metadata values aligned with `self.field_keys`."""
+        """Scheme metadata values aligned with `self.field_keys`."""
         return self._batch.field_values[self._index]
 
     @property
     def loci(self) -> Types.BytesArray:
-        """Shared 1D `(L,)` `bytes` array of scheme locus names."""
+        """Shared scheme locus names."""
         return self._batch.loci
 
     @property
     def field_keys(self) -> Types.BytesArray:
-        """Shared 1D `(F,)` `bytes` array of scheme metadata field names."""
+        """Shared scheme metadata field names."""
         return self._batch.field_keys
 
 
 class SchemeProfiles(Batch[SchemeProfile]):
-    """Columnar SoA allelic profile matrix `(N, L)` with shared `loci` and `field_keys` headers.
+    """Columnar allelic profile matrix with shared `loci` and `field_keys` headers.
 
-    Stores `N` sequence types across `L` typing loci and `F` associated scheme metadata fields
-    (such as `clonal_complex` or `lineage`).
+    Stores N sequence types across L typing loci and F associated scheme metadata fields
+    (such as clonal complex or lineage).
 
     Attributes:
-        KNOWN_SCHEME_FIELDS: Lowercase column header names automatically classified as scheme
-            metadata fields rather than loci when `loci` is not passed explicitly to
+        KNOWN_SCHEME_FIELDS: Lowercase header names classified as scheme metadata fields rather
+            than loci when `loci` is not passed explicitly to
             [`from_tsv_bytes`][baclib.client.bigsdb.SchemeProfiles.from_tsv_bytes].
-        profile_ids: 1D fixed-width byte array of profile primary keys `(N,)`.
-        alleles: 2D fixed-width byte array `(N, L)` of allele designations aligned to `loci`.
-        field_values: 2D fixed-width byte array `(N, F)` of scheme metadata values aligned to
-            `field_keys`.
-        loci: Shared 1D fixed-width byte array `(L,)` of locus names.
-        field_keys: Shared 1D fixed-width byte array `(F,)` of metadata column names.
+        profile_ids: Profile primary keys of length N.
+        alleles: 2D N x L matrix of allele designations aligned to `loci`.
+        field_values: 2D N x F matrix of scheme metadata values aligned to `field_keys`.
+        loci: Shared locus names of length L.
+        field_keys: Shared metadata column names of length F.
     """
 
     _shared_fields: ClassVar[tuple[str, ...]] = ("loci", "field_keys")
@@ -555,7 +553,7 @@ class SchemeProfiles(Batch[SchemeProfile]):
 
     @classmethod
     def from_tsv_bytes(cls, raw: bytes, *, loci: Sequence[bytes | str] | Types.BytesArray | None = None) -> Self:
-        """Parse a BIGSdb `/schemes/{id}/profiles_csv` tab-delimited buffer into `SchemeProfiles`.
+        """Parse a [BIGSdb](https://bigsdb.readthedocs.io/) tab-delimited profile table into `SchemeProfiles`.
 
         Treats column 0 as `profile_ids` and partitions remaining columns into `loci` versus
         `field_keys` using `loci` when supplied, or `KNOWN_SCHEME_FIELDS` otherwise.
@@ -563,11 +561,11 @@ class SchemeProfiles(Batch[SchemeProfile]):
         Args:
             raw: Raw tab-delimited profile table bytes (`#` comment lines and blank lines are
                 ignored).
-            loci: Optional explicit set/sequence of locus names used to separate allele columns
-                from scheme metadata columns.
+            loci: Explicit locus names used to separate allele columns from scheme metadata
+                columns.
 
         Returns:
-            Contiguous [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles] batch.
+            [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles] batch.
         """
         if not raw:
             if loci is None:
@@ -652,16 +650,16 @@ class SchemeProfiles(Batch[SchemeProfile]):
 
 
 class BigsdbIsolate(View["BigsdbIsolates"]):
-    """Zero-copy scalar cursor for an isolate record in [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates].
+    """Row view for an isolate record in [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates].
 
     Attributes:
-        isolate_id: Non-negative BIGSdb isolate numeric identifier.
-        name: Isolate or strain designation bytes.
-        provenance_code: Region, continent, or provenance code bytes.
-        country: Country label bytes reported in isolate provenance.
-        year: Collection year integer (`0` if unrecorded).
-        contig_count: Number of contigs in the isolate's `sequence_bin`.
-        total_length: Total assembly length in base pairs (`0` if absent).
+        isolate_id: Non-negative [BIGSdb](https://bigsdb.readthedocs.io/) isolate identifier.
+        name: Isolate or strain designation.
+        provenance_code: Region, continent, or provenance code.
+        country: Country label reported in isolate provenance.
+        year: Collection year (0 if unrecorded).
+        contig_count: Number of contigs in the isolate's sequence bin.
+        total_length: Total assembly length in base pairs (0 if absent).
     """
 
     __slots__ = ()
@@ -697,16 +695,16 @@ class BigsdbIsolate(View["BigsdbIsolates"]):
 
 
 class BigsdbIsolates(Batch[BigsdbIsolate]):
-    """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb isolate provenance and assembly stats.
+    """Columnar batch of [BIGSdb](https://bigsdb.readthedocs.io/) isolate provenance and assembly stats.
 
     Attributes:
-        isolate_ids: 1D `int32` array of BIGSdb isolate IDs.
-        names: 1D fixed-width byte array of isolate names.
-        provenance_codes: 1D fixed-width byte array of geographic/provenance codes.
-        countries: 1D fixed-width byte array of country labels.
-        years: 1D `int32` array of sampling years.
-        contig_counts: 1D `int32` array of assembled contig counts.
-        total_lengths: 1D `int64` array of total assembly lengths in base pairs.
+        isolate_ids: BIGSdb isolate identifiers.
+        names: Isolate names.
+        provenance_codes: Geographic or provenance codes.
+        countries: Country labels.
+        years: Sampling years.
+        contig_counts: Assembled contig counts.
+        total_lengths: Total assembly lengths in base pairs.
     """
 
     isolate_ids: Types.Int32Array
@@ -719,13 +717,13 @@ class BigsdbIsolates(Batch[BigsdbIsolate]):
 
     @classmethod
     def from_raw_items(cls, items: Iterable[Any]) -> Self:
-        """Pack BIGSdb isolate dictionaries or isolate URI strings into `BigsdbIsolates`.
+        """Pack [BIGSdb](https://bigsdb.readthedocs.io/) isolate dictionaries or URI strings into `BigsdbIsolates`.
 
         Args:
-            items: Iterable of isolate JSON objects or trailing-ID isolate URI strings.
+            items: Isolate JSON objects or trailing-ID isolate URI strings.
 
         Returns:
-            Contiguous [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
+            [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
         """
         rows: list[tuple[int, bytes, bytes, bytes, int, int, int]] = []
         for item in items:
@@ -792,26 +790,26 @@ class BigsdbIsolates(Batch[BigsdbIsolate]):
 
     @classmethod
     def from_raw_payload(cls, payload: Any) -> Self:
-        """Parse a BIGSdb `/isolates` or `/isolates/search` JSON payload into `BigsdbIsolates`.
+        """Parse a [BIGSdb](https://bigsdb.readthedocs.io/) isolates JSON payload into `BigsdbIsolates`.
 
         Args:
             payload: Raw JSON response from an isolate listing or search endpoint.
 
         Returns:
-            Contiguous [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
+            [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
         """
         return cls.from_raw_items(BigsdbDatabases._extract_payload_items(payload, "isolates"))
 
 
 class AlleleHit(View["AlleleHits"]):
-    """Zero-copy scalar cursor for an allele match in [`AlleleHits`][baclib.client.bigsdb.AlleleHits].
+    """Row view for an allele match in [`AlleleHits`][baclib.client.bigsdb.AlleleHits].
 
     Attributes:
-        locus: Matched locus identifier bytes.
-        allele_id: Matched allele designation bytes (e.g. `b"10"`).
-        identity: Percent sequence identity reported by BIGSdb (`100.0` for exact matches).
-        alignment_length: Aligned length in base pairs/residues.
-        contig: Query contig identifier bytes where the match occurred.
+        locus: Matched locus identifier.
+        allele_id: Matched allele designation (for example 10).
+        identity: Percent sequence identity reported by [BIGSdb](https://bigsdb.readthedocs.io/) (100.0 for exact matches).
+        alignment_length: Aligned length in base pairs or residues.
+        contig: Query contig identifier where the match occurred.
     """
 
     __slots__ = ()
@@ -848,21 +846,20 @@ class AlleleHit(View["AlleleHits"]):
 
     @property
     def interval(self) -> Interval:
-        """Zero-copy 0-based half-open [`Interval`][baclib.interval.Interval] view on the query contig."""
+        """0-based half-open [`Interval`][baclib.interval.Interval] view on the query contig."""
         return self._batch.intervals[self._index]
 
 
 class AlleleHits(Batch[AlleleHit], LocusBase):
-    """Contiguous Structure-of-Arrays (SoA) batch of BIGSdb allele sequence-match calls.
+    """Columnar batch of [BIGSdb](https://bigsdb.readthedocs.io/) allele sequence-match calls.
 
     Attributes:
-        loci: 1D fixed-width byte array of matched locus names.
-        allele_ids: 1D fixed-width byte array of called allele designations.
-        identities: 1D `float32` array of percent identities.
-        alignment_lengths: 1D `int32` array of aligned lengths.
-        contigs: 1D fixed-width byte array of query contig names.
-        intervals: 0-based half-open [`Intervals`][baclib.interval.Intervals] batch on the query
-            sequence.
+        loci: Matched locus names.
+        allele_ids: Called allele designations.
+        identities: Percent sequence identities.
+        alignment_lengths: Aligned lengths in base pairs or residues.
+        contigs: Query contig names.
+        intervals: 0-based half-open [`Intervals`][baclib.interval.Intervals] on the query sequence.
     """
 
     _score_field: ClassVar[str | None] = "identities"
@@ -933,18 +930,18 @@ class AlleleHits(Batch[AlleleHit], LocusBase):
 
     @classmethod
     def from_query_payload(cls, payload: Any, *, default_locus: bytes = b"") -> Self:
-        """Parse BIGSdb `exact_matches`, `best_match`, and `partial_matches` JSON into `AlleleHits`.
+        """Parse [BIGSdb](https://bigsdb.readthedocs.io/) `exact_matches`, `best_match`, and `partial_matches` JSON into `AlleleHits`.
 
         Deduplicates calls by `(locus, allele_id, start, end)` and converts 1-based inclusive
         BIGSdb query coordinates into 0-based half-open [`Intervals`][baclib.interval.Intervals].
 
         Args:
-            payload: Parsed JSON dictionary returned by a BIGSdb `/sequence` query endpoint.
-            default_locus: Fallback locus name bytes used for single-locus query responses that
-                omit a per-hit `"locus"` field.
+            payload: Parsed JSON dictionary returned by a BIGSdb sequence query endpoint.
+            default_locus: Fallback locus name used for single-locus query responses that omit a
+                per-hit `"locus"` field.
 
         Returns:
-            Contiguous [`AlleleHits`][baclib.client.bigsdb.AlleleHits] batch.
+            [`AlleleHits`][baclib.client.bigsdb.AlleleHits] batch.
         """
         if not isinstance(payload, Mapping):
             return cls.empty()
@@ -991,16 +988,16 @@ class AlleleHits(Batch[AlleleHit], LocusBase):
 
 
 class BIGSdbClient(Client):
-    """Binary-first REST client for BIGSdb sequence-definition and isolate databases.
+    """REST client for [BIGSdb](https://bigsdb.readthedocs.io/) sequence-definition and isolate databases.
 
-    Supports both PubMLST ([`pubmlst`][baclib.client.bigsdb.BIGSdbClient.pubmlst]) and
-    Institut Pasteur ([`pasteur`][baclib.client.bigsdb.BIGSdbClient.pasteur]) instances as well
-    as custom self-hosted BIGSdb servers.
+    Supports [PubMLST](https://pubmlst.org/) ([`pubmlst`][baclib.client.bigsdb.BIGSdbClient.pubmlst])
+    and [Institut Pasteur](https://bigsdb.pasteur.fr/)
+    ([`pasteur`][baclib.client.bigsdb.BIGSdbClient.pasteur]) instances as well as custom
+    self-hosted BIGSdb servers.
 
     Attributes:
-        PUBMLST_URL: Default PubMLST REST API root URL (`https://rest.pubmlst.org`).
-        PASTEUR_URL: Default Institut Pasteur BIGSdb REST API root URL
-            (`https://bigsdb.pasteur.fr/api`).
+        PUBMLST_URL: Default PubMLST REST API root URL.
+        PASTEUR_URL: Default Institut Pasteur BIGSdb REST API root URL.
         DEFAULT_BASE_URL: Default base URL (aliases `PUBMLST_URL`).
 
     Examples:
@@ -1050,11 +1047,10 @@ class BIGSdbClient(Client):
 
     @classmethod
     def pubmlst(cls, **kwargs: Any) -> Self:
-        """Construct a `BIGSdbClient` targeting PubMLST (`https://rest.pubmlst.org`).
+        """Construct a `BIGSdbClient` targeting [PubMLST](https://pubmlst.org/).
 
         Args:
-            **kwargs: Optional client parameters forwarded to `BIGSdbClient.__init__`
-                (`timeout`, `max_concurrency`, `polite_delay`, `recorder`).
+            **kwargs: Client options forwarded to `BIGSdbClient.__init__`.
 
         Returns:
             Configured [`BIGSdbClient`][baclib.client.bigsdb.BIGSdbClient] for PubMLST.
@@ -1063,10 +1059,10 @@ class BIGSdbClient(Client):
 
     @classmethod
     def pasteur(cls, **kwargs: Any) -> Self:
-        """Construct a `BIGSdbClient` targeting Institut Pasteur (`https://bigsdb.pasteur.fr/api`).
+        """Construct a `BIGSdbClient` targeting [Institut Pasteur](https://bigsdb.pasteur.fr/).
 
         Args:
-            **kwargs: Optional client parameters forwarded to `BIGSdbClient.__init__`.
+            **kwargs: Client options forwarded to `BIGSdbClient.__init__`.
 
         Returns:
             Configured [`BIGSdbClient`][baclib.client.bigsdb.BIGSdbClient] for Institut Pasteur.
@@ -1133,21 +1129,21 @@ class BIGSdbClient(Client):
 
     # Databases & Schemes ----------------------------------------------------------------------------------------------
     def list_databases(self) -> BigsdbDatabases:
-        """List all BIGSdb databases hosted on this server as `BigsdbDatabases`.
+        """List all [BIGSdb](https://bigsdb.readthedocs.io/) databases hosted on this server.
 
         Returns:
-            Contiguous [`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases] batch.
+            [`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases] batch.
         """
         return BigsdbDatabases.from_raw_payload(self.get_json("db"))
 
     def get_database_info(self, database: bytes | str) -> dict[str, Any]:
-        """Fetch top-level resource URIs and summary counts for a specific database.
+        """Fetch top-level resource URIs and summary counts for a [BIGSdb](https://bigsdb.readthedocs.io/) database.
 
         Args:
-            database: BIGSdb database slug (e.g. `"pubmlst_rmlst_seqdef"`).
+            database: BIGSdb database slug (for example pubmlst_rmlst_seqdef).
 
         Returns:
-            Parsed JSON dictionary from `/db/{database}`, or `{}` when non-mapping.
+            Parsed JSON dictionary, or `{}` if the response is not a JSON object.
 
         Raises:
             ValueError: If `database` is empty.
@@ -1156,14 +1152,14 @@ class BIGSdbClient(Client):
         return dict(res) if isinstance(res, Mapping) else {}
 
     def list_schemes(self, database: bytes | str, *, with_pk: bool = False) -> BigsdbSchemes:
-        """List typing schemes defined in `database` as `BigsdbSchemes`.
+        """List typing schemes defined in a [BIGSdb](https://bigsdb.readthedocs.io/) database.
 
         Args:
             database: BIGSdb database slug.
             with_pk: If `True`, request only schemes that define a primary key (`with_pk=1`).
 
         Returns:
-            Contiguous [`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes] batch.
+            [`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes] batch.
         """
         params = {"with_pk": "1"} if with_pk else None
         return BigsdbSchemes.from_raw_payload(
@@ -1179,17 +1175,17 @@ class BIGSdbClient(Client):
         page_size: int | None = None,
         return_all: bool = False,
     ) -> BigsdbLoci:
-        """List loci defined in `database`, optionally restricted to `scheme_id`.
+        """List loci defined in a [BIGSdb](https://bigsdb.readthedocs.io/) database, optionally restricted to `scheme_id`.
 
         Args:
             database: BIGSdb database slug.
-            scheme_id: Optional scheme ID scoping `/db/{database}/schemes/{scheme_id}/loci`.
-            page: Optional 1-based page number.
-            page_size: Optional number of records per page.
+            scheme_id: Scheme ID restricting results to a single scheme.
+            page: 1-based page number.
+            page_size: Number of records per page.
             return_all: If `True`, pass `return_all=1` to bypass server-side pagination.
 
         Returns:
-            Contiguous [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch.
+            [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch.
         """
         db_q = self._quote_token(database, "database")
         params = self._paging_params(page=page, page_size=page_size, return_all=return_all)
@@ -1203,17 +1199,16 @@ class BIGSdbClient(Client):
         *,
         allow_missing: bool = False,
     ) -> BigsdbLoci:
-        """Concurrently fetch detailed locus metadata for one or more locus names.
+        """Concurrently fetch detailed [BIGSdb](https://bigsdb.readthedocs.io/) locus metadata for one or more loci.
 
         Args:
-            database: BIGSdb `seqdef` database slug.
-            loci: Single locus name, sequence of locus names, or 1D `BytesArray`.
-            allow_missing: If `False` (default), raise `KeyError` when any locus returns HTTP
-                404; if `True`, silently skip missing loci.
+            database: BIGSdb seqdef database slug.
+            loci: One or more locus names.
+            allow_missing: If `True`, skip missing loci instead of raising `KeyError`.
 
         Returns:
-            Contiguous [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch populated with
-            per-locus `data_type`, `allele_count`, and length fields.
+            [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch populated with per-locus
+            `data_type`, `allele_count`, and length fields.
 
         Raises:
             KeyError: If any locus is missing while `allow_missing=False`.
@@ -1233,13 +1228,13 @@ class BIGSdbClient(Client):
     def stream_locus_alleles(
         self, database: bytes | str, locus: bytes | str, *, truncate_id: bool = True, uppercase: bool = True
     ) -> FastaReader:
-        """Open a streaming `FastaReader` over `/db/{database}/loci/{locus}/alleles_fasta`.
+        """Open a streaming [`FastaReader`][baclib.io.fasta.FastaReader] over a [BIGSdb](https://bigsdb.readthedocs.io/) locus's [FASTA](https://en.wikipedia.org/wiki/FASTA_format) alleles.
 
         Args:
-            database: BIGSdb `seqdef` database slug.
+            database: BIGSdb seqdef database slug.
             locus: Target locus name.
-            truncate_id: If `True`, store only the first whitespace-delimited header token.
-            uppercase: If `True`, normalize bases/residues to ASCII uppercase.
+            truncate_id: If `True`, keep only the first whitespace-delimited FASTA header token.
+            uppercase: If `True`, normalize bases or residues to ASCII uppercase.
 
         Returns:
             Context-managed [`FastaReader`][baclib.io.fasta.FastaReader] streaming allele
@@ -1257,19 +1252,18 @@ class BIGSdbClient(Client):
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Seqs:
-        """Download allele sequences for one or more loci into a contiguous `Seqs` batch.
+        """Download [BIGSdb](https://bigsdb.readthedocs.io/) allele [FASTA](https://en.wikipedia.org/wiki/FASTA_format) sequences for one or more loci.
 
         Args:
-            database: BIGSdb `seqdef` database slug.
-            loci: Single locus name (e.g. `"BACT000001"` or `"adk"`), sequence of locus names,
-                or 1D `BytesArray`.
-            allow_missing: If `False` (default), raise `KeyError` when any locus yields no
-                FASTA payload; if `True`, silently skip missing loci.
+            database: BIGSdb seqdef database slug.
+            loci: One or more locus names (for example BACT000001 or adk).
+            allow_missing: If `True`, skip loci returning no FASTA payload instead of raising
+                `KeyError`.
             truncate_id: If `True`, truncate FASTA IDs at the first whitespace character.
             uppercase: If `True`, uppercase sequence bytes.
 
         Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of allele sequences.
+            [`Seqs`][baclib.seq.models.Seqs] batch of allele sequences.
 
         Raises:
             KeyError: If any locus is missing while `allow_missing=False`.
@@ -1289,17 +1283,16 @@ class BIGSdbClient(Client):
     def fetch_scheme_alleles(
         self, database: bytes | str, scheme_id: int, *, truncate_id: bool = True, uppercase: bool = True
     ) -> dict[bytes, Seqs]:
-        """Concurrently download FASTA alleles for every locus in `scheme_id`.
+        """Concurrently download [FASTA](https://en.wikipedia.org/wiki/FASTA_format) alleles for every locus in a [BIGSdb](https://bigsdb.readthedocs.io/) scheme.
 
         Args:
-            database: BIGSdb `seqdef` database slug.
-            scheme_id: Integer scheme identifier.
+            database: BIGSdb seqdef database slug.
+            scheme_id: Scheme identifier.
             truncate_id: If `True`, truncate FASTA IDs at whitespace.
             uppercase: If `True`, uppercase sequence bytes.
 
         Returns:
-            Dictionary mapping each locus name `bytes` to its parsed
-            [`Seqs`][baclib.seq.models.Seqs] batch.
+            Mapping from each locus name to its [`Seqs`][baclib.seq.models.Seqs] batch.
         """
         loci_names = [bytes(loc) for loc in self.list_loci(database, scheme_id=int(scheme_id)).ids]
         if not loci_names:
@@ -1324,18 +1317,18 @@ class BIGSdbClient(Client):
         loci: Sequence[bytes | str] | Types.BytesArray | None = None,
         **filters: Any,
     ) -> SchemeProfiles:
-        """Download `/schemes/{scheme_id}/profiles_csv` into a columnar `SchemeProfiles` batch.
+        """Download allelic profiles for a [BIGSdb](https://bigsdb.readthedocs.io/) scheme into `SchemeProfiles`.
 
         Args:
-            database: BIGSdb `seqdef` database slug.
-            scheme_id: Integer scheme identifier.
-            loci: Optional explicit locus names used to distinguish allele columns from scheme
-                metadata columns.
-            **filters: Additional query parameters forwarded to `profiles_csv` (e.g.
+            database: BIGSdb seqdef database slug.
+            scheme_id: Scheme identifier.
+            loci: Explicit locus names used to distinguish allele columns from scheme metadata
+                columns.
+            **filters: Additional query parameters forwarded to the profiles endpoint (such as
                 `added_after`).
 
         Returns:
-            Contiguous [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles] batch.
+            [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles] batch.
         """
         ep = f"db/{self._quote_token(database, 'database')}/schemes/{int(scheme_id)}/profiles_csv"
         raw = self.get_bytes(
@@ -1357,17 +1350,17 @@ class BIGSdbClient(Client):
         return_all: bool = False,
         **filters: Any,
     ) -> BigsdbIsolates:
-        """List isolate records in `database` as a `BigsdbIsolates` SoA batch.
+        """List isolate records in a [BIGSdb](https://bigsdb.readthedocs.io/) isolate database.
 
         Args:
-            database: BIGSdb `isolates` database slug.
-            page: Optional 1-based page number.
-            page_size: Optional number of isolates per page.
-            return_all: If `True`, request all isolates in one response (`return_all=1`).
-            **filters: Optional BIGSdb query filters (`added_after`, `updated_after`, etc.).
+            database: BIGSdb isolates database slug.
+            page: 1-based page number.
+            page_size: Number of isolates per page.
+            return_all: If `True`, pass `return_all=1` to request all isolates in one response.
+            **filters: Additional BIGSdb query filters (such as `added_after` or `updated_after`).
 
         Returns:
-            Contiguous [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
+            [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
         """
         params = self._paging_params(page=page, page_size=page_size, return_all=return_all, extra=filters)
         return BigsdbIsolates.from_raw_payload(
@@ -1383,17 +1376,17 @@ class BIGSdbClient(Client):
         page_size: int | None = None,
         return_all: bool = False,
     ) -> BigsdbIsolates:
-        """Search isolates via `POST /db/{database}/isolates/search` into `BigsdbIsolates`.
+        """Search isolates in a [BIGSdb](https://bigsdb.readthedocs.io/) isolate database.
 
         Args:
-            database: BIGSdb `isolates` database slug.
-            query: BIGSdb JSON search body mapping (e.g. `{"filters": [...]}`).
-            page: Optional 1-based page number.
-            page_size: Optional page size limit.
+            database: BIGSdb isolates database slug.
+            query: BIGSdb JSON search body mapping (for example `{"filters": [...]}`).
+            page: 1-based page number.
+            page_size: Number of isolates per page.
             return_all: If `True`, pass `return_all=1`.
 
         Returns:
-            Contiguous [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
+            [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
         """
         params = self._paging_params(page=page, page_size=page_size, return_all=return_all)
         res = self.post_json(
@@ -1408,16 +1401,15 @@ class BIGSdbClient(Client):
         *,
         allow_missing: bool = False,
     ) -> BigsdbIsolates:
-        """Concurrently fetch provenance and assembly statistics for specific `isolate_ids`.
+        """Concurrently fetch provenance and assembly statistics for [BIGSdb](https://bigsdb.readthedocs.io/) isolates.
 
         Args:
-            database: BIGSdb `isolates` database slug.
-            isolate_ids: Single integer isolate ID, sequence of IDs, or `int32`/`uint32` array.
-            allow_missing: If `False` (default), raise `KeyError` when any isolate returns HTTP
-                404; if `True`, silently skip missing isolates.
+            database: BIGSdb isolates database slug.
+            isolate_ids: One or more numeric isolate IDs.
+            allow_missing: If `True`, skip missing isolates instead of raising `KeyError`.
 
         Returns:
-            Contiguous [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
+            [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
 
         Raises:
             KeyError: If any isolate is missing while `allow_missing=False`.
@@ -1439,12 +1431,12 @@ class BIGSdbClient(Client):
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> FastaReader:
-        """Open a streaming `FastaReader` over an isolate's `contigs_fasta` endpoint.
+        """Open a streaming [`FastaReader`][baclib.io.fasta.FastaReader] over a [BIGSdb](https://bigsdb.readthedocs.io/) isolate's [FASTA](https://en.wikipedia.org/wiki/FASTA_format) contigs.
 
         Args:
-            database: BIGSdb `isolates` database slug.
-            isolate_id: Integer isolate identifier.
-            header: Optional BIGSdb `header` query mode (`"original_designation"` etc.).
+            database: BIGSdb isolates database slug.
+            isolate_id: Numeric isolate identifier.
+            header: BIGSdb `header` query mode (for example `"original_designation"`).
             truncate_id: If `True`, keep only the first whitespace-delimited FASTA header token.
             uppercase: If `True`, uppercase nucleotide bases.
 
@@ -1467,19 +1459,19 @@ class BIGSdbClient(Client):
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Seqs:
-        """Download assembled genome contigs for one or more `isolate_ids` into `Seqs`.
+        """Download assembled [FASTA](https://en.wikipedia.org/wiki/FASTA_format) contigs for one or more [BIGSdb](https://bigsdb.readthedocs.io/) isolates.
 
         Args:
-            database: BIGSdb `isolates` database slug.
-            isolate_ids: Single integer isolate ID, sequence of IDs, or `int32`/`uint32` array.
-            allow_missing: If `False` (default), raise `KeyError` when any isolate yields no
-                FASTA contigs; if `True`, silently skip missing isolates.
-            header: Optional BIGSdb FASTA header format query parameter.
+            database: BIGSdb isolates database slug.
+            isolate_ids: One or more numeric isolate IDs.
+            allow_missing: If `True`, skip isolates returning no contigs instead of raising
+                `KeyError`.
+            header: BIGSdb FASTA header format query parameter.
             truncate_id: If `True`, truncate FASTA header IDs at whitespace.
             uppercase: If `True`, uppercase nucleotide bases.
 
         Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of assembled contigs.
+            [`Seqs`][baclib.seq.models.Seqs] batch of assembled contigs.
 
         Raises:
             KeyError: If any isolate is missing while `allow_missing=False`.
@@ -1508,25 +1500,22 @@ class BIGSdbClient(Client):
         details: bool = True,
         partial_matches: bool = False,
     ) -> AlleleHits:
-        """Query nucleotide or peptide sequence(s) against BIGSdb to call matching alleles.
+        """Query nucleotide or peptide sequences against [BIGSdb](https://bigsdb.readthedocs.io/) to call matching alleles.
 
-        Dispatches to `/db/{database}/loci/{locus}/sequence`,
-        `/db/{database}/schemes/{scheme_id}/sequence`, or `/db/{database}/sequence` depending on
-        whether `locus` or `scheme_id` is specified.
+        Routes to the locus, scheme, or whole-database sequence endpoint depending on whether
+        `locus` or `scheme_id` is specified.
 
         Args:
-            database: BIGSdb `seqdef` database slug.
-            sequence: [`Seqs`][baclib.seq.models.Seqs] batch, scalar
-                [`Seq`][baclib.seq.models.Seq] cursor, or raw FASTA/bare sequence bytes/string.
-            locus: Optional single locus name restricting the search (mutually exclusive with
-                `scheme_id`).
-            scheme_id: Optional integer scheme ID restricting the search (mutually exclusive
-                with `locus`).
+            database: BIGSdb seqdef database slug.
+            sequence: [`Seqs`][baclib.seq.models.Seqs], [`Seq`][baclib.seq.models.Seq], or raw
+                [FASTA](https://en.wikipedia.org/wiki/FASTA_format) or bare sequence text.
+            locus: Single locus name restricting the search (mutually exclusive with `scheme_id`).
+            scheme_id: Scheme ID restricting the search (mutually exclusive with `locus`).
             details: If `True`, request alignment coordinates, strand, and contig metadata.
             partial_matches: If `True` with `scheme_id`, include nearest partial allele matches.
 
         Returns:
-            Contiguous [`AlleleHits`][baclib.client.bigsdb.AlleleHits] batch.
+            [`AlleleHits`][baclib.client.bigsdb.AlleleHits] batch.
 
         Raises:
             ValueError: If both `locus` and `scheme_id` are specified simultaneously.
@@ -1559,20 +1548,19 @@ class BIGSdbClient(Client):
         scheme_id: int,
         designations: Mapping[bytes | str, bytes | str | int | Sequence[bytes | str | int | Mapping[str, Any]]],
     ) -> dict[bytes, bytes]:
-        """Resolve scheme fields (e.g. `ST`, `clonal_complex`) from locus allele designations.
+        """Resolve [BIGSdb](https://bigsdb.readthedocs.io/) scheme fields (such as ST or clonal complex) from allele designations.
 
-        Posts allele numbers to `/db/{database}/schemes/{scheme_id}/designations` and flattens
-        returned `fields` and first `exact_matches` entries into a `bytes -> bytes` mapping.
+        Posts allele numbers to the scheme designations endpoint and flattens returned `fields`
+        and first `exact_matches` entries into a byte mapping.
 
         Args:
-            database: BIGSdb `seqdef` database slug.
-            scheme_id: Integer scheme identifier.
-            designations: Mapping of locus name to a single allele ID (int/str/bytes) or a
-                sequence of allele IDs / `{"allele": ...}` dicts.
+            database: BIGSdb seqdef database slug.
+            scheme_id: Scheme identifier.
+            designations: Mapping of locus name to one or more allele IDs or `{"allele": ...}`
+                dicts.
 
         Returns:
-            Dictionary mapping resolved scheme field names (`b"ST"`, `b"clonal_complex"`, etc.)
-            to UTF-8 value bytes (empty dictionary when no profile matches).
+            Mapping of resolved scheme field names to values (empty when no profile matches).
         """
         if not designations:
             return {}

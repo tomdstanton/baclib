@@ -7,8 +7,9 @@ import pytest
 
 from baclib.coloring import ColorSet, ColorSets, EquivalenceClass, EquivalenceClasses
 from baclib.interval import Interval, Strand
+from baclib.io.bacz import BaczWriter
 from baclib.io.gfa import GfaReader, GfaWriter
-from baclib.io.store import BatchStore, BatchWriter
+from baclib.io.store import BatchStore
 from baclib.math.decomposition import DeconvolutionResult, DirichletModel
 from baclib.math.sparse import CSRMatrix
 from baclib.seq.align.anchors import AnchorFinder
@@ -144,9 +145,9 @@ class TestSerializationAndArrowRoundTrips:
         assert ColoredSeeds.from_arrow(cseeds) == cseeds
         assert ColoredSketches.from_arrow(csketches) == csketches
 
-        # BatchWriter / BatchStore round-trip (compressed & uncompressed mmap)
+        # BaczWriter / BatchStore round-trip (compressed & uncompressed mmap)
         store_path = tmp_path / f"cseeds_{int(compress)}.bacz"
-        with BatchWriter(store_path, ColoredSeeds, row_group_size=2, compress=compress) as w:
+        with BaczWriter(store_path, ColoredSeeds, row_group_size=2, compress=compress) as w:
             w.write(cseeds)
         with BatchStore.open(store_path, ColoredSeeds) as store:
             assert len(store) == 3
@@ -166,7 +167,7 @@ class TestSerializationAndArrowRoundTrips:
         gen = asm.to_genomes(feats, [0, 1])
         assert Genomes.from_arrow(gen) == gen
         gen_path = tmp_path / f"gen_{int(compress)}.bacz"
-        with BatchWriter(gen_path, Genomes, row_group_size=1, compress=compress) as gw:
+        with BaczWriter(gen_path, Genomes, row_group_size=1, compress=compress) as gw:
             gw.write(gen)
         with BatchStore.open(gen_path, Genomes) as gs:
             assert gs[:] == gen

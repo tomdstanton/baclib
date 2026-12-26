@@ -2,7 +2,6 @@
 trigger: always_on
 description: Strict baclib 100% class-encapsulated SoA, View/Batch, BitPacked, Types, Arrow, and Rust baclib-core FFI architectural invariants.
 ---
-<!-- --8<-- [start:docs] -->
 
 # baclib Architectural Invariants
 

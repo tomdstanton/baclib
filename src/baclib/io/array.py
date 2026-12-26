@@ -1,11 +1,13 @@
 r"""Single-pass streaming `.npy`/`.npy.zst` array writer (`NpyWriter`) and seekable reader (`NpyReader`).
 
-Microbial genomics and machine-learning pipelines frequently produce large dense matrices, such
-as per-isolate genome embeddings, k-mer frequency matrices, or pairwise ANI rows across
-hundreds of thousands of bacterial strains, that exceed available RAM if materialized as a
-single NumPy array before calling `np.save()`. This module provides out-of-core, bounded-RAM
-streaming writes and $O(\log F)$ random-access row reads for both standard `.npy` files and
-RFC-8878 multi-frame Seekable Zstandard `.npy.zst` archives.
+Dense matrices produced by microbial genomics and machine-learning pipelines (such as
+per-isolate genome embeddings, [k-mer](https://en.wikipedia.org/wiki/K-mer) frequency matrices,
+or pairwise ANI rows across large strain cohorts) often exceed available RAM if materialized as a
+single [NumPy](https://numpy.org/) array before calling `np.save()`. This module provides
+out-of-core, bounded-RAM streaming writes and $O(\log F)$ random-access row reads for standard
+`.npy` files and RFC 8878 multi-frame
+[Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+`.npy.zst` archives.
 
 ### Binary `.npy.zst` Frame Layout
 
@@ -18,18 +20,19 @@ RFC-8878 multi-frame Seekable Zstandard `.npy.zst` archives.
 ```
 
 - **$O(1)$-RAM single-pass header patching**: Frame 0 stores a fixed 128-byte space-padded
-  `.npy` v1.0 header inside an uncompressed RFC-8878 `Raw_Block` Zstandard frame (9-byte prefix
-  + 128-byte payload). As row chunks stream through [`NpyWriter.write`][baclib.io.array.NpyWriter.write],
-  only `frame_size`-sized blocks are compressed and flushed to disk. On
+  `.npy` v1.0 header inside an uncompressed RFC 8878 raw block
+  [Zstandard](https://facebook.github.io/zstd/) frame (9-byte prefix + 128-byte payload). As row
+  chunks stream through [`NpyWriter.write`][baclib.io.array.NpyWriter.write], only
+  `frame_size`-sized blocks are compressed and flushed to disk. On
   [`close`][baclib.io.array.NpyWriter.close], `NpyWriter` patches the finalized row count in
-  place at byte offset `9` (or `0` when `compress=False`) without rewriting any data frames.
-- **100% standard ecosystem compatibility**: Decompressing any `.npy.zst` file with `zstd -d`
+  place at byte offset 9 (or 0 when `compress=False`) without rewriting any data frames.
+- **Standard ecosystem compatibility**: Decompressing any `.npy.zst` file with `zstd -d`
   or Python's `compression.zstd` yields a standard `.npy` v1.0 file directly readable by
   `np.load()`.
-- **$O(\log F)$ random row reads & Rayon-parallel fancy gathering**:
+- **$O(\log F)$ random row reads and [Rayon](https://github.com/rayon-rs/rayon)-parallel gathering**:
   [`NpyReader`][baclib.io.array.NpyReader] opens in $O(1)$ RAM by inspecting only Frame 0 and
-  the trailing seek table, then reads contiguous slices or gathers arbitrary unsorted/duplicate
-  row indices across threads without inflating untouched Zstandard frames.
+  the trailing seek table, then reads contiguous slices or gathers arbitrary unsorted or
+  duplicate row indices across threads without inflating untouched Zstandard frames.
 
 Examples:
     Stream 2D genome feature rows in chunks into a seekable `.npy.zst` file, verify metadata,
@@ -73,28 +76,29 @@ from baclib.types import Types
 class NpyWriter:
     r"""Single-pass $O(1)$-RAM streaming writer for uncompressed `.npy` and seekable `.npy.zst` arrays.
 
-    Appends row chunks along axis 0 without ever materializing the full array in memory. In
-    compressed mode (`compress=True`), Frame 0 is emitted as a fixed 137-byte RFC-8878
-    `Raw_Block` Zstandard frame holding a 128-byte `.npy` v1.0 header, followed by
-    `frame_size`-chunked `zeekstd` data frames and a `0x8F92EAB1` seek table. On
-    [`close`][baclib.io.array.NpyWriter.close], Frame 0 is patched in-place at byte offset `9`
-    with the finalized row count so the resulting `.npy.zst` decodes cleanly with `zstd -d` or
+    Appends row chunks along axis 0 without materializing the full array in memory. In
+    compressed mode (`compress=True`), Frame 0 is emitted as a fixed 137-byte uncompressed
+    RFC 8878 [Zstandard](https://facebook.github.io/zstd/) raw-block frame holding a 128-byte
+    `.npy` v1.0 header, followed by `frame_size`-chunked
+    [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+    data frames and a `0x8F92EAB1` seek table. On
+    [`close`][baclib.io.array.NpyWriter.close], Frame 0 is patched in place at byte offset 9
+    with the finalized row count so the resulting `.npy.zst` decodes with `zstd -d` or
     `compression.zstd` into a standard `np.load`-compatible `.npy` file.
 
-    When `dtype` or `inner_shape` are omitted at construction, both are inferred lazily from
+    When `dtype` or `inner_shape` is omitted at construction, both are inferred lazily from
     the first chunk passed to [`write`][baclib.io.array.NpyWriter.write]. Big-endian multi-byte
     dtypes are normalized to little-endian on write.
 
     Attributes:
         path: Destination filesystem path for the `.npy` or `.npy.zst` file.
-        dtype: Resolved little-endian NumPy element `dtype`, or `None` until the first chunk is
-            written.
-        inner_shape: Trailing row dimensions `(d1, d2, ...)` after axis 0 (empty tuple for 1D
-            arrays).
-        compress: Whether data frames are wrapped in RFC-8878 Seekable Zstandard.
+        dtype: Resolved little-endian [NumPy](https://numpy.org/) element `dtype`, or `None`
+            until the first chunk is written.
+        inner_shape: Trailing row dimensions after axis 0 (empty tuple for 1D arrays).
+        compress: Whether data frames are wrapped in Seekable Zstandard.
         level: Zstandard compression level used when `compress=True`.
         frame_size: Uncompressed byte budget per independent Zstandard data frame.
-        n_rows: Cumulative number of rows written along axis 0 so far.
+        n_rows: Cumulative number of rows written along axis 0.
         closed: Whether this writer has been finalized or aborted and closed.
     """
 
@@ -124,18 +128,19 @@ class NpyWriter:
         Args:
             path: Destination file path (parent directories are created automatically when the
                 first chunk is written or on `close()`).
-            dtype: Optional NumPy element dtype (inferred from the first chunk when `None`).
-                Python `object` dtypes and zero-itemsize dtypes are rejected.
-            inner_shape: Optional trailing shape after axis 0 (inferred from the first chunk
-                when `None`).
-            compress: If `True` (default), write seekable `.npy.zst`; if `False`, write raw
-                uncompressed `.npy`.
-            level: Zstandard compression level when `compress=True` (default `3`).
-            frame_size: Uncompressed bytes per independent Zstandard data frame when
-                `compress=True` (default `65_536`, minimum `1024`).
+            dtype: [NumPy](https://numpy.org/) element dtype inferred from the first chunk when
+                `None`. Python `object` dtypes and zero-itemsize dtypes are rejected.
+            inner_shape: Trailing shape after axis 0, inferred from the first chunk when `None`.
+            compress: If `True`, write
+                [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+                `.npy.zst`; if `False`, write uncompressed `.npy`.
+            level: [Zstandard](https://facebook.github.io/zstd/) compression level when
+                `compress=True`.
+            frame_size: Uncompressed byte budget per independent Zstandard data frame when
+                `compress=True` (minimum 1,024).
 
         Raises:
-            ValueError: If `frame_size < 1024` or `dtype` has zero itemsize.
+            ValueError: If `frame_size` is less than 1,024 or `dtype` has zero itemsize.
             TypeError: If `dtype` is a Python `object` dtype.
         """
         if frame_size < 1024:
@@ -178,15 +183,15 @@ class NpyWriter:
         return self._handle
 
     def write(self, arr: np.ndarray[Any, Any] | Sequence[Any]) -> int:
-        r"""Append a chunk of rows along axis 0 and return the number of rows written.
+        """Append a chunk of rows along axis 0 and return the number of rows written.
 
-        Infers `dtype` and `inner_shape` from the first chunk if they were omitted at
-        initialization, validates shape and dtype compatibility on subsequent chunks, and
-        streams C-contiguous little-endian bytes directly to the Rust writer.
+        Infers `dtype` and `inner_shape` from the first chunk if omitted at initialization,
+        validates shape and dtype compatibility on subsequent chunks, and streams C-contiguous
+        little-endian bytes directly to the [Rust](https://www.rust-lang.org/) writer.
 
         Args:
-            arr: At least 1D NumPy array or nested sequence whose trailing dimensions match
-                `inner_shape`.
+            arr: At least 1D [NumPy](https://numpy.org/) array or nested sequence whose trailing
+                dimensions match `inner_shape`.
 
         Returns:
             Number of rows appended along axis 0 (`arr.shape[0]`).
@@ -261,15 +266,17 @@ class NpyWriter:
 class NpyReader(Struct, init=False):
     r"""Immutable random-access [`Struct`][baclib.struct.Struct] handle over an on-disk `.npy` or `.npy.zst` array.
 
-    Opens uncompressed `.npy` files and RFC-8878 Seekable Zstandard `.npy.zst` archives in
-    $O(1)$ RAM by reading only the `.npy` header and (when compressed) the trailing
-    `0x8F92EAB1` seek table. Supports contiguous slices, strided slices, boolean masks, and
-    Rayon-parallel multi-frame fancy row gathering without decompressing untouched frames.
+    Opens uncompressed `.npy` files and RFC 8878
+    [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+    `.npy.zst` archives in $O(1)$ RAM by reading only the `.npy` header and (when compressed) the
+    trailing `0x8F92EAB1` seek table. Supports contiguous slices, strided slices, boolean masks,
+    and [Rayon](https://github.com/rayon-rs/rayon)-parallel multi-frame fancy row gathering
+    without decompressing untouched frames.
 
     Attributes:
         path: Filesystem path to the backing `.npy` or `.npy.zst` file.
-        dtype: Element NumPy `dtype` parsed from the `.npy` header.
-        inner_shape: Trailing dimensions `(d1, d2, ...)` after axis 0.
+        dtype: Element [NumPy](https://numpy.org/) `dtype` parsed from the `.npy` header.
+        inner_shape: Trailing dimensions after axis 0.
         n_rows: Total number of rows along axis 0.
         is_compressed: Whether the backing file is a Seekable Zstandard `.npy.zst` archive
             (`False` for uncompressed `.npy`).
@@ -283,7 +290,7 @@ class NpyReader(Struct, init=False):
     _handle: NpyReaderHandle = field(repr=False, compare=False, hash=False)
 
     def __init__(self, path: str | Path) -> None:
-        """Open an on-disk `.npy` or seekable `.npy.zst` file and parse its header in $O(1)$ RAM.
+        r"""Open an on-disk `.npy` or seekable `.npy.zst` file and parse its header in $O(1)$ RAM.
 
         Args:
             path: Path to an existing `.npy` or seekable `.npy.zst` file.
@@ -341,14 +348,15 @@ class NpyReader(Struct, init=False):
         return self.n_rows
 
     def read_slice(self, start: int, count: int) -> np.ndarray[Any, Any]:
-        r"""Read `count` contiguous rows starting at 0-based `start` into a read-only NumPy array.
+        """Read `count` contiguous rows starting at 0-based `start` into a read-only [NumPy](https://numpy.org/) array.
 
         Args:
             start: 0-based inclusive start row along axis 0.
-            count: Number of consecutive rows to read (`<= 0` returns an empty read-only array).
+            count: Number of consecutive rows to read (non-positive values return an empty
+                read-only array).
 
         Returns:
-            Read-only NumPy array of shape `(max(count, 0), *inner_shape)` and dtype `self.dtype`.
+            Read-only NumPy array of shape `(max(count, 0), *inner_shape)` with dtype `self.dtype`.
 
         Raises:
             ValueError: If this reader has been closed.
@@ -361,17 +369,17 @@ class NpyReader(Struct, init=False):
         return NativeZstd.npy_read_slice(self._handle, int(start), int(count), self.dtype)
 
     def gather_rows(self, indices: Types.Int64Array | Sequence[int]) -> np.ndarray[Any, Any]:
-        r"""Gather rows at arbitrary 1D integer `indices` in parallel across Rayon threads.
+        """Gather rows at arbitrary 1D integer `indices` in parallel across [Rayon](https://github.com/rayon-rs/rayon) threads.
 
         Supports negative, unsorted, and duplicate indices while decompressing each touched
-        Zstandard frame at most once per call.
+        [Zstandard](https://facebook.github.io/zstd/) frame at most once per call.
 
         Args:
-            indices: 1D sequence or `int64` array of row indices along axis 0.
+            indices: 1D sequence or integer array of row indices along axis 0.
 
         Returns:
-            Read-only NumPy array of shape `(len(indices), *inner_shape)` ordered identically
-            to `indices`.
+            Read-only [NumPy](https://numpy.org/) array of shape `(len(indices), *inner_shape)`
+            ordered identically to `indices`.
 
         Raises:
             ValueError: If this reader has been closed.
@@ -385,10 +393,10 @@ class NpyReader(Struct, init=False):
         return NativeZstd.npy_gather_rows(self._handle, idx_arr, self.dtype)
 
     def to_numpy(self) -> np.ndarray[Any, Any]:
-        r"""Materialize the entire `.npy` or `.npy.zst` file into a read-only NumPy array.
+        """Materialize the entire `.npy` or `.npy.zst` file into a read-only [NumPy](https://numpy.org/) array.
 
         Returns:
-            Read-only NumPy array of shape `self.shape` and dtype `self.dtype`.
+            Read-only NumPy array of shape `self.shape` with dtype `self.dtype`.
         """
         return self.read_slice(0, self.n_rows)
 
@@ -396,14 +404,14 @@ class NpyReader(Struct, init=False):
         r"""Stream contiguous read-only array chunks of at most `chunk_rows` rows in $O(\text{chunk\_rows})$ RAM.
 
         Args:
-            chunk_rows: Maximum number of rows yielded per chunk (default `65_536`; must be
-                `>= 1`).
+            chunk_rows: Maximum number of rows yielded per chunk (must be at least 1).
 
         Yields:
-            Read-only NumPy array chunks of shape `(<= chunk_rows, *inner_shape)`.
+            Read-only [NumPy](https://numpy.org/) array chunks of at most `chunk_rows` rows
+            with trailing shape `inner_shape`.
 
         Raises:
-            ValueError: If `chunk_rows < 1` or this reader is closed.
+            ValueError: If `chunk_rows` is less than 1 or this reader is closed.
         """
         if chunk_rows < 1:
             raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}.")
@@ -415,15 +423,16 @@ class NpyReader(Struct, init=False):
         self,
         item: int | np.integer[Any] | slice | np.ndarray[Any, Any] | Sequence[int] | Sequence[bool],
     ) -> Any:
-        r"""Index rows along axis 0 using NumPy-style scalar, slice, fancy integer, or boolean indexing.
+        """Index rows along axis 0 using [NumPy](https://numpy.org/)-style scalar, slice, fancy integer, or boolean indexing.
 
         Translates contiguous slices (`step == 1`) directly into `read_slice()` and dispatches
-        strided slices, 1D integer arrays/sequences, and 1D boolean masks to Rayon-parallel
-        `gather_rows()` without inflating untouched frames.
+        strided slices, 1D integer arrays/sequences, and 1D boolean masks to
+        [Rayon](https://github.com/rayon-rs/rayon)-parallel `gather_rows()` without inflating
+        untouched frames.
 
         Args:
-            item: Integer row index (supporting negative indexing), `slice`, 1D integer index
-                array/sequence, or 1D boolean mask of length `n_rows`.
+            item: Row index (supporting negative indexing), slice, 1D integer index sequence, or
+                1D boolean mask of length `n_rows`.
 
         Returns:
             Single row view/scalar for integer indexing, or a read-only NumPy array of selected
@@ -479,7 +488,7 @@ class NpyReader(Struct, init=False):
         raise TypeError(f"Unsupported NpyReader index type: {type(item).__name__}")
 
     def close(self) -> None:
-        """Close the native Rust reader handle and release underlying file descriptors."""
+        """Close the native [Rust](https://www.rust-lang.org/) reader handle and release underlying file descriptors."""
         self._handle.close_raw()
 
     def __enter__(self) -> Self:

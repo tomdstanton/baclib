@@ -1,34 +1,39 @@
 r"""Compressed Sparse Row matrices (`CSRMatrix`) and GraphBLAS-style algebraic semirings (`Semiring`).
 
-This module provides `baclib`'s core sparse linear-algebra substrate, an immutable,
-zero-copy [`CSRMatrix`][baclib.math.sparse.CSRMatrix] storing sorted unique `int32`
-column indices and `float64` values, paired with parallel Rust-backed GraphBLAS
+Provides an immutable, zero-copy
+[Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+(CSR) matrix ([`CSRMatrix`][baclib.math.sparse.CSRMatrix]) storing sorted unique 32-bit
+column indices and 64-bit floating-point values, paired with parallel
+[Rust](https://www.rust-lang.org/)-backed [GraphBLAS](https://graphblas.org/)
 [`Semiring`][baclib.math.sparse.Semiring] namespaces
 ([`PlusTimes`][baclib.math.sparse.PlusTimes], [`MinPlus`][baclib.math.sparse.MinPlus],
 [`MaxPlus`][baclib.math.sparse.MaxPlus], [`MaxMin`][baclib.math.sparse.MaxMin]).
 
-In bacterial genomics, sparse matrices naturally unify structural graphs and tabular
-presence/abundance profiles:
+In bacterial genomics, sparse matrices unify structural graphs and presence/abundance
+profiles:
 
-- **Gene-presence/absence & k-mer inverted indices**: Computing $A A^\top$ via parallel
+- **Gene-presence/absence and k-mer inverted indices**: Computing $A A^\top$ via parallel
   Gustavson SpGEMM (`A @ A.T`) followed by
   [`CSRMatrix.normalize_similarity`][baclib.math.sparse.CSRMatrix.normalize_similarity]
-  turns binary genome-by-ortholog or genome-by-k-mer matrices into pruned cosine,
-  Jaccard, Dice, or containment similarity graphs in one pass.
-- **Graph clustering & coarsening**: [`CSRMatrix.coarsen`][baclib.math.sparse.CSRMatrix.coarsen],
+  turns binary genome-by-ortholog or genome-by-k-mer matrices into pruned cosine, Jaccard,
+  Dice, or containment similarity graphs in one pass.
+- **Graph clustering and coarsening**: [`CSRMatrix.coarsen`][baclib.math.sparse.CSRMatrix.coarsen],
   [`CSRMatrix.connected_components`][baclib.math.sparse.CSRMatrix.connected_components],
   and [`CSRMatrix.normalize_rows`][baclib.math.sparse.CSRMatrix.normalize_rows] supply
-  fast multi-level aggregation, component labeling, and Markov transition operators.
-- **Bipartite assignment & decomposition**:
+  multi-level aggregation, component labeling, and Markov transition operators.
+- **Bipartite assignment and decomposition**:
   [`CSRMatrix.max_weight_matching`][baclib.math.sparse.CSRMatrix.max_weight_matching]
-  solves exact 1-to-1 gene/node assignment via Dijkstra with Johnson dual potentials, while
-  [`baclib.math.decomposition`][baclib.math.decomposition] builds Latent Dirichlet Allocation
-  and exposure-normalized sparse mixture deconvolution on top of `CSRMatrix`.
-- **Shortest, longest, and bottleneck paths**: Switching the semiring
-  $(\oplus, \otimes, 0_\oplus, 1_\otimes)$ generalizes matrix multiplication
-  $(A \otimes B)_{ij} = \bigoplus_{k} (A_{ik} \otimes B_{kj})$ from linear algebra to
-  tropical shortest paths (`MinPlus`), DAG longest/Viterbi chaining (`MaxPlus`), and
-  widest-capacity paths (`MaxMin`).
+  solves exact 1-to-1 gene/node assignment via
+  [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm) with Johnson
+  dual potentials, while [`baclib.math.decomposition`][baclib.math.decomposition] builds
+  [Latent Dirichlet allocation](https://en.wikipedia.org/wiki/Latent_Dirichlet_allocation)
+  and sparse mixture deconvolution on top of `CSRMatrix`.
+- **Shortest, longest, and bottleneck paths**: Switching the
+  [semiring](https://en.wikipedia.org/wiki/Semiring) $(\oplus, \otimes, 0_\oplus, 1_\otimes)$
+  generalizes matrix multiplication $(A \otimes B)_{ij} = \bigoplus_{k} (A_{ik} \otimes B_{kj})$
+  from linear algebra to [tropical](https://en.wikipedia.org/wiki/Tropical_semiring)
+  shortest paths (`MinPlus`), DAG longest/Viterbi chaining (`MaxPlus`), and widest-capacity
+  paths (`MaxMin`).
 
 Examples:
     ```python
@@ -64,27 +69,24 @@ from baclib.types import Types
 
 # 1. Canonical Compressed Sparse Row Matrix ----------------------------------------------------------------------------
 class CSRMatrix(Struct):
-    r"""Immutable $M \times N$ Compressed Sparse Row (CSR) matrix backed by parallel Rust kernels.
+    r"""Immutable $M \times N$ [Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) (CSR) matrix backed by parallel [Rust](https://www.rust-lang.org/) kernels.
 
-    Stores non-zero entries of row $i \in [0, M-1]$ in the contiguous slice
-    `indices[indptr[i]:indptr[i+1]]` (strictly sorted unique `int32` column indices) and
-    `values[indptr[i]:indptr[i+1]]` (`float64` weights). Because all array fields are
-    read-only, C-contiguous NumPy buffers managed by [`Struct`][baclib.struct.Struct],
-    matrices transfer zero-copy into `baclib-core` FFI kernels.
+    Stores non-zero entries of row $i \in [0, M - 1]$ in `indices[indptr[i]:indptr[i+1]]`
+    (sorted unique column indices) and `values[indptr[i]:indptr[i+1]]` (floating-point
+    weights). Array fields are read-only, C-contiguous [NumPy](https://numpy.org/) buffers
+    managed by [`Struct`][baclib.struct.Struct] for zero-copy transfer into Rust kernels.
 
-    Supports standard operators (`+`, `-`, `*` for Hadamard product or scalar scaling, and
-    `@` for SpGEMM / SpMV / SpMM) as well as graph and statistical transformations
-    commonly used on bacterial pangenome presence matrices, k-mer overlap indices, and
-    weighted similarity graphs.
+    Supports `+`, `-`, `*` ([Hadamard product](https://en.wikipedia.org/wiki/Hadamard_product_(matrices))
+    or scalar scaling), and `@` (SpGEMM, SpMV, SpMM) as well as graph and similarity
+    transformations.
 
     Attributes:
         n_rows: Number of matrix rows $M \ge 0$.
         n_cols: Number of matrix columns $N \ge 0$.
-        indptr: `int32` row-pointer array of length $M + 1$ with `indptr[0] == 0` and
+        indptr: Row-pointer array of length $M + 1$ with `indptr[0] == 0` and
             `indptr[M] == nnz`.
-        indices: `int32` column-index array of length `nnz`, sorted ascending within each
-            row.
-        values: `float64` non-zero value array of length `nnz`, aligned with `indices`.
+        indices: Column-index array of length `nnz`, sorted ascending within each row.
+        values: Non-zero value array of length `nnz`, aligned with `indices`.
 
     Examples:
         ```python
@@ -206,7 +208,8 @@ class CSRMatrix(Struct):
         r"""Multiply `self` by a sparse `CSRMatrix` (SpGEMM) or dense 1D/2D array (SpMV/SpMM).
 
         Dispatches over the standard arithmetic [`PlusTimes`][baclib.math.sparse.PlusTimes]
-        semiring $(\mathbb{R}, +, \times, 0, 1)$ to parallel Rust kernels:
+        semiring $(\mathbb{R}, +, \times, 0, 1)$ to parallel [Rust](https://www.rust-lang.org/)
+        kernels:
 
         - `CSRMatrix @ CSRMatrix`: two-pass row-parallel Gustavson SpGEMM computing
           $C = A B$ in $O(\sum_{i, k} |A_{i,:}| \cdot |B_{k,:}|)$ symbolic/numeric
@@ -222,15 +225,15 @@ class CSRMatrix(Struct):
 
         Returns:
             A [`CSRMatrix`][baclib.math.sparse.CSRMatrix] when `other` is a `CSRMatrix`,
-            or a dense `float64` NumPy array for 1D/2D array-like operands.
+            or a dense [NumPy](https://numpy.org/) array for 1D/2D array-like operands.
 
         Raises:
             ValueError: If inner dimensions do not match or a dense `other` is not 1D/2D.
 
         References:
-            Gustavson, F. G. (1978). Two fast algorithms for sparse matrices:
-            multiplication and permuted transposition. *ACM Transactions on Mathematical
-            Software*, 4(3), 250–269.
+            - Gustavson, F. G. (1978). Two fast algorithms for sparse matrices:
+              multiplication and permuted transposition. *ACM Transactions on Mathematical
+              Software*, 4(3), 250-269.
 
         Examples:
             ```python
@@ -261,8 +264,9 @@ class CSRMatrix(Struct):
             col: Zero-based column index.
 
         Returns:
-            `True` if `(row, col)` is explicitly stored in the CSR structure, else `False`
-            (including for out-of-bounds coordinates).
+            `True` if `(row, col)` is explicitly stored in the
+            [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+            structure, else `False` (including for out-of-bounds coordinates).
         """
         if not (0 <= row < self.n_rows and 0 <= col < self.n_cols):
             return False
@@ -270,11 +274,11 @@ class CSRMatrix(Struct):
 
     @classmethod
     def empty(cls, n_rows: int = 0, n_cols: int = 0) -> CSRMatrix:
-        r"""Construct an all-zero `(n_rows, n_cols)` `CSRMatrix` with `nnz == 0`.
+        """Construct an all-zero `(n_rows, n_cols)` `CSRMatrix` with `nnz == 0`.
 
         Args:
-            n_rows: Number of rows (clamped at `0`).
-            n_cols: Number of columns (clamped at `0`).
+            n_rows: Number of rows (clamped at 0).
+            n_cols: Number of columns (clamped at 0).
 
         Returns:
             Empty [`CSRMatrix`][baclib.math.sparse.CSRMatrix] of shape `(n_rows, n_cols)`.
@@ -288,7 +292,7 @@ class CSRMatrix(Struct):
         r"""Construct a scaled $n \times n$ diagonal identity matrix `value * I`.
 
         Args:
-            n: Matrix side length (clamped at `0`).
+            n: Matrix side length (clamped at 0).
             value: Constant diagonal entry value.
 
         Returns:
@@ -315,27 +319,28 @@ class CSRMatrix(Struct):
         dup_op: DupOp = "sum",
         drop_diagonal: bool = False,
     ) -> CSRMatrix:
-        r"""Build a canonical sorted `CSRMatrix` from Coordinate (COO) triplets in $O(\text{nnz} \log \text{nnz})$.
+        r"""Build a sorted `CSRMatrix` from [Coordinate list](https://en.wikipedia.org/wiki/Sparse_matrix#Coordinate_list_(COO)) (COO) triplets in $O(\text{nnz} \log \text{nnz})$.
 
         Sorts triplets into row-major order and coalesces duplicate `(row, col)` entries
-        using either summation (`"sum"`) or maximum (`"max"`). Useful for ingesting
-        edge lists, BLAST/MMseqs hit tables, or gene-by-genome occurrence lists.
+        via summation (`"sum"`) or maximum (`"max"`), useful for ingesting edge lists,
+        [BLAST](https://blast.ncbi.nlm.nih.gov/)/[MMseqs2](https://github.com/soedinglab/MMseqs2)
+        hit tables, or gene-by-genome occurrence lists.
 
         Args:
             n_rows: Number of output rows.
             n_cols: Number of output columns.
-            rows: 1D row indices for each triplet.
-            cols: 1D column indices matching `rows`.
-            values: Optional 1D `float64` weights matching `rows`; defaults to all `1.0`.
-            dup_op: Reduction applied to duplicate `(row, col)` entries: `"sum"` or `"max"`.
+            rows: Row indices for each triplet.
+            cols: Column indices matching `rows`.
+            values: Optional weights matching `rows` (unit weights when `None`).
+            dup_op: Reduction applied to duplicate `(row, col)` entries.
             drop_diagonal: When `True`, discard all entries with `row == col`.
 
         Returns:
             Sorted, deduplicated [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
 
         Raises:
-            ValueError: If `dup_op` is invalid or `rows`, `cols`, and `values` differ in
-                length.
+            ValueError: If `dup_op` is unsupported or `rows`, `cols`, and `values` differ
+                in length.
 
         Examples:
             ```python
@@ -364,12 +369,13 @@ class CSRMatrix(Struct):
         r"""Convert a 2D dense array into a `CSRMatrix`, dropping entries with $|x| \le \text{tol}$.
 
         Args:
-            mat: 2D array-like convertible to `float64`.
+            mat: 2D dense numeric array.
             tol: Non-negative magnitude threshold; entries with `abs(x) <= tol` (or exact
                 zeros when `tol == 0.0`) are omitted.
 
         Returns:
-            Compressed [`CSRMatrix`][baclib.math.sparse.CSRMatrix] retaining significant entries.
+            Compressed [`CSRMatrix`][baclib.math.sparse.CSRMatrix] retaining entries above
+            `tol`.
 
         Raises:
             ValueError: If `mat` is not 2-dimensional.
@@ -391,14 +397,14 @@ class CSRMatrix(Struct):
         )
 
     def to_dense(self, fill_value: float = 0.0) -> Types.Float64Array[int, int]:
-        r"""Materialize the sparse matrix as a dense `(n_rows, n_cols)` `float64` NumPy array.
+        """Materialize the sparse matrix as a dense `(n_rows, n_cols)` [NumPy](https://numpy.org/) array.
 
         Args:
-            fill_value: Background value assigned to structurally absent entries (e.g.,
-                `0.0` for adjacency/counts or `np.inf` for tropical distance matrices).
+            fill_value: Background value assigned to structurally absent entries (for
+                example, 0.0 for adjacency/counts or `np.inf` for tropical distances).
 
         Returns:
-            2D `float64` NumPy array of shape `(n_rows, n_cols)`.
+            Dense 2D array of shape `(n_rows, n_cols)`.
         """
         out = np.full((self.n_rows, self.n_cols), float(fill_value), dtype=np.float64)
         if self.nnz > 0:
@@ -406,7 +412,7 @@ class CSRMatrix(Struct):
         return out
 
     def transpose(self) -> CSRMatrix:
-        r"""Compute the exact CSR transpose $A^\top$ in $O(M + N + \text{nnz})$ counting-sort time.
+        r"""Compute the exact [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) transpose $A^\top$ in $O(M + N + \text{nnz})$ counting-sort time.
 
         Returns:
             Transposed `(n_cols, n_rows)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] with
@@ -418,15 +424,15 @@ class CSRMatrix(Struct):
         r"""Compute per-row sums $d_i = \sum_{j} A_{ij}$ in $O(M + \text{nnz})$ time.
 
         Returns:
-            1D `float64` array of length `n_rows` containing weighted out-degrees / row sums.
+            Weighted out-degrees/row sums of length `n_rows`.
         """
         return NativeSparse.csr_row_sums(self)
 
     def row_maxs(self) -> Types.Float64Array:
-        r"""Compute per-row maximum stored values $\max_j A_{ij}$ (or `0.0` for empty rows).
+        r"""Compute per-row maximum stored values $\max_j A_{ij}$ (or 0.0 for empty rows).
 
         Returns:
-            1D `float64` array of length `n_rows`.
+            Row maxima of length `n_rows`.
         """
         return NativeSparse.csr_row_maxs(self)
 
@@ -434,7 +440,7 @@ class CSRMatrix(Struct):
         r"""Extract the main diagonal entries $A_{ii}$ for $i \in [0, \min(M, N) - 1]$.
 
         Returns:
-            1D `float64` array of length `min(n_rows, n_cols)` (`0.0` where absent).
+            Diagonal entries of length `min(n_rows, n_cols)` (0.0 where absent).
         """
         return NativeSparse.csr_diagonal(self)
 
@@ -445,8 +451,7 @@ class CSRMatrix(Struct):
         graph Laplacians $L = D - A$.
 
         Args:
-            diag: 1D `float64` array-like of new diagonal entries of length
-                `min(n_rows, n_cols)`.
+            diag: New diagonal entries of length `min(n_rows, n_cols)`.
 
         Returns:
             New [`CSRMatrix`][baclib.math.sparse.CSRMatrix] with updated diagonal entries.
@@ -457,7 +462,7 @@ class CSRMatrix(Struct):
         r"""Row-normalize `self` into a row-stochastic transition matrix $D^{-1} A$.
 
         Divides each stored entry $A_{ij}$ by its row sum $\sum_k A_{ik}$ (leaving rows
-        with zero sum unchanged at `0.0`). Runs in $O(M + \text{nnz})$ time.
+        with zero sum unchanged at 0.0). Runs in $O(M + \text{nnz})$ time.
 
         Returns:
             Row-normalized [`CSRMatrix`][baclib.math.sparse.CSRMatrix] with the same
@@ -519,30 +524,30 @@ class CSRMatrix(Struct):
 
         Designed to follow sparse Gram/cross-overlap products ($S = X Y^\top$) over
         k-mer sets, gene-presence tables, or domain profiles. Evaluates the requested
-        `CSRMatrix.SimilarityMetric` on
-        each stored entry $s_{ij}$ using nonnegative row norm $r_i$ and column norm $c_j$,
-        then optionally filters by `threshold`, keeps the top `max_keep` entries per row,
-        and drops the diagonal in a single parallel pass:
+        similarity formula on each stored entry $s_{ij}$ using non-negative row norm
+        $r_i$ and column norm $c_j$, then optionally filters by `threshold`, keeps the
+        top `max_keep` entries per row, and drops the diagonal in a single parallel pass:
 
-        - `"cosine"`: $s_{ij} / \sqrt{r_i c_j}$
-        - `"jaccard"`: $s_{ij} / (r_i + c_j - s_{ij})$
-        - `"dice"`: $2 s_{ij} / (r_i + c_j)$
-        - `"min_containment"`: $s_{ij} / \max(r_i, c_j) = \min(s_{ij} / r_i, s_{ij} / c_j)$
-        - `"max_containment"`: $s_{ij} / \min(r_i, c_j) = \max(s_{ij} / r_i, s_{ij} / c_j)$
-          (Szymkiewicz–Simpson overlap coefficient)
+        - `"cosine"`: [Cosine similarity](https://en.wikipedia.org/wiki/Cosine_similarity),
+          $s_{ij} / \sqrt{r_i c_j}$.
+        - `"jaccard"`: [Jaccard index](https://en.wikipedia.org/wiki/Jaccard_index),
+          $s_{ij} / (r_i + c_j - s_{ij})$.
+        - `"dice"`: $2 s_{ij} / (r_i + c_j)$.
+        - `"min_containment"`: $s_{ij} / \max(r_i, c_j) = \min(s_{ij} / r_i, s_{ij} / c_j)$.
+        - `"max_containment"`: Szymkiewicz-Simpson
+          [overlap coefficient](https://en.wikipedia.org/wiki/Overlap_coefficient),
+          $s_{ij} / \min(r_i, c_j) = \max(s_{ij} / r_i, s_{ij} / c_j)$.
         - `"asymmetric_containment"`: $s_{ij} / r_i$ (fraction of query $i$ contained in
-          target $j$)
+          target $j$).
 
         Args:
-            row_norms: Per-row norms $r_i$ (e.g., set cardinalities or squared $L_2$
-                norms). Defaults to `self.diagonal()` for square matrices.
-            col_norms: Per-column norms $c_j$. Defaults to `row_norms` for square
-                matrices.
-            metric: Similarity formula from
-                `CSRMatrix.SimilarityMetric`
-                (default `"cosine"`).
+            row_norms: Per-row norms $r_i$ (such as set cardinalities or squared $L_2$
+                norms; uses `self.diagonal()` for square matrices when `None`).
+            col_norms: Per-column norms $c_j$ (uses `row_norms` for square matrices when
+                `None`).
+            metric: Similarity normalization metric.
             threshold: Minimum similarity required to retain an entry.
-            max_keep: Maximum entries retained per row (`0` disables top-$k$ truncation).
+            max_keep: Maximum entries retained per row (0 disables top-$k$ truncation).
             drop_diagonal: When `True`, remove self-entries `i == j`.
 
         Returns:
@@ -597,21 +602,22 @@ class CSRMatrix(Struct):
     ) -> Types.Float64Array:
         r"""Compute sparse row intersections or inner products for explicit `(rows_a, rows_b)` pairs.
 
-        Performs parallel two-pointer merge scans over sorted CSR rows without forming
-        the full Gram matrix, ideal for scoring candidate genome or plasmid pairs filtered
-        by an LSH or MinHash index. For each pair $(r_a, r_b)$, returns either the shared
-        column count $|S_{r_a} \cap S_{r_b}|$ (`weighted=False`) or the dot product
-        $\sum_k A_{r_a, k} A_{r_b, k}$ (`weighted=True`) in
+        Performs parallel two-pointer merge scans over sorted
+        [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
+        rows without forming the full Gram matrix (for example, scoring candidate pairs
+        prefiltered by [MinHash](https://en.wikipedia.org/wiki/MinHash)). Returns either
+        the shared column count $|S_{r_a} \cap S_{r_b}|$ (`weighted=False`) or the dot
+        product $\sum_k A_{r_a, k} A_{r_b, k}$ (`weighted=True`) in
         $O(\deg(r_a) + \deg(r_b))$ time per pair.
 
         Args:
-            rows_a: 1D array-like of first row indices.
-            rows_b: 1D array-like of second row indices (same length as `rows_a`).
+            rows_a: First row indices.
+            rows_b: Second row indices (same length as `rows_a`).
             weighted: When `True`, sum products of matching values; when `False`, count
                 shared column indices.
 
         Returns:
-            1D `float64` array of overlap scores aligned with `(rows_a, rows_b)`.
+            Overlap scores aligned with `(rows_a, rows_b)`.
 
         Raises:
             ValueError: If `rows_a` and `rows_b` have different lengths.
@@ -623,14 +629,11 @@ class CSRMatrix(Struct):
         return NativeSparse.csr_row_pair_overlaps(self, ra, rb, bool(weighted))
 
     def prune(self, threshold: float = 0.0, max_keep: int = 0, drop_diagonal: bool = False) -> CSRMatrix:
-        r"""Prune small entries, optional diagonal elements, and keep at most top-`max_keep` entries per row.
-
-        Useful for sparsifying dense k-NN similarity graphs or Markov transition
-        matrices before community detection.
+        """Prune small entries, optional diagonal elements, and keep at most top-`max_keep` entries per row.
 
         Args:
             threshold: Minimum magnitude required to retain an entry.
-            max_keep: Maximum number of largest-magnitude entries kept per row (`0` keeps
+            max_keep: Maximum number of largest-magnitude entries kept per row (0 keeps
                 all entries passing `threshold`).
             drop_diagonal: When `True`, discard all diagonal entries `row == col`.
 
@@ -643,13 +646,11 @@ class CSRMatrix(Struct):
         r"""Aggregate a square `(N, N)` matrix into a `(n_groups, n_groups)` quotient matrix $P^\top A P$.
 
         Sums weights across all entries $(u, v)$ sharing super-node labels
-        $(\text{row\_labels}[u], \text{row\_labels}[v])$ in a single pass of
-        $O(N + G + \text{nnz})$ time, where $G = \text{n\_groups}$. Used in multi-level
-        graph coarsening and collapsing gene-level graphs into operon or cluster networks.
+        $(\text{row\_labels}[u], \text{row\_labels}[v])$ in $O(N + G + \text{nnz})$ time,
+        where $G = \text{n\_groups}$.
 
         Args:
-            row_labels: 1D `int32` group assignment array of length `n_rows` with values
-                in `[0, n_groups - 1]`.
+            row_labels: Group assignment array of length `n_rows` with values in $[0, G)$.
             n_groups: Number of super-nodes $G$ in the coarsened square matrix.
 
         Returns:
@@ -670,38 +671,33 @@ class CSRMatrix(Struct):
     def connected_components(self, min_weight: float = 0.0) -> tuple[Types.Int32Array, int]:
         r"""Compute weakly connected components of a square adjacency matrix in $O(N + \text{nnz})$ time.
 
-        Treats any edge $(u, v)$ with weight strictly above `min_weight` (or $\ge$ when
-        `min_weight == 0.0` and positive) as undirected connectivity and labels components
-        contiguously from `0`.
+        Treats any edge $(u, v)$ with weight strictly above `min_weight` (or positive when
+        `min_weight == 0.0`) as undirected connectivity and labels components contiguously
+        from 0.
 
         Args:
             min_weight: Minimum edge weight threshold for connectivity.
 
         Returns:
-            Tuple `(labels, n_components)` where `labels` is a 1D `int32` array of length
-            `n_rows` and `n_components` is the count of distinct connected components.
+            Tuple `(labels, n_components)` where `labels` has length `n_rows` and
+            `n_components` is the count of distinct connected components.
         """
         return NativeSparse.csr_connected_components(self, float(min_weight))
 
     def strongly_connected_components(self, min_weight: float = 0.0) -> tuple[Types.Int32Array, int]:
-        r"""Compute strongly connected components (SCCs) of a square directed CSR adjacency matrix in $O(N + \text{nnz})$ time.
+        r"""Compute [strongly connected components](https://en.wikipedia.org/wiki/Strongly_connected_component) (SCCs) of a square directed [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) matrix in $O(N + \text{nnz})$ time.
 
-        Uses iterative (non-recursive) Tarjan depth-first search over directed entries
-        $A_{uv} > \text{min\_weight}$ and orders component identifiers in forward topological
-        order of the condensation DAG, so every active directed edge $(u \to v)$ satisfies
-        $\text{labels}[u] \le \text{labels}[v]$.
-
-        In bacterial genomics, Tarjan SCCs isolate directed feedback cycles inside metabolic
-        reaction networks, resolve bidirectional repeat tangles in assembly graphs, and
-        order upstream-to-downstream regulatory cascades.
+        Uses iterative [Tarjan's algorithm](https://en.wikipedia.org/wiki/Tarjan%27s_strongly_connected_components_algorithm)
+        over directed entries $A_{uv} > \text{min\_weight}$ and orders component IDs in
+        forward topological order of the condensation DAG, so every active directed edge
+        $(u \to v)$ satisfies $\text{labels}[u] \le \text{labels}[v]$.
 
         Args:
-            min_weight: Strict lower bound on directed edge weights included in traversal
-                (default `0.0`).
+            min_weight: Strict lower bound on directed edge weights included in traversal.
 
         Returns:
-            Tuple `(labels, n_components)` where `labels` is a 1D `int32` array of length
-            `n_rows` in `[0, n_components)` and `n_components` is the number of SCCs.
+            Tuple `(labels, n_components)` where `labels` has length `n_rows` with entries
+            in $[0, \text{n\_components})$ and `n_components` is the number of SCCs.
 
         Raises:
             ValueError: If this matrix is not square (`n_rows != n_cols`).
@@ -729,31 +725,32 @@ class CSRMatrix(Struct):
         max_hops: int | None = None,
         unweighted: bool = False,
     ) -> tuple[Types.Float64Array, Types.Int32Array, Types.Int32Array]:
-        r"""Compute single- or multi-source shortest paths on a square directed CSR matrix.
+        r"""Compute single- or multi-source shortest paths on a square directed [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) matrix.
 
-        Executes level-ordered breadth-first search in $O(N + \text{nnz})$ time when
-        `unweighted=True`, or binary-heap Dijkstra's algorithm in
+        Executes level-ordered [breadth-first search](https://en.wikipedia.org/wiki/Breadth-first_search)
+        (BFS) in $O(N + \text{nnz})$ time when `unweighted=True`, or binary-heap
+        [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm) in
         $O((N + \text{nnz}) \log N)$ time over non-negative edge weights $A_{uv} \ge 0$
         when `unweighted=False`. Multi-source ties break deterministically by smallest
         source vertex index.
 
         Args:
             sources: Single 0-based source vertex index or sequence/array of source indices.
-            max_cost: Maximum cumulative path cost to explore (default `inf`).
+            max_cost: Maximum cumulative path cost to explore.
             max_hops: Optional maximum edge-hop budget (`None` disables the hop limit;
-                `0` retains only the source vertices).
-            unweighted: If `True`, treat every stored entry as unit cost `1.0` and run
+                0 retains only the source vertices).
+            unweighted: If `True`, treat every stored entry as unit cost and run
                 linear-time BFS.
 
         Returns:
             Tuple `(distances, predecessors, roots)` of length-`n_rows` arrays:
-            `distances` (`float64`, `inf` if unreachable), `predecessors` (`int32`, `-1`
-            for sources and unreachable vertices), and `roots` (`int32`, winning source
-            vertex index or `-1` if unreachable).
+            `distances` (infinity if unreachable), `predecessors` (-1 for sources and
+            unreachable vertices), and `roots` (winning source vertex index or -1 if
+            unreachable).
 
         Raises:
             ValueError: If this matrix is not square, `max_hops < 0`, any source index is
-                out of bounds, or `unweighted=False` encounters negative or `NaN` weights.
+                out of bounds, or `unweighted=False` encounters negative or NaN weights.
 
         Examples:
             ```python
@@ -785,22 +782,21 @@ class CSRMatrix(Struct):
         )
 
     def max_weight_matching(self, *, max_cardinality: bool = False) -> tuple[Types.Int32Array, Types.Int32Array, float]:
-        r"""Solve exact 1-to-1 maximum-weight bipartite matching via Dijkstra with Johnson dual potentials.
+        r"""Solve exact 1-to-1 maximum-weight bipartite matching via [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm) with Johnson dual potentials.
 
-        Finds an injective pairing $M \subseteq \{0, \dots, n_{\text{rows}}-1\} \times
-        \{0, \dots, n_{\text{cols}}-1\}$ maximizing $\sum_{(r, c) \in M} A_{rc}$, used
-        internally by [`SparseFAQ`][baclib.graph.matching.SparseFAQ] for Linear Assignment
-        Projections (LAP) and directly for 1-to-1 ortholog or locus pairing across two
-        genomes. Runs in $O(\min(M, N) \cdot (\text{nnz} + (M + N) \log(M + N)))$ time.
+        Finds an injective pairing maximizing $\sum_{(r, c) \in M} A_{rc}$ for the
+        [Linear assignment problem](https://en.wikipedia.org/wiki/Assignment_problem)
+        (LAP) in $O(\min(M, N) \cdot (\text{nnz} + (M + N) \log(M + N)))$ time, used by
+        [`SparseFAQ`][baclib.graph.matching.SparseFAQ] and for 1-to-1 ortholog pairing.
 
         Args:
-            max_cardinality: When `False` (default), matches only positive-weight edges
-                ($A_{rc} > 0$) maximizing total weight. When `True`, maximizes matching
-                cardinality first across all finite stored edges and total weight second.
+            max_cardinality: When `False`, match only positive-weight edges ($A_{rc} > 0$)
+                maximizing total weight; when `True`, maximize cardinality first across
+                all finite stored edges and total weight second.
 
         Returns:
-            Tuple `(row_indices, col_indices, total_weight)` with `int32` matched index
-            arrays sorted ascending by `row_indices` and `float` objective sum.
+            Tuple `(row_indices, col_indices, total_weight)` with matched index arrays
+            sorted ascending by `row_indices` and total objective weight.
 
         Examples:
             ```python
@@ -905,7 +901,7 @@ class CSRMatrix(Struct):
 
 # 2. Monomorphized Rust GraphBLAS Semiring Namespaces ------------------------------------------------------------------
 class Semiring:
-    r"""Abstract GraphBLAS algebraic semiring $(\oplus, \otimes, 0_\oplus, 1_\otimes)$ backed by parallel Rust kernels.
+    r"""Abstract [GraphBLAS](https://graphblas.org/) algebraic [semiring](https://en.wikipedia.org/wiki/Semiring) $(\oplus, \otimes, 0_\oplus, 1_\otimes)$ backed by parallel [Rust](https://www.rust-lang.org/) kernels.
 
     Subclasses replace ordinary addition and multiplication with domain-specific binary
     operators so sparse matrix operations ([`spmv`][baclib.math.sparse.Semiring.spmv],
@@ -919,8 +915,8 @@ class Semiring:
         ONE: Multiplicative identity $1_\otimes$.
 
     References:
-        Kepner, J., et al. (2016). Mathematical foundations of the GraphBLAS. *IEEE High
-        Performance Extreme Computing Conference (HPEC)*, 1–9.
+        - Kepner, J., et al. (2016). Mathematical foundations of the GraphBLAS. *IEEE High
+          Performance Extreme Computing Conference (HPEC)*, 1-9.
     """
 
     ZERO: ClassVar[float] = 0.0
@@ -960,19 +956,21 @@ class Semiring:
         r"""Compute semiring sparse matrix-vector product $y_i = y_{i,\text{init}} \oplus \bigoplus_j (A_{ij} \otimes x_j)$.
 
         Runs in $O(\text{nnz}(A))$ time in parallel, with optional structural row masking
-        to skip already-settled vertices during Bellman–Ford or frontier BFS iterations.
+        to skip settled vertices during
+        [Bellman-Ford](https://en.wikipedia.org/wiki/Bellman%E2%80%93Ford_algorithm) or
+        frontier [BFS](https://en.wikipedia.org/wiki/Breadth-first_search) iterations.
 
         Args:
             a: Sparse matrix of shape `(M, N)`.
-            x: Dense 1D vector of length `N`.
-            mask: Optional 1D boolean array of length `M` selecting active output rows.
+            x: Dense vector of length `N`.
+            mask: Optional boolean mask of length `M` selecting active output rows.
             complement_mask: When `True`, invert `mask` (update rows where `mask` is
                 `False`).
-            init: Optional initial accumulator vector of length `M` (defaults to
-                `cls.ZERO`).
+            init: Optional initial accumulator vector of length `M` (filled with
+                `cls.ZERO` when `None`).
 
         Returns:
-            1D `float64` result vector of length `M`.
+            Result vector of length `M`.
 
         Raises:
             ValueError: If `x`, `mask`, or `init` dimensions do not match `a`.
@@ -1004,14 +1002,14 @@ class Semiring:
 
         Runs in $O(\text{nnz}(A) \cdot K)$ time across rows in parallel for an
         `(N, K)` dense matrix `b`, useful for multi-source shortest-path relaxation or
-        GNN message passing over graph batches.
+        message passing over graph batches.
 
         Args:
             a: Sparse matrix of shape `(M, N)`.
-            b: Dense 2D `float64` matrix of shape `(N, K)`.
+            b: Dense 2D matrix of shape `(N, K)`.
 
         Returns:
-            Dense 2D `float64` matrix of shape `(M, K)`.
+            Dense 2D matrix of shape `(M, K)`.
 
         Raises:
             ValueError: If `b` is not 2D or `a.n_cols != b.shape[0]`.
@@ -1035,8 +1033,8 @@ class Semiring:
     ) -> CSRMatrix:
         r"""Compute semiring sparse matrix-matrix product $C_{ij} = \bigoplus_k (A_{ik} \otimes B_{kj})$.
 
-        Executes parallel Gustavson SpGEMM with optional fused structural masking (e.g.,
-        restricting output to candidate edges or excluding already-visited edges) and
+        Executes parallel Gustavson SpGEMM with optional fused structural masking (for
+        example, restricting output to candidate edges or excluding visited edges) and
         in-flight row pruning to bound intermediate fill-in.
 
         Args:
@@ -1045,7 +1043,7 @@ class Semiring:
             mask: Optional `(M, N)` structural mask restricting written positions.
             complement_mask: When `True`, write only entries absent from `mask`.
             threshold: Minimum value threshold for keeping computed entries.
-            max_keep: Maximum entries kept per output row (`0` keeps all).
+            max_keep: Maximum entries kept per output row (0 keeps all).
             drop_diagonal: When `True`, omit diagonal entries `i == j`.
 
         Returns:
@@ -1088,7 +1086,7 @@ class PlusTimes(Semiring):
 
 @final
 class MinPlus(Semiring):
-    r"""Tropical min-plus semiring $(\mathbb{R} \cup \{+\infty\}, \min, +, +\infty, 0)$ for shortest paths."""
+    r"""[Tropical](https://en.wikipedia.org/wiki/Tropical_semiring) min-plus semiring $(\mathbb{R} \cup \{+\infty\}, \min, +, +\infty, 0)$ for shortest paths."""
 
     ZERO: ClassVar[float] = np.inf
     ONE: ClassVar[float] = 0.0
@@ -1097,7 +1095,7 @@ class MinPlus(Semiring):
 
 @final
 class MaxPlus(Semiring):
-    r"""Tropical max-plus semiring $(\mathbb{R} \cup \{-\infty\}, \max, +, -\infty, 0)$ for longest and Viterbi paths."""
+    r"""[Tropical](https://en.wikipedia.org/wiki/Tropical_semiring) max-plus semiring $(\mathbb{R} \cup \{-\infty\}, \max, +, -\infty, 0)$ for longest and Viterbi paths."""
 
     ZERO: ClassVar[float] = -np.inf
     ONE: ClassVar[float] = 0.0
@@ -1111,20 +1109,20 @@ class MaxPlus(Semiring):
 
         Evaluates topological dynamic programming over vertex weights $w_v$ and edge
         weights $A_{uv}$, maximizing $\sum_{v \in P} w_v + \sum_{(u, v) \in P} A_{uv}$
-        in $O(V + E)$ time, used for gene-calling ORF chaining, synteny block chaining,
-        and critical-path scoring in assembly DAGs.
+        in $O(V + E)$ time (for example, ORF chaining, synteny block chaining, or
+        critical-path scoring in assembly DAGs).
 
         Args:
             dag: Square `(V, V)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] representing
                 a directed acyclic graph with edge weights in `values`.
-            node_weights: 1D `float64` vertex score vector of length `V`.
-            source: Starting vertex index in `[0, V - 1]`.
-            sink: Terminal vertex index in `[0, V - 1]`.
+            node_weights: Vertex score vector of length `V`.
+            source: Starting vertex index in $[0, V)$.
+            sink: Terminal vertex index in $[0, V)$.
 
         Returns:
-            Tuple `(path, best_score)` containing the `int32` vertex sequence from
-            `source` to `sink` (empty if unreachable) and the total `float` path score
-            (`-inf` if unreachable or out of bounds).
+            Tuple `(path, best_score)` containing the vertex sequence from `source` to
+            `sink` (empty if unreachable) and the total path score (negative infinity if
+            unreachable or out of bounds).
 
         Examples:
             ```python
@@ -1172,17 +1170,17 @@ class PairHitsBase:
 
     @property
     def query_indices(self) -> Types.UInt32Array:
-        r"""1D `uint32` 0-based query record index per hit."""
+        """0-based query record index per hit."""
         raise NotImplementedError
 
     @property
     def target_indices(self) -> Types.UInt32Array:
-        r"""1D `uint32` 0-based target record index per hit."""
+        """0-based target record index per hit."""
         raise NotImplementedError
 
     @property
     def scores(self) -> np.ndarray[Any, Any]:
-        r"""1D numeric score array per hit (`int32`, `uint32`, `float32`, or `float64`)."""
+        """Numeric score per hit."""
         raise NotImplementedError
 
     def __len__(self) -> int:
@@ -1241,20 +1239,20 @@ class PairHitsBase:
         symmetric: bool = False,
         dup_op: CSRMatrix.DupOp = "max",
     ) -> CSRMatrix:
-        r"""Assemble pairwise hit scores into a `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
+        """Assemble pairwise hit scores into a `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
 
         Converts relational query-to-target hits into a sorted sparse similarity or adjacency
-        matrix suitable for graph clustering (`LeidenClusterer`, `MarkovClusterer`,
+        matrix for graph clustering (`LeidenClusterer`, `MarkovClusterer`,
         `GreedyCoverClusterer`) or sparse matrix algebra.
 
         Args:
             n_queries: Optional row count (inferred as `max(query_indices) + 1` when `None`).
-            n_targets: Optional column count (defaults to `n_queries` when `n_queries` is given
-                or `symmetric=True`, otherwise `max(target_indices) + 1`).
-            values: Optional 1D numeric edge weights aligned with `self` (defaults to `self.scores`).
+            n_targets: Optional column count (inferred from `n_queries` when `n_queries` is
+                given or `symmetric=True`, otherwise `max(target_indices) + 1`, when `None`).
+            values: Optional edge weights aligned with `self` (`self.scores` when `None`).
             symmetric: When `True`, mirror off-diagonal `(i, j)` entries to `(j, i)` (requires a
                 square output shape).
-            dup_op: Duplicate `(query_index, target_index)` coalescing rule (`"max"` or `"sum"`).
+            dup_op: Duplicate `(query_index, target_index)` coalescing rule.
 
         Returns:
             Sorted `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].

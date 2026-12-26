@@ -1,28 +1,28 @@
-r"""Zero-dependency DLPack and NamedTuple PyTree bridge for JAX, PyTorch, and Apple MLX.
+r"""Zero-dependency [DLPack](https://dmlc.github.io/dlpack/latest/) and `NamedTuple` [PyTree](https://docs.jax.dev/en/latest/pytrees.html) bridge for [JAX](https://docs.jax.dev/), [PyTorch](https://pytorch.org/), and [Apple MLX](https://ml-explore.github.io/mlx/).
 
 Moves immutable [`Struct`][baclib.struct.Struct], [`Batch`][baclib.struct.Batch], and
 [`RaggedBatch`][baclib.struct.RaggedBatch] containers across the CPU/accelerator boundary without
-requiring `jax`, `torch`, or `mlx` as runtime dependencies of `baclib`:
+requiring JAX, PyTorch, or MLX as runtime dependencies of baclib:
 
 - **Cached `NamedTuple` PyTrees**: [`Tensors.tuple_type`][baclib.tensor.Tensors.tuple_type]
-  synthesizes a lightweight `NamedTuple` mirror over every `init=True` field of a `Struct` (skipping
-  private `init=False` runtime caches). JAX (`@jax.jit`, `@jax.vmap`, `jax.tree.map`) and PyTorch
-  (`torch.compile`, `DataLoader`) recognize `NamedTuple` subclasses natively as PyTrees while
-  preserving identical dot-attribute access (`batch.starts`, `batch.intervals.starts`) and exposing
-  `._asdict()` when mapping into `mlx.utils.tree_map`.
+  synthesizes a `NamedTuple` mirror over every `init=True` field of a `Struct` (skipping `init=False`
+  runtime caches). JAX (`@jax.jit`, `@jax.vmap`, `jax.tree.map`) and PyTorch (`torch.compile`,
+  `DataLoader`) recognize `NamedTuple` subclasses natively as PyTrees while preserving dot-attribute
+  access (`batch.starts`, `batch.intervals.starts`) and `._asdict()` for `mlx.utils.tree_map`.
 - **Zero-copy CPU DLPack ingestion**: [`Tensors.to_numpy`][baclib.tensor.Tensors.to_numpy] uses
-  NumPy's built-in `np.from_dlpack` when a tensor resides on CPU (`kDLCPU`, device type `1`),
-  sharing read-only memory directly with `Struct`, and falls back automatically to host transfer
-  for CUDA, MPS, TPU, and autograd tensors.
-- **Compute-ready lossless dtype bridging**:
-  - Fixed-width `|S_k` byte columns (`Types.BytesArray`) view zero-copy as `(*shape, k)` `uint8`
-    arrays on export and reverse losslessly on import.
-  - Under 32-bit JAX (`jax_enable_x64=False`), `uint64` columns (such as 64-bit k-mer hashes) view
-    zero-copy as `(*shape, 2)` `uint32` little-endian words instead of silently truncating.
-  - For PyTorch, `uint16` widens to `int32`, `uint32` widens to `int64` (`torch.long` index-ready),
-    and `uint64` bit-preserves via `.view(np.int64)`.
-  - For Apple MLX on Metal GPU, `float64` downcasts to `float32` (while `device="cpu"` retains
-    `float64`).
+  [NumPy](https://numpy.org/)'s `np.from_dlpack` when a tensor resides on CPU (kDLCPU, device type
+  1), sharing read-only memory directly with `Struct`, and falls back to host transfer for CUDA,
+  MPS, TPU, and autograd tensors.
+- **Lossless dtype bridging**:
+  - Fixed-width byte columns (`Types.BytesArray`, width $k$) view zero-copy as `(*shape, k)`
+    unsigned 8-bit arrays on export and reverse losslessly on import.
+  - Under 32-bit JAX (`jax_enable_x64=False`), unsigned 64-bit columns (such as 64-bit k-mer
+    hashes) view zero-copy as `(*shape, 2)` unsigned 32-bit little-endian words instead of
+    truncating.
+  - For PyTorch, unsigned 16-bit widens to signed 32-bit, unsigned 32-bit widens to signed 64-bit
+    (`torch.long` index-ready), and unsigned 64-bit bit-preserves via `.view(np.int64)`.
+  - For Apple MLX on Metal GPU, 64-bit floats downcast to 32-bit floats (`device="cpu"` retains
+    64-bit floats).
 
 Examples:
     Inspect the synthesized `NamedTuple` PyTree type and round-trip an `Intervals` batch without
@@ -57,7 +57,7 @@ import numpy as np
 
 @final
 class Tensors:
-    r"""Static namespace bridging `Struct` / `Batch` containers with JAX, PyTorch, and Apple MLX."""
+    r"""Static namespace bridging `Struct` and `Batch` containers with [JAX](https://docs.jax.dev/), [PyTorch](https://pytorch.org/), and [Apple MLX](https://ml-explore.github.io/mlx/)."""
 
     _TUPLE_CACHE: ClassVar[dict[type[Any], type[Any]]] = {}
 
@@ -67,7 +67,7 @@ class Tensors:
 
     @classmethod
     def tuple_type(cls, struct_cls: type[Any]) -> type[Any]:
-        r"""Return (and cache) a `NamedTuple` PyTree class mirroring the `init=True` fields of `struct_cls`.
+        r"""Return (and cache) a `NamedTuple` [PyTree](https://docs.jax.dev/en/latest/pytrees.html) class mirroring `init=True` fields of `struct_cls`.
 
         Args:
             struct_cls: Concrete `Struct`, `Batch`, or `RaggedBatch` subclass.
@@ -86,7 +86,7 @@ class Tensors:
 
     @staticmethod
     def is_tensor_like(val: Any) -> bool:
-        r"""Return `True` if `val` is a non-NumPy tensor or array exposing DLPack, `__array__`, or `.detach().cpu()`."""
+        r"""Return `True` if `val` is a non-[NumPy](https://numpy.org/) tensor or array exposing [DLPack](https://dmlc.github.io/dlpack/latest/), `__array__`, or `.detach().cpu()`."""
         if isinstance(val, np.ndarray):
             return False
         return (
@@ -97,11 +97,11 @@ class Tensors:
 
     @staticmethod
     def to_numpy(val: Any) -> np.ndarray[Any, Any]:
-        r"""Convert a JAX, PyTorch, MLX, CuPy, or DLPack tensor into a CPU `np.ndarray`.
+        r"""Convert a [JAX](https://docs.jax.dev/), [PyTorch](https://pytorch.org/), [MLX](https://ml-explore.github.io/mlx/), [CuPy](https://cupy.dev/), or [DLPack](https://dmlc.github.io/dlpack/latest/) tensor into a CPU [NumPy](https://numpy.org/) array.
 
-        Uses `np.from_dlpack` for zero-copy CPU buffer sharing whenever `val` exposes a `kDLCPU`
-        DLPack capsule, falling back cleanly to device-to-host transfer for GPU, TPU, MPS, and
-        autograd tensors without importing any external ML library.
+        Uses `np.from_dlpack` for zero-copy CPU buffer sharing whenever `val` exposes a kDLCPU
+        DLPack capsule, falling back to device-to-host transfer for GPU, TPU, MPS, and autograd
+        tensors without importing any external ML library.
 
         Args:
             val: Tensor, array, or array-like object to materialize on CPU.
@@ -163,7 +163,7 @@ class Tensors:
 
     @classmethod
     def coerce_input(cls, val: Any, allowed: tuple[np.dtype[Any], ...], ndim: int) -> Any:
-        r"""Convert a tensor/DLPack input to CPU NumPy and reverse lossless bridge dtype encodings."""
+        r"""Convert a tensor or [DLPack](https://dmlc.github.io/dlpack/latest/) input to CPU [NumPy](https://numpy.org/) and reverse lossless bridge dtype encodings."""
         if cls.is_tensor_like(val):
             val = cls.to_numpy(val)
         if not isinstance(val, np.ndarray):
@@ -224,11 +224,11 @@ class Tensors:
 
     @classmethod
     def to_jax(cls, obj: Any, *, device: Any = None) -> Any:
-        r"""Export a `Struct` or `Batch` to a cached `NamedTuple` PyTree of `jax.Array` leaves.
+        r"""Export a `Struct` or `Batch` to a cached `NamedTuple` [PyTree](https://docs.jax.dev/en/latest/pytrees.html) of [JAX](https://docs.jax.dev/) arrays.
 
-        Views `|S_k` byte columns as `(*shape, k)` `uint8` arrays and, when `jax_enable_x64` is
-        disabled, views `uint64` columns as `(*shape, 2)` `uint32` little-endian pairs to prevent
-        silent 32-bit hash truncation.
+        Views fixed-width byte columns of width $k$ as `(*shape, k)` unsigned 8-bit arrays and,
+        when `jax_enable_x64` is disabled, views unsigned 64-bit columns as `(*shape, 2)` unsigned
+        32-bit little-endian pairs to prevent 32-bit hash truncation.
 
         Args:
             obj: Immutable `Struct`, `Batch`, or `RaggedBatch` instance to export.
@@ -238,7 +238,7 @@ class Tensors:
             Cached `NamedTuple` PyTree containing `jax.Array` leaves.
 
         Raises:
-            ModuleNotFoundError: If `jax` is not installed.
+            ModuleNotFoundError: If JAX is not installed.
         """
         jax = cls._import_backend("jax", "to_jax", "jax")
         x64 = bool(getattr(getattr(jax, "config", None), "jax_enable_x64", False))
@@ -252,10 +252,11 @@ class Tensors:
 
     @classmethod
     def to_torch(cls, obj: Any, *, device: Any = None) -> Any:
-        r"""Export a `Struct` or `Batch` to a cached `NamedTuple` PyTree of `torch.Tensor` leaves.
+        r"""Export a `Struct` or `Batch` to a cached `NamedTuple` PyTree of [PyTorch](https://pytorch.org/) tensors.
 
-        Widens `uint16` to `int32`, `uint32` to `int64` (ready for PyTorch indexing and gather ops),
-        bit-preserves `uint64` as `int64`, and avoids non-writable NumPy buffer warnings.
+        Widens unsigned 16-bit to signed 32-bit and unsigned 32-bit to signed 64-bit (for PyTorch
+        indexing and gather ops), bit-preserves unsigned 64-bit as signed 64-bit, and avoids
+        non-writable [NumPy](https://numpy.org/) buffer warnings.
 
         Args:
             obj: Immutable `Struct`, `Batch`, or `RaggedBatch` instance to export.
@@ -265,7 +266,7 @@ class Tensors:
             Cached `NamedTuple` PyTree containing `torch.Tensor` leaves.
 
         Raises:
-            ModuleNotFoundError: If `torch` is not installed.
+            ModuleNotFoundError: If PyTorch is not installed.
         """
         torch = cls._import_backend("torch", "to_torch", "torch")
         is_accel = device is not None and str(torch.device(device).type) != "cpu"
@@ -287,11 +288,11 @@ class Tensors:
 
     @classmethod
     def to_mlx(cls, obj: Any, *, device: Any = None) -> Any:
-        r"""Export a `Struct` or `Batch` to a cached `NamedTuple` PyTree of `mlx.core.array` leaves.
+        r"""Export a `Struct` or `Batch` to a cached `NamedTuple` PyTree of [MLX](https://ml-explore.github.io/mlx/) arrays.
 
-        Preserves native `uint8`/`uint16`/`uint32`/`uint64` on Apple Silicon unified memory and
-        downcasts `float64` to `float32` by default for Metal GPU compatibility (pass
-        `device="cpu"` or `device=mx.cpu` to preserve `float64`).
+        Preserves native unsigned integer widths on Apple Silicon unified memory and downcasts
+        64-bit floats to 32-bit floats by default for Metal GPU compatibility (pass `device="cpu"`
+        or `device=mx.cpu` to preserve 64-bit floats).
 
         Args:
             obj: Immutable `Struct`, `Batch`, or `RaggedBatch` instance to export.
@@ -301,7 +302,7 @@ class Tensors:
             Cached `NamedTuple` PyTree containing `mlx.core.array` leaves.
 
         Raises:
-            ModuleNotFoundError: If `mlx` is not installed.
+            ModuleNotFoundError: If MLX is not installed.
         """
         mx = cls._import_backend("mlx.core", "to_mlx", "mlx")
         keep_f64 = device is not None and ("cpu" in str(device).lower())
@@ -370,14 +371,16 @@ class Tensors:
     def from_tensors(cls, struct_cls: type[Any], tree: Any) -> Any:
         r"""Reconstruct a `Struct` or `Batch` of type `struct_cls` from a `NamedTuple` or `Mapping` of tensors.
 
-        Accepts JAX, PyTorch, MLX, CuPy, DLPack, or NumPy leaf tensors without importing any
-        external ML framework, reversing `|S_k`, 64-bit hash, and unsigned integer mappings
-        automatically via `Struct._normalize_array`.
+        Accepts [JAX](https://docs.jax.dev/), [PyTorch](https://pytorch.org/),
+        [MLX](https://ml-explore.github.io/mlx/), [CuPy](https://cupy.dev/),
+        [DLPack](https://dmlc.github.io/dlpack/latest/), or [NumPy](https://numpy.org/) leaf
+        tensors without importing external ML frameworks, reversing fixed-width byte, 64-bit hash,
+        and unsigned integer mappings via `Struct._normalize_array`.
 
         Args:
             struct_cls: Target `Struct`, `Batch`, or `RaggedBatch` subclass.
-            tree: `NamedTuple` produced by `to_jax`/`to_torch`/`to_mlx`, a `Mapping[str, Any]`
-                keyed by field name, or an existing `struct_cls` instance.
+            tree: `NamedTuple` produced by `to_jax`, `to_torch`, or `to_mlx`, a `Mapping` keyed by
+                field name, or an existing `struct_cls` instance.
 
         Returns:
             Reconstructed immutable `struct_cls` instance with locked CPU NumPy buffers.

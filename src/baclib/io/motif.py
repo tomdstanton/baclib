@@ -1,20 +1,21 @@
-r"""`MEME` (minimal / v4 / v5) and `TRANSFAC` / JASPAR-TRANSFAC motif matrix I/O for `Motifs`.
+r"""[MEME](https://meme-suite.org/) (minimal/v4/v5) and [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) / [JASPAR](https://jaspar.elixir.no/) motif matrix I/O for `Motifs`.
 
-Position-specific probability matrices (PPMs) and position frequency matrices (PFMs) model
-conserved sequence motifs in microbial genomics such as transcription factor binding sites
-(e.g., LexA, Fur, Crp boxes), sigma-factor promoters, and ribosome binding sites.
+[Position-specific probability matrices](https://en.wikipedia.org/wiki/Position_weight_matrix)
+(PPMs) and position frequency matrices (PFMs) model conserved sequence motifs in microbial
+genomics such as transcription factor binding sites (LexA, Fur, Crp boxes), sigma-factor
+promoters, and ribosome binding sites.
 
 Supported formats & probability conventions:
     - **MEME ([`MemeReader`][baclib.io.motif.MemeReader] / [`MemeWriter`][baclib.io.motif.MemeWriter])**:
       Parses minimal, v4, and v5 MEME files (`ALPHABET`, `Background letter frequencies`,
-      `MOTIF`, `letter-probability matrix:`) in Rust and serializes MEME v5 matrices with
-      optional `strands: + -` declaration (`both_strands=True`).
+      `MOTIF`, `letter-probability matrix:`) in [Rust](https://www.rust-lang.org/) and
+      serializes MEME v5 matrices with optional `strands: + -` declaration (`both_strands=True`).
     - **TRANSFAC / JASPAR-TRANSFAC ([`TransfacReader`][baclib.io.motif.TransfacReader] /
       [`TransfacWriter`][baclib.io.motif.TransfacWriter])**: Parses `//`-delimited `AC`,
       `ID`, `NA`, and `P0`/`PO` count or frequency tables (including JASPAR exports in
       TRANSFAC format), row-normalizing counts with an optional additive `pseudocount` into
       [`Motifs`][baclib.seq.motifs.Motifs] probability (`probs`) and log-odds (`log_odds`)
-      tables, and serializing probabilities back as scaled count tables (`scale=100.0`).
+      tables, and serializing probabilities back as scaled count tables via `scale`.
 
 Examples:
     Round-trip a 3 bp DNA binding motif through both MEME v5 and TRANSFAC formats:
@@ -42,7 +43,7 @@ Examples:
 
 from collections.abc import Buffer, Iterable, Iterator
 from io import BufferedIOBase, RawIOBase
-from typing import IO, Any, ClassVar
+from typing import IO, Any, ClassVar, cast
 
 import numpy as np
 
@@ -53,7 +54,7 @@ from baclib.seq.motifs import Motif, Motifs
 
 
 class _BaseMotifIO:
-    r"""Shared `BlMotifsParseResult` unpacker for `MemeReader` and `TransfacReader`."""
+    r"""Shared motif parse-result unpacker for `MemeReader` and `TransfacReader`."""
 
     __slots__ = ()
 
@@ -80,7 +81,7 @@ class _BaseMotifIO:
 
 
 class MemeReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
-    r"""Rust-accelerated `MEME` (minimal / v4 / v5) position-probability motif reader.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [MEME](https://meme-suite.org/) (minimal/v4/v5) [position weight matrix](https://en.wikipedia.org/wiki/Position_weight_matrix) reader.
 
     Parses MEME alphabet headers, background letter frequencies, and `MOTIF` /
     `letter-probability matrix:` blocks directly into [`Motifs`][baclib.seq.motifs.Motifs],
@@ -118,12 +119,12 @@ class MemeReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
         pseudocount: float = 0.0,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        r"""Initialize the stateful MEME motif stream reader.
+        r"""Initialize the stateful [MEME](https://meme-suite.org/) motif stream reader.
 
         Args:
             handle: Open binary stream yielding uncompressed MEME bytes.
             pseudocount: Non-negative additive pseudocount blended into each probability row
-                before renormalization and log-odds calculation (`0.0` preserves raw matrix
+                before renormalization and log-odds calculation (0.0 preserves raw matrix
                 probabilities).
             chunk_size: Read buffer size in bytes for streaming chunk reads.
         """
@@ -132,7 +133,7 @@ class MemeReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes match MEME header or matrix syntax.
+        r"""Check whether leading uncompressed bytes match [MEME](https://meme-suite.org/) header or matrix syntax.
 
         Args:
             peek: Leading uncompressed byte slice sampled from the input stream.
@@ -154,16 +155,16 @@ class MemeReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
         pseudocount: float = 0.0,
         limit: int | None = None,
     ) -> Motifs:
-        r"""Parse an in-memory `MEME` byte buffer into a `Motifs` batch.
+        r"""Parse an in-memory [MEME](https://meme-suite.org/) byte buffer into a `Motifs` batch.
 
         Args:
             raw: Uncompressed MEME minimal/v4/v5 byte buffer.
             pseudocount: Additive pseudocount added to motif rows prior to normalization.
-            limit: Maximum number of motifs to parse, or `None` to parse all motifs.
+            limit: Maximum number of motifs to parse (`None` parses all motifs).
 
         Returns:
-            Contiguous [`Motifs`][baclib.seq.motifs.Motifs] Structure-of-Arrays batch with
-            normalized probabilities, log-odds matrices, and background frequencies.
+            Contiguous [`Motifs`][baclib.seq.motifs.Motifs] batch with normalized
+            probabilities, log-odds matrices, and background frequencies.
 
         Raises:
             ValueError: If `raw` contains malformed MEME header or matrix data.
@@ -193,10 +194,10 @@ class MemeReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
         return cls._pack_motifs(unpacked, fmt_name="MEME")
 
     def load(self, limit: int | None = None) -> Motifs:
-        r"""Load the `MEME` stream into a contiguous `Motifs` batch.
+        r"""Load the [MEME](https://meme-suite.org/) stream into a contiguous `Motifs` batch.
 
         Args:
-            limit: Maximum number of motifs to load, or `None` to load all motifs.
+            limit: Maximum number of motifs to load (`None` loads all motifs).
 
         Returns:
             Contiguous [`Motifs`][baclib.seq.motifs.Motifs] batch.
@@ -215,7 +216,7 @@ class MemeReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
 
 
 class MemeWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
-    r"""Rust-accelerated `MEME` v5 motif serializer.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [MEME](https://meme-suite.org/) v5 motif serializer.
 
     Formats [`Motifs`][baclib.seq.motifs.Motifs] (or scalar [`Motif`][baclib.seq.motifs.Motif]
     views) into standard MEME version 5 text including `ALPHABET`, `strands` (for DNA motifs
@@ -248,12 +249,12 @@ class MemeWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
         *,
         both_strands: bool = True,
     ) -> None:
-        r"""Initialize the stateful MEME v5 stream writer.
+        r"""Initialize the stateful [MEME](https://meme-suite.org/) v5 stream writer.
 
         Args:
             handle: Open writable binary stream for formatted MEME v5 output.
-            both_strands: When `True`, emit `strands: + -` for nucleotide motifs; when `False`,
-                emit single-strand header metadata.
+            both_strands: Emit `strands: + -` for nucleotide motifs; when `False`, emit
+                single-strand header metadata.
         """
         super().__init__(handle)
         self._both_strands = bool(both_strands)
@@ -272,12 +273,12 @@ class MemeWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
     def _format_scalar(self, item: Motif) -> bytes:
         return self._format_batch(item.to_batch())
 
-    def write(self, data: Motif | Motifs | Iterable[Motif]) -> int:
-        r"""Write one or more motifs as a complete MEME v5 document to the stream.
+    def write(self, data: Motif | Motifs | Iterable[Motif | Motifs]) -> int:
+        r"""Write one or more motifs as a complete [MEME](https://meme-suite.org/) v5 document to the stream.
 
         Args:
             data: [`Motifs`][baclib.seq.motifs.Motifs] batch, single
-                [`Motif`][baclib.seq.motifs.Motif], or iterable of `Motif` views.
+                [`Motif`][baclib.seq.motifs.Motif], or an iterable of them.
 
         Returns:
             Number of bytes written to the underlying binary stream.
@@ -287,16 +288,20 @@ class MemeWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
         elif self._is_scalar(data):
             batch = data.to_batch()
         else:
-            items = list(data)
-            if not items:
+            it = iter(data)
+            first = next(it, None)
+            if first is None:
                 return 0
-            batch = Motifs.from_list(items)
+            if isinstance(first, Motifs):
+                batch = Motifs.concat([first, *(cast(Motifs, c) for c in it)])
+            else:
+                batch = Motifs.from_list([first, *(cast(Motif, m) for m in it)])
         payload = self._format_batch_buffer(batch)
         return self._handle.write(payload) if memoryview(payload).nbytes > 0 else 0
 
 
 class TransfacReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
-    r"""Rust-accelerated `TRANSFAC` / JASPAR-TRANSFAC / `PFM` motif reader.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) / [JASPAR](https://jaspar.elixir.no/) [position frequency matrix](https://en.wikipedia.org/wiki/Position_weight_matrix) reader.
 
     Parses `//`-delimited TRANSFAC matrix blocks (`AC`/`ID`/`NA` metadata and `P0`/`PO`
     position count or frequency rows, including JASPAR exports in TRANSFAC syntax) into
@@ -338,10 +343,12 @@ class TransfacReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
         pseudocount: float = 0.0,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
-        r"""Initialize the stateful TRANSFAC motif stream reader.
+        r"""Initialize the stateful [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) motif stream reader.
 
         Args:
-            handle: Open binary stream yielding uncompressed TRANSFAC / PFM bytes.
+            handle: Open binary stream yielding uncompressed TRANSFAC or
+                [position frequency matrix](https://en.wikipedia.org/wiki/Position_weight_matrix)
+                bytes.
             pseudocount: Non-negative additive pseudocount added to matrix counts before
                 row normalization and log-odds computation.
             chunk_size: Read buffer size in bytes for streaming chunk reads.
@@ -351,15 +358,14 @@ class TransfacReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
-        r"""Check whether leading uncompressed bytes match TRANSFAC matrix block grammar.
+        r"""Check whether leading uncompressed bytes match [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) matrix block grammar.
 
         Args:
             peek: Leading uncompressed byte slice sampled from the input stream.
 
         Returns:
             `True` when `peek` contains recognized two-letter TRANSFAC metadata tags
-            (`TF_TAGS`) alongside a `P0`/`PO` header
-            or numbered matrix rows.
+            (`TF_TAGS`) alongside a `P0`/`PO` header or numbered matrix rows.
         """
         saw_tag = False
         saw_matrix = False
@@ -389,16 +395,16 @@ class TransfacReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
         pseudocount: float = 0.0,
         limit: int | None = None,
     ) -> Motifs:
-        r"""Parse an in-memory `TRANSFAC` byte buffer into a `Motifs` batch.
+        r"""Parse an in-memory [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) byte buffer into a `Motifs` batch.
 
         Args:
-            raw: Uncompressed TRANSFAC or JASPAR-TRANSFAC byte buffer containing one or more
-                `//`-delimited motif blocks.
+            raw: Uncompressed TRANSFAC or [JASPAR](https://jaspar.elixir.no/)-TRANSFAC byte
+                buffer containing one or more `//`-delimited motif blocks.
             pseudocount: Additive pseudocount added to each matrix row before normalization.
-            limit: Maximum number of motifs to parse, or `None` to parse all records.
+            limit: Maximum number of motifs to parse (`None` parses all records).
 
         Returns:
-            Contiguous [`Motifs`][baclib.seq.motifs.Motifs] Structure-of-Arrays batch.
+            Contiguous [`Motifs`][baclib.seq.motifs.Motifs] batch.
 
         Raises:
             ValueError: If `raw` contains malformed TRANSFAC matrix rows or headers.
@@ -442,10 +448,10 @@ class TransfacReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
             yield from self.parse_bytes(tail, pseudocount=self._pseudocount)
 
     def load(self, limit: int | None = None) -> Motifs:
-        r"""Load the `TRANSFAC` stream into a contiguous `Motifs` batch.
+        r"""Load the [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) stream into a contiguous `Motifs` batch.
 
         Args:
-            limit: Maximum number of motifs to load, or `None` to load all motifs.
+            limit: Maximum number of motifs to load (`None` loads all motifs).
 
         Returns:
             Contiguous [`Motifs`][baclib.seq.motifs.Motifs] batch.
@@ -461,11 +467,11 @@ class TransfacReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
 
 
 class TransfacWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
-    r"""Rust-accelerated `TRANSFAC` motif serializer.
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) motif serializer.
 
     Serializes each motif in a [`Motifs`][baclib.seq.motifs.Motifs] batch as a `//`-terminated
     TRANSFAC record (`ID`, `BF`, `P0` header, and 1-based position rows) with probabilities
-    multiplied by `scale` (default `100.0`).
+    multiplied by `scale`.
 
     Examples:
         Serialize a DNA motif as a TRANSFAC table scaled to counts out of 100:
@@ -492,12 +498,12 @@ class TransfacWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
         *,
         scale: float = 100.0,
     ) -> None:
-        r"""Initialize the stateful TRANSFAC stream writer.
+        r"""Initialize the stateful [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) stream writer.
 
         Args:
             handle: Open writable binary stream for formatted TRANSFAC output.
             scale: Positive multiplier applied to each matrix probability when formatting
-                `P0` count rows (defaults to `100.0`).
+                `P0` count rows.
         """
         super().__init__(handle)
         self._scale = float(scale)

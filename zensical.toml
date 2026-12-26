@@ -3,7 +3,7 @@ site_url = "https://tomdstanton.github.io/baclib/"
 site_name = "baclib docs"
 site_description = "High-performance Python library for bacterial genomics"
 site_author = "Tom Stanton"
-copyright = "Copyright &copy; 2026 Tom Stanton — baclib"
+copyright = "Copyright &copy; 2026 Tom Stanton, baclib"
 
 repo_url = "https://github.com/tomdstanton/baclib"
 repo_name = "tomdstanton/baclib"

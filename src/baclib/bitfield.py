@@ -1,30 +1,27 @@
-r"""Bitfield descriptors and immutable bit-packed integer primitives for compact genomics structures.
+r"""[Bitfield](https://en.wikipedia.org/wiki/Bit_field) descriptors and immutable bit-packed integer primitives for compact genomics structures.
 
-Bacterial assembly graphs, De Bruijn unitigs, CIGAR alignment steps, and gene-neighborhood edges
-frequently contain millions of small records whose attributes (orientations, residue/operation
-codes, replicon flags, and 28-bit node identifiers) fit inside a single 32-bit or 64-bit unsigned
-machine word. Packing these fields into a single integer word cuts memory footprint by an order of
-magnitude relative to multi-attribute Python objects and lets NumPy arrays pass directly into Rust
-SIMD kernels without struct-of-pointers marshaling.
+Bacterial assembly graphs, [De Bruijn](https://en.wikipedia.org/wiki/De_Bruijn_graph) unitigs,
+[CIGAR](https://samtools.github.io/hts-specs/SAMv1.pdf) alignment steps, and gene-neighborhood edges
+often contain millions of small records whose attributes (orientations, operation codes, replicon
+flags, and 28-bit node identifiers) fit inside a single 32-bit or 64-bit unsigned machine word.
+Packing these fields into one integer word reduces memory footprint relative to multi-attribute
+Python objects and lets [NumPy](https://numpy.org/) arrays pass directly into
+[Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
+kernels without marshaling.
 
 For a [`BitField`][baclib.bitfield.BitField] starting at bit shift $s \ge 0$ with width $b \ge 1$
 inside a $W$-bit word ($s + b \le W$), the local mask is $m = (1 \ll b) - 1$, the shifted mask is
-$M = m \ll s$, and scalar/vectorized bit arithmetic is defined by:
+$M = m \ll s$, extraction computes $(w \gg s) \mathbin{\&} m$, and encoding computes
+$(v \mathbin{\&} m) \ll s$.
 
-$$
-\operatorname{extract}(w) = (w \gg s) \mathbin{\&} \bigl((1 \ll b) - 1\bigr),
-\qquad
-\operatorname{encode}(v) = \bigl(v \mathbin{\&} ((1 \ll b) - 1)\bigr) \ll s.
-$$
-
-[`BitPacked`][baclib.bitfield.BitPacked] subclasses inherit directly from Python's built-in `int`
-with `__slots__ = ()` enforced by `_BitPackedMeta`, validating at class creation that every
-declared bitfield fits within `_total_bits` and satisfies pairwise disjointness
-$M_i \mathbin{\&} M_j = 0$ for distinct fields $i \neq j$.
+[`BitPacked`][baclib.bitfield.BitPacked] subclasses inherit from Python's built-in `int` with
+`__slots__ = ()` enforced by `_BitPackedMeta`, validating at class creation that every declared
+bitfield fits within `_total_bits` and is pairwise disjoint ($M_i \mathbin{\&} M_j = 0$ for
+$i \neq j$).
 
 Examples:
     Define a 32-bit bit-packed locus word encoding replicon class, strand bit, and locus index for
-    `NC_000913.3` genes, then extract fields across both scalars and NumPy arrays:
+    NC_000913.3 genes, then extract fields across scalars and NumPy arrays:
 
     ```python
     import numpy as np
@@ -59,13 +56,13 @@ from baclib.types import Types
 
 # Classes --------------------------------------------------------------------------------------------------------------
 class BitField(Struct):
-    r"""Immutable descriptor defining a contiguous bitfield slice within an integer word.
+    r"""Immutable descriptor defining a contiguous [bitfield](https://en.wikipedia.org/wiki/Bit_field) slice within an integer word.
 
     Given bit offset `shift` ($s \ge 0$) and bit width `width` ($b \ge 1$), precomputes the local
     maximum value $m = (1 \ll b) - 1$ (`max_val`) and shifted bitmask $M = m \ll s$ (`mask`).
-    Supports both $O(1)$ scalar extraction/packing on [`BitPacked`][baclib.bitfield.BitPacked]
-    instances and $O(N)$ vectorized NumPy extraction/packing across entire `UInt32Array` or
-    `UInt64Array` columns.
+    Supports both $O(1)$ scalar extraction and packing on [`BitPacked`][baclib.bitfield.BitPacked]
+    instances and $O(N)$ vectorized [NumPy](https://numpy.org/) operations across integer array
+    columns.
 
     Attributes:
         shift: Non-negative 0-based starting bit position $s$ from the least significant bit.
@@ -110,43 +107,42 @@ class BitField(Struct):
     def extract(self, val: int | np.integer[Any]) -> int:
         r"""Extract and right-shift this bitfield's unsigned integer value from `val`.
 
-        Computes $\operatorname{extract}(w) = (w \gg s) \mathbin{\&} ((1 \ll b) - 1)$ in $O(1)$
-        time.
+        Computes $(w \gg s) \mathbin{\&} ((1 \ll b) - 1)$ in $O(1)$ time.
 
         Args:
-            val: Packed integer word (Python `int` or NumPy integer scalar).
+            val: Packed integer word.
 
         Returns:
-            Unsigned integer field value in $[0, 2^b - 1]$.
+            Unsigned field value in $[0, 2^b - 1]$.
         """
         return (int(val) >> self.shift) & self.max_val
 
     def extract_array[D: np.integer[Any]](self, arr: Types.Array[D]) -> Types.Array[D]:
-        r"""Extract this bitfield's values elementwise across a NumPy integer array.
+        r"""Extract this bitfield's values elementwise across a [NumPy](https://numpy.org/) integer array.
 
-        Computes `(arr >> shift) & max_val` in $O(N)$ vectorized time without Python-level loops,
-        preserving the input array's shape and integer dtype.
+        Computes `(arr >> shift) & max_val` in $O(N)$ vectorized time, preserving input shape and
+        integer dtype.
 
         Args:
-            arr: NumPy integer array of packed words (e.g. `Types.UInt32Array` or `Types.UInt64Array`).
+            arr: Array of packed integer words.
 
         Returns:
-            NumPy array of the same dtype and shape containing extracted field values in $[0, 2^b - 1]$.
+            Array of matching dtype and shape containing extracted field values in $[0, 2^b - 1]$.
         """
         return cast(Types.Array[D], (arr >> self.shift) & self.max_val)
 
     def encode(self, field_val: int | np.integer[Any]) -> int:
         r"""Mask and left-shift `field_val` into this field's bit position without bounds checking.
 
-        Computes $(v \mathbin{\&} ((1 \ll b) - 1)) \ll s$ in $O(1)$ branchless operations; high bits
-        above `width` are silently truncated. Use [`pack`][baclib.bitfield.BitField.pack] when
-        range validation is desired.
+        Computes $(v \mathbin{\&} ((1 \ll b) - 1)) \ll s$ in $O(1)$ time; bits above `width` are
+        silently truncated. Use [`pack`][baclib.bitfield.BitField.pack] when range validation is
+        needed.
 
         Args:
             field_val: Raw integer value to mask and shift.
 
         Returns:
-            Integer with the masked `width`-bit value positioned at bit offset `shift`.
+            Masked `width`-bit value positioned at bit offset `shift`.
         """
         return (int(field_val) & self.max_val) << self.shift
 
@@ -156,10 +152,10 @@ class BitField(Struct):
         Checks $0 \le v \le (1 \ll b) - 1$ before returning $v \ll s$ in $O(1)$ time.
 
         Args:
-            field_val: Unsigned integer value expected to fit within `width` bits.
+            field_val: Unsigned value expected to fit within `width` bits.
 
         Returns:
-            Integer with `field_val` shifted into bit range `[shift, shift + width)`.
+            Value shifted into bits `shift` through `shift + width - 1`.
 
         Raises:
             ValueError: If `field_val < 0` or `field_val > max_val`.
@@ -169,17 +165,17 @@ class BitField(Struct):
         return (field_val & self.max_val) << self.shift
 
     def pack_array[D: np.integer[Any]](self, arr: Types.Array[D]) -> Types.Array[D]:
-        r"""Mask and left-shift a NumPy array of field values into this field's bit position.
+        r"""Mask and left-shift a [NumPy](https://numpy.org/) array of field values into this field's bit position.
 
         Computes `(arr & max_val) << shift` in $O(N)$ vectorized time. Combine multiple fields by
         bitwise-ORing their packed arrays.
 
         Args:
-            arr: NumPy integer array of per-record field values (must be wide enough to hold bits up
-                to `shift + width`).
+            arr: Per-record field values in an integer dtype wide enough to hold bits up to
+                `shift + width`.
 
         Returns:
-            NumPy array of the same dtype and shape with each value masked and shifted into position.
+            Array of matching dtype and shape with each value masked and shifted into position.
         """
         return cast(Types.Array[D], (arr & self.max_val) << self.shift)
 
@@ -217,13 +213,12 @@ class _BitPackedMeta(type):
 class BitPacked(int, metaclass=_BitPackedMeta):
     r"""Immutable, zero-overhead `int` base class for bit-packed primitives (`Node`, `Edge`, `CigarStep`).
 
-    Inherits from Python's built-in `int` so instances store directly in NumPy integer arrays and
-    cross the Rust C-ABI with zero marshaling while exposing typed
-    [`BitField`][baclib.bitfield.BitField] descriptors. The `_BitPackedMeta` metaclass injects
-    `__slots__ = ()` on every subclass, eliminating per-instance `__dict__` and cyclic GC overhead.
-    Subclass creation (`__init_subclass__`) verifies that all declared bitfields fit within
-    `total_bits` (default `32`) and do not overlap in bit layout, then inherits any non-overlapping
-    parent bitfields.
+    Inherits from Python's built-in `int` so instances store directly in [NumPy](https://numpy.org/)
+    integer arrays and cross the [Rust](https://www.rust-lang.org/) C ABI without marshaling while
+    exposing typed [`BitField`][baclib.bitfield.BitField] descriptors. `_BitPackedMeta` injects
+    `__slots__ = ()` on every subclass, avoiding per-instance `__dict__` overhead. Subclass
+    creation (`__init_subclass__`) verifies that all declared bitfields fit within `total_bits`
+    (32 by default) and do not overlap, then inherits any non-overlapping parent bitfields.
 
     Examples:
         Pack and introspect fields on a 32-bit `BitPacked` subclass:
@@ -329,8 +324,8 @@ class BitPacked(int, metaclass=_BitPackedMeta):
         [`BitField.pack`][baclib.bitfield.BitField.pack], and combined with bitwise OR.
 
         Args:
-            **kwargs: Mapping from bitfield names to non-negative integer values within each field's
-                bit width. Omitted fields default to `0`.
+            **kwargs: Mapping from bitfield names to non-negative values within each field's bit
+                width. Omitted fields default to 0.
 
         Returns:
             Composite unsigned integer word encoding all provided bitfields.
