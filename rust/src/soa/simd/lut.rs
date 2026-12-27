@@ -266,7 +266,7 @@ impl SimdLut32 {
         Self { lo, hi }
     }
 
-    /// Map compact symbol codes (`0..31`, `>= 32` -> `default_val`) into `dst` (`i8`) at 16–32 B/iter.
+    /// Map compact symbol codes (`0..31`, `>= 32` -> `default_val`) into `dst` (`i8`) at 16-32 B/iter.
     #[inline]
     pub fn map_codes_i8(&self, codes: &[u8], default_val: i8, dst: &mut [i8]) {
         let n = codes.len();

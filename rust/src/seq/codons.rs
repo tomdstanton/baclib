@@ -140,13 +140,16 @@ impl<'a> ParsedDelta<'a> {
         } else {
             &[]
         };
+        let eff_n_subs = n_subs
+            .min(sub_cols_bytes.len() / col_bytes)
+            .min(sub_codons.len());
         Self {
             n_codons,
             flags,
             long_cols,
             col_bytes,
             mask_bytes,
-            n_subs,
+            n_subs: eff_n_subs,
             sub_cols_bytes,
             sub_codons,
             esc_bytes,

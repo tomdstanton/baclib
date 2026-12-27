@@ -1,12 +1,12 @@
 <div align="center">
   <img alt="baclib" src="docs/assets/logo.svg" width="557" height="150">
-  <p><b>High-performance Python library for bacterial genomics</b></p>
+  <p><b>High-performance Python library for microbial genomics</b></p>
   <p>
     <a href="https://github.com/tomdstanton/baclib/actions/workflows/ci.yml"><img
     src="https://github.com/tomdstanton/baclib/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="https://pypi.org/project/baclib/"><img src="https://img.shields.io/pypi/v/baclib" alt="PyPI"></a>
-    <a href="https://pypi.org/project/baclib/"><img src="https://img.shields.io/pypi/pyversions/baclib" alt="Python
-    3.14+"></a>
+    <a href="https://pypi.org/project/baclib/"><img
+    src="https://img.shields.io/pypi/pyversions/baclib" alt="Python 3.14+"></a>
     <a href="https://tomdstanton.github.io/baclib/"><img src="https://img.shields.io/badge/docs-online-blue"
     alt="Docs"></a>
     <a href="https://github.com/tomdstanton/baclib/blob/main/LICENSE"><img
@@ -100,7 +100,7 @@ Every algorithm in baclib (`GeneFinder`, `PairwiseAligner`, `ReadMapper`, `HmmAl
 
 - **Chain stages with `|`:** `pipe = GeneFinder(meta=True) | Translator()` checks that stage outputs match the next stage's inputs before touching a single sequence.
 - **Pin a reference database:** two-input tools support `.bind_targets(...)` or `.bind_queries(...)`, turning a search against a fixed reference or HMM library into a reusable single-input tool.
-- **Process datasets larger than RAM:** call `.stream(source)` or `.to_store(source, "out.bacz")` to run any streamable tool or pipeline chunk by chunk in bounded memory, like `pipe.to_store(BioIO.iter_batches("huge.fna.gz", Seqs), "proteins.bacz")`.
+- **Process datasets larger than RAM:** call `.stream(source)` or `.to_store(source, "out.bacz")` to run any streamable tool or pipeline chunk by chunk in bounded memory, like `with pipe.to_store(BioIO.iter_batches("huge.fna.gz", Seqs), "proteins.bacz") as store:`.
 
 > [!NOTE]
 > **Zero-copy handoff to Polars, PyArrow, JAX, PyTorch, and MLX:** every `Batch` implements the [Apache Arrow C Stream Interface](https://arrow.apache.org/docs/format/CStreamInterface.html) (`__arrow_c_stream__`), so [Polars](https://pola.rs/) (`polars.from_arrow(genes)`) and [PyArrow](https://arrow.apache.org/docs/python/) (`pyarrow.table(genes)`) work out of the box without copying columns. Every `Struct` and `Batch` also exports cached `NamedTuple` PyTrees via `.to_jax()`, `.to_torch()`, and `.to_mlx()` for [JAX](https://docs.jax.dev/), [PyTorch](https://pytorch.org/), and [MLX](https://ml-explore.github.io/mlx/), and imports [DLPack](https://dmlc.github.io/dlpack/latest/) tensors back via `Cls.from_tensors(...)` (see the [Machine Learning tutorial](https://tomdstanton.github.io/baclib/tutorials/ml/)).

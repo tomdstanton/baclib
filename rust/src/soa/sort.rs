@@ -327,7 +327,14 @@ pub unsafe extern "C" fn bl_radix_sort_u64_i8(
     out_2_ptr: *mut u32,
     out_3_ptr: *mut i8,
 ) {
-    if n == 0 {
+    if n == 0
+        || keys_ptr.is_null()
+        || vals1_ptr.is_null()
+        || out_k_ptr.is_null()
+        || out_1_ptr.is_null()
+        || (has_v2 != 0 && (vals2_ptr.is_null() || out_2_ptr.is_null()))
+        || (has_v3 != 0 && (vals3_ptr.is_null() || out_3_ptr.is_null()))
+    {
         return;
     }
     let keys = unsafe { slice_or_empty(keys_ptr, n) };
@@ -354,7 +361,7 @@ pub unsafe extern "C" fn bl_find_sorted_ranges_u64(
     out_starts_ptr: *mut u32,
     out_ends_ptr: *mut u32,
 ) {
-    if n_q == 0 {
+    if n_q == 0 || queries_ptr.is_null() || out_starts_ptr.is_null() || out_ends_ptr.is_null() {
         return;
     }
     let queries = unsafe { slice_or_empty(queries_ptr, n_q) };

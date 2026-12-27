@@ -13,8 +13,23 @@ use std::arch::x86_64::*;
 use crate::math::prng::splitmix64;
 use crate::soa::buf::{BlBuf, BlSeqsView, alloc_vec_with, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
-use crate::soa::simd::{reverse_complement_into, reverse_complement_slice};
+use crate::soa::simd::{
+    copy_uppercase_simd_ptr, reverse_complement_into, reverse_complement_slice_ptr,
+};
 use std::ptr;
+
+#[inline]
+fn collect_wrapped(src: &[u8], mut cur: usize, ln: usize, tmp: &mut Vec<u8>) {
+    tmp.clear();
+    tmp.reserve(ln);
+    let mut written = 0usize;
+    while written < ln {
+        let chunk = (src.len() - cur).min(ln - written);
+        tmp.extend_from_slice(&src[cur..cur + chunk]);
+        written += chunk;
+        cur = 0;
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_seqs_extract(
@@ -69,44 +84,41 @@ pub unsafe extern "C" fn bl_seqs_extract(
                         continue;
                     }
                     let dst_off = *offs_ref.get_unchecked(i) as usize;
+                    let dst = dst_ptr.ptr().add(dst_off);
                     let t_idx = (*indices.get_unchecked(i)).max(0) as usize;
-                    let parent = seqs.seq_slice(t_idx);
-                    let p_len = parent.len();
                     let st = (*starts.get_unchecked(i)).max(0) as usize;
+                    let Some(parent) = seqs.seq_slice_checked(t_idx) else {
+                        ptr::write_bytes(dst, 0, ln);
+                        continue;
+                    };
+                    let p_len = parent.len();
                     if p_len == 0 || st >= p_len {
-                        ptr::write_bytes(dst_ptr.ptr().add(dst_off), 0, ln);
+                        ptr::write_bytes(dst, 0, ln);
                         continue;
                     }
-                    let dst = std::slice::from_raw_parts_mut(dst_ptr.ptr().add(dst_off), ln);
                     if st + ln <= p_len {
                         let src = &parent[st..st + ln];
                         if *strands.get_unchecked(i) >= 0 {
-                            dst.copy_from_slice(src);
+                            ptr::copy_nonoverlapping(src.as_ptr(), dst, ln);
                         } else {
-                            reverse_complement_slice(src, dst, comp_lut);
+                            reverse_complement_slice_ptr(src, comp_lut, dst);
                         }
                     } else if *strands.get_unchecked(i) >= 0 {
                         let mut written = 0usize;
                         let mut cur = st;
                         while written < ln {
                             let chunk = (p_len - cur).min(ln - written);
-                            dst[written..written + chunk]
-                                .copy_from_slice(&parent[cur..cur + chunk]);
+                            ptr::copy_nonoverlapping(
+                                parent.as_ptr().add(cur),
+                                dst.add(written),
+                                chunk,
+                            );
                             written += chunk;
                             cur = 0;
                         }
                     } else {
-                        wrap_tmp.clear();
-                        wrap_tmp.reserve(ln);
-                        let mut written = 0usize;
-                        let mut cur = st;
-                        while written < ln {
-                            let chunk = (p_len - cur).min(ln - written);
-                            wrap_tmp.extend_from_slice(&parent[cur..cur + chunk]);
-                            written += chunk;
-                            cur = 0;
-                        }
-                        reverse_complement_slice(&wrap_tmp, dst, comp_lut);
+                        collect_wrapped(parent, st, ln, &mut wrap_tmp);
+                        reverse_complement_slice_ptr(&wrap_tmp, comp_lut, dst);
                     }
                 }
             });
@@ -155,14 +167,16 @@ unsafe fn gc_counts_avx2_prefix(s: &[u8]) -> (usize, usize, usize) {
         }
         let s_gc = _mm256_sad_epu8(acc_gc, vz);
         let s_atgc = _mm256_sad_epu8(acc_atgc, vz);
-        gc_cnt += (_mm256_extract_epi64(s_gc, 0)
-            + _mm256_extract_epi64(s_gc, 1)
-            + _mm256_extract_epi64(s_gc, 2)
-            + _mm256_extract_epi64(s_gc, 3)) as usize;
-        atgc_cnt += (_mm256_extract_epi64(s_atgc, 0)
-            + _mm256_extract_epi64(s_atgc, 1)
-            + _mm256_extract_epi64(s_atgc, 2)
-            + _mm256_extract_epi64(s_atgc, 3)) as usize;
+        macro_rules! sum4 {
+            ($s:expr) => {
+                (_mm256_extract_epi64($s, 0)
+                    + _mm256_extract_epi64($s, 1)
+                    + _mm256_extract_epi64($s, 2)
+                    + _mm256_extract_epi64($s, 3)) as usize
+            };
+        }
+        gc_cnt += sum4!(s_gc);
+        atgc_cnt += sum4!(s_atgc);
     }
     (gc_cnt, atgc_cnt, j)
 }
@@ -335,6 +349,55 @@ pub(crate) fn build_comp_upper(comp_lut: &[u8; 256]) -> [u8; 256] {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn extract_circular_span_ptr(
+    contig: &[u8],
+    is_circular: bool,
+    start: isize,
+    end: isize,
+    strand: i8,
+    comp_upper: &[u8; 256],
+    wrap_tmp: &mut Vec<u8>,
+    dst: *mut u8,
+    ln: usize,
+) {
+    let p_len = contig.len();
+    if ln == 0 {
+        return;
+    }
+    if p_len == 0 {
+        unsafe { ptr::write_bytes(dst, 0, ln) };
+        return;
+    }
+    if start >= 0 && (end as usize) <= p_len {
+        let src = &contig[start as usize..end as usize];
+        if strand >= 0 {
+            unsafe { copy_uppercase_simd_ptr(src, dst) };
+        } else {
+            unsafe { reverse_complement_slice_ptr(src, comp_upper, dst) };
+        }
+        return;
+    }
+    if !is_circular {
+        unsafe { ptr::write_bytes(dst, 0, ln) };
+        return;
+    }
+    let mut cur = start.rem_euclid(p_len as isize) as usize;
+    if strand >= 0 {
+        let mut written = 0usize;
+        while written < ln {
+            let chunk = (p_len - cur).min(ln - written);
+            unsafe { copy_uppercase_simd_ptr(&contig[cur..cur + chunk], dst.add(written)) };
+            written += chunk;
+            cur = 0;
+        }
+    } else {
+        collect_wrapped(contig, cur, ln, wrap_tmp);
+        unsafe { reverse_complement_slice_ptr(wrap_tmp, comp_upper, dst) };
+    }
+}
+
 /// Extract a 0-based half-open `[start, end)` span (wrapping modulo `contig.len()` when
 /// `is_circular`) oriented by `strand` into `dst` (whose length must equal `(end - start) as usize`).
 #[allow(clippy::too_many_arguments)]
@@ -349,47 +412,19 @@ pub(crate) fn extract_circular_span_simd(
     wrap_tmp: &mut Vec<u8>,
     dst: &mut [u8],
 ) {
-    let p_len = contig.len();
-    let ln = dst.len();
-    if p_len == 0 || ln == 0 {
-        return;
-    }
-    if start >= 0 && (end as usize) <= p_len {
-        let s = start as usize;
-        let e = end as usize;
-        if strand >= 0 {
-            crate::soa::simd::copy_uppercase_simd(&contig[s..e], dst);
-        } else {
-            reverse_complement_slice(&contig[s..e], dst, comp_upper);
-        }
-        return;
-    }
-    if !is_circular {
-        return;
-    }
-    let mut cur = start.rem_euclid(p_len as isize) as usize;
-    if strand >= 0 {
-        let mut written = 0usize;
-        while written < ln {
-            let chunk = (p_len - cur).min(ln - written);
-            crate::soa::simd::copy_uppercase_simd(
-                &contig[cur..cur + chunk],
-                &mut dst[written..written + chunk],
-            );
-            written += chunk;
-            cur = 0;
-        }
-    } else {
-        wrap_tmp.clear();
-        wrap_tmp.reserve(ln);
-        let mut written = 0usize;
-        while written < ln {
-            let chunk = (p_len - cur).min(ln - written);
-            wrap_tmp.extend_from_slice(&contig[cur..cur + chunk]);
-            written += chunk;
-            cur = 0;
-        }
-        reverse_complement_slice(wrap_tmp, dst, comp_upper);
+    let (ptr, len) = (dst.as_mut_ptr(), dst.len());
+    unsafe {
+        extract_circular_span_ptr(
+            contig,
+            is_circular,
+            start,
+            end,
+            strand,
+            comp_upper,
+            wrap_tmp,
+            ptr,
+            len,
+        );
     }
 }
 
@@ -417,30 +452,28 @@ pub(crate) unsafe fn pack_cds_intervals(
             parallel_for(n, 128, |is, ie| {
                 let mut wrap_tmp: Vec<u8> = Vec::new();
                 for i in is..ie {
-                    let ci = contig_indices[i] as usize;
-                    let s_raw = seqs.seq_slice(ci);
-                    let p_len = s_raw.len();
                     let st = starts[i].max(0) as usize;
                     let raw_en = ends[i].max(0) as usize;
-                    if p_len == 0 || st >= p_len || raw_en <= st {
-                        continue;
-                    }
-                    let ln = raw_en - st;
                     let off = cds_offsets[i].max(0) as usize;
-                    if off.saturating_add(ln) > total_nt {
+                    let ln = raw_en.saturating_sub(st);
+                    if ln == 0 || off.saturating_add(ln) > total_nt {
                         continue;
                     }
-                    let dst = std::slice::from_raw_parts_mut(dst_p.ptr().add(off), ln);
-                    extract_circular_span_simd(
-                        s_raw,
-                        true,
-                        st as isize,
-                        raw_en as isize,
-                        strands[i],
-                        comp_upper,
-                        &mut wrap_tmp,
-                        dst,
-                    );
+                    let dst = dst_p.ptr().add(off);
+                    match seqs.seq_slice_checked(contig_indices[i] as usize) {
+                        Some(s_raw) if st < s_raw.len() => extract_circular_span_ptr(
+                            s_raw,
+                            true,
+                            st as isize,
+                            raw_en as isize,
+                            strands[i],
+                            comp_upper,
+                            &mut wrap_tmp,
+                            dst,
+                            ln,
+                        ),
+                        _ => ptr::write_bytes(dst, 0, ln),
+                    }
                 }
             });
         })
@@ -461,6 +494,38 @@ pub(crate) fn build_codon64(codon_map: &[u8]) -> [u8; 64] {
     tbl
 }
 
+#[inline(always)]
+unsafe fn translate_scalar_range(
+    nt_slice: &[u8],
+    start: usize,
+    end: usize,
+    char_map: &[u8; 256],
+    codon_map: &[u8],
+    stop_byte: u8,
+    to_stop: bool,
+    dst: *mut u8,
+) -> (usize, bool) {
+    let mut c = start;
+    while c < end {
+        let bp = c * 3;
+        unsafe {
+            let a0 =
+                (*char_map.get_unchecked(*nt_slice.get_unchecked(bp) as usize) as usize).min(4);
+            let a1 =
+                (*char_map.get_unchecked(*nt_slice.get_unchecked(bp + 1) as usize) as usize).min(4);
+            let a2 =
+                (*char_map.get_unchecked(*nt_slice.get_unchecked(bp + 2) as usize) as usize).min(4);
+            let aa = *codon_map.get_unchecked(a0 * 25 + a1 * 5 + a2);
+            if to_stop && aa == stop_byte {
+                return (c, true);
+            }
+            *dst.add(c) = aa;
+        }
+        c += 1;
+    }
+    (c, false)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn translate_codons_avx2(
@@ -473,83 +538,46 @@ unsafe fn translate_codons_avx2(
     to_stop: bool,
     dst: *mut u8,
 ) -> (usize, bool) {
-    #[inline(always)]
-    unsafe fn lut64_128(
-        t0: __m128i,
-        t1: __m128i,
-        t2: __m128i,
-        t3: __m128i,
-        idx: __m128i,
-    ) -> __m128i {
-        unsafe {
-            let b4 = _mm_slli_epi16(idx, 3);
-            let b5 = _mm_slli_epi16(idx, 2);
-            let v01 = _mm_blendv_epi8(_mm_shuffle_epi8(t0, idx), _mm_shuffle_epi8(t1, idx), b4);
-            let v23 = _mm_blendv_epi8(_mm_shuffle_epi8(t2, idx), _mm_shuffle_epi8(t3, idx), b4);
-            _mm_blendv_epi8(v01, v23, b5)
-        }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn lut64_128(t0: __m128i, t1: __m128i, t2: __m128i, t3: __m128i, idx: __m128i) -> __m128i {
+        let b4 = _mm_slli_epi16(idx, 3);
+        let b5 = _mm_slli_epi16(idx, 2);
+        let v01 = _mm_blendv_epi8(_mm_shuffle_epi8(t0, idx), _mm_shuffle_epi8(t1, idx), b4);
+        let v23 = _mm_blendv_epi8(_mm_shuffle_epi8(t2, idx), _mm_shuffle_epi8(t3, idx), b4);
+        _mm_blendv_epi8(v01, v23, b5)
     }
 
-    #[inline(always)]
-    unsafe fn lut128_256(cm: &[__m256i; 8], x: __m256i) -> __m256i {
-        unsafe {
-            let b4 = _mm256_slli_epi16(x, 3);
-            let b5 = _mm256_slli_epi16(x, 2);
-            let b6 = _mm256_slli_epi16(x, 1);
-            let l01 = _mm256_blendv_epi8(
-                _mm256_shuffle_epi8(cm[0], x),
-                _mm256_shuffle_epi8(cm[1], x),
-                b4,
-            );
-            let l23 = _mm256_blendv_epi8(
-                _mm256_shuffle_epi8(cm[2], x),
-                _mm256_shuffle_epi8(cm[3], x),
-                b4,
-            );
-            let h01 = _mm256_blendv_epi8(
-                _mm256_shuffle_epi8(cm[4], x),
-                _mm256_shuffle_epi8(cm[5], x),
-                b4,
-            );
-            let h23 = _mm256_blendv_epi8(
-                _mm256_shuffle_epi8(cm[6], x),
-                _mm256_shuffle_epi8(cm[7], x),
-                b4,
-            );
-            let lo = _mm256_blendv_epi8(l01, l23, b5);
-            let hi = _mm256_blendv_epi8(h01, h23, b5);
-            _mm256_blendv_epi8(lo, hi, b6)
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn lut128_256(cm: &[__m256i; 8], x: __m256i) -> __m256i {
+        let b4 = _mm256_slli_epi16(x, 3);
+        let b5 = _mm256_slli_epi16(x, 2);
+        let b6 = _mm256_slli_epi16(x, 1);
+        macro_rules! pair {
+            ($a:expr, $b:expr) => {
+                _mm256_blendv_epi8(_mm256_shuffle_epi8($a, x), _mm256_shuffle_epi8($b, x), b4)
+            };
         }
+        let lo = _mm256_blendv_epi8(pair!(cm[0], cm[1]), pair!(cm[2], cm[3]), b5);
+        let hi = _mm256_blendv_epi8(pair!(cm[4], cm[5]), pair!(cm[6], cm[7]), b5);
+        _mm256_blendv_epi8(lo, hi, b6)
     }
 
     let mut c = 0usize;
     unsafe {
         let cm_p = char_map.as_ptr();
-        let cm128 = [
-            _mm_loadu_si128(cm_p as *const __m128i),
-            _mm_loadu_si128(cm_p.add(16) as *const __m128i),
-            _mm_loadu_si128(cm_p.add(32) as *const __m128i),
-            _mm_loadu_si128(cm_p.add(48) as *const __m128i),
-            _mm_loadu_si128(cm_p.add(64) as *const __m128i),
-            _mm_loadu_si128(cm_p.add(80) as *const __m128i),
-            _mm_loadu_si128(cm_p.add(96) as *const __m128i),
-            _mm_loadu_si128(cm_p.add(112) as *const __m128i),
-        ];
-        let cm256 = [
-            _mm256_broadcastsi128_si256(cm128[0]),
-            _mm256_broadcastsi128_si256(cm128[1]),
-            _mm256_broadcastsi128_si256(cm128[2]),
-            _mm256_broadcastsi128_si256(cm128[3]),
-            _mm256_broadcastsi128_si256(cm128[4]),
-            _mm256_broadcastsi128_si256(cm128[5]),
-            _mm256_broadcastsi128_si256(cm128[6]),
-            _mm256_broadcastsi128_si256(cm128[7]),
-        ];
+        let mut cm128 = [_mm_setzero_si128(); 8];
+        let mut cm256 = [_mm256_setzero_si256(); 8];
+        for k in 0..8 {
+            cm128[k] = _mm_loadu_si128(cm_p.add(k * 16) as *const __m128i);
+            cm256[k] = _mm256_broadcastsi128_si256(cm128[k]);
+        }
         let cod_p = codon64.as_ptr();
-        let cod0 = _mm_loadu_si128(cod_p as *const __m128i);
-        let cod1 = _mm_loadu_si128(cod_p.add(16) as *const __m128i);
-        let cod2 = _mm_loadu_si128(cod_p.add(32) as *const __m128i);
-        let cod3 = _mm_loadu_si128(cod_p.add(48) as *const __m128i);
+        let mut cod = [_mm_setzero_si128(); 4];
+        for k in 0..4 {
+            cod[k] = _mm_loadu_si128(cod_p.add(k * 16) as *const __m128i);
+        }
 
         let m0_0 = _mm_setr_epi8(0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
         let m0_1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1);
@@ -573,19 +601,19 @@ unsafe fn translate_codons_avx2(
             let w1 = _mm_loadu_si128(sp.add(p + 16) as *const __m128i);
             let w2 = _mm_loadu_si128(sp.add(p + 32) as *const __m128i);
             if _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(w0, w1), w2)) == 0 {
-                let r0 = _mm_or_si128(
-                    _mm_or_si128(_mm_shuffle_epi8(w0, m0_0), _mm_shuffle_epi8(w1, m0_1)),
-                    _mm_shuffle_epi8(w2, m0_2),
+                macro_rules! gather {
+                    ($a:expr, $b:expr, $d:expr) => {
+                        _mm_or_si128(
+                            _mm_or_si128(_mm_shuffle_epi8(w0, $a), _mm_shuffle_epi8(w1, $b)),
+                            _mm_shuffle_epi8(w2, $d),
+                        )
+                    };
+                }
+                let (r0, r1, r2) = (
+                    gather!(m0_0, m0_1, m0_2),
+                    gather!(m1_0, m1_1, m1_2),
+                    gather!(m2_0, m2_1, m2_2),
                 );
-                let r1 = _mm_or_si128(
-                    _mm_or_si128(_mm_shuffle_epi8(w0, m1_0), _mm_shuffle_epi8(w1, m1_1)),
-                    _mm_shuffle_epi8(w2, m1_2),
-                );
-                let r2 = _mm_or_si128(
-                    _mm_or_si128(_mm_shuffle_epi8(w0, m2_0), _mm_shuffle_epi8(w1, m2_1)),
-                    _mm_shuffle_epi8(w2, m2_2),
-                );
-
                 let c01 = lut128_256(&cm256, _mm256_set_m128i(r1, r0));
                 let c0 = _mm256_castsi256_si128(c01);
                 let c1 = _mm256_extracti128_si256(c01, 1);
@@ -598,7 +626,7 @@ unsafe fn translate_codons_avx2(
                         _mm_or_si128(_mm_slli_epi16(c0, 4), _mm_slli_epi16(c1, 2)),
                         c2,
                     );
-                    let aa = lut64_128(cod0, cod1, cod2, cod3, idx);
+                    let aa = lut64_128(cod[0], cod[1], cod[2], cod[3], idx);
                     if to_stop && _mm_movemask_epi8(_mm_cmpeq_epi8(aa, v_stop)) != 0 {
                         break;
                     }
@@ -607,19 +635,20 @@ unsafe fn translate_codons_avx2(
                     continue;
                 }
             }
-            let blk_end = c + 16;
-            while c < blk_end {
-                let bp = c * 3;
-                let a0 = *char_map.get_unchecked(*nt_slice.get_unchecked(bp) as usize) as usize;
-                let a1 = *char_map.get_unchecked(*nt_slice.get_unchecked(bp + 1) as usize) as usize;
-                let a2 = *char_map.get_unchecked(*nt_slice.get_unchecked(bp + 2) as usize) as usize;
-                let aa = *codon_map.get_unchecked(a0 * 25 + a1 * 5 + a2);
-                if to_stop && aa == stop_byte {
-                    return (c, true);
-                }
-                *dst.add(c) = aa;
-                c += 1;
+            let (nc, stopped) = translate_scalar_range(
+                nt_slice,
+                c,
+                c + 16,
+                char_map,
+                codon_map,
+                stop_byte,
+                to_stop,
+                dst,
+            );
+            if stopped {
+                return (nc, true);
             }
+            c = nc;
         }
     }
     (c, false)
@@ -657,46 +686,32 @@ pub unsafe fn translate_codons_simd(
 
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        let cm_p = char_map.as_ptr();
-        let lo_cm = uint8x16x4_t(
-            vld1q_u8(cm_p),
-            vld1q_u8(cm_p.add(16)),
-            vld1q_u8(cm_p.add(32)),
-            vld1q_u8(cm_p.add(48)),
-        );
-        let hi_cm = uint8x16x4_t(
-            vld1q_u8(cm_p.add(64)),
-            vld1q_u8(cm_p.add(80)),
-            vld1q_u8(cm_p.add(96)),
-            vld1q_u8(cm_p.add(112)),
-        );
-        let cod_p = codon64.as_ptr();
-        let cod_tbl = uint8x16x4_t(
-            vld1q_u8(cod_p),
-            vld1q_u8(cod_p.add(16)),
-            vld1q_u8(cod_p.add(32)),
-            vld1q_u8(cod_p.add(48)),
-        );
+        macro_rules! load64 {
+            ($p:expr) => {
+                uint8x16x4_t(
+                    vld1q_u8($p),
+                    vld1q_u8($p.add(16)),
+                    vld1q_u8($p.add(32)),
+                    vld1q_u8($p.add(48)),
+                )
+            };
+        }
+        let lo_cm = load64!(char_map.as_ptr());
+        let hi_cm = load64!(char_map.as_ptr().add(64));
+        let cod_tbl = load64!(codon64.as_ptr());
         let v_64 = vdupq_n_u8(64);
         let v_stop = vdupq_n_u8(stop_byte);
         let sp = nt_slice.as_ptr();
 
         while c + 16 <= n_cod {
-            let p = c * 3;
-            let rgb = vld3q_u8(sp.add(p));
+            let rgb = vld3q_u8(sp.add(c * 3));
             if vmaxvq_u8(vorrq_u8(vorrq_u8(rgb.0, rgb.1), rgb.2)) < 128 {
-                let c0 = vorrq_u8(
-                    vqtbl4q_u8(lo_cm, rgb.0),
-                    vqtbl4q_u8(hi_cm, vsubq_u8(rgb.0, v_64)),
-                );
-                let c1 = vorrq_u8(
-                    vqtbl4q_u8(lo_cm, rgb.1),
-                    vqtbl4q_u8(hi_cm, vsubq_u8(rgb.1, v_64)),
-                );
-                let c2 = vorrq_u8(
-                    vqtbl4q_u8(lo_cm, rgb.2),
-                    vqtbl4q_u8(hi_cm, vsubq_u8(rgb.2, v_64)),
-                );
+                macro_rules! map_lane {
+                    ($v:expr) => {
+                        vorrq_u8(vqtbl4q_u8(lo_cm, $v), vqtbl4q_u8(hi_cm, vsubq_u8($v, v_64)))
+                    };
+                }
+                let (c0, c1, c2) = (map_lane!(rgb.0), map_lane!(rgb.1), map_lane!(rgb.2));
                 if vmaxvq_u8(vorrq_u8(vorrq_u8(c0, c1), c2)) < 4 {
                     let idx = vorrq_u8(vorrq_u8(vshlq_n_u8(c0, 4), vshlq_n_u8(c1, 2)), c2);
                     let aa = vqtbl4q_u8(cod_tbl, idx);
@@ -708,45 +723,29 @@ pub unsafe fn translate_codons_simd(
                     continue;
                 }
             }
-            // Rare block with IUPAC/non-ASCII base: step 16 codons scalarly then resume SIMD
-            let blk_end = c + 16;
-            while c < blk_end {
-                let bp = c * 3;
-                let a0 =
-                    (*char_map.get_unchecked(*nt_slice.get_unchecked(bp) as usize) as usize).min(4);
-                let a1 = (*char_map.get_unchecked(*nt_slice.get_unchecked(bp + 1) as usize)
-                    as usize)
-                    .min(4);
-                let a2 = (*char_map.get_unchecked(*nt_slice.get_unchecked(bp + 2) as usize)
-                    as usize)
-                    .min(4);
-                let aa = *codon_map.get_unchecked(a0 * 25 + a1 * 5 + a2);
-                if to_stop && aa == stop_byte {
-                    return c;
-                }
-                *dst.add(c) = aa;
-                c += 1;
+            let (nc, stopped) = translate_scalar_range(
+                nt_slice,
+                c,
+                c + 16,
+                char_map,
+                codon_map,
+                stop_byte,
+                to_stop,
+                dst,
+            );
+            if stopped {
+                return nc;
             }
+            c = nc;
         }
     }
 
-    while c < n_cod {
-        let p = c * 3;
-        unsafe {
-            let c1 = (*char_map.get_unchecked(*nt_slice.get_unchecked(p) as usize) as usize).min(4);
-            let c2 =
-                (*char_map.get_unchecked(*nt_slice.get_unchecked(p + 1) as usize) as usize).min(4);
-            let c3 =
-                (*char_map.get_unchecked(*nt_slice.get_unchecked(p + 2) as usize) as usize).min(4);
-            let aa = *codon_map.get_unchecked(c1 * 25 + c2 * 5 + c3);
-            if to_stop && aa == stop_byte {
-                return c;
-            }
-            *dst.add(c) = aa;
-        }
-        c += 1;
+    unsafe {
+        translate_scalar_range(
+            nt_slice, c, n_cod, char_map, codon_map, stop_byte, to_stop, dst,
+        )
+        .0
     }
-    c
 }
 
 #[unsafe(no_mangle)]
@@ -937,8 +936,7 @@ pub(crate) fn canonical_circle_rotation(
             word = ((word << 2) | c) & mask;
         }
         let split = n + 1 - eff_k;
-        for pos in 0..split {
-            let b = unsafe { *arr.get_unchecked(pos + eff_k - 1) };
+        let mut step = |b: u8, pos: usize| {
             let c = (unsafe { *kmer_lut.get_unchecked(b as usize) } & 3) as u64;
             word = ((word << 2) | c) & mask;
             let h = splitmix64(word);
@@ -947,17 +945,12 @@ pub(crate) fn canonical_circle_rotation(
                 best_pos = pos;
                 best_rev = is_rc;
             }
+        };
+        for pos in 0..split {
+            step(unsafe { *arr.get_unchecked(pos + eff_k - 1) }, pos);
         }
         for pos in split..n {
-            let b = unsafe { *arr.get_unchecked(pos + eff_k - 1 - n) };
-            let c = (unsafe { *kmer_lut.get_unchecked(b as usize) } & 3) as u64;
-            word = ((word << 2) | c) & mask;
-            let h = splitmix64(word);
-            if h < best_h {
-                best_h = h;
-                best_pos = pos;
-                best_rev = is_rc;
-            }
+            step(unsafe { *arr.get_unchecked(pos + eff_k - 1 - n) }, pos);
         }
     }
     (best_pos, best_rev)

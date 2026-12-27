@@ -388,7 +388,8 @@ class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
 
         Raises:
             ValueError: If neither `pvalue` nor `min_score` is set (on either the scanner or the
-                call), or if a per-motif `min_score` sequence length does not match `len(motifs)`.
+                call), if `pvalue` lies outside (0, 1], or if a per-motif `pvalue` or `min_score`
+                sequence length does not match `len(motifs)`.
 
         Examples:
             Scan with an explicit `min_score` threshold on a single `Seq` cursor:

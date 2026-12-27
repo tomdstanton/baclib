@@ -47,11 +47,13 @@ impl BlCsrResult {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn csr_spmm_rows(
     row_start: usize,
     row_end: usize,
     d: usize,
+    n_cols: usize,
     indptr: &[i32],
     indices: &[i32],
     values: &[f64],
@@ -72,6 +74,9 @@ fn csr_spmm_rows(
                 continue;
             }
             let k = indices[p] as usize;
+            if k >= n_cols {
+                continue;
+            }
             let b_row = &b[k * d..(k + 1) * d];
             for (o, &bv) in dst.iter_mut().zip(b_row.iter()) {
                 *o += va * bv;
@@ -107,6 +112,7 @@ pub fn csr_spmm_f64_core(
             0,
             n_rows,
             d,
+            n_cols,
             indptr,
             indices,
             values,
@@ -121,7 +127,7 @@ pub fn csr_spmm_f64_core(
         let sub_out = unsafe {
             std::slice::from_raw_parts_mut(p_out.ptr().add(start * d), (end - start) * d)
         };
-        csr_spmm_rows(start, end, d, indptr, indices, values, b, sub_out);
+        csr_spmm_rows(start, end, d, n_cols, indptr, indices, values, b, sub_out);
     });
 }
 
@@ -452,6 +458,9 @@ pub fn csr_spgemm_f64_core(
                         let vb = unsafe { *b_vl.get_unchecked(pb) };
                         if vb != 0.0 {
                             let j = unsafe { *b_ix.get_unchecked(pb) };
+                            if j < 0 || (j as usize) >= n_cols {
+                                continue;
+                            }
                             spa.add(tag, j, va * vb);
                         }
                     }
@@ -511,6 +520,9 @@ pub fn csr_spgemm_f64_core(
                             let vb = unsafe { *b_vl.get_unchecked(pb) };
                             if vb != 0.0 {
                                 let j = unsafe { *b_ix.get_unchecked(pb) };
+                                if j < 0 || (j as usize) >= n_cols {
+                                    continue;
+                                }
                                 spa.add(tag, j, va * vb);
                             }
                         }

@@ -483,6 +483,8 @@ class BaczCodec:
         walk_shared(type(batch), batch, "")
         if hasattr(batch, "_genetic_code") and hasattr(batch, "with_genetic_code"):
             extra_meta["_genetic_code"] = batch._genetic_code
+        if "_is_canonical" in getattr(type(batch), "_preserve_on_replace", ()):
+            extra_meta["_is_canonical"] = bool(getattr(batch, "_is_canonical", False))
         return shared_meta, extra_meta
 
     @classmethod
@@ -594,11 +596,13 @@ class BaczCodec:
 
     @staticmethod
     def attach_extras(batch: Any, extra_vals: dict[str, Any]) -> Any:
-        """Attach auxiliary batch metadata (such as `_genetic_code`) when present."""
+        """Attach auxiliary batch metadata (such as `_genetic_code` and `_is_canonical`) when present."""
         if (gc := extra_vals.get("_genetic_code")) is not None and callable(
             fn := getattr(batch, "with_genetic_code", None)
         ):
-            return fn(gc)
+            batch = fn(gc)
+        if "_is_canonical" in extra_vals and "_is_canonical" in getattr(type(batch), "_preserve_on_replace", ()):
+            object.__setattr__(batch, "_is_canonical", bool(extra_vals["_is_canonical"]))
         return batch
 
     @classmethod

@@ -121,7 +121,9 @@ fn spmv_rows<S: SemiringOps>(
             acc = if !hit { prod } else { sr.add(acc, prod) };
             hit = true;
         }
-        out_slice[i - r_lo] = if hit { acc } else { zero };
+        if hit {
+            out_slice[i - r_lo] = sr.add(out_slice[i - r_lo], acc);
+        }
     }
 }
 
@@ -246,7 +248,7 @@ pub unsafe extern "C" fn bl_semiring_spmv(
         0 => spmv_par(SrPlusTimes, n_rows, ip, ix, vl, x, mask, um, cm, out),
         1 => spmv_par(SrMinPlus, n_rows, ip, ix, vl, x, mask, um, cm, out),
         2 => spmv_par(SrMaxPlus, n_rows, ip, ix, vl, x, mask, um, cm, out),
-        4 => spmv_par(SrMaxMin, n_rows, ip, ix, vl, x, mask, um, cm, out),
+        3 => spmv_par(SrMaxMin, n_rows, ip, ix, vl, x, mask, um, cm, out),
         _ => {}
     }
 }
@@ -273,7 +275,7 @@ pub unsafe extern "C" fn bl_semiring_spmm(
         0 => csr_spmm_f64_core(n_rows, d, ip, ix, vl, b, n_cols, out),
         1 => spmm_par(SrMinPlus, n_rows, n_cols, d, ip, ix, vl, b, out),
         2 => spmm_par(SrMaxPlus, n_rows, n_cols, d, ip, ix, vl, b, out),
-        4 => spmm_par(SrMaxMin, n_rows, n_cols, d, ip, ix, vl, b, out),
+        3 => spmm_par(SrMaxMin, n_rows, n_cols, d, ip, ix, vl, b, out),
         _ => {}
     }
 }

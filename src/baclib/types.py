@@ -141,26 +141,27 @@ class Types:
     type BytesArray[*Shape = *tuple[int]] = np.ndarray[Any, np.dtype[np.bytes_]]
 
     @staticmethod
-    def _locked[A: np.ndarray[Any, Any]](arr: A) -> A:
+    def locked[A: np.ndarray[Any, Any]](arr: A) -> A:
+        r"""Lock a [NumPy](https://numpy.org/) array read-only (`arr.flags.writeable = False`) and return it."""
         arr.flags.writeable = False
         return arr
 
-    EMPTY_BOOL: ClassVar[BoolArray] = _locked(np.empty(0, dtype=np.bool_))
-    EMPTY_I8: ClassVar[Int8Array] = _locked(np.empty(0, dtype=np.int8))
-    EMPTY_U8: ClassVar[UInt8Array] = _locked(np.empty(0, dtype=np.uint8))
-    EMPTY_I16: ClassVar[Int16Array] = _locked(np.empty(0, dtype=np.int16))
-    EMPTY_U16: ClassVar[UInt16Array] = _locked(np.empty(0, dtype=np.uint16))
-    EMPTY_I32: ClassVar[Int32Array] = _locked(np.empty(0, dtype=np.int32))
-    EMPTY_U32: ClassVar[UInt32Array] = _locked(np.empty(0, dtype=np.uint32))
-    EMPTY_I64: ClassVar[Int64Array] = _locked(np.empty(0, dtype=np.int64))
-    EMPTY_U64: ClassVar[UInt64Array] = _locked(np.empty(0, dtype=np.uint64))
-    EMPTY_F32: ClassVar[Float32Array] = _locked(np.empty(0, dtype=np.float32))
-    EMPTY_F64: ClassVar[Float64Array] = _locked(np.empty(0, dtype=np.float64))
-    EMPTY_BYTES: ClassVar[BytesArray] = _locked(np.empty(0, dtype="S1"))
-    EMPTY_COORDS_2D: ClassVar[Float32Array[int, int]] = _locked(np.empty((0, 2), dtype=np.float32))
-    ZERO_INDPTR_I32: ClassVar[Int32Array] = _locked(np.zeros(1, dtype=np.int32))
-    ZERO_INDPTR_U32: ClassVar[UInt32Array] = _locked(np.zeros(1, dtype=np.uint32))
-    IDENT_U8: ClassVar[UInt8Array] = _locked(np.arange(256, dtype=np.uint8))
+    EMPTY_BOOL: ClassVar[BoolArray] = locked(np.empty(0, dtype=np.bool_))
+    EMPTY_I8: ClassVar[Int8Array] = locked(np.empty(0, dtype=np.int8))
+    EMPTY_U8: ClassVar[UInt8Array] = locked(np.empty(0, dtype=np.uint8))
+    EMPTY_I16: ClassVar[Int16Array] = locked(np.empty(0, dtype=np.int16))
+    EMPTY_U16: ClassVar[UInt16Array] = locked(np.empty(0, dtype=np.uint16))
+    EMPTY_I32: ClassVar[Int32Array] = locked(np.empty(0, dtype=np.int32))
+    EMPTY_U32: ClassVar[UInt32Array] = locked(np.empty(0, dtype=np.uint32))
+    EMPTY_I64: ClassVar[Int64Array] = locked(np.empty(0, dtype=np.int64))
+    EMPTY_U64: ClassVar[UInt64Array] = locked(np.empty(0, dtype=np.uint64))
+    EMPTY_F32: ClassVar[Float32Array] = locked(np.empty(0, dtype=np.float32))
+    EMPTY_F64: ClassVar[Float64Array] = locked(np.empty(0, dtype=np.float64))
+    EMPTY_BYTES: ClassVar[BytesArray] = locked(np.empty(0, dtype="S1"))
+    EMPTY_COORDS_2D: ClassVar[Float32Array[int, int]] = locked(np.empty((0, 2), dtype=np.float32))
+    ZERO_INDPTR_I32: ClassVar[Int32Array] = locked(np.zeros(1, dtype=np.int32))
+    ZERO_INDPTR_U32: ClassVar[UInt32Array] = locked(np.zeros(1, dtype=np.uint32))
+    IDENT_U8: ClassVar[UInt8Array] = locked(np.arange(256, dtype=np.uint8))
 
     _ABSTRACT_NP_GENERICS: ClassVar[frozenset[type[Any]]] = frozenset(
         {

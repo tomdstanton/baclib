@@ -78,7 +78,7 @@ fn is_macro_walk_safe(sk: &Skeleton, walk: &[usize]) -> bool {
         return false;
     }
     if k == 1 {
-        return true;
+        return sk.macros[walk[0]].has_req;
     }
     if is_univocal_v_to_y(sk, walk) {
         return true;
@@ -277,18 +277,10 @@ fn solve_scc(
     comp_arcs: &[CompArc],
     star_node: Option<usize>,
     cover_nodes: bool,
+    node_map: &mut [usize],
     out_walks: &mut Vec<RawWalk>,
 ) {
     let n_local = scc_nodes.len();
-    let mut node_map = vec![
-        usize::MAX;
-        comp_arcs
-            .iter()
-            .map(|a| a.src.max(a.tgt))
-            .max()
-            .unwrap_or(0)
-            + 1
-    ];
     for (li, &gu) in scc_nodes.iter().enumerate() {
         node_map[gu] = li;
     }
@@ -343,6 +335,9 @@ fn solve_scc(
         if let Some(w) = expand_arcs_to_states(&cycle_arcs, comp_arcs, cover_nodes, true) {
             out_walks.push(w);
         }
+        for &gu in scc_nodes {
+            node_map[gu] = usize::MAX;
+        }
         return;
     }
 
@@ -383,6 +378,9 @@ fn solve_scc(
                 raw_arcs: raw,
             });
         }
+    }
+    for &gu in scc_nodes {
+        node_map[gu] = usize::MAX;
     }
 
     if n_req_macros == 0 {
@@ -615,10 +613,6 @@ pub(super) fn walk_safe(sg: &StateGraph, cover_nodes: bool, close_tips: bool) ->
                 payload_state: if cover_nodes { a.payload_state } else { a.src },
             });
         }
-        // In edge mode, preserve original state IDs on CompArc::src/tgt via local->global table?
-        // Instead, map local back to original state via `nodes[lu]` when emitting!
-        // Let's keep `nodes` mapping cleanly by storing original state in CompArc directly ONLY after SCC!
-        // Wait: in edge mode `comp_arcs[i].src` is local `0..m_u`, so let's remap emitted states via `nodes`!
         let sources: Vec<usize> = (0..m_u).filter(|&u| in_deg[u] == 0).collect();
         let sinks: Vec<usize> = (0..m_u).filter(|&u| out_deg[u] == 0).collect();
         let star_node = if close_tips && !sources.is_empty() && !sinks.is_empty() {
@@ -676,6 +670,7 @@ pub(super) fn walk_safe(sg: &StateGraph, cover_nodes: bool, close_tips: bool) ->
         }
 
         let mut comp_walks = Vec::<RawWalk>::new();
+        let mut node_map = vec![usize::MAX; m_u];
         for sc in 0..n_scc {
             if scc_arc_buckets[sc].iter().any(|&ai| comp_arcs[ai].required) {
                 solve_scc(
@@ -684,6 +679,7 @@ pub(super) fn walk_safe(sg: &StateGraph, cover_nodes: bool, close_tips: bool) ->
                     &comp_arcs,
                     star_node,
                     cover_nodes,
+                    &mut node_map,
                     &mut comp_walks,
                 );
             }

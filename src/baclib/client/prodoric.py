@@ -68,7 +68,7 @@ from typing import Any, ClassVar, Self, cast
 
 import numpy as np
 
-from baclib._native.loader import Native
+from baclib.arrow import Arrow
 from baclib.bitfield import BitField
 from baclib.client.base import Client
 from baclib.graph.models import Edge, Graph, Graphs, Node
@@ -182,6 +182,8 @@ class ProdoricCatalog(Batch[ProdoricEntry], KeyedBase):
             return b""
         if s.isdigit():
             return f"MX{int(s):06d}".encode("ascii")
+        if len(s) > 2 and s[:2].upper() == "MX" and s[2:].isdigit():
+            return f"MX{int(s[2:]):06d}".encode("ascii")
         return s.encode("utf-8")
 
     @classmethod
@@ -210,7 +212,7 @@ class ProdoricCatalog(Batch[ProdoricEntry], KeyedBase):
             if not (acc_b := cls._normalize_accession_bytes(raw_acc)):
                 continue
 
-            name_b = Client._clean_bytes(raw.get("name") or raw.get("title"))
+            name_b = Client.clean_bytes(raw.get("name") or raw.get("title"))
 
             has_reg_key = any(k in raw for k in ("regulator", "regulator_name", "tf", "factor", "protein"))
             reg_raw = (
@@ -221,15 +223,15 @@ class ProdoricCatalog(Batch[ProdoricEntry], KeyedBase):
                 or raw.get("protein")
             )
             if isinstance(reg_raw, Mapping):
-                reg_b = Client._clean_bytes(reg_raw.get("name") or reg_raw.get("symbol") or reg_raw.get("label"))
+                reg_b = Client.clean_bytes(reg_raw.get("name") or reg_raw.get("symbol") or reg_raw.get("label"))
             elif has_reg_key:
-                reg_b = Client._clean_bytes(reg_raw)
+                reg_b = Client.clean_bytes(reg_raw)
             else:
                 reg_b = name_b
 
             org_val = raw.get("organism")
             if isinstance(org_val, Mapping):
-                strain_b = Client._clean_bytes(
+                strain_b = Client.clean_bytes(
                     raw.get("strain_name") or raw.get("strain") or org_val.get("strain") or org_val.get("name")
                 )
                 tax_raw = (
@@ -240,7 +242,7 @@ class ProdoricCatalog(Batch[ProdoricEntry], KeyedBase):
                     or org_val.get("ncbi")
                 )
             else:
-                strain_b = Client._clean_bytes(raw.get("strain_name") or raw.get("strain") or org_val)
+                strain_b = Client.clean_bytes(raw.get("strain_name") or raw.get("strain") or org_val)
                 tax_raw = raw.get("taxid") or raw.get("ncbi_taxid") or raw.get("taxon_id")
 
             tax_str = str(tax_raw or "").strip()
@@ -278,7 +280,7 @@ class ProdoricCatalog(Batch[ProdoricEntry], KeyedBase):
         m = len(target)
         if m == 0 or int(self.regulators.dtype.itemsize) < m:
             return self.empty()
-        offs, lens, data = Native.arrow_unpack_fixed_bytes(self.regulators, strip=True)
+        offs, lens, data = Arrow.unpack_fixed_bytes(self.regulators, strip=True)
         cand = np.flatnonzero(lens == m)
         if len(cand) == 0:
             return self.empty()
@@ -623,13 +625,13 @@ class ProdoricClient(Client):
 
     @classmethod
     def _format_matrix_accession(cls, accession: bytes | str) -> str:
-        clean = cls._to_str(accession).strip()
+        clean = cls.to_str(accession).strip()
         if not clean:
             raise ValueError("PRODORIC matrix accession must not be empty.")
         if clean.isdigit():
             return f"MX{int(clean):06d}"
-        if clean.upper().startswith("MX") and clean[2:].isdigit():
-            return f"MX{clean[2:]}"
+        if clean[:2].upper() == "MX" and clean[2:].isdigit():
+            return f"MX{int(clean[2:]):06d}"
         raise ValueError(f"Invalid PRODORIC matrix accession: {accession!r}")
 
     def fetch_catalog(self) -> ProdoricCatalog:
@@ -904,11 +906,11 @@ class ProdoricClient(Client):
                 lt_raw = n.get("locus_tag") or n.get("orf") or n.get("locus")
                 if lt_raw is None and isinstance(raw_key, str) and not raw_key.isdigit():
                     lt_raw = raw_key
-                lt_b = cls._clean_bytes(lt_raw)
+                lt_b = cls.clean_bytes(lt_raw)
                 if lt_b:
                     node_map.setdefault(lt_b.decode("utf-8", errors="ignore"), v_idx)
 
-                gn_b = cls._clean_bytes(n.get("gene_name") or n.get("gene") or n.get("name") or n.get("label"))
+                gn_b = cls.clean_bytes(n.get("gene_name") or n.get("gene") or n.get("name") or n.get("label"))
 
                 mx_raw = n.get("matrix_id") or n.get("mx") or n.get("matrix")
                 if isinstance(mx_raw, Sequence) and not isinstance(mx_raw, (str, bytes)):

@@ -62,6 +62,9 @@ fn cbf_insert_one(row: &mut [u64], key: u64, n_blocks: usize, k: usize, conserva
 
 #[inline(always)]
 fn cbf_count_one(row: &[u64], key: u64, n_blocks: usize, k: usize) -> u8 {
+    if k == 0 {
+        return 0;
+    }
     let (w_base, base_slot, step) = bloom_block_and_probe(key, n_blocks);
     let mut min_c = 15u64;
     for i in 0..k {
@@ -142,7 +145,7 @@ pub unsafe extern "C" fn bl_cbf_counts_batch(
     if m == 0 || out_ptr.is_null() {
         return;
     }
-    if n_blocks == 0 || row_ptr.is_null() || queries_ptr.is_null() {
+    if n_blocks == 0 || k == 0 || row_ptr.is_null() || queries_ptr.is_null() {
         unsafe { slice_mut_or_empty(out_ptr, m) }.fill(0);
         return;
     }

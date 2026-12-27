@@ -22,6 +22,8 @@ just lint
 just test
 just audit
 just py-lint
+just arch
+just docs-check
 just py-test
 ```
 

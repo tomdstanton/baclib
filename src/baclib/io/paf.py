@@ -219,6 +219,19 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
             assert t_ids.tolist() == [b"ctgB"] and int(t_lens[0]) == 800
             ```
         """
+        return cls._parse_with_maps(raw, queries=queries, targets=targets, limit=limit)
+
+    @classmethod
+    def _parse_with_maps(
+        cls,
+        raw: Buffer,
+        *,
+        queries: Seqs[Any] | None = None,
+        targets: Seqs[Any] | None = None,
+        limit: int | None = None,
+        q_map: dict[bytes, int] | None = None,
+        t_map: dict[bytes, int] | None = None,
+    ) -> tuple[PairwiseAlignments, Types.BytesArray, Types.Int32Array, Types.BytesArray, Types.Int32Array]:
         if limit is not None and limit <= 0:
             return (
                 PairwiseAlignments.empty(),
@@ -238,8 +251,8 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
                 Types.EMPTY_I32,
             )
 
-        q_map: dict[bytes, int] = {}
-        t_map: dict[bytes, int] = {}
+        q_map = {} if q_map is None else q_map
+        t_map = {} if t_map is None else t_map
         q_names: list[bytes] = []
         q_seq_lens: list[int] = []
         t_names: list[bytes] = []
@@ -285,7 +298,7 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
             else:
                 qi_opt = q_map.get(qname)
                 if qi_opt is None:
-                    qi = len(q_names)
+                    qi = len(q_map)
                     q_map[qname] = qi
                     q_names.append(qname)
                     q_seq_lens.append(int(qlen_b))
@@ -298,7 +311,7 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
             else:
                 ti_opt = t_map.get(tname)
                 if ti_opt is None:
-                    ti = len(t_names)
+                    ti = len(t_map)
                     t_map[tname] = ti
                     t_names.append(tname)
                     t_seq_lens.append(int(tlen_b))
@@ -456,11 +469,16 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         return cls.parse_with_names(raw, queries=queries, targets=targets, limit=limit)[0]
 
     def _iter_records(self) -> Iterator[PairwiseAlignment]:
-        if self._queries is None and self._targets is None:
-            yield from self.parse_bytes(self._read_all_bytes(), queries=self._queries, targets=self._targets)
-            return
+        q_map: dict[bytes, int] | None = {} if self._queries is None else None
+        t_map: dict[bytes, int] | None = {} if self._targets is None else None
         for block in self._iter_line_chunks():
-            yield from self.parse_bytes(block, queries=self._queries, targets=self._targets)
+            yield from self._parse_with_maps(
+                block,
+                queries=self._queries,
+                targets=self._targets,
+                q_map=q_map,
+                t_map=t_map,
+            )[0]
 
     def load(self, limit: int | None = None) -> PairwiseAlignments:
         r"""Load the [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) stream into a contiguous `PairwiseAlignments` batch.

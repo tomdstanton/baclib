@@ -170,7 +170,8 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
     lengths: Types.Int32Array
 
     @classmethod
-    def _resolve_metric(cls, metric: str, *, allow_distance: bool = True) -> int:
+    def resolve_metric(cls, metric: str, *, allow_distance: bool = True) -> int:
+        r"""Resolve a sketch similarity or distance metric name into its native integer opcode."""
         if not isinstance(metric, str) or (metric_id := cls._METRIC_OPCODES.get(metric)) is None:
             allowed = (
                 tuple(cls._METRIC_OPCODES)
@@ -235,10 +236,15 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
         Returns:
             Pairwise Mash distance matrix of shape `(len(self), len(other or self))` in [0.0, 1.0].
 
+        Raises:
+            ValueError: If `k < 1`.
+
         References:
             - Ondov, B. D., et al. (2016). Mash: fast genome and metagenome distance estimation
               using MinHash. *Genome Biology*, 17, 132.
         """
+        if int(k) < 1:
+            raise ValueError(f"k must be >= 1; got {k}.")
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0:
             return np.zeros((len(self), len(target)), dtype=np.float64)
@@ -257,7 +263,12 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
 
         Returns:
             Pairwise ANI matrix of shape `(len(self), len(other or self))` in [0.0, 1.0].
+
+        Raises:
+            ValueError: If `k < 1`.
         """
+        if int(k) < 1:
+            raise ValueError(f"k must be >= 1; got {k}.")
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0:
             return np.zeros((len(self), len(target)), dtype=np.float64)
@@ -296,6 +307,9 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
             Three-tuple `(query_indices, target_indices, values)` of parallel arrays for every pair
             passing both thresholds.
 
+        Raises:
+            ValueError: If `k < 1` or `metric` is unsupported.
+
         Examples:
             Find closely related upper-triangle pairs without building a dense matrix:
 
@@ -319,7 +333,9 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
             assert float(vals[0]) > 0.95
             ```
         """
-        metric_id = self._resolve_metric(metric)
+        if int(k) < 1:
+            raise ValueError(f"k must be >= 1; got {k}.")
+        metric_id = self.resolve_metric(metric)
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0 or self.total_elements == 0 or target.total_elements == 0:
             return Types.EMPTY_U32, Types.EMPTY_U32, Types.EMPTY_F64
@@ -377,6 +393,12 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
     min_count: int | SketcherBase.MinCount = 1
     min_base_qual: int = 0
     group_by: SketcherBase.GroupBy = "record"
+    _resolved_k: int = field(default=21, init=False, repr=False, compare=False, hash=False)
+    _resolved_canonical: bool = field(default=True, init=False, repr=False, compare=False, hash=False)
+    _hasher_kind: int = field(default=NativeSeq.HASHER_SPLITMIX64, init=False, repr=False, compare=False, hash=False)
+    _seq_hasher: SeqHasherBase = field(
+        default_factory=lambda: NtHash2.DNA, init=False, repr=False, compare=False, hash=False
+    )
 
     @property
     def is_streamable(self) -> bool:
@@ -397,7 +419,7 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
     def _min_count_code(self) -> int:
         return 0 if self.min_count == "auto" else int(self.min_count)
 
-    def _resolve_params(
+    def resolve_params(
         self,
     ) -> tuple[int, bool, int, SeqHasherBase]:
         r"""Validate and resolve `(k, canonical, hasher_kind, seq_hasher)` against `self.alphabet`."""
@@ -415,6 +437,13 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
             SeederBase.resolve_hasher_kind(seq_hasher is not None, int_hasher_cls),
             NtHash2.DNA if seq_hasher is None else seq_hasher,
         )
+
+    def _cache_params(self) -> None:
+        rk, rcan, hk, seq_hasher = self.resolve_params()
+        object.__setattr__(self, "_resolved_k", rk)
+        object.__setattr__(self, "_resolved_canonical", rcan)
+        object.__setattr__(self, "_hasher_kind", hk)
+        object.__setattr__(self, "_seq_hasher", seq_hasher)
 
     @abstractmethod
     def _sketch_native(
@@ -454,7 +483,6 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
         Raises:
             TypeError: If `group_by="run"` is invoked on a non-`Reads` batch.
         """
-        self._resolve_params()
         if len(seqs) == 0:
             return Sketches.empty()
 
@@ -521,7 +549,7 @@ class FracMinHashSketcher(SketcherBase):
     def __post_init__(self) -> None:
         if self.scaled < 1:
             raise ValueError(f"scaled must be >= 1; got {self.scaled}.")
-        self._resolve_params()
+        self._cache_params()
 
     def _sketch_native(
         self,
@@ -529,16 +557,15 @@ class FracMinHashSketcher(SketcherBase):
         group_ids: Types.Int32Array | None,
         n_groups: int,
     ) -> Sketches:
-        rk, rcan, hk, seq_hasher = self._resolve_params()
         quals = batch.quals if (isinstance(batch, Reads) and int(self.min_base_qual) > 0) else None
         return NativeSeq.sketch_fracminhash(
             batch,
-            rk,
+            self._resolved_k,
             self.scaled,
-            rcan,
-            hk,
+            self._resolved_canonical,
+            self._hasher_kind,
             self.alphabet,
-            seq_hasher,
+            self._seq_hasher,
             Sketches,
             quals=quals,
             group_ids=group_ids,
@@ -587,7 +614,7 @@ class MinHashSketcher(SketcherBase):
     def __post_init__(self) -> None:
         if self.num_hashes < 1:
             raise ValueError(f"num_hashes must be >= 1; got {self.num_hashes}.")
-        self._resolve_params()
+        self._cache_params()
 
     def _sketch_native(
         self,
@@ -595,16 +622,15 @@ class MinHashSketcher(SketcherBase):
         group_ids: Types.Int32Array | None,
         n_groups: int,
     ) -> Sketches:
-        rk, rcan, hk, seq_hasher = self._resolve_params()
         quals = batch.quals if (isinstance(batch, Reads) and int(self.min_base_qual) > 0) else None
         return NativeSeq.sketch_minhash(
             batch,
-            rk,
+            self._resolved_k,
             self.num_hashes,
-            rcan,
-            hk,
+            self._resolved_canonical,
+            self._hasher_kind,
             self.alphabet,
-            seq_hasher,
+            self._seq_hasher,
             Sketches,
             quals=quals,
             group_ids=group_ids,
@@ -666,7 +692,7 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
             raise ValueError(f"min_shared must be >= 1; got {self.min_shared}.")
         if self.max_distance is not None and float(self.max_distance) < 0.0:
             raise ValueError(f"max_distance must be >= 0.0; got {self.max_distance}.")
-        Sketches._resolve_metric(self.metric)
+        Sketches.resolve_metric(self.metric)
 
     def __call__(self, sketches: Sketches, /) -> DistanceMatrices:
         r"""Compute a 1-matrix dense or sparse CSR [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] batch from `sketches`.
@@ -724,7 +750,15 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
             k=self.k,
             upper_triangle=True,
         )
-        dists = np.maximum(0.0, 1.0 - sims)
+        if self.metric == "asymmetric_containment" and len(u_idx) > 0:
+            lens = sketches.lengths.astype(np.float64)
+            lu = lens[u_idx]
+            lv = lens[v_idx]
+            inter = sims * np.minimum(lu, lv)
+            mean_c = 0.5 * inter * (1.0 / lu + 1.0 / lv)
+            dists = np.maximum(0.0, 1.0 - mean_c)
+        else:
+            dists = np.maximum(0.0, 1.0 - sims)
         keep = dists <= cap + 1e-12
         return DistanceMatrices.from_upper_coo(n, u_idx[keep], v_idx[keep], dists[keep])
 
@@ -809,7 +843,7 @@ class ColoredSketches(Sketches[ColoredSketch], ColoredBase):
             populated `(unique_hashes, unique_color_ids)` lookup cache.
         """
         n_targets = len(sketches)
-        arr_names, eff_nc = ColorSets._coerce_names(names, n_targets)
+        arr_names, eff_nc = ColorSets.coerce_names(names, n_targets)
         if n_targets == 0:
             return cls(
                 hashes=Types.EMPTY_U64,

@@ -88,8 +88,8 @@ from baclib.io.vcf import VcfReader
 from baclib.phylo.models import PhyloTree, PhyloTrees
 from baclib.seq.align.hmm import HmmProfile, HmmProfiles
 from baclib.seq.align.pairwise import PairwiseAlignment, PairwiseAlignments
+from baclib.seq.annotated import AnnotatedSeq, AnnotatedSeqs
 from baclib.seq.assembly import Assemblies, Assembly
-from baclib.seq.genome import AnnotatedSeq, AnnotatedSeqs
 from baclib.seq.models import Feature, Features, Seq, Seqs
 from baclib.seq.motifs import Motif, Motifs
 from baclib.seq.reads import Read, Reads
@@ -265,7 +265,7 @@ class BioIO:
         if isinstance(source, BaseReader):
             return source.format
         if isinstance(source, PeekableReader):
-            return cls.sniff_bytes(source.peek(8192), fallback=cls._fallback_from_handle(source._raw))
+            return cls.sniff_bytes(source.peek(8192), fallback=cls._fallback_from_handle(source.raw))
         if isinstance(source, Buffer):
             return cls.sniff_bytes(source)
         if isinstance(source, (str, Path)):
@@ -307,9 +307,27 @@ class BioIO:
             raise ValueError(f"Paired r2 input requires BioFormat.FASTQ, got {BioFormat.resolve(fmt).name}.")
         if isinstance(source, (str, Path)) and isinstance(r2, (str, Path)) and str(source) == "-" and str(r2) == "-":
             raise ValueError("Cannot stream both R1 and R2 from '-' (stdin); use an interleaved FASTQ stream instead.")
-        src1: Any = cls.open_stream("-") if isinstance(source, (str, Path)) and str(source) == "-" else source
-        src2: Any = cls.open_stream("-") if isinstance(r2, (str, Path)) and str(r2) == "-" else r2
-        return FastqReader.from_paired(src1, src2, **kwargs)
+        owned: list[PeekableReader] = []
+        src1: Any = source
+        src2: Any = r2
+        try:
+            if isinstance(source, (str, Path)) and str(source) == "-":
+                src1 = cls.open_stream("-")
+                owned.append(src1)
+            if isinstance(r2, (str, Path)) and str(r2) == "-":
+                src2 = cls.open_stream("-")
+                owned.append(src2)
+            return FastqReader.from_paired(src1, src2, **kwargs)
+        except BaseException:
+            for h in owned:
+                h.close()
+            raise
+
+    @staticmethod
+    def _get_reader_cls(fmt: BioFormat) -> type[BaseReader[Any, Any]]:
+        if (reader_cls := BaseReader.registered_readers().get(fmt)) is None:
+            raise NotImplementedError(f"BioFormat.{fmt.name} is write-only and has no registered reader.")
+        return reader_cls
 
     @classmethod
     def open_reader(
@@ -354,9 +372,8 @@ class BioIO:
             return source
         if isinstance(source, (str, Path)) and str(source) != "-":
             resolved_fmt = BioFormat.resolve(fmt) if fmt is not None else cls.sniff(source)
-            if (reader_cls := _BaseIO._READER_REGISTRY.get(resolved_fmt)) is None:
-                raise NotImplementedError(f"BioFormat.{resolved_fmt.name} is write-only and has no registered reader.")
-            if reader_cls._FILE_REGEX is not None and reader_cls._FILE_REGEX.search(Path(source).name):
+            reader_cls = cls._get_reader_cls(resolved_fmt)
+            if reader_cls.matches_filename(Path(source).name):
                 return reader_cls.from_file(source, **kwargs)
             stream = cls.open_stream(source)
             try:
@@ -366,9 +383,7 @@ class BioIO:
                 raise
         if isinstance(source, Buffer):
             resolved_fmt = BioFormat.resolve(fmt) if fmt is not None else cls.sniff_bytes(source)
-            if (reader_cls := _BaseIO._READER_REGISTRY.get(resolved_fmt)) is None:
-                raise NotImplementedError(f"BioFormat.{resolved_fmt.name} is write-only and has no registered reader.")
-            return reader_cls.from_bytes(source, **kwargs)
+            return cls._get_reader_cls(resolved_fmt).from_bytes(source, **kwargs)
         stream = cls.open_stream(source)
         try:
             resolved_fmt = (
@@ -376,9 +391,7 @@ class BioIO:
                 if fmt is not None
                 else cls.sniff_bytes(stream.peek(8192), fallback=cls._fallback_from_handle(source))
             )
-            if (reader_cls := _BaseIO._READER_REGISTRY.get(resolved_fmt)) is None:
-                raise NotImplementedError(f"BioFormat.{resolved_fmt.name} is write-only and has no registered reader.")
-            return reader_cls(stream, **kwargs)
+            return cls._get_reader_cls(resolved_fmt)(stream, **kwargs)
         except Exception:
             stream.close()
             raise
@@ -420,7 +433,7 @@ class BioIO:
         )
         if resolved_fmt is None:
             raise ValueError("Unable to infer output BioFormat from dest; pass fmt=... explicitly.")
-        writer_cls = TsvWriter if resolved_fmt is BioFormat.TSV else _BaseIO._WRITER_REGISTRY.get(resolved_fmt)
+        writer_cls = TsvWriter if resolved_fmt is BioFormat.TSV else BaseWriter.registered_writers().get(resolved_fmt)
         if writer_cls is None:
             raise NotImplementedError(
                 f"BioFormat.{resolved_fmt.name} is read-only; serialize AnnotatedSeqs via BioFormat.GFF instead."
@@ -513,7 +526,7 @@ class BioIO:
             resolved = (
                 BioFormat.resolve(fmt)
                 if fmt is not None
-                else cls.sniff_bytes(source.peek(8192), fallback=cls._fallback_from_handle(source._raw))
+                else cls.sniff_bytes(source.peek(8192), fallback=cls._fallback_from_handle(source.raw))
             )
             yield resolved, source, False
             return
@@ -624,7 +637,7 @@ class BioIO:
         Examples:
             ```python
             from baclib.io.auto import BioIO
-            from baclib.seq.genome import AnnotatedSeqs
+            from baclib.seq.annotated import AnnotatedSeqs
             from baclib.seq.models import Seqs
 
             raw = b">GCF_000005845.2_c1\nATGTCACTTTCG\n"
@@ -645,26 +658,22 @@ class BioIO:
             with cls.open_reader(source, fmt=fmt, **kwargs) as rdr:
                 return rdr.load(limit=limit)
 
-        if as_type is Seqs:
-            return cls.read_seqs(source, fmt=fmt, limit=limit, **kwargs)
-        if as_type is Reads:
-            return cls.read_reads(source, fmt=fmt, limit=limit, **kwargs)
-        if as_type is AnnotatedSeqs:
-            return cls.read_annotated(source, fmt=fmt, limit=limit, **kwargs)
-        if as_type is Features:
-            return cls.read_features(source, fmt=fmt, limit=limit, **kwargs)
-        if as_type is Motifs or (isinstance(as_type, type) and issubclass(as_type, Motifs)):
+        dispatch = {
+            Seqs: cls.read_seqs,
+            Reads: cls.read_reads,
+            AnnotatedSeqs: cls.read_annotated,
+            Features: cls.read_features,
+            Motifs: cls.read_motifs,
+            PairwiseAlignments: cls.read_alignments,
+            Variants: cls.read_variants,
+            HmmProfiles: cls.read_hmms,
+            Assemblies: cls.read_assemblies,
+            PhyloTrees: cls.read_trees,
+        }
+        if (fn := dispatch.get(as_type)) is not None:
+            return fn(source, fmt=fmt, limit=limit, **kwargs)
+        if isinstance(as_type, type) and issubclass(as_type, Motifs):
             return cls.read_motifs(source, fmt=fmt, limit=limit, **kwargs)
-        if as_type is PairwiseAlignments:
-            return cls.read_alignments(source, fmt=fmt, limit=limit, **kwargs)
-        if as_type is Variants:
-            return cls.read_variants(source, fmt=fmt, limit=limit, **kwargs)
-        if as_type is HmmProfiles:
-            return cls.read_hmms(source, fmt=fmt, limit=limit, **kwargs)
-        if as_type is Assemblies:
-            return cls.read_assemblies(source, fmt=fmt, limit=limit, **kwargs)
-        if as_type is PhyloTrees:
-            return cls.read_trees(source, fmt=fmt, limit=limit, **kwargs)
         if isinstance(as_type, type) and issubclass(as_type, Batch):
             if limit is not None and limit <= 0:
                 return as_type.empty()
@@ -1049,8 +1058,9 @@ class BioIO:
         [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md), or
         [GFA](https://gfa-spec.github.io/GFA-spec/) via
         [`Reads.from_seqs`][baclib.seq.reads.Reads.from_seqs]. On FASTQ sources, all
-        `FastqReader` options (including `bloom`, `min_hits`, `pair_mode`, `chemistry`,
-        `orientation`, `run_name`, `phred_offset`, and `interleaved`) are forwarded directly.
+        `FastqReader` options (including `bloom`, `seeder`, `hasher`, `k`, `canonical`,
+        `min_hits`, `pair_mode`, `chemistry`, `orientation`, `run_name`, `phred_offset`, and
+        `interleaved`) are forwarded directly.
 
         Args:
             source: Primary input path, `"-"` (stdin), `Buffer`, binary stream, or `BaseReader`.
@@ -1104,6 +1114,7 @@ class BioIO:
         fmt: BioFormat | str | None = None,
         limit: int | None = None,
         uppercase: bool = True,
+        **kwargs: Any,
     ) -> Seqs:
         """Load sequences into a `Seqs` (or `Reads` for [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format)) batch from any sequence-bearing format.
 
@@ -1119,6 +1130,8 @@ class BioIO:
             limit: Maximum number of sequence records to return.
             uppercase: Whether to fold lowercase ASCII sequence bytes to uppercase during
                 parsing.
+            **kwargs: Format-applicable keyword arguments forwarded to the resolved reader
+                (for example `truncate_id`, `interleaved`, `phred_offset`, or `chunk_size`).
 
         Returns:
             Contiguous [`Seqs`][baclib.seq.models.Seqs] (or [`Reads`][baclib.seq.reads.Reads]
@@ -1132,17 +1145,19 @@ class BioIO:
         with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
             match resolved_fmt:
                 case BioFormat.FASTA | BioFormat.FASTQ:
-                    with cls._reader_scope(src, fmt=resolved_fmt, uppercase=uppercase) as rdr:
+                    with cls._reader_scope(src, fmt=resolved_fmt, uppercase=uppercase, **kwargs) as rdr:
                         return rdr.load(limit=limit)
                 case BioFormat.GENBANK | BioFormat.GFF:
-                    with cls._reader_scope(src, fmt=resolved_fmt, uppercase=uppercase) as rdr:
+                    with cls._reader_scope(src, fmt=resolved_fmt, uppercase=uppercase, **kwargs) as rdr:
                         return rdr.load(limit=limit).seqs
                 case BioFormat.GFA:
-                    with cls._reader_scope(src, fmt=BioFormat.GFA, uppercase=uppercase, expand_twins=False) as rdr:
+                    with cls._reader_scope(
+                        src, fmt=BioFormat.GFA, uppercase=uppercase, expand_twins=False, **kwargs
+                    ) as rdr:
                         ctgs = cls._assemblies_contigs(rdr.load())
                     return ctgs if limit is None else ctgs[:limit]
                 case BioFormat.BACZ:
-                    return cast(Seqs, cls._read_bacz_as(src, Seqs, limit=limit))
+                    return cast(Seqs, cls._read_bacz_as(src, Seqs, limit=limit, **kwargs))
                 case _:
                     raise ValueError(f"BioIO.read_seqs does not support format {resolved_fmt.name}.")
 
@@ -1174,7 +1189,7 @@ class BioIO:
             uppercase: Whether to fold sequence bytes to uppercase.
 
         Returns:
-            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
+            Contiguous [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch.
 
         Raises:
             ValueError: If `source` resolves to an unsupported format.
@@ -1204,6 +1219,7 @@ class BioIO:
         *,
         fmt: BioFormat | str | None = None,
         limit: int | None = None,
+        **kwargs: Any,
     ) -> Features:
         """Load flat genomic interval annotations into a `Features` batch.
 
@@ -1215,6 +1231,7 @@ class BioIO:
             source: Input path, stream, buffer, or reader.
             fmt: Explicit format specifier overriding sniffing.
             limit: Maximum number of feature intervals to return.
+            **kwargs: Format-applicable keyword arguments forwarded to the resolved reader.
 
         Returns:
             Contiguous [`Features`][baclib.seq.models.Features] batch.
@@ -1227,17 +1244,17 @@ class BioIO:
         with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
             match resolved_fmt:
                 case BioFormat.GFF:
-                    with cls._reader_scope(src, fmt=BioFormat.GFF) as rdr:
+                    with cls._reader_scope(src, fmt=BioFormat.GFF, **kwargs) as rdr:
                         return cast(GffReader, rdr).load_features(limit=limit)
                 case BioFormat.BED:
-                    with cls._reader_scope(src, fmt=BioFormat.BED) as rdr:
+                    with cls._reader_scope(src, fmt=BioFormat.BED, **kwargs) as rdr:
                         return rdr.load(limit=limit)
                 case BioFormat.GENBANK:
-                    with cls._reader_scope(src, fmt=BioFormat.GENBANK) as rdr:
+                    with cls._reader_scope(src, fmt=BioFormat.GENBANK, **kwargs) as rdr:
                         feats = rdr.load().features
                     return feats if limit is None else feats[:limit]
                 case BioFormat.BACZ:
-                    return cast(Features, cls._read_bacz_as(src, Features, limit=limit))
+                    return cast(Features, cls._read_bacz_as(src, Features, limit=limit, **kwargs))
                 case _:
                     raise ValueError(f"BioIO.read_features does not support format {resolved_fmt.name}.")
 
@@ -1485,26 +1502,20 @@ class BioIO:
         probe = (
             data[0] if isinstance(data, Sequence) and not isinstance(data, (bytes, bytearray, str)) and data else data
         )
-        if isinstance(probe, (Read, Reads)):
-            return BioFormat.FASTQ
-        if isinstance(probe, (Seq, Seqs)):
-            return BioFormat.FASTA
-        if isinstance(probe, (AnnotatedSeq, AnnotatedSeqs, Feature, Features)):
-            return BioFormat.GFF
-        if isinstance(probe, (Assembly, Assemblies)):
-            return BioFormat.GFA
-        if isinstance(probe, (Motif, Motifs)):
-            return BioFormat.MEME
-        if isinstance(probe, (HmmProfile, HmmProfiles)):
-            return BioFormat.HMM
-        if isinstance(probe, (PairwiseAlignment, PairwiseAlignments)):
-            return BioFormat.PAF
-        if isinstance(probe, (Variant, Variants)):
-            return BioFormat.VCF
-        if isinstance(probe, (PhyloTree, PhyloTrees)):
-            return BioFormat.NEWICK
-        if isinstance(probe, (Batch, View)):
-            return BioFormat.TSV
+        for types_t, inferred in (
+            ((Read, Reads), BioFormat.FASTQ),
+            ((Seq, Seqs), BioFormat.FASTA),
+            ((AnnotatedSeq, AnnotatedSeqs, Feature, Features), BioFormat.GFF),
+            ((Assembly, Assemblies), BioFormat.GFA),
+            ((Motif, Motifs), BioFormat.MEME),
+            ((HmmProfile, HmmProfiles), BioFormat.HMM),
+            ((PairwiseAlignment, PairwiseAlignments), BioFormat.PAF),
+            ((Variant, Variants), BioFormat.VCF),
+            ((PhyloTree, PhyloTrees), BioFormat.NEWICK),
+            ((Batch, View), BioFormat.TSV),
+        ):
+            if isinstance(probe, types_t):
+                return inferred
         raise ValueError("Unable to infer output BioFormat; pass fmt=... or a destination path with a known extension.")
 
     @classmethod
@@ -1541,28 +1552,19 @@ class BioIO:
             ValueError: If the output format cannot be inferred from `fmt`, `dest`, or `data`.
             NotImplementedError: If the resolved format is read-only.
         """
-        if isinstance(data, Struct) and not isinstance(data, Batch):
+        payload: Any = data
+        probe: Any = data
+        if not isinstance(data, (Batch, View, Struct, Sequence, bytes, bytearray, str)) and isinstance(data, Iterable):
+            it = iter(data)
+            first = next(it, None)
+            probe = () if first is None else first
+            payload = () if first is None else chain((first,), it)
+        if isinstance(probe, Struct) and not isinstance(probe, Batch):
             raise TypeError(
                 "BioIO.write only serializes Batch containers or View cursors, not scalar Struct models; "
                 "use Struct.save() instead."
             )
-        payload: Any = data
-        if not isinstance(data, (Batch, View, Sequence, bytes, bytearray, str)) and isinstance(data, Iterable):
-            it = iter(data)
-            first = next(it, None)
-            if first is None:
-                resolved_fmt = cls._infer_write_format(dest, (), fmt)
-                payload = ()
-            else:
-                if isinstance(first, Struct) and not isinstance(first, Batch):
-                    raise TypeError(
-                        "BioIO.write only serializes Batch containers or View cursors, not scalar Struct models; "
-                        "use Struct.save() instead."
-                    )
-                resolved_fmt = cls._infer_write_format(dest, first, fmt)
-                payload = chain((first,), it)
-        else:
-            resolved_fmt = cls._infer_write_format(dest, data, fmt)
+        resolved_fmt = cls._infer_write_format(dest, probe, fmt)
         with cls.open_writer(dest, fmt=resolved_fmt, compression=compression, **kwargs) as writer:
             written = writer.write(payload)
         return writer.bytes_written if isinstance(writer, BaczWriter) else written

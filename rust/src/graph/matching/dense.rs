@@ -391,7 +391,15 @@ pub(super) fn faq_solve_dense<K: EdgeKernel>(
     proj_q *= 0.5;
     let proj_f = proj_q - tau * (q_pairs.len() as f64);
 
-    let final_pairs = if proj_f > best_f { q_pairs } else { best_pairs };
+    let mut final_pairs = if proj_f > best_f { q_pairs } else { best_pairs };
+
+    // Drop isolated free pairs whose total marginal gain fails `min_gain` when partial matching.
+    if !params.max_cardinality && tau > 0.0 && !final_pairs.is_empty() {
+        dense_discrete_grad(adj1, adj2, kernel, &final_pairs, n2, &mut g_q);
+        final_pairs
+            .retain(|&(r, c)| row_pinned[r as usize] || g_q[r as usize * n2 + c as usize] > 0.0);
+    }
+
     dense_discrete_grad(adj1, adj2, kernel, &final_pairs, n2, &mut g_q);
     let mut edge_score = 0.0;
     for &(r, c) in &final_pairs {

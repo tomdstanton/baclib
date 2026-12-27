@@ -145,22 +145,28 @@ impl SeekIndex {
 }
 
 fn decompress_streaming_fallback(comp: &[u8]) -> Option<Vec<u8>> {
+    if comp.is_empty() {
+        return Some(Vec::new());
+    }
     let mut dctx = DCtx::try_create()?;
     let mut out = Vec::with_capacity(comp.len().saturating_mul(3).max(4096));
     let mut scratch = vec![0u8; 128 * 1024];
     let mut in_buf = InBuffer::around(comp);
-    while in_buf.pos() < comp.len() {
+    let mut last_hint = 0usize;
+    let mut out_full = false;
+    while in_buf.pos() < comp.len() || out_full {
         let prev_in = in_buf.pos();
         let mut out_buf = OutBuffer::around(&mut scratch);
-        dctx.decompress_stream(&mut out_buf, &mut in_buf).ok()?;
+        last_hint = dctx.decompress_stream(&mut out_buf, &mut in_buf).ok()?;
         let produced = out_buf.pos();
+        out_full = produced == scratch.len() && last_hint != 0;
         if produced > 0 {
             out.extend_from_slice(&scratch[..produced]);
         } else if in_buf.pos() == prev_in {
             return None;
         }
     }
-    Some(out)
+    (last_hint == 0).then_some(out)
 }
 
 /// Decompress any `.zst` byte slice in memory, using Rayon-parallel frame decoding when a
@@ -180,36 +186,34 @@ pub(crate) fn decompress_bytes_all(comp: &[u8]) -> Option<Vec<u8>> {
             }
             let nf = idx.num_frames() as usize;
             let ok = AtomicBool::new(true);
-            let out = unsafe {
-                alloc_vec_with::<u8>(total, |raw_dst| {
-                    let dst_ptr = SendMutPtr(raw_dst);
-                    parallel_for_init(nf, 1, DCtx::try_create, |dctx_opt, fs, fe| {
-                        let Some(dctx) = dctx_opt.as_mut() else {
-                            ok.store(false, Ordering::Relaxed);
-                            return;
-                        };
-                        for f in fs..fe {
-                            let d_start = idx.decomp_offsets[f] as usize;
-                            let d_len = (idx.decomp_offsets[f + 1] as usize) - d_start;
-                            if d_len == 0 {
-                                continue;
-                            }
-                            let c_start = idx.comp_offsets[f] as usize;
-                            let c_end = idx.comp_offsets[f + 1] as usize;
-                            if c_end > comp.len() || c_start >= c_end {
-                                ok.store(false, Ordering::Relaxed);
-                                return;
-                            }
-                            let dst =
-                                core::slice::from_raw_parts_mut(dst_ptr.ptr().add(d_start), d_len);
-                            if dctx.decompress(dst, &comp[c_start..c_end]) != Ok(d_len) {
-                                ok.store(false, Ordering::Relaxed);
-                                return;
-                            }
-                        }
-                    });
-                })
-            };
+            let mut out = vec![0u8; total];
+            let dst_ptr = SendMutPtr(out.as_mut_ptr());
+            parallel_for_init(nf, 1, DCtx::try_create, |dctx_opt, fs, fe| {
+                let Some(dctx) = dctx_opt.as_mut() else {
+                    ok.store(false, Ordering::Relaxed);
+                    return;
+                };
+                for f in fs..fe {
+                    let d_start = idx.decomp_offsets[f] as usize;
+                    let d_len = (idx.decomp_offsets[f + 1] as usize) - d_start;
+                    if d_len == 0 {
+                        continue;
+                    }
+                    let c_start = idx.comp_offsets[f] as usize;
+                    let c_end = idx.comp_offsets[f + 1] as usize;
+                    if c_end > comp.len() || c_start >= c_end {
+                        ok.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(dst_ptr.ptr().add(d_start), d_len)
+                    };
+                    if dctx.decompress(dst, &comp[c_start..c_end]) != Ok(d_len) {
+                        ok.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
             if ok.load(Ordering::Relaxed) {
                 return Some(out);
             }

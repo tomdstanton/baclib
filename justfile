@@ -79,7 +79,7 @@ test-wheel py="3.14" *ARGS:
     test -n "$(ls dist/*.whl 2>/dev/null)" || just dist
     BACLIB_REQUIRE_WHEEL=1 uv run --isolated --no-project --python {{py}} \
         --with dist/*.whl \
-        --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "cassetter>=0.17.0" \
+        --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" \
         pytest {{ARGS}}
 
 # Test the packaged wheel against lowest direct dependency bounds (`numpy==2.4.0`)
@@ -87,7 +87,7 @@ test-lowest *ARGS:
     test -n "$(ls dist/*.whl 2>/dev/null)" || just dist
     BACLIB_REQUIRE_WHEEL=1 uv run --isolated --no-project --python 3.14 --resolution lowest-direct \
         --with dist/*.whl \
-        --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "cassetter>=0.17.0" \
+        --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" \
         pytest {{ARGS}}
 
 # Verify zero-copy `__arrow_c_stream__` against real `pyarrow` and `polars` without adding project deps

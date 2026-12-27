@@ -13,7 +13,7 @@ Record & bidirected graph conventions:
     - **`S` (Segment)**: Stores unitig/contig identifiers and nucleotide sequences (`*` when
       omitted), alongside optional `LN:i:` (length), `KC:i:` ($k$-mer count), `dp:f:` (read
       depth), and `CL:Z:` (colored de Bruijn graph color-class membership into
-      [`CSRMatrix`][baclib.math.sparse.CSRMatrix]).
+      [`ColorSets`][baclib.coloring.ColorSets]).
     - **`L` (Link)**: Encodes bidirected `+/-` overlap edges between segment ends with
       [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) overlaps (for
       example, `0M` for blunt/adjacent unitigs or `31M` for $k$-mer overlaps). When

@@ -319,7 +319,7 @@ class StrainInfoClient(Client):
             [NumPy](https://numpy.org/) array of matching positive SI-IDs (empty on HTTP 404 or
             no match).
         """
-        return self._search_ids(f"search/strain/tax_name/{urllib.parse.quote(self._to_str(taxon_name).strip())}")
+        return self._search_ids(f"search/strain/tax_name/{urllib.parse.quote(self.to_str(taxon_name).strip())}")
 
     def search_by_cc_no(self, cc_no: str | bytes) -> Types.Int32Array:
         """Search [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs matching a culture collection number.
@@ -330,7 +330,7 @@ class StrainInfoClient(Client):
         Returns:
             [NumPy](https://numpy.org/) array of matching positive SI-IDs.
         """
-        return self._search_ids(f"search/strain/cc_no/{urllib.parse.quote(self._to_str(cc_no).strip())}")
+        return self._search_ids(f"search/strain/cc_no/{urllib.parse.quote(self.to_str(cc_no).strip())}")
 
     def search_by_designation(self, designation: str | bytes) -> Types.Int32Array:
         """Search [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs matching a strain designation.
@@ -341,7 +341,7 @@ class StrainInfoClient(Client):
         Returns:
             [NumPy](https://numpy.org/) array of matching positive SI-IDs.
         """
-        return self._search_ids(f"search/strain/des/{urllib.parse.quote(self._to_str(designation).strip())}")
+        return self._search_ids(f"search/strain/des/{urllib.parse.quote(self.to_str(designation).strip())}")
 
     def search_by_collection(self, collection_code: str | bytes) -> Types.Int32Array:
         """List all [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs deposited in a culture collection.
@@ -353,7 +353,7 @@ class StrainInfoClient(Client):
         Returns:
             [NumPy](https://numpy.org/) array of positive SI-IDs held by that collection.
         """
-        return self._search_ids(f"search/strain/cc/{urllib.parse.quote(self._to_str(collection_code).strip())}")
+        return self._search_ids(f"search/strain/cc/{urllib.parse.quote(self.to_str(collection_code).strip())}")
 
     def fetch_passports(
         self,

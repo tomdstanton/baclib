@@ -594,3 +594,146 @@ fn score_i16_dispatch(
         track_goal,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_gotoh_local(
+        q: &[u8],
+        t: &[u8],
+        lut: &[i8; 65536],
+        gap_open: i32,
+        gap_extend: i32,
+    ) -> i32 {
+        if q.is_empty() || t.is_empty() {
+            return 0;
+        }
+        let (m, n, gap_oe, neg_inf) = (q.len(), t.len(), gap_open + gap_extend, i32::MIN / 4);
+        let mut h = vec![0i32; (m + 1) * (n + 1)];
+        let mut e = vec![neg_inf; (m + 1) * (n + 1)];
+        let mut f = vec![neg_inf; (m + 1) * (n + 1)];
+        let mut best = 0i32;
+
+        for i in 1..=m {
+            let qb = q[i - 1].to_ascii_uppercase();
+            let qc = if qb.is_ascii_uppercase() { qb } else { b'X' };
+            for j in 1..=n {
+                let tb = t[j - 1].to_ascii_uppercase();
+                let tc = if tb.is_ascii_uppercase() { tb } else { b'X' };
+                let sub = i32::from(lut[((qc as usize) << 8) | (tc as usize)]);
+                let idx = i * (n + 1) + j;
+                e[idx] = (h[idx - 1] - gap_oe).max(e[idx - 1] - gap_extend);
+                f[idx] = (h[idx - (n + 1)] - gap_oe).max(f[idx - (n + 1)] - gap_extend);
+                let v = 0.max(h[idx - (n + 1) - 1] + sub).max(e[idx]).max(f[idx]);
+                h[idx] = v;
+                best = best.max(v);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn farrar_striped_sw_exact_parity_and_overflow() {
+        use crate::math::prng::{Prng, prng_next_int};
+
+        let mut aa_lut_vec = vec![-2i8; 65536];
+        let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+        for &a in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ" {
+            for &b in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ" {
+                let sc = if a == b {
+                    if a == b'W' || a == b'C' { 9 } else { 5 }
+                } else if (a == b'I' && b == b'V') || (a == b'V' && b == b'I') {
+                    3
+                } else if a == b'X' || b == b'X' {
+                    -1
+                } else {
+                    -3
+                };
+                for &au in &[a, a | 0x20] {
+                    for &bu in &[b, b | 0x20] {
+                        aa_lut_vec[((au as usize) << 8) | (bu as usize)] = sc;
+                    }
+                }
+            }
+        }
+        let aa_lut: &[i8; 65536] = aa_lut_vec.as_slice().try_into().unwrap();
+
+        let mut rng = Prng::new(0x1234_5678_9ABC_DEF0);
+        let mut next_seq = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| alphabet[prng_next_int(&mut rng.0, alphabet.len())])
+                .collect()
+        };
+
+        let mut sc = SwScratch::new();
+        for &q_len in &[1usize, 7, 15, 16, 17, 31, 32, 33, 65] {
+            let q = next_seq(q_len);
+            let prof = StripedQueryProfile::new(&q, aa_lut);
+            assert!(prof.can_use_u8);
+            for &t_len in &[1usize, 15, 16, 17, 32, 33, 70] {
+                let mut t = next_seq(t_len);
+                if q_len >= 12 && t_len >= 16 {
+                    t[2..8].copy_from_slice(&q[1..7]);
+                    t[9..13].copy_from_slice(&q[7..11]);
+                }
+                let expected = reference_gotoh_local(&q, &t, aa_lut, 11, 1);
+                assert_eq!(sw_score_only(&prof, &t, 11, 1, &mut sc), expected);
+                let (ep_sc, qs, qe, ts, te) =
+                    sw_locate_endpoints(&prof, aa_lut, &q, &t, 11, 1, &mut sc);
+                assert_eq!(ep_sc, expected);
+                if expected > 0 {
+                    assert!(qs < qe && qe <= q_len && ts < te && te <= t_len);
+                    assert_eq!(
+                        reference_gotoh_local(&q[qs..qe], &t[ts..te], aa_lut, 11, 1),
+                        expected
+                    );
+                }
+            }
+        }
+
+        let long_q = next_seq(96);
+        let mut long_t = next_seq(120);
+        long_t[10..50].copy_from_slice(&long_q[5..45]);
+        long_t[53..93].copy_from_slice(&long_q[45..85]);
+        let prof_long = StripedQueryProfile::new(&long_q, aa_lut);
+        let exp_long = reference_gotoh_local(&long_q, &long_t, aa_lut, 11, 1);
+        assert!(exp_long > 300);
+        assert_eq!(sw_score_only(&prof_long, &long_t, 11, 1, &mut sc), exp_long);
+        let (ep_long, lqs, lqe, lts, lte) =
+            sw_locate_endpoints(&prof_long, aa_lut, &long_q, &long_t, 11, 1, &mut sc);
+        assert_eq!(ep_long, exp_long);
+        assert!(lqs < lqe && lqe <= long_q.len() && lts < lte && lte <= long_t.len());
+        assert_eq!(
+            reference_gotoh_local(&long_q[lqs..lqe], &long_t[lts..lte], aa_lut, 11, 1),
+            exp_long
+        );
+
+        let mut dna_lut_vec = vec![-128i8; 65536];
+        for &a in b"ACGT" {
+            for &b in b"ACGT" {
+                let v = if a == b { 2 } else { -3 };
+                for &au in &[a, a | 0x20] {
+                    for &bu in &[b, b | 0x20] {
+                        dna_lut_vec[((au as usize) << 8) | (bu as usize)] = v;
+                    }
+                }
+            }
+        }
+        let dna_lut: &[i8; 65536] = dna_lut_vec.as_slice().try_into().unwrap();
+        let dq = b"ACGTACGTGGGGCCCCAAAATTTT";
+        let dt = b"TTTTACGTACGTGGGGCCCCAAAATTTTGGGG";
+        let dprof = StripedQueryProfile::new(dq, dna_lut);
+        assert!(!dprof.can_use_u8);
+        let exp_dna = reference_gotoh_local(dq, dt, dna_lut, 4, 1);
+        assert_eq!(sw_score_only(&dprof, dt, 4, 1, &mut sc), exp_dna);
+        let (ep_dna, dqs, dqe, dts, dte) =
+            sw_locate_endpoints(&dprof, dna_lut, dq, dt, 4, 1, &mut sc);
+        assert_eq!(ep_dna, exp_dna);
+        assert!(dqs < dqe && dqe <= dq.len() && dts < dte && dte <= dt.len());
+        assert_eq!(
+            reference_gotoh_local(&dq[dqs..dqe], &dt[dts..dte], dna_lut, 4, 1),
+            exp_dna
+        );
+    }
+}

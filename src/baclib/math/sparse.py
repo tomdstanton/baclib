@@ -131,6 +131,8 @@ class CSRMatrix(Struct):
             raise ValueError(f"CSRMatrix dimensions must be non-negative, got ({nr}, {nc}).")
         if len(self.indptr) != nr + 1:
             raise ValueError(f"CSRMatrix.indptr must have shape ({nr + 1},), got {self.indptr.shape}.")
+        if int(self.indptr[0]) != 0:
+            raise ValueError(f"CSRMatrix.indptr[0] must be 0, got {int(self.indptr[0])}.")
         nnz = int(self.indptr[nr])
         if len(self.indices) != nnz or len(self.values) != nnz:
             raise ValueError(
@@ -427,14 +429,6 @@ class CSRMatrix(Struct):
             Weighted out-degrees/row sums of length `n_rows`.
         """
         return NativeSparse.csr_row_sums(self)
-
-    def row_maxs(self) -> Types.Float64Array:
-        r"""Compute per-row maximum stored values $\max_j A_{ij}$ (or 0.0 for empty rows).
-
-        Returns:
-            Row maxima of length `n_rows`.
-        """
-        return NativeSparse.csr_row_maxs(self)
 
     def diagonal(self) -> Types.Float64Array:
         r"""Extract the main diagonal entries $A_{ii}$ for $i \in [0, \min(M, N) - 1]$.
@@ -1149,7 +1143,7 @@ class MaxMin(Semiring):
 
     ZERO: ClassVar[float] = -np.inf
     ONE: ClassVar[float] = np.inf
-    _SEMIRING_ID: ClassVar[int] = 4
+    _SEMIRING_ID: ClassVar[int] = 3
 
 
 # 3. Pairwise Relational Hit Mixin -------------------------------------------------------------------------------------
@@ -1258,7 +1252,8 @@ class PairHitsBase:
             Sorted `(n_queries, n_targets)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
 
         Raises:
-            ValueError: If `symmetric=True` with non-square explicit dimensions.
+            ValueError: If `symmetric=True` with non-square explicit dimensions, or if `values`
+                length differs from `len(self)`.
         """
         n = len(self)
         nq = (int(self.query_indices.max()) + 1 if n > 0 else 0) if n_queries is None else max(0, int(n_queries))
@@ -1274,12 +1269,13 @@ class PairHitsBase:
         if n == 0 or nq == 0 or nt == 0:
             return CSRMatrix.empty(nq, nt)
         vals = np.ascontiguousarray(self.scores if values is None else values, dtype=np.float64).ravel()
+        if len(vals) != n:
+            raise ValueError(f"values length ({len(vals)}) must match hit count ({n}).")
         rows = self.query_indices.astype(np.int32, copy=False)
         cols = self.target_indices.astype(np.int32, copy=False)
         if symmetric:
             off_diag = rows != cols
             if bool(np.any(off_diag)):
-                rows = np.concatenate((rows, cols[off_diag]))
-                cols = np.concatenate((cols, self.query_indices.astype(np.int32, copy=False)[off_diag]))
+                rows, cols = np.concatenate((rows, cols[off_diag])), np.concatenate((cols, rows[off_diag]))
                 vals = np.concatenate((vals, vals[off_diag]))
         return CSRMatrix.from_coo(nq, nt, rows, cols, vals, dup_op=dup_op)

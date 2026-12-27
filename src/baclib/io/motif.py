@@ -64,7 +64,7 @@ class _BaseMotifIO:
         if status != 0:
             raise ValueError(f"Malformed {fmt_name} motif stream.")
         if n_m == 0:
-            alph = Motifs._resolve_alphabet_symbols(symbols) if len(symbols) > 0 else Alphabet.DNA
+            alph = Motifs.resolve_alphabet_symbols(symbols) if len(symbols) > 0 else Alphabet.DNA
             empty_m = Motifs.empty(alphabet=alph)
             if len(background) == len(alph):
                 return empty_m.replace(background=background)
@@ -432,16 +432,16 @@ class TransfacReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
 
     def _iter_records(self) -> Iterator[Motif]:
         buf = bytearray()
+        scan_pos = 0
         while chunk := self._handle.read(self._chunk_size):
             buf.extend(chunk)
-            while (sep := buf.find(b"\n//")) >= 0:
-                nl = buf.find(b"\n", sep + 3)
-                if nl < 0:
+            while True:
+                rec_end, scan_pos = self._find_slash_terminator(buf, scan_pos)
+                if rec_end < 0:
                     break
-                if buf[sep + 3 : nl].strip(b" \t\r") != b"":
-                    break
-                rec_bytes = bytes(buf[: nl + 1])
-                del buf[: nl + 1]
+                rec_bytes = bytes(buf[:rec_end])
+                del buf[:rec_end]
+                scan_pos = 0
                 if rec_bytes.strip():
                     yield from self.parse_bytes(rec_bytes, pseudocount=self._pseudocount)
         if (tail := bytes(buf)).strip():

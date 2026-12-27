@@ -68,6 +68,7 @@ from typing import Any, Self
 import numpy as np
 
 from baclib._native.zstd import NativeZstd, NpyReaderHandle, NpyWriterHandle
+from baclib.io.codec import BaczCodec
 from baclib.struct import Struct
 from baclib.types import Types
 
@@ -158,13 +159,10 @@ class NpyWriter:
 
     @staticmethod
     def _normalize_dtype(dt: np.dtype[Any]) -> np.dtype[Any]:
-        if dt.kind == "O" or dt.hasobject:
-            raise TypeError(f"NpyWriter does not support Python object dtype {dt}.")
-        if dt.itemsize == 0:
+        le = BaczCodec.le_dtype(dt)
+        if le.itemsize == 0:
             raise ValueError(f"NpyWriter requires non-zero itemsize dtype, got {dt}.")
-        if dt.byteorder == ">" and dt.itemsize > 1:
-            return dt.newbyteorder("<")
-        return dt
+        return le
 
     def _ensure_open(self, dt: np.dtype[Any], inner: tuple[int, ...]) -> NpyWriterHandle:
         if self._handle is None:
@@ -253,11 +251,14 @@ class NpyWriter:
         return self
 
     def __exit__(self, exc_type: object, _exc: object, _tb: object) -> None:
-        """Finalize on normal exit, or abort cleanly without patching Frame 0 if an exception occurred."""
+        """Finalize on normal exit, or abort cleanly without patching Frame 0 and unlink any partial file on error."""
         if exc_type is not None:
+            had_handle = self._handle is not None
             if self._handle is not None:
                 self._handle.close_raw()
                 self._handle = None
+            if had_handle:
+                self.path.unlink(missing_ok=True)
             self.closed = True
             return
         self.close()
@@ -413,9 +414,13 @@ class NpyReader(Struct, init=False):
         Raises:
             ValueError: If `chunk_rows` is less than 1 or this reader is closed.
         """
+        self._check_open()
         if chunk_rows < 1:
             raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}.")
-        step = int(chunk_rows)
+        return self._iter_chunks_gen(int(chunk_rows))
+
+    def _iter_chunks_gen(self, step: int) -> Iterator[np.ndarray[Any, Any]]:
+        self._check_open()
         for start in range(0, self.n_rows, step):
             yield self.read_slice(start, min(step, self.n_rows - start))
 

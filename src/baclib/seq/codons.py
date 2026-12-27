@@ -249,6 +249,7 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("payload",)
     _shared_fields: ClassVar[tuple[str, ...]] = ("keyframes",)
+    _preserve_on_replace: ClassVar[tuple[str, ...]] = ("_genetic_code",)
 
     ids: Types.BytesArray
     keyframe_ids: Types.UInt32Array

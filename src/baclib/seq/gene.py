@@ -449,7 +449,7 @@ class GeneFinder(Tool[Seqs, Genes]):
         """
         if self.meta:
             raise RuntimeError("Cannot call GeneFinder.train() when meta=True.")
-        circ_arr = OrfFinder._coerce_circular(circular, len(seqs))
+        circ_arr = OrfFinder.coerce_circular(circular, len(seqs))
         total_bp = int(np.sum(seqs.lengths)) if len(seqs) > 0 else 0
         min_req = max(self._MIN_TRAIN_FLOOR_BP, self.min_train_length)
         if total_bp < min_req:
@@ -517,7 +517,7 @@ class GeneFinder(Tool[Seqs, Genes]):
         eff_meta = self.meta if meta is None else bool(meta)
         if training_info is not None and eff_meta:
             raise ValueError("Cannot provide training_info when running in metagenomic (meta=True) mode.")
-        circ_arr = OrfFinder._coerce_circular(circular, len(seqs))
+        circ_arr = OrfFinder.coerce_circular(circular, len(seqs))
         eff_table = training_info.translation_table if training_info is not None else self.translation_table
         code = GeneticCode.from_table(eff_table)
         if len(seqs) == 0:

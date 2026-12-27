@@ -26,17 +26,27 @@ class BlFastqParseResult(ctypes.Structure):
 
 
 class BlFastqReadCfg(ctypes.Structure):
-    r"""C-ABI configuration struct for `bl_fastq_read_*` with optional Bloom sieving."""
+    r"""C-ABI configuration struct for `bl_fastq_read_*` with optional dense or seeded Bloom sieving."""
 
+    _keepalive: tuple[Any, ...]
     _fields_ = (
         ("flags", ctypes.c_uint8),
+        ("seeder_kind", ctypes.c_uint8),
+        ("hasher_kind", ctypes.c_uint8),
+        ("n_syms", ctypes.c_uint8),
+        ("bits_per_char", ctypes.c_uint8),
         ("phred_offset", ctypes.c_int32),
         ("max_records", ctypes.c_size_t),
         ("max_bases", ctypes.c_size_t),
         ("k", ctypes.c_size_t),
+        ("w_or_s", ctypes.c_size_t),
+        ("w_min", ctypes.c_size_t),
+        ("w_max", ctypes.c_size_t),
         ("n_blocks", ctypes.c_size_t),
         ("num_hashes", ctypes.c_size_t),
         ("min_hits", ctypes.c_size_t),
+        ("lut_ptr", ctypes.c_void_p),
+        ("comp_lut_ptr", ctypes.c_void_p),
         ("seed_lut_ptr", ctypes.c_void_p),
         ("comp_seed_lut_ptr", ctypes.c_void_p),
         ("bloom_words_ptr", ctypes.c_void_p),
@@ -168,12 +178,17 @@ class NativeIO:
     FASTQ_FALLBACK: ClassVar[int] = 0
     FASTQ_OK: ClassVar[int] = 1
     FASTQ_ERR_MATE: ClassVar[int] = 2
+    FASTQ_ERR_OVERFLOW: ClassVar[int] = 3
     FQ_TRUNC_ID: ClassVar[int] = 1
     FQ_UPPER: ClassVar[int] = 2
     FQ_INTERLEAVED: ClassVar[int] = 4
     FQ_VALIDATE_MATES: ClassVar[int] = 8
     FQ_REQUIRE_BOTH: ClassVar[int] = 16
     FQ_CANONICAL: ClassVar[int] = 32
+    SIEVE_DENSE: ClassVar[int] = 0
+    SIEVE_MINIMIZER: ClassVar[int] = 1
+    SIEVE_SYNCMER: ClassVar[int] = 2
+    SIEVE_RANDSTROBE: ClassVar[int] = 3
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Never:
         raise TypeError("NativeIO is a static namespace class and cannot be instantiated.")
@@ -308,32 +323,49 @@ class NativeIO:
         max_records: int = 0,
         max_bases: int = 0,
         *,
+        seeder_kind: int = 0,
+        hasher_kind: int = 0,
+        n_syms: int = 0,
+        bits_per_char: int = 0,
+        k: int = 0,
+        w_or_s: int = 0,
+        w_min: int = 0,
+        w_max: int = 0,
+        lut: Types.UInt8Array | None = None,
+        comp_lut: Types.UInt8Array | None = None,
         seed_lut: Types.UInt64Array | None = None,
         comp_seed_lut: Types.UInt64Array | None = None,
-        k: int = 0,
         bloom_words: Types.UInt64Array | None = None,
         n_blocks: int = 0,
         num_hashes: int = 0,
         min_hits: int = 0,
     ) -> BlFastqReadCfg:
-        use_bloom = bloom_words is not None and seed_lut is not None and min_hits > 0
-        return BlFastqReadCfg(
+        use_bloom = bloom_words is not None and min_hits > 0
+        canon = bool(flags & NativeIO.FQ_CANONICAL)
+        cfg = BlFastqReadCfg(
             flags=int(flags),
+            seeder_kind=int(seeder_kind) if use_bloom else 0,
+            hasher_kind=int(hasher_kind) if use_bloom else 0,
+            n_syms=int(n_syms) if use_bloom else 0,
+            bits_per_char=int(bits_per_char) if use_bloom else 0,
             phred_offset=int(phred_offset),
             max_records=max(0, int(max_records)),
             max_bases=max(0, int(max_bases)),
             k=int(k) if use_bloom else 0,
+            w_or_s=int(w_or_s) if use_bloom else 0,
+            w_min=int(w_min) if use_bloom else 0,
+            w_max=int(w_max) if use_bloom else 0,
             n_blocks=int(n_blocks) if use_bloom else 0,
             num_hashes=int(num_hashes) if use_bloom else 0,
             min_hits=int(min_hits) if use_bloom else 0,
+            lut_ptr=Native.ptr(lut) if use_bloom and lut is not None else 0,
+            comp_lut_ptr=Native.ptr(comp_lut) if use_bloom and canon and comp_lut is not None else 0,
             seed_lut_ptr=Native.ptr(seed_lut) if use_bloom and seed_lut is not None else 0,
-            comp_seed_lut_ptr=(
-                Native.ptr(comp_seed_lut)
-                if use_bloom and (flags & NativeIO.FQ_CANONICAL) and comp_seed_lut is not None
-                else 0
-            ),
+            comp_seed_lut_ptr=Native.ptr(comp_seed_lut) if use_bloom and canon and comp_seed_lut is not None else 0,
             bloom_words_ptr=Native.ptr(bloom_words) if use_bloom and bloom_words is not None else 0,
         )
+        cfg._keepalive = (lut, comp_lut, seed_lut, comp_seed_lut, bloom_words)
+        return cfg
 
     @classmethod
     def fastq_read_chunk(
@@ -979,17 +1011,24 @@ class NativeIO:
         c_cols = (BlTsvCol * n_cols)()
         keepalive: list[Any] = [sep_arr, na_arr]
         for idx, (kind, flags, prec, stride, data_arr, offs_arr, lens_arr) in enumerate(col_specs):
-            keepalive.append(data_arr)
-            d_ptr = Native.ptr(data_arr) if data_arr is not None and len(data_arr) > 0 else 0
-            d_len = len(data_arr) if data_arr is not None else 0
+            if data_arr is not None:
+                data_c = np.ascontiguousarray(data_arr)
+                keepalive.append(data_c)
+                d_ptr = Native.ptr(data_c) if data_c.size > 0 else 0
+                d_len = int(data_c.nbytes)
+            else:
+                d_ptr = 0
+                d_len = 0
             if offs_arr is not None:
-                keepalive.append(offs_arr)
-                o_ptr = Native.ptr(offs_arr) if len(offs_arr) > 0 else 0
+                offs_c = np.ascontiguousarray(offs_arr, dtype=np.int32)
+                keepalive.append(offs_c)
+                o_ptr = Native.ptr(offs_c) if offs_c.size > 0 else 0
             else:
                 o_ptr = 0
             if lens_arr is not None:
-                keepalive.append(lens_arr)
-                l_ptr = Native.ptr(lens_arr) if len(lens_arr) > 0 else 0
+                lens_c = np.ascontiguousarray(lens_arr, dtype=np.int32)
+                keepalive.append(lens_c)
+                l_ptr = Native.ptr(lens_c) if lens_c.size > 0 else 0
             else:
                 l_ptr = 0
             c_cols[idx] = BlTsvCol(

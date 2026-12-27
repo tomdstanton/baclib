@@ -84,11 +84,12 @@ pub unsafe extern "C" fn bl_reads_extract_quals(
             total_len = total_len.max((out_offs[i] as usize).saturating_add(ln));
         }
     }
-    let out_q = unsafe {
-        alloc_vec_with::<u8>(total_len, |raw_q_p| {
-            let dq = SendMutPtr(raw_q_p);
-            parallel_for(n_out, 256, |is, ie| {
-                for i in is..ie {
+    let mut out_q = vec![0u8; total_len];
+    if total_len > 0 {
+        let dq = SendMutPtr(out_q.as_mut_ptr());
+        parallel_for(n_out, 256, |is, ie| {
+            for i in is..ie {
+                unsafe {
                     let ln_i = *out_lens.get_unchecked(i);
                     let off_i = *out_offs.get_unchecked(i);
                     if ln_i <= 0 || off_i < 0 {
@@ -101,7 +102,6 @@ pub unsafe extern "C" fn bl_reads_extract_quals(
                     }
                     let tid_i = *indices.get_unchecked(i);
                     if tid_i < 0 || (tid_i as usize) >= n_seqs {
-                        ptr::write_bytes(dq.ptr().add(dst_off), 0, ln);
                         continue;
                     }
                     let t_idx = tid_i as usize;
@@ -109,7 +109,6 @@ pub unsafe extern "C" fn bl_reads_extract_quals(
                     let p_len = (*parent_lens.get_unchecked(t_idx)).max(0) as usize;
                     let p_end = base_off.saturating_add(p_len).min(quals.len());
                     if base_off >= p_end {
-                        ptr::write_bytes(dq.ptr().add(dst_off), 0, ln);
                         continue;
                     }
                     let parent = &quals[base_off..p_end];
@@ -117,35 +116,37 @@ pub unsafe extern "C" fn bl_reads_extract_quals(
                     let st = (*starts.get_unchecked(i)).max(0) as usize;
                     let req_end = (*ends.get_unchecked(i)).max(0) as usize;
                     if req_end <= st || st >= eff_plen {
-                        ptr::write_bytes(dq.ptr().add(dst_off), 0, ln);
                         continue;
                     }
-                    let dst = std::slice::from_raw_parts_mut(dq.ptr().add(dst_off), ln);
+                    let dst_p = dq.ptr().add(dst_off);
                     if st + ln <= eff_plen {
-                        let src = &parent[st..st + ln];
                         if *strands.get_unchecked(i) >= 0 {
-                            dst.copy_from_slice(src);
+                            ptr::copy_nonoverlapping(parent.as_ptr().add(st), dst_p, ln);
                         } else {
-                            reverse_bytes_simd(src, dst);
+                            let dst = std::slice::from_raw_parts_mut(dst_p, ln);
+                            reverse_bytes_simd(&parent[st..st + ln], dst);
                         }
                     } else {
                         let mut written = 0usize;
                         let mut cur = st;
                         while written < ln {
                             let chunk = (eff_plen - cur).min(ln - written);
-                            dst[written..written + chunk]
-                                .copy_from_slice(&parent[cur..cur + chunk]);
+                            ptr::copy_nonoverlapping(
+                                parent.as_ptr().add(cur),
+                                dst_p.add(written),
+                                chunk,
+                            );
                             written += chunk;
                             cur = 0;
                         }
                         if *strands.get_unchecked(i) < 0 {
-                            dst.reverse();
+                            std::slice::from_raw_parts_mut(dst_p, ln).reverse();
                         }
                     }
                 }
-            });
-        })
-    };
+            }
+        });
+    }
 
     BlBuf::from_vec(out_q)
 }
@@ -738,10 +739,12 @@ pub unsafe extern "C" fn bl_reads_trim(
                         let dst_off = oo_ref[ki] as usize;
                         let raw_s = seqs.seq_slice(orig_i);
                         let src_off = (*seqs.offsets.add(orig_i)).max(0) as usize;
-                        let dst_s = std::slice::from_raw_parts_mut(ds.ptr().add(dst_off), ln);
-                        let dst_q = std::slice::from_raw_parts_mut(dq.ptr().add(dst_off), ln);
-                        dst_s.copy_from_slice(&raw_s[a..a + ln]);
-                        dst_q.copy_from_slice(&quals[src_off + a..src_off + a + ln]);
+                        ptr::copy_nonoverlapping(raw_s.as_ptr().add(a), ds.ptr().add(dst_off), ln);
+                        ptr::copy_nonoverlapping(
+                            quals.as_ptr().add(src_off + a),
+                            dq.ptr().add(dst_off),
+                            ln,
+                        );
                     }
                 });
             });

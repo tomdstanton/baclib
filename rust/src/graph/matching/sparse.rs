@@ -7,6 +7,28 @@ use crate::soa::buf::BlCsrView;
 
 // 1. Sparse Candidate Support (Omega) & Reusable Thread Scratch -------------------------------------------------------
 
+pub(super) fn clean_seeds(
+    seeds: &[(usize, usize)],
+    n1: usize,
+    n2: usize,
+    row_pinned: &mut Vec<bool>,
+    col_pinned: &mut Vec<bool>,
+) -> Vec<(i32, i32)> {
+    row_pinned.clear();
+    row_pinned.resize(n1, false);
+    col_pinned.clear();
+    col_pinned.resize(n2, false);
+    let mut out = Vec::with_capacity(seeds.len());
+    for &(su, sv) in seeds {
+        if su < n1 && sv < n2 && !row_pinned[su] && !col_pinned[sv] {
+            row_pinned[su] = true;
+            col_pinned[sv] = true;
+            out.push((su as i32, sv as i32));
+        }
+    }
+    out
+}
+
 pub(super) struct OmegaCsr {
     ip: Vec<i32>,
     ix: Vec<i32>,
@@ -52,47 +74,66 @@ impl OmegaCsr {
         node_weight: f64,
         seeds: &[(usize, usize)],
     ) {
+        let mut row_pinned = Vec::new();
+        let mut col_pinned = Vec::new();
+        let valid_seeds = clean_seeds(seeds, n1, n2, &mut row_pinned, &mut col_pinned);
         let mut seed_for_row = vec![-1i32; n1];
-        for &(su, sv) in seeds {
-            if su < n1 && sv < n2 {
-                seed_for_row[su] = sv as i32;
-            }
+        for (su, sv) in valid_seeds {
+            seed_for_row[su as usize] = sv;
         }
-        let s_ip = unsafe { sim.indptr_slice() };
-        let s_ix = unsafe { sim.indices_slice() };
-        let s_vl = unsafe { sim.values_slice() };
+        let has_sim = !(sim.nnz == 0 || sim.n_rows < n1 || sim.indptr.is_null());
+        let s_ip = if has_sim {
+            unsafe { sim.indptr_slice() }
+        } else {
+            &[]
+        };
+        let s_ix = if has_sim {
+            unsafe { sim.indices_slice() }
+        } else {
+            &[]
+        };
+        let s_vl = if has_sim {
+            unsafe { sim.values_slice() }
+        } else {
+            &[]
+        };
 
+        let reserve_nnz = (if has_sim { sim.nnz } else { 0 }) + seeds.len();
         self.ip.clear();
         self.ip.reserve(n1 + 1);
         self.ip.push(0);
         self.ix.clear();
-        self.ix.reserve(sim.nnz + seeds.len());
+        self.ix.reserve(reserve_nnz);
         self.row_of.clear();
-        self.row_of.reserve(sim.nnz + seeds.len());
+        self.row_of.reserve(reserve_nnz);
         self.s_val.clear();
-        self.s_val.reserve(sim.nnz + seeds.len());
+        self.s_val.reserve(reserve_nnz);
 
         for r in 0..n1 {
-            let s = s_ip[r].max(0) as usize;
-            let e = s_ip[r + 1].max(0) as usize;
             let target_seed = seed_for_row[r];
             let mut seed_inserted = target_seed < 0;
-            for p in s..e {
-                let c = s_ix[p];
-                if c < 0 || (c as usize) >= n2 {
-                    continue;
-                }
-                if !seed_inserted && c >= target_seed {
-                    if c > target_seed {
-                        self.ix.push(target_seed);
-                        self.row_of.push(r as u32);
-                        self.s_val.push(0.0);
+            if has_sim {
+                let s = s_ip[r].max(0) as usize;
+                let e = (s_ip[r + 1].max(0) as usize)
+                    .min(s_ix.len())
+                    .min(s_vl.len());
+                for p in s.min(e)..e {
+                    let c = s_ix[p];
+                    if c < 0 || (c as usize) >= n2 {
+                        continue;
                     }
-                    seed_inserted = true;
+                    if !seed_inserted && c >= target_seed {
+                        if c > target_seed {
+                            self.ix.push(target_seed);
+                            self.row_of.push(r as u32);
+                            self.s_val.push(0.0);
+                        }
+                        seed_inserted = true;
+                    }
+                    self.ix.push(c);
+                    self.row_of.push(r as u32);
+                    self.s_val.push(node_weight * s_vl[p]);
                 }
-                self.ix.push(c);
-                self.row_of.push(r as u32);
-                self.s_val.push(node_weight * s_vl[p]);
             }
             if !seed_inserted {
                 self.ix.push(target_seed);
@@ -104,17 +145,25 @@ impl OmegaCsr {
     }
 
     #[inline(always)]
-    fn next_seed(seeds: &[(usize, usize)], cursor: &mut usize, u: usize, n2: usize) -> i32 {
+    fn next_seed(
+        seeds: &[(usize, usize)],
+        cursor: &mut usize,
+        u: usize,
+        n2: usize,
+        col_used: &mut [bool],
+    ) -> i32 {
         while *cursor < seeds.len() && seeds[*cursor].0 < u {
             *cursor += 1;
         }
-        if *cursor < seeds.len() && seeds[*cursor].0 == u {
+        while *cursor < seeds.len() && seeds[*cursor].0 == u {
             let sv = seeds[*cursor].1;
             *cursor += 1;
-            if sv < n2 { sv as i32 } else { -1 }
-        } else {
-            -1
+            if sv < n2 && !col_used[sv] {
+                col_used[sv] = true;
+                return sv as i32;
+            }
         }
+        -1
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -144,9 +193,14 @@ impl OmegaCsr {
         let t_lo = t_rel_s as i32;
         let t_hi = (t_rel_s + n2) as i32;
         let mut seed_cur = 0usize;
+        let mut col_used = if seeds.is_empty() {
+            Vec::new()
+        } else {
+            vec![false; n2]
+        };
 
         for u in 0..n1 {
-            let target_seed = Self::next_seed(seeds, &mut seed_cur, u, n2);
+            let target_seed = Self::next_seed(seeds, &mut seed_cur, u, n2, &mut col_used);
             let mut seed_inserted = target_seed < 0;
             let wu = q_weights.map_or(1.0, |w| w[u]);
             let gr = q_rel_s + u;
@@ -214,8 +268,13 @@ impl OmegaCsr {
         self.s_val.clear();
 
         let mut seed_cur = 0usize;
+        let mut col_used = if seeds.is_empty() {
+            Vec::new()
+        } else {
+            vec![false; n2]
+        };
         for (u, &lbl) in q_labels.iter().enumerate() {
-            let target_seed = Self::next_seed(seeds, &mut seed_cur, u, n2);
+            let target_seed = Self::next_seed(seeds, &mut seed_cur, u, n2, &mut col_used);
             let mut seed_inserted = target_seed < 0;
             let wu = q_weights.map_or(1.0, |w| w[u]);
 
@@ -283,9 +342,14 @@ impl OmegaCsr {
         let h_ix = unsafe { label_sim.indices_slice() };
         let h_vl = unsafe { label_sim.values_slice() };
         let mut seed_cur = 0usize;
+        let mut col_used = if seeds.is_empty() {
+            Vec::new()
+        } else {
+            vec![false; n2]
+        };
 
         for (u, &ql) in q_labels.iter().enumerate() {
-            let target_seed = Self::next_seed(seeds, &mut seed_cur, u, n2);
+            let target_seed = Self::next_seed(seeds, &mut seed_cur, u, n2, &mut col_used);
             let mut seed_inserted = target_seed < 0;
             let wu = q_weights.map_or(1.0, |w| w[u]);
             row_buf.clear();
@@ -544,18 +608,7 @@ pub(super) fn faq_solve_sparse<K: EdgeKernel>(
         params.min_gain.max(0.0)
     };
 
-    sc.row_pinned.clear();
-    sc.row_pinned.resize(n1, false);
-    sc.col_pinned.clear();
-    sc.col_pinned.resize(n2, false);
-    let mut clean_seeds: Vec<(i32, i32)> = Vec::with_capacity(seeds.len());
-    for &(su, sv) in seeds {
-        if su < n1 && sv < n2 && !sc.row_pinned[su] && !sc.col_pinned[sv] {
-            sc.row_pinned[su] = true;
-            sc.col_pinned[sv] = true;
-            clean_seeds.push((su as i32, sv as i32));
-        }
-    }
+    let clean_seeds = clean_seeds(seeds, n1, n2, &mut sc.row_pinned, &mut sc.col_pinned);
 
     // Degree-normalized warm start on free entries of Omega; pinned pairs start at 1.0.
     sc.deg_r.clear();

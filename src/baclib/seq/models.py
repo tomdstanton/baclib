@@ -845,6 +845,33 @@ class Qualifiers(RaggedBatch[Qualifier]):
         values = np.frombuffer(joined, dtype=np.uint8).copy() if joined else np.empty(0, dtype=np.uint8)
         return cls(keys=keys, values=values, offsets=offsets, lengths=lengths)
 
+    def parse_uint(self, indices: Types.Int32Array) -> Types.Int32Array:
+        r"""Vectorized ASCII non-negative integer parser over `self` at `indices` (-1 when malformed).
+
+        Parses up to 8 ASCII decimal digits surrounded by optional whitespace/NUL bytes for each
+        qualifier index in `indices`, returning `-1` for empty, overly long, or non-integer values.
+
+        Args:
+            indices: 0-based qualifier indices into `self`.
+
+        Returns:
+            Signed 32-bit integer array of length `len(indices)` with `-1` for invalid entries.
+        """
+        k = len(indices)
+        if k == 0 or len(self.values) == 0:
+            return np.full(k, -1, dtype=np.int32)
+        lens = self.lengths[indices]
+        max_l = min(max(int(np.max(lens)), 1), 8)
+        mat = Native.arrow_pack_fixed_bytes(self.offsets[indices], np.minimum(lens, max_l), self.values, max_l)
+        ws = (mat == 0) | (mat == 32) | (mat == 9) | (mat == 13) | (mat == 10)
+        is_dig = (mat >= ord("0")) & (mat <= ord("9"))
+        runs = np.sum(np.diff(is_dig.astype(np.int8), axis=1, prepend=0, append=0) != 0, axis=1)
+        valid = (lens <= max_l) & np.all(is_dig | ws, axis=1) & (runs == 2)
+        rem = np.cumsum(is_dig[:, ::-1], axis=1)[:, ::-1] - 1
+        pow10 = np.power(10, np.maximum(rem, 0), dtype=np.int32)
+        vals = np.sum(np.where(is_dig, (mat.astype(np.int32) - ord("0")) * pow10, 0), axis=1, dtype=np.int32)
+        return np.where(valid, vals, np.int32(-1))
+
 
 class Feature(View):
     r"""Immutable zero-copy cursor over a single genomic annotation in a [`Features`][baclib.seq.models.Features] batch."""
@@ -940,7 +967,7 @@ class Features(RaggedBatch[Feature], LocusBase):
     lengths: Types.Int32Array
 
     @classmethod
-    def _from_unpacked(cls, unpacked: tuple[Any, ...]) -> Self:
+    def from_unpacked(cls, unpacked: tuple[Any, ...]) -> Self:
         r"""Construct a `Features` batch from a `NativeIO` 23-tuple unpacked annotation buffer."""
         (
             _,
@@ -1007,7 +1034,7 @@ class Features(RaggedBatch[Feature], LocusBase):
             mask = np.isin(self.keys, codes)
         return self._get_slice(mask)
 
-    def _first_qualifier_indices(self, priority: tuple[bytes, ...]) -> Types.Int32Array:
+    def first_qualifier_indices(self, priority: tuple[bytes, ...]) -> Types.Int32Array:
         r"""Resolve the first non-empty qualifier index matching `priority` per feature (-1 if absent)."""
         m = len(self)
         chosen = np.full(m, -1, dtype=np.int32)
@@ -1074,7 +1101,7 @@ class Features(RaggedBatch[Feature], LocusBase):
             out = np.full(m, def_b, dtype=f"|S{max(1, len(def_b))}")
             out.flags.writeable = False
             return out
-        chosen_q = self._first_qualifier_indices(priority)
+        chosen_q = self.first_qualifier_indices(priority)
         has_q = chosen_q >= 0
         if not bool(np.any(has_q)):
             out = np.full(m, def_b, dtype=f"|S{max(1, len(def_b))}")

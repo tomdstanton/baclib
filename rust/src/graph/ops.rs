@@ -6,7 +6,7 @@ use crate::soa::pool::{SendMutPtr, parallel_for};
 
 #[inline(always)]
 pub fn extract_edge_weight(et: u32, weight_shift: i32, weight_max: u32) -> u32 {
-    if weight_shift < 0 {
+    if !(0..32).contains(&weight_shift) {
         return 1;
     }
     let w = (et >> (weight_shift as u32)) & weight_max;

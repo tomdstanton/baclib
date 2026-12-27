@@ -546,7 +546,7 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
         seen: dict[bytes, None] = {}
         for item in raw_go:
             tok_raw = item.get("identifier") if isinstance(item, Mapping) else item
-            if b_tok := Client._clean_bytes(tok_raw, collapse_whitespace=True):
+            if b_tok := Client.clean_bytes(tok_raw, collapse_whitespace=True):
                 seen.setdefault(b_tok, None)
         return b";".join(seen)
 
@@ -590,14 +590,14 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
 
             raw_name = meta.get("name")
             if isinstance(raw_name, Mapping):
-                full_name_b = Client._clean_bytes(raw_name.get("name"), collapse_whitespace=True)
-                short_name_b = Client._clean_bytes(
+                full_name_b = Client.clean_bytes(raw_name.get("name"), collapse_whitespace=True)
+                short_name_b = Client.clean_bytes(
                     raw_name.get("short") or meta.get("short_name") or extra.get("short_name"),
                     collapse_whitespace=True,
                 )
             else:
-                full_name_b = Client._clean_bytes(raw_name, collapse_whitespace=True)
-                short_name_b = Client._clean_bytes(
+                full_name_b = Client.clean_bytes(raw_name, collapse_whitespace=True)
+                short_name_b = Client.clean_bytes(
                     meta.get("short_name") or extra.get("short_name"), collapse_whitespace=True
                 )
 
@@ -605,15 +605,15 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
 
             raw_int = meta.get("integrated")
             if isinstance(raw_int, Mapping):
-                int_ipr_b = Client._clean_bytes(raw_int.get("accession"), collapse_whitespace=True).upper()
+                int_ipr_b = Client.clean_bytes(raw_int.get("accession"), collapse_whitespace=True).upper()
             else:
-                int_ipr_b = Client._clean_bytes(raw_int, collapse_whitespace=True).upper()
+                int_ipr_b = Client.clean_bytes(raw_int, collapse_whitespace=True).upper()
 
             mem_b = cls._extract_member_accessions(meta.get("member_databases"))
             go_b = cls._extract_go_terms(meta.get("go_terms"))
 
             acc_list.append(
-                canon_acc.encode("ascii", errors="ignore") or Client._clean_bytes(raw_acc, collapse_whitespace=True)
+                canon_acc.encode("ascii", errors="ignore") or Client.clean_bytes(raw_acc, collapse_whitespace=True)
             )
             short_list.append(short_name_b)
             name_list.append(full_name_b)
@@ -806,16 +806,16 @@ class InterProClient(Client):
         params: dict[str, str] = {"page_size": str(max(1, min(int(page_size), 200)))}
         if include_short_name:
             params["extra_fields"] = "short_name"
-        if query is not None and (q_str := Client._to_str(query).strip()):
+        if query is not None and (q_str := Client.to_str(query).strip()):
             params["search"] = q_str
         if entry_type is not None:
             t_enum = InterProType.from_str(entry_type)
             if t_enum == InterProType.UNKNOWN:
                 raise ValueError(f"Unknown InterPro entry_type {entry_type!r}.")
             params["type"] = t_enum.to_api_str()
-        if go_term is not None and (go_str := Client._to_str(go_term).strip()):
+        if go_term is not None and (go_str := Client.to_str(go_term).strip()):
             params["go_term"] = go_str.upper()
-        if go_category is not None and (cat_str := Client._to_str(go_category).strip()):
+        if go_category is not None and (cat_str := Client.to_str(go_category).strip()):
             params["go_category"] = cat_str.lower()
         if signature_in is not None:
             sig_db = InterProDb.from_str(signature_in)
@@ -824,7 +824,7 @@ class InterProClient(Client):
             if source_db != InterProDb.INTERPRO:
                 raise ValueError("signature_in filter is only supported when source_db='interpro'.")
             params["signature_in"] = sig_db.to_api_str()
-        if integrated is not None and (int_str := Client._to_str(integrated).strip()):
+        if integrated is not None and (int_str := Client.to_str(integrated).strip()):
             if source_db == InterProDb.INTERPRO:
                 raise ValueError("integrated filter is only supported when querying a member database.")
             params["integrated"] = int_str

@@ -178,6 +178,9 @@ class DirichletModel(Struct):
     _design_cache: CSRMatrix | None = field(default=None, init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
+        comp_vals = self.components.values
+        if len(comp_vals) > 0 and not np.all(np.isfinite(comp_vals) & (comp_vals >= 0.0)):
+            raise ValueError("DirichletModel.components must contain finite non-negative values.")
         k = int(self.components.n_rows)
         if len(self.exposures) == 0 and k > 0:
             object.__setattr__(self, "exposures", np.ones(k, dtype=np.float64))
@@ -461,9 +464,14 @@ class DirichletModel(Struct):
             )
             return bound
         total_bound = 0.0
-        dense_x = x_csr.to_dense()
+        row_buf = np.zeros(self.n_features, dtype=np.float64)
+        indptr, indices, values = x_csr.indptr, x_csr.indices, x_csr.values
         for row_idx in range(x_csr.n_rows):
-            total_bound += self.deconvolve(dense_x[row_idx], solver="vb", max_iter=max_iter, tol=tol).log_likelihood
+            s, e = int(indptr[row_idx]), int(indptr[row_idx + 1])
+            cols = indices[s:e]
+            row_buf[cols] = values[s:e]
+            total_bound += self.deconvolve(row_buf, solver="vb", max_iter=max_iter, tol=tol).log_likelihood
+            row_buf[cols] = 0.0
         return total_bound
 
     def perplexity(

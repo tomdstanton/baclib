@@ -10,6 +10,11 @@ pub const HASHER_SPLITMIX64: i32 = 1;
 pub const HASHER_WANG64: i32 = 2;
 pub const HASHER_FNV1A64: i32 = 3;
 
+const DEFAULT_DNA_NTHASH_A: u64 = 0x3c8b_fbb3_95c6_0474;
+const DEFAULT_DNA_NTHASH_C: u64 = 0x3193_c185_62a0_2b4c;
+const DEFAULT_DNA_NTHASH_G: u64 = 0x2032_3ed0_8257_2324;
+const DEFAULT_DNA_NTHASH_T: u64 = 0x2955_49f5_4be2_4456;
+
 #[inline(always)]
 pub const fn mix_int(x: u64, hasher: i32) -> u64 {
     match hasher {
@@ -99,6 +104,7 @@ pub struct KmerTables {
     pub(crate) seed_srol_k: [u64; 256],
     pub(crate) comp_srol_km1: [u64; 256],
     pub(crate) seed_xor: u64,
+    pub is_default_dna_nthash: bool,
 }
 
 impl KmerTables {
@@ -161,6 +167,13 @@ impl KmerTables {
         };
         let rev_shift = bpc.saturating_mul(k.saturating_sub(1) as u32);
 
+        let is_default_dna_nthash = hk == HASHER_SEQ
+            && n_syms == 4
+            && seed_lut[b'A' as usize] == DEFAULT_DNA_NTHASH_A
+            && seed_lut[b'C' as usize] == DEFAULT_DNA_NTHASH_C
+            && seed_lut[b'G' as usize] == DEFAULT_DNA_NTHASH_G
+            && seed_lut[b'T' as usize] == DEFAULT_DNA_NTHASH_T;
+
         Self {
             hasher_kind: hk,
             canonical,
@@ -176,6 +189,7 @@ impl KmerTables {
             seed_srol_k,
             comp_srol_km1,
             seed_xor: 0,
+            is_default_dna_nthash,
         }
     }
 
@@ -186,12 +200,21 @@ impl KmerTables {
         } else {
             splitmix64(hash_seed)
         };
+        self.is_default_dna_nthash = self.seed_xor == 0
+            && self.hasher_kind == HASHER_SEQ
+            && self.n_syms == 4
+            && self.seed_lut[b'A' as usize] == DEFAULT_DNA_NTHASH_A
+            && self.seed_lut[b'C' as usize] == DEFAULT_DNA_NTHASH_C
+            && self.seed_lut[b'G' as usize] == DEFAULT_DNA_NTHASH_G
+            && self.seed_lut[b'T' as usize] == DEFAULT_DNA_NTHASH_T;
         self
     }
 
     #[inline(always)]
     pub(super) fn eval_nthash_at(&self, seq: &[u8], pos: usize) -> (u64, i8) {
         let sub = &seq[pos..pos + self.k];
+        let sx = self.seed_xor;
+        let mix_seed = |h: u64| if sx == 0 { h } else { splitmix64(h ^ sx) };
         if self.canonical {
             let mut h_fwd = 0u64;
             let mut h_rev = 0u64;
@@ -200,7 +223,7 @@ impl KmerTables {
                 h_fwd = srol1(h_fwd) ^ self.seed_lut[b];
                 h_rev ^= srol(self.comp_seed_lut[b], idx);
             }
-            let h_out = h_fwd.wrapping_add(h_rev);
+            let h_out = mix_seed(h_fwd.wrapping_add(h_rev));
             let st = if h_fwd < h_rev {
                 1i8
             } else if h_rev < h_fwd {
@@ -214,7 +237,7 @@ impl KmerTables {
             for &b_u8 in sub {
                 h_fwd = srol1(h_fwd) ^ self.seed_lut[b_u8 as usize];
             }
-            (h_fwd, 1i8)
+            (mix_seed(h_fwd), 1i8)
         }
     }
 
@@ -234,6 +257,8 @@ impl KmerTables {
             return ControlFlow::Continue(());
         }
         if self.hasher_kind == HASHER_SEQ {
+            let sx = self.seed_xor;
+            let mix_seed = |h: u64| if sx == 0 { h } else { splitmix64(h ^ sx) };
             let mut h_fwd = 0u64;
             let mut h_rev = 0u64;
             let mut valid = 0usize;
@@ -254,7 +279,7 @@ impl KmerTables {
                         h_rev ^= srol(self.comp_seed_lut[b_in], valid);
                         valid += 1;
                         if valid == k {
-                            let h_out = h_fwd.wrapping_add(h_rev);
+                            let h_out = mix_seed(h_fwd.wrapping_add(h_rev));
                             let st = if h_fwd < h_rev {
                                 1i8
                             } else if h_rev < h_fwd {
@@ -268,7 +293,7 @@ impl KmerTables {
                         let b_out = unsafe { *seq.get_unchecked(j - k) } as usize;
                         h_fwd = srol1(h_fwd) ^ self.seed_srol_k[b_out] ^ s_in;
                         h_rev = sror1(h_rev ^ self.comp_seed_lut[b_out]) ^ self.comp_srol_km1[b_in];
-                        let h_out = h_fwd.wrapping_add(h_rev);
+                        let h_out = mix_seed(h_fwd.wrapping_add(h_rev));
                         let st = if h_fwd < h_rev {
                             1i8
                         } else if h_rev < h_fwd {
@@ -294,12 +319,12 @@ impl KmerTables {
                         h_fwd = srol1(h_fwd) ^ s_in;
                         valid += 1;
                         if valid == k {
-                            on_step((j + 1 - k) as u32, h_fwd, 1, false)?;
+                            on_step((j + 1 - k) as u32, mix_seed(h_fwd), 1, false)?;
                         }
                     } else {
                         let b_out = unsafe { *seq.get_unchecked(j - k) } as usize;
                         h_fwd = srol1(h_fwd) ^ self.seed_srol_k[b_out] ^ s_in;
-                        on_step((j + 1 - k) as u32, h_fwd, 1, false)?;
+                        on_step((j + 1 - k) as u32, mix_seed(h_fwd), 1, false)?;
                     }
                 }
             }

@@ -109,6 +109,13 @@ class NativeSuffix:
         lib = Native.lib()
         return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
+    @staticmethod
+    def _coerce_tokens(arr: Any) -> np.ndarray[Any, Any]:
+        out = np.ascontiguousarray(arr)
+        if out.dtype not in (np.dtype(np.uint8), np.dtype(np.uint32)):
+            raise TypeError(f"Unsupported suffix token dtype: {out.dtype}")
+        return out
+
     @classmethod
     def build(
         cls,
@@ -119,21 +126,23 @@ class NativeSuffix:
         out_cls: type[Any],
         **scalars: Any,
     ) -> Any:
+        t_c = cls._coerce_tokens(tokens)
+        doc_c = np.ascontiguousarray(doc_offsets, dtype=np.int32)
         res = BlSuffixBuildResult()
         cls._lib().bl_suffix_build(
-            Native.ptr(tokens),
-            len(tokens),
-            int(tokens.dtype.itemsize),
-            Native.ptr(doc_offsets),
-            len(doc_offsets),
+            Native.ptr(t_c),
+            len(t_c),
+            int(t_c.dtype.itemsize),
+            Native.ptr(doc_c),
+            len(doc_c),
             int(bool(zero_is_stopper)),
             ctypes.byref(res),
         )
         return Native.take_struct(
             res,
             out_cls,
-            tokens=tokens,
-            doc_offsets=doc_offsets,
+            tokens=t_c,
+            doc_offsets=doc_c,
             zero_is_stopper=bool(zero_is_stopper),
             **scalars,
         )
@@ -154,26 +163,34 @@ class NativeSuffix:
         query_rc: bool,
         comp_lut: Types.UInt8Array | None = None,
     ) -> Types.UInt32Array:
-        n_q = len(q_offsets)
+        t_c = cls._coerce_tokens(tokens)
+        q_c = np.ascontiguousarray(q_tokens, dtype=t_c.dtype)
+        doc_c = np.ascontiguousarray(doc_offsets, dtype=np.int32)
+        sa_c = np.ascontiguousarray(sa, dtype=np.int32)
+        qo_c = np.ascontiguousarray(q_offsets, dtype=np.int32)
+        ql_c = np.ascontiguousarray(q_lengths, dtype=np.int32)
+        cl_c = np.ascontiguousarray(comp_lut, dtype=np.uint8) if comp_lut is not None else None
+        n = min(len(t_c), len(sa_c))
+        n_q = min(len(qo_c), len(ql_c))
         out = np.zeros(n_q, dtype=np.uint32)
-        if n_q > 0 and len(tokens) > 0:
+        if n_q > 0 and n > 0:
             cls._lib().bl_suffix_count(
-                Native.ptr(tokens),
-                len(tokens),
-                int(tokens.dtype.itemsize),
-                Native.ptr(doc_offsets),
-                len(doc_offsets),
-                Native.ptr(sa),
+                Native.ptr(t_c),
+                n,
+                int(t_c.dtype.itemsize),
+                Native.ptr(doc_c),
+                len(doc_c),
+                Native.ptr(sa_c),
                 int(bool(zero_is_stopper)),
                 int(bool(index_both_strands)),
                 int(bool(oriented_u32)),
-                Native.ptr(q_tokens),
-                len(q_tokens),
-                Native.ptr(q_offsets),
-                Native.ptr(q_lengths),
+                Native.ptr(q_c),
+                len(q_c),
+                Native.ptr(qo_c),
+                Native.ptr(ql_c),
                 n_q,
                 int(bool(query_rc)),
-                Native.ptr(comp_lut) if comp_lut is not None and len(comp_lut) == 256 else 0,
+                Native.ptr(cl_c) if cl_c is not None and len(cl_c) == 256 else 0,
                 Native.ptr(out),
             )
         return out
@@ -197,26 +214,35 @@ class NativeSuffix:
         out_cls: type[Any],
         comp_lut: Types.UInt8Array | None = None,
     ) -> Any:
+        t_c = cls._coerce_tokens(tokens)
+        q_c = np.ascontiguousarray(q_tokens, dtype=t_c.dtype)
+        doc_c = np.ascontiguousarray(doc_offsets, dtype=np.int32)
+        sa_c = np.ascontiguousarray(sa, dtype=np.int32)
+        qo_c = np.ascontiguousarray(q_offsets, dtype=np.int32)
+        ql_c = np.ascontiguousarray(q_lengths, dtype=np.int32)
+        cl_c = np.ascontiguousarray(comp_lut, dtype=np.uint8) if comp_lut is not None else None
+        n = min(len(t_c), len(sa_c))
+        n_q = min(len(qo_c), len(ql_c))
         res = BlExactMatchesResult()
         cls._lib().bl_suffix_locate(
-            Native.ptr(tokens),
-            len(tokens),
-            int(tokens.dtype.itemsize),
-            Native.ptr(doc_offsets),
-            len(doc_offsets),
+            Native.ptr(t_c),
+            n,
+            int(t_c.dtype.itemsize),
+            Native.ptr(doc_c),
+            len(doc_c),
             int(n_docs),
-            Native.ptr(sa),
+            Native.ptr(sa_c),
             int(bool(zero_is_stopper)),
             int(bool(index_both_strands)),
             int(bool(oriented_u32)),
-            Native.ptr(q_tokens),
-            len(q_tokens),
-            Native.ptr(q_offsets),
-            Native.ptr(q_lengths),
-            len(q_offsets),
+            Native.ptr(q_c),
+            len(q_c),
+            Native.ptr(qo_c),
+            Native.ptr(ql_c),
+            n_q,
             int(bool(query_rc)),
             max(0, int(max_occurrences)),
-            Native.ptr(comp_lut) if comp_lut is not None and len(comp_lut) == 256 else 0,
+            Native.ptr(cl_c) if cl_c is not None and len(cl_c) == 256 else 0,
             ctypes.byref(res),
         )
         return Native.take_struct(res, out_cls)
@@ -238,15 +264,20 @@ class NativeSuffix:
         mode: int,
         out_cls: type[Any],
     ) -> Any:
+        sa_c = np.ascontiguousarray(sa, dtype=np.int32)
+        lcp_c = np.ascontiguousarray(lcp, dtype=np.int32)
+        bwt_c = cls._coerce_tokens(bwt)
+        doc_c = np.ascontiguousarray(doc_offsets, dtype=np.int32)
+        n = min(len(sa_c), len(lcp_c), len(bwt_c))
         res = BlRepeatsResult()
         cls._lib().bl_suffix_repeats(
-            Native.ptr(sa),
-            Native.ptr(lcp),
-            Native.ptr(bwt),
-            len(sa),
-            int(bwt.dtype.itemsize),
-            Native.ptr(doc_offsets),
-            len(doc_offsets),
+            Native.ptr(sa_c),
+            Native.ptr(lcp_c),
+            Native.ptr(bwt_c),
+            n,
+            int(bwt_c.dtype.itemsize),
+            Native.ptr(doc_c),
+            len(doc_c),
             int(n_docs),
             int(bool(index_both_strands)),
             int(bool(zero_is_stopper)),
@@ -283,32 +314,43 @@ class NativeSuffix:
         out_cls: type[Any],
         comp_lut: Types.UInt8Array | None = None,
     ) -> Any:
+        t_c = cls._coerce_tokens(tokens)
+        q_c = np.ascontiguousarray(q_tokens, dtype=t_c.dtype)
+        doc_c = np.ascontiguousarray(doc_offsets, dtype=np.int32)
+        sa_c = np.ascontiguousarray(sa, dtype=np.int32)
+        lcp_c = np.ascontiguousarray(lcp, dtype=np.int32)
+        bwt_c = np.ascontiguousarray(bwt, dtype=t_c.dtype)
+        qo_c = np.ascontiguousarray(q_offsets, dtype=np.int32)
+        ql_c = np.ascontiguousarray(q_lengths, dtype=np.int32)
+        cl_c = np.ascontiguousarray(comp_lut, dtype=np.uint8) if comp_lut is not None else None
+        n = min(len(t_c), len(sa_c), len(lcp_c), len(bwt_c))
+        n_q = min(len(qo_c), len(ql_c))
         res = BlExactMatchesResult()
         cls._lib().bl_suffix_matches(
-            Native.ptr(tokens),
-            len(tokens),
-            int(tokens.dtype.itemsize),
-            Native.ptr(doc_offsets),
-            len(doc_offsets),
+            Native.ptr(t_c),
+            n,
+            int(t_c.dtype.itemsize),
+            Native.ptr(doc_c),
+            len(doc_c),
             int(n_docs),
-            Native.ptr(sa),
-            Native.ptr(lcp),
-            Native.ptr(bwt),
+            Native.ptr(sa_c),
+            Native.ptr(lcp_c),
+            Native.ptr(bwt_c),
             int(bool(zero_is_stopper)),
             int(bool(index_both_strands)),
             int(bool(oriented_u32)),
-            Native.ptr(q_tokens),
-            len(q_tokens),
-            Native.ptr(q_offsets),
-            Native.ptr(q_lengths),
-            len(q_offsets),
+            Native.ptr(q_c),
+            len(q_c),
+            Native.ptr(qo_c),
+            Native.ptr(ql_c),
+            n_q,
             int(bool(is_self)),
             int(bool(is_mums)),
             max(1, int(min_length)),
             max(0, int(max_occurrences)),
             int(bool(query_rc)),
             int(bool(cross_doc_only)),
-            Native.ptr(comp_lut) if comp_lut is not None and len(comp_lut) == 256 else 0,
+            Native.ptr(cl_c) if cl_c is not None and len(cl_c) == 256 else 0,
             ctypes.byref(res),
         )
         return Native.take_struct(res, out_cls)
@@ -326,18 +368,24 @@ class NativeSuffix:
         depths: Types.Int32Array,
         out_cls: type[Any],
     ) -> Any:
+        sa_c = np.ascontiguousarray(sa, dtype=np.int32)
+        doc_c = np.ascontiguousarray(doc_offsets, dtype=np.int32)
+        ss_c = np.ascontiguousarray(sa_starts, dtype=np.int32)
+        sl_c = np.ascontiguousarray(sa_lengths, dtype=np.int32)
+        dp_c = np.ascontiguousarray(depths, dtype=np.int32)
+        n_rep = min(len(ss_c), len(sl_c), len(dp_c))
         res = BlExactMatchesResult()
         cls._lib().bl_suffix_expand_repeats(
-            Native.ptr(sa),
-            len(sa),
-            Native.ptr(doc_offsets),
-            len(doc_offsets),
+            Native.ptr(sa_c),
+            len(sa_c),
+            Native.ptr(doc_c),
+            len(doc_c),
             int(n_docs),
             int(bool(index_both_strands)),
-            Native.ptr(sa_starts),
-            Native.ptr(sa_lengths),
-            Native.ptr(depths),
-            len(sa_starts),
+            Native.ptr(ss_c),
+            Native.ptr(sl_c),
+            Native.ptr(dp_c),
+            n_rep,
             ctypes.byref(res),
         )
         return Native.take_struct(res, out_cls)

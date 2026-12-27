@@ -431,9 +431,8 @@ unsafe fn find_newline_no_ws_avx2(buf: &[u8]) -> Result<usize, ()> {
 // 2. SIMD Uppercase, Byte-Reverse, Reverse-Complement, & Phred Clamping ----------------------------------------------
 
 #[inline]
-pub fn copy_uppercase_simd(src: &[u8], dst: &mut [u8]) {
+pub unsafe fn copy_uppercase_simd_ptr(src: &[u8], dst: *mut u8) {
     let n = src.len();
-    debug_assert_eq!(dst.len(), n);
     let mut i = 0usize;
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -441,20 +440,19 @@ pub fn copy_uppercase_simd(src: &[u8], dst: &mut [u8]) {
         let v_26 = vdupq_n_u8(26);
         let v_32 = vdupq_n_u8(0x20);
         let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
         while i + 32 <= n {
             let s0 = vld1q_u8(sp.add(i));
             let s1 = vld1q_u8(sp.add(i + 16));
             let u0 = vbicq_u8(s0, vandq_u8(vcltq_u8(vsubq_u8(s0, v_a), v_26), v_32));
             let u1 = vbicq_u8(s1, vandq_u8(vcltq_u8(vsubq_u8(s1, v_a), v_26), v_32));
-            vst1q_u8(dp.add(i), u0);
-            vst1q_u8(dp.add(i + 16), u1);
+            vst1q_u8(dst.add(i), u0);
+            vst1q_u8(dst.add(i + 16), u1);
             i += 32;
         }
         while i + 16 <= n {
             let s0 = vld1q_u8(sp.add(i));
             let u0 = vbicq_u8(s0, vandq_u8(vcltq_u8(vsubq_u8(s0, v_a), v_26), v_32));
-            vst1q_u8(dp.add(i), u0);
+            vst1q_u8(dst.add(i), u0);
             i += 16;
         }
     }
@@ -466,23 +464,27 @@ pub fn copy_uppercase_simd(src: &[u8], dst: &mut [u8]) {
     }
     while i < n {
         let b = unsafe { *src.get_unchecked(i) };
-        unsafe {
-            *dst.get_unchecked_mut(i) = if b.wrapping_sub(b'a') < 26 {
-                b & !0x20
-            } else {
-                b
-            };
-        }
+        let up = if b.wrapping_sub(b'a') < 26 {
+            b & !0x20
+        } else {
+            b
+        };
+        unsafe { dst.add(i).write(up) };
         i += 1;
     }
 }
 
+#[inline]
+pub fn copy_uppercase_simd(src: &[u8], dst: &mut [u8]) {
+    assert!(dst.len() >= src.len());
+    unsafe { copy_uppercase_simd_ptr(src, dst.as_mut_ptr()) };
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn copy_uppercase_avx2_prefix(src: &[u8], dst: &mut [u8]) -> usize {
+unsafe fn copy_uppercase_avx2_prefix(src: &[u8], dp: *mut u8) -> usize {
     let n = src.len();
     let sp = src.as_ptr();
-    let dp = dst.as_mut_ptr();
     let v_a_bias = _mm256_set1_epi8((b'a'.wrapping_sub(128)) as i8);
     let v_26_bias = _mm256_set1_epi8((26u8.wrapping_sub(128)) as i8);
     let v_32 = _mm256_set1_epi8(0x20);

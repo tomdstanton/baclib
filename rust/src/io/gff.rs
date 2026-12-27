@@ -11,7 +11,7 @@ use crate::soa::ascii::{fixed_id_slice, parse_i64_ascii};
 use crate::soa::buf::{BlSeqsView, alloc_vec_with, bl_free_buf, slice_or_empty};
 #[cfg(target_arch = "aarch64")]
 use crate::soa::simd::neon_movemask_nibble;
-use crate::soa::simd::{copy_uppercase_simd, find_byte, find_newline};
+use crate::soa::simd::{copy_uppercase_simd_ptr, find_byte, find_newline};
 
 pub mod format;
 
@@ -424,10 +424,7 @@ pub unsafe extern "C" fn bl_gff_parse_annotated(
                 if uppercase != 0 {
                     records[idx].seq = unsafe {
                         alloc_vec_with::<u8>(seq_slice.len(), |p| {
-                            copy_uppercase_simd(
-                                seq_slice,
-                                core::slice::from_raw_parts_mut(p, seq_slice.len()),
-                            );
+                            copy_uppercase_simd_ptr(seq_slice, p);
                         })
                     };
                 } else {

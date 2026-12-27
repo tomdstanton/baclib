@@ -62,7 +62,7 @@ from baclib.pipeline import Tool
 from baclib.seq.align.base import PairMatchBase
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
-from baclib.seq.kmers.seeds import MinimizerSeeder, Seeds
+from baclib.seq.kmers.seeds import Seeds
 from baclib.seq.models import Seqs
 from baclib.struct import Batch, Column, View
 from baclib.suffix import ExactMatches
@@ -160,10 +160,11 @@ class Anchors(Batch[Anchor], PairMatchBase):
     strands: Types.Int8Array = field(default_factory=lambda: np.empty(0, dtype=np.int8))
 
     def __post_init__(self) -> None:
-        r"""Populate default anchor coordinates and strands if constructed with 4- or 7-argument signature."""
+        r"""Populate default anchor coordinates and strands if constructed with partial arguments."""
         n = len(self.query_indices)
         if n > 0 and len(self.q_pos) == 0:
             object.__setattr__(self, "q_pos", np.maximum(0, self.offsets).astype(np.int32))
+        if n > 0 and len(self.t_pos) == 0:
             object.__setattr__(self, "t_pos", np.maximum(0, -self.offsets).astype(np.int32))
         if n > 0 and len(self.spans) == 0:
             object.__setattr__(self, "spans", np.ones(n, dtype=np.uint16))
@@ -384,6 +385,14 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         return mode_id
 
     def __post_init__(self) -> None:
+        if self.k < 1:
+            raise ValueError(f"k must be >= 1; got {self.k}.")
+        if not (0.0 <= float(self.min_coverage) <= 1.0):
+            raise ValueError(f"min_coverage must be in [0.0, 1.0]; got {self.min_coverage}.")
+        if self.window < 0:
+            raise ValueError(f"window must be >= 0; got {self.window}.")
+        if self.max_occurrences < 0:
+            raise ValueError(f"max_occurrences must be >= 0; got {self.max_occurrences}.")
         self._resolve_mode(self.mode)
 
     def _run_search(
@@ -502,9 +511,10 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             `mode="top"`).
 
         Raises:
-            ValueError: If `both_strands=True` (or `rc_query_seeds` is given) with a
-                non-complementable alphabet and ungapped scoring enabled, or if `both_strands=True`
-                without `queries` or `rc_query_seeds`.
+            ValueError: If `query_seeds.is_canonical != target_seeds.is_canonical`, if
+                `both_strands=True` (or `rc_query_seeds` is given) with a non-complementable
+                alphabet, if `both_strands=True` with canonical seeds omits `queries`, or if
+                `both_strands=True` with non-canonical seeds omits `rc_query_seeds`.
 
         Examples:
             Perform an aggregate seed-hit search with ungapped diagonal prefiltering:
@@ -524,6 +534,8 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             ```
         """
         t_seeds = query_seeds if target_seeds is None else target_seeds
+        if query_seeds.is_canonical != t_seeds.is_canonical:
+            raise ValueError("query_seeds and target_seeds must have matching is_canonical flags.")
         eff_finder = self
         alph = eff_finder.matrix.alphabet
         search_rc = eff_finder.both_strands or rc_query_seeds is not None
@@ -547,11 +559,14 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
                 query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_id, fwd_strand, is_self, False, False, True
             )
 
+        if rc_query_seeds is None and not t_seeds.is_canonical:
+            raise ValueError("both_strands=True with non-canonical Seeds requires rc_query_seeds (or canonical seeds).")
+
         if rc_query_seeds is None and q_seqs_eff is None:
             raise ValueError("both_strands=True requires `queries` or `rc_query_seeds` to search `-` strand.")
 
         # Single-pass canonical strand resolution directly inside `bl_search_seeds`!
-        if rc_query_seeds is None and query_seeds._is_canonical and t_seeds._is_canonical:
+        if rc_query_seeds is None and query_seeds.is_canonical and t_seeds.is_canonical:
             return eff_finder._run_search(
                 query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_id, fwd_strand, is_self, True, True, False
             )
@@ -560,16 +575,9 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_id, fwd_strand, is_self, True, False, True
         )
         rc_q_seqs = q_seqs_eff.reverse_complement(alph) if q_seqs_eff is not None else None
-        if rc_query_seeds is not None:
-            rc_seeds_eff = rc_query_seeds
-        else:
-            assert rc_q_seqs is not None
-            rc_seeds_eff = MinimizerSeeder(alphabet=alph, k=eff_finder.k, w=1, canonical=t_seeds._is_canonical)(
-                rc_q_seqs
-            )
-
+        assert rc_query_seeds is not None
         rc_anchors = eff_finder._run_search(
-            rc_seeds_eff, t_seeds, rc_q_seqs, t_seqs_eff, mode_id, int(Strand.REVERSE), is_self, True, False, True
+            rc_query_seeds, t_seeds, rc_q_seqs, t_seqs_eff, mode_id, int(Strand.REVERSE), is_self, True, False, True
         )
         if len(rc_anchors) == 0:
             return fwd_anchors

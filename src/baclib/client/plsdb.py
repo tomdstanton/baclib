@@ -111,7 +111,7 @@ from baclib.hashing import BytesIndex, KeyedBase
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.fasta import FastaReader, FastaWriter
 from baclib.phylo.ranks import TaxonomicRank
-from baclib.seq.genome import AnnotatedSeqs
+from baclib.seq.annotated import AnnotatedSeqs
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
@@ -249,13 +249,13 @@ class PlsdbPlasmid(View["PlsdbPlasmids"]):
     gc: Column[float] = Column("gc_contents", float)
     is_circular: Column[bool] = Column("circular", bool)
     completeness: Column[bytes] = Column("completeness", bytes)
-    source: Column[PlsdbSource] = Column("sources", lambda v: PlsdbSource(int(v)))
+    source: Column[PlsdbSource] = Column("sources", PlsdbSource)
     create_date: Column[bytes] = Column("create_dates", bytes)
     biosample: Column[bytes] = Column("biosamples", bytes)
     assembly: Column[bytes] = Column("assemblies", bytes)
     taxid: Column[int] = Column("taxids", int)
     taxon_name: Column[bytes] = Column("taxon_names", bytes)
-    taxon_rank: Column[TaxonomicRank] = Column("taxon_ranks", lambda v: TaxonomicRank(int(v)))
+    taxon_rank: Column[TaxonomicRank] = Column("taxon_ranks", TaxonomicRank)
     location: Column[bytes] = Column("locations", bytes)
     latitude: Column[float] = Column("latitudes", float)
     longitude: Column[float] = Column("longitudes", float)
@@ -265,7 +265,7 @@ class PlsdbPlasmid(View["PlsdbPlasmids"]):
     relaxase_types: Column[bytes] = Column("relaxase_types", bytes)
     mpf_types: Column[bytes] = Column("mpf_types", bytes)
     orit_types: Column[bytes] = Column("orit_types", bytes)
-    mobility: Column[PlsdbMobility] = Column("mobilities", lambda v: PlsdbMobility(int(v)))
+    mobility: Column[PlsdbMobility] = Column("mobilities", PlsdbMobility)
     primary_cluster: Column[bytes] = Column("primary_clusters", bytes)
     secondary_cluster: Column[bytes] = Column("secondary_clusters", bytes)
     pmlst_scheme: Column[bytes] = Column("pmlst_schemes", bytes)
@@ -678,7 +678,7 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
             seqs: [`Seqs`][baclib.seq.models.Seqs] keyed by `NUCCORE_ACC` accession IDs.
 
         Returns:
-            [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] aligned to `self.accessions`.
+            [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] aligned to `self.accessions`.
 
         Raises:
             KeyError: If any accession in `self.accessions` is missing from `seqs.ids`.
@@ -728,7 +728,7 @@ class PlsdbHit(View["PlsdbHits"]):
     __slots__ = ()
     _batch: PlsdbHits
 
-    search_type: Column[PlsdbSearchType] = Column("search_types", lambda v: PlsdbSearchType(int(v)))
+    search_type: Column[PlsdbSearchType] = Column("search_types", PlsdbSearchType)
     query_id: Column[bytes] = Column("query_ids", bytes)
     accession: Column[bytes] = Column("accessions", bytes)
     identity: Column[float] = Column("identities", float)
@@ -1008,12 +1008,12 @@ class PlsdbClient(Client):
         if value is None:
             return ""
         if isinstance(value, (str, bytes, np.bytes_)):
-            return cls._to_str(value).strip()
-        return ",".join(s for x in value if (s := cls._to_str(x).strip()))
+            return cls.to_str(value).strip()
+        return ",".join(s for x in value if (s := cls.to_str(x).strip()))
 
     @classmethod
     def _as_str(cls, val: int | str | bytes) -> str:
-        return cls._to_str(val) if isinstance(val, (str, bytes)) else str(int(val))
+        return cls.to_str(val) if isinstance(val, (str, bytes)) else str(int(val))
 
     @staticmethod
     def _is_int_token(val: int | str | bytes) -> bool:
@@ -1144,14 +1144,14 @@ class PlsdbClient(Client):
         biosample_params: dict[str, str] = {}
         if biosample_uid is not None and (bs_s := self._as_str(biosample_uid).strip()):
             biosample_params["BIOSAMPLE_UID"] = bs_s
-        if location is not None and (loc_s := self._to_str(location).strip()):
+        if location is not None and (loc_s := self.to_str(location).strip()):
             biosample_params["LOCATION_name"] = loc_s
         if eco_s := self._join_csv(ecosystem_tags):
             biosample_params["ECOSYSTEM_tags"] = eco_s
         if host_taxon is not None and (ht_s := self._as_str(host_taxon).strip()):
             key = "ECOSYSTEM_taxid" if self._is_int_token(host_taxon) else "ECOSYSTEM_taxid_name"
             biosample_params[key] = ht_s
-        if disease is not None and (dis_s := self._to_str(disease).strip()):
+        if disease is not None and (dis_s := self.to_str(disease).strip()):
             key = "DISEASE_ontid" if dis_s.upper().startswith("DOID:") else "DISEASE_ontid_name"
             biosample_params[key] = dis_s
 
@@ -1339,7 +1339,7 @@ class PlsdbClient(Client):
                 [`fetch_seqs`][baclib.client.plsdb.PlsdbClient.fetch_seqs].
 
         Returns:
-            [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
+            [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch.
         """
         plasmids = self.fetch_plasmids(accessions, allow_missing=allow_missing)
         if len(plasmids) == 0:

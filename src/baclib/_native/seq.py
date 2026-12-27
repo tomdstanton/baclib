@@ -7,7 +7,6 @@ import numpy as np
 
 from baclib._native.loader import (
     BlBuf,
-    BlCsrResult,
     BlGreedyClustersResult,
     BlPairsResult,
     BlRaggedView,
@@ -56,6 +55,19 @@ class BlSeqsDedupResult(ctypes.Structure):
     )
 
 
+class BlCandCsrResult(ctypes.Structure):
+    r"""C-ABI output struct for `bl_cluster_candidate_csr`."""
+
+    _fields_ = (
+        ("n_nodes", ctypes.c_size_t),
+        ("nnz", ctypes.c_size_t),
+        ("indptr", BlBuf),
+        ("targets", BlBuf),
+        ("offsets", BlBuf),
+        ("strands", BlBuf),
+    )
+
+
 class BlGenomesBuildResult(ctypes.Structure):
     r"""C-ABI output struct for `bl_genomes_build_projected`."""
 
@@ -99,7 +111,7 @@ class NativeSeq:
         p_seeds = ctypes.POINTER(BlSeedsResult)
         p_sk = ctypes.POINTER(BlSketchesResult)
         p_pairs = ctypes.POINTER(BlPairsResult)
-        p_csr = ctypes.POINTER(BlCsrResult)
+        p_cand_csr = ctypes.POINTER(BlCandCsrResult)
         p_gc = ctypes.POINTER(BlGreedyClustersResult)
         return (
             ("bl_seqs_extract", [BlSeqsView, *[vp] * 4, sz, vp, p_buf, p_buf, p_buf], None),
@@ -155,7 +167,7 @@ class NativeSeq:
                 [sz, *[vp] * 10, sz, vp, vp, sz, vp, vp, f64, f64, i32, f64, f64, i32, i32, f64, u8, p_pairs],
                 None,
             ),
-            ("bl_cluster_candidate_csr", [sz, sz, vp, vp, vp, p_csr], None),
+            ("bl_cluster_candidate_csr", [sz, sz, vp, vp, vp, vp, vp, p_cand_csr], None),
             (
                 "bl_align_greedy_cluster",
                 [
@@ -164,7 +176,7 @@ class NativeSeq:
                     u8,
                     vp,
                     sz,
-                    *[vp] * 4,
+                    *[vp] * 5,
                     *[i32] * 6,
                     u8,
                     f64,
@@ -823,13 +835,34 @@ class NativeSeq:
         u_indices: Types.UInt32Array,
         v_indices: Types.UInt32Array,
         diag_offsets: Types.Int32Array,
-    ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.Int32Array]:
-        res = BlCsrResult()
+        strands: Types.Int8Array | None = None,
+        seq_lengths: Types.Int32Array | None = None,
+    ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.Int32Array, Types.Int8Array]:
+        res = BlCandCsrResult()
         p = Native.ptr
-        cls._lib().bl_cluster_candidate_csr(
-            int(n_nodes), len(u_indices), p(u_indices), p(v_indices), p(diag_offsets), ctypes.byref(res)
+        st_arr = np.ascontiguousarray(strands, dtype=np.int8) if strands is not None and len(strands) > 0 else None
+        sl_arr = (
+            np.ascontiguousarray(seq_lengths, dtype=np.int32)
+            if seq_lengths is not None and len(seq_lengths) > 0
+            else None
         )
-        return Native.take_csr(res, np.uint32, np.int32)
+        cls._lib().bl_cluster_candidate_csr(
+            int(n_nodes),
+            len(u_indices),
+            p(u_indices),
+            p(v_indices),
+            p(diag_offsets),
+            p(st_arr) if st_arr is not None else 0,
+            p(sl_arr) if sl_arr is not None else 0,
+            ctypes.byref(res),
+        )
+        t = Native.take_array
+        return (
+            t(res.indptr, np.uint32),
+            t(res.targets, np.uint32),
+            t(res.offsets, np.int32),
+            t(res.strands, np.int8),
+        )
 
     @classmethod
     def align_greedy_cluster(
@@ -841,6 +874,7 @@ class NativeSeq:
         cand_indptr: Types.UInt32Array,
         cand_targets: Types.UInt32Array,
         cand_offsets: Types.Int32Array,
+        cand_strands: Types.Int8Array | None = None,
         lut: Types.Int8Array[int, int],
         comp_lut: Types.UInt8Array,
         gap_open: int,
@@ -862,6 +896,11 @@ class NativeSeq:
     ) -> Any:
         res = BlGreedyClustersResult()
         p = Native.ptr
+        cs_arr = (
+            np.ascontiguousarray(cand_strands, dtype=np.int8)
+            if cand_strands is not None and len(cand_strands) > 0
+            else None
+        )
         cls._lib().bl_align_greedy_cluster(
             Native.seqs_view(seqs),
             int(bool(has_prefilter)),
@@ -870,6 +909,7 @@ class NativeSeq:
             len(cand_targets),
             p(cand_targets),
             p(cand_offsets),
+            p(cs_arr) if cs_arr is not None else 0,
             p(lut),
             p(comp_lut),
             int(gap_open),

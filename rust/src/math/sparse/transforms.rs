@@ -83,31 +83,6 @@ pub unsafe extern "C" fn bl_csr_row_sums(a: BlCsrView, out_ptr: *mut f64) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_csr_row_maxs(a: BlCsrView, out_ptr: *mut f64) {
-    if a.n_rows == 0 {
-        return;
-    }
-    let ip = unsafe { a.indptr_slice() };
-    let vl = unsafe { a.values_slice() };
-    let out = unsafe { slice_mut_or_empty(out_ptr, a.n_rows) };
-    for i in 0..a.n_rows {
-        let s = ip[i].max(0) as usize;
-        let e = ip[i + 1].max(0) as usize;
-        if e > s {
-            let mut mx = vl[s];
-            for &v in &vl[s + 1..e] {
-                if v > mx {
-                    mx = v;
-                }
-            }
-            out[i] = mx;
-        } else {
-            out[i] = 0.0;
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_csr_diagonal(a: BlCsrView, out_ptr: *mut f64) {
     let d = a.n_rows.min(a.n_cols);
     if d == 0 {

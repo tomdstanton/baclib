@@ -10,7 +10,6 @@ import pytest
 
 from baclib.graph.models import Graphs
 from baclib.interval import Intervals, Strand
-from baclib.io.bacz import BaczWriter
 from baclib.io.store import BatchStore
 from baclib.math.sparse import CSRMatrix
 from baclib.seq.alphabet import Alphabet
@@ -115,8 +114,7 @@ class TestDlpackAndTensorBridge:
             ends=cast(Any, _CpuDlpack(raw_e)),
             strands=cast(Any, _DeviceTensor(raw_st)),
         )
-        assert np.shares_memory(iv.starts, raw_s)
-        assert not iv.starts.flags.writeable
+        assert np.shares_memory(iv.starts, raw_s) and not iv.starts.flags.writeable
         assert iv.ends.tolist() == [50, 250] and iv.strands.tolist() == [1, -1]
 
     def test_to_jax_32bit_and_64bit_roundtrip(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -127,8 +125,7 @@ class TestDlpackAndTensorBridge:
         assert type(j_sub) is Tensors.tuple_type(Seqs)
         assert j_sub.ids._arr.dtype == np.uint8 and j_sub.ids._arr.shape == (2, 4)
         assert j_sub.seqs._arr.shape == (12,) and j_sub.offsets._arr.tolist() == [0, 8]
-        assert Seqs.from_tensors(j_sub) == sub
-        assert Seqs.from_tensors(j_sub._asdict()) == sub
+        assert Seqs.from_tensors(j_sub) == sub and Seqs.from_tensors(j_sub._asdict()) == sub
 
         seeds = MinimizerSeeder(k=5, w=3)(sub)
         j_seeds = seeds.to_jax()
@@ -136,10 +133,7 @@ class TestDlpackAndTensorBridge:
         assert type(seeds).from_tensors(j_seeds) == seeds
 
         rec = _MetaRecord(
-            acc=b"NC_000913.3",
-            label="dnaA",
-            strand=Strand.REVERSE,
-            scores=np.array([1.0, 2.5], dtype=np.float32),
+            acc=b"NC_000913.3", label="dnaA", strand=Strand.REVERSE, scores=np.array([1.0, 2.5], np.float32)
         )
         assert _MetaRecord.from_tensors(rec.to_jax()) == rec
 
@@ -211,8 +205,7 @@ class TestPaddedAndTokenizer:
         assert toks.values.dtype == np.uint8 and toks.values.shape == (2, 6)
         assert toks.lengths.tolist() == [6, 6] and toks.mask.all()
 
-        dyn_tok = Tokenizer(alphabet=Alphabet.AMINO)
-        assert not dyn_tok.is_streamable
+        assert not Tokenizer(alphabet=Alphabet.AMINO).is_streamable
         fixed_tok = Tokenizer(alphabet=Alphabet.AMINO, max_len=8)
         assert fixed_tok.is_streamable
 
@@ -221,42 +214,16 @@ class TestPaddedAndTokenizer:
         assert direct.values.shape == (len(direct), 8) and len(direct) >= 2
         assert int(direct.values[0, int(direct.lengths[0])]) == len(Alphabet.AMINO) + 1
 
-        out_path = tmp_path / "toks.bacz"
-        with BaczWriter(out_path, Padded, row_group_size=1) as w:
-            w.write(Padded.empty())
-            for chunk in pipe.stream([contigs[:1], contigs[1:]]):
-                w.write(chunk)
-        with BatchStore.open(out_path, Padded) as store:
-            assert len(store) == len(direct)
-            assert store[:] == direct
+        with pipe.to_store([Seqs.empty(), contigs[:1], contigs[1:]], tmp_path / "toks.bacz", row_group_size=1) as store:
+            assert isinstance(store, BatchStore) and len(store) == len(direct) and store[:] == direct
 
-    def test_live_jax_if_installed(self) -> None:
-        jax = pytest.importorskip("jax")
-        iv = Intervals(
-            starts=np.array([10, 50], dtype=np.int32),
-            ends=np.array([30, 90], dtype=np.int32),
-            strands=np.array([Strand.FORWARD, Strand.REVERSE], dtype=np.int8),
-        )
-        fn = jax.jit(lambda x: x._replace(starts=x.starts + 5))
-        out = Intervals.from_tensors(fn(iv.to_jax()))
+    @pytest.mark.parametrize("backend", ["jax", "torch", "mlx"])
+    def test_live_backend_if_installed(self, backend: str) -> None:
+        mod = pytest.importorskip("mlx.core" if backend == "mlx" else backend)
+        iv = Intervals(np.array([10, 50], np.int32), np.array([30, 90], np.int32), np.array([1, -1], np.int8))
+        if backend == "jax":
+            out = Intervals.from_tensors(mod.jit(lambda x: x._replace(starts=x.starts + 5))(iv.to_jax()))
+        else:
+            t = iv.to_torch() if backend == "torch" else iv.to_mlx()
+            out = Intervals.from_tensors(t._replace(starts=t.starts + 5))
         assert out.starts.tolist() == [15, 55]
-
-    def test_live_torch_if_installed(self) -> None:
-        pytest.importorskip("torch")
-        iv = Intervals(
-            starts=np.array([10, 50], dtype=np.int32),
-            ends=np.array([30, 90], dtype=np.int32),
-            strands=np.array([Strand.FORWARD, Strand.REVERSE], dtype=np.int8),
-        )
-        t = iv.to_torch()
-        assert Intervals.from_tensors(t._replace(starts=t.starts + 5)).starts.tolist() == [15, 55]
-
-    def test_live_mlx_if_installed(self) -> None:
-        pytest.importorskip("mlx.core")
-        iv = Intervals(
-            starts=np.array([10, 50], dtype=np.int32),
-            ends=np.array([30, 90], dtype=np.int32),
-            strands=np.array([Strand.FORWARD, Strand.REVERSE], dtype=np.int8),
-        )
-        m = iv.to_mlx()
-        assert Intervals.from_tensors(m._replace(starts=m.starts + 5)).starts.tolist() == [15, 55]

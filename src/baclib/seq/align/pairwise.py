@@ -171,7 +171,7 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
             records when omitted).
 
     Examples:
-        Compute percent identity and Karlin-Altschul bitscores for a protein alignment batch:
+        Compute fractional identity and Karlin-Altschul bitscores for a protein alignment batch:
 
         ```python
         from baclib.seq.align.pairwise import PairwiseAligner
@@ -181,7 +181,7 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
         q = Seqs.from_parts([b"recA_a"], [b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQS"])
         t = Seqs.from_parts([b"recA_b"], [b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPDLRQQTEWQS"])
         alns = PairwiseAligner(matrix=SubstitutionMatrix.BLOSUM62, emit_cigar=True)(q, t)
-        assert float(alns.pidents[0]) == 97.5
+        assert float(alns.fidents[0]) == 0.975
         assert float(alns.bitscores(SubstitutionMatrix.BLOSUM62)[0]) > 75.0
         ```
     """
@@ -360,7 +360,7 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         q = Seqs.from_parts([b"q0"], [p0])
         hits = PairwiseAligner(matrix=SubstitutionMatrix.BLOSUM62, emit_cigar=True).search(q, db, max_evalue=1e-5)
         assert hits.target_indices.tolist() == [0]
-        assert float(hits.pidents[0]) == 100.0
+        assert float(hits.fidents[0]) == 1.0
         ```
     """
 
@@ -381,13 +381,18 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
     alphabet: Alphabet | None = None
 
     @classmethod
-    def _resolve_mode(cls, mode: str) -> int:
+    def resolve_mode(cls, mode: str) -> int:
+        r"""Resolve a pairwise alignment mode name into its native integer opcode."""
         if not isinstance(mode, str) or (mode_id := cls._MODE_OPCODES.get(mode)) is None:
             raise ValueError(f"Unsupported alignment mode: {mode!r}. Expected one of {tuple(cls._MODE_OPCODES)}.")
         return mode_id
 
     def __post_init__(self) -> None:
-        self._resolve_mode(self.mode)
+        if self.gap_open < 0 or self.gap_extend < 1:
+            raise ValueError(f"Expected gap_open >= 0 and gap_extend >= 1, got ({self.gap_open}, {self.gap_extend}).")
+        if self.k < 1 or self.block_size < 1:
+            raise ValueError("k and block_size must be >= 1.")
+        self.resolve_mode(self.mode)
 
     @property
     def effective_matrix(self) -> SubstitutionMatrix:
@@ -542,7 +547,7 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         if isinstance(guide, Chains):
             return self.align_chains(queries, targets, guide, emit_cigar=eff_cigar, split_on_zdrop=split_on_zdrop)
 
-        mode_id = self._resolve_mode(self.mode)
+        mode_id = self.resolve_mode(self.mode)
         def_st = int(Strand.FORWARD if alph.supports_canonical else Strand.UNSTRANDED)
         comp_lut = alph.complement_lut if alph.supports_canonical else Alphabet.DNA.complement_lut
 

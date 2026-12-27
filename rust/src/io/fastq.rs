@@ -10,13 +10,14 @@ use crate::soa::ascii::decimal_digits_usize;
 use crate::soa::buf::{BlBuf, alloc_vec_with, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 use crate::soa::simd::{
-    find_byte, find_newline, find_newline_no_ws, find_space_or_tab, format_qual_simd,
-    pack_seq_qual_simd, trimmed_nul_span,
+    find_byte, find_newline, find_newline_no_ws, find_space_or_tab, format_qual_simd_ptr,
+    trimmed_nul_span,
 };
 
 pub const FASTQ_FALLBACK: u8 = 0;
 pub const FASTQ_OK: u8 = 1;
 pub const FASTQ_ERR_MATE: u8 = 2;
+pub const FASTQ_ERR_OVERFLOW: u8 = 3;
 
 pub const FQ_TRUNC_ID: u8 = 1;
 pub const FQ_UPPER: u8 = 2;
@@ -54,7 +55,7 @@ impl BlFastqParseResult {
     }
 
     #[inline]
-    const fn with_status(ok: u8) -> Self {
+    pub(crate) const fn with_status(ok: u8) -> Self {
         Self {
             ok,
             n_records: 0,
@@ -151,10 +152,10 @@ pub(crate) fn scan_4line_spans(
     is_eof: bool,
     max_records: usize,
     max_bases: usize,
-) -> (Vec<RawRecSpan>, usize, bool) {
+) -> (Vec<RawRecSpan>, usize, usize, bool) {
     let n = buf.len();
     if n == 0 {
-        return (Vec::new(), 0, true);
+        return (Vec::new(), 0, 0, true);
     }
     let est_cap = if max_records > 0 {
         max_records.min((n / 64) + 16)
@@ -186,17 +187,17 @@ pub(crate) fn scan_4line_spans(
             pos += 1;
         }
         if pos >= n {
-            return (recs, n, true);
+            return (recs, n, tot_bases, true);
         }
         if buf[pos] != b'@' {
-            return (Vec::new(), 0, false);
+            return (Vec::new(), 0, 0, false);
         }
 
         let Some(rel_nl0) = find_newline(&buf[pos + 1..]) else {
             return if is_eof {
-                (Vec::new(), 0, false)
+                (Vec::new(), 0, 0, false)
             } else {
-                (recs, rec_start, true)
+                (recs, rec_start, tot_bases, true)
             };
         };
         let nl0 = pos + 1 + rel_nl0;
@@ -205,9 +206,9 @@ pub(crate) fn scan_4line_spans(
         let l1_s = nl0 + 1;
         if l1_s >= n {
             return if is_eof {
-                (Vec::new(), 0, false)
+                (Vec::new(), 0, 0, false)
             } else {
-                (recs, rec_start, true)
+                (recs, rec_start, tot_bases, true)
             };
         }
         let Ok(rel_nl1) = find_newline_no_ws(&buf[l1_s..]) else {
@@ -215,33 +216,33 @@ pub(crate) fn scan_4line_spans(
                 && find_newline(&buf[l1_s..]).is_none()
                 && find_space_or_tab(&buf[l1_s..]).is_none()
             {
-                return (recs, rec_start, true);
+                return (recs, rec_start, tot_bases, true);
             }
-            return (Vec::new(), 0, false);
+            return (Vec::new(), 0, 0, false);
         };
         let nl1 = l1_s + rel_nl1;
         let s_end = trim_cr(l1_s, nl1);
         if find_byte(&buf[l1_s..s_end], b'\r').is_some() {
-            return (Vec::new(), 0, false);
+            return (Vec::new(), 0, 0, false);
         }
         let s_len = s_end - l1_s;
 
         let l2_s = nl1 + 1;
         if l2_s >= n {
             return if is_eof {
-                (Vec::new(), 0, false)
+                (Vec::new(), 0, 0, false)
             } else {
-                (recs, rec_start, true)
+                (recs, rec_start, tot_bases, true)
             };
         }
         if buf[l2_s] != b'+' {
-            return (Vec::new(), 0, false);
+            return (Vec::new(), 0, 0, false);
         }
         let Some(rel_nl2) = find_newline(&buf[l2_s + 1..]) else {
             return if is_eof {
-                (Vec::new(), 0, false)
+                (Vec::new(), 0, 0, false)
             } else {
-                (recs, rec_start, true)
+                (recs, rec_start, tot_bases, true)
             };
         };
         let nl2 = l2_s + 1 + rel_nl2;
@@ -249,40 +250,34 @@ pub(crate) fn scan_4line_spans(
         let l3_s = nl2 + 1;
         if l3_s > n || (!is_eof && l3_s == n) {
             return if is_eof {
-                (Vec::new(), 0, false)
+                (Vec::new(), 0, 0, false)
             } else {
-                (recs, rec_start, true)
+                (recs, rec_start, tot_bases, true)
             };
         }
         let nl3 = match find_newline_no_ws(&buf[l3_s..]) {
             Ok(rel_nl3) => l3_s + rel_nl3,
             Err(()) => {
                 if find_space_or_tab(&buf[l3_s..]).is_some() {
-                    return (Vec::new(), 0, false);
+                    return (Vec::new(), 0, 0, false);
                 }
                 let rem = &buf[l3_s..];
                 let rem_clean = rem.strip_suffix(b"\r").unwrap_or(rem);
                 if find_byte(rem_clean, b'\r').is_some() || rem_clean.len() > s_len {
-                    return (Vec::new(), 0, false);
+                    return (Vec::new(), 0, 0, false);
                 }
                 if !is_eof {
-                    return (recs, rec_start, true);
+                    return (recs, rec_start, tot_bases, true);
                 }
                 if rem_clean.len() != s_len {
-                    return (Vec::new(), 0, false);
+                    return (Vec::new(), 0, 0, false);
                 }
                 n
             }
         };
         let q_end = trim_cr(l3_s, nl3);
         if (q_end - l3_s) != s_len || find_byte(&buf[l3_s..q_end], b'\r').is_some() {
-            return (Vec::new(), 0, false);
-        }
-        if tot_bases.saturating_add(s_len) > (i32::MAX as usize) {
-            if !is_eof && !recs.is_empty() {
-                return (recs, rec_start, true);
-            }
-            return (Vec::new(), 0, false);
+            return (Vec::new(), 0, 0, false);
         }
 
         let rec_end = (nl3 + 1).min(n);
@@ -294,103 +289,11 @@ pub(crate) fn scan_4line_spans(
             qual_s: l3_s,
             rec_end,
         });
-        tot_bases += s_len;
+        tot_bases = tot_bases.saturating_add(s_len);
         pos = rec_end;
     }
 
-    (recs, pos, true)
-}
-
-pub(crate) fn pack_spans_with<'a, F>(
-    n_out: usize,
-    truncate_id: bool,
-    strip_slash_mate: bool,
-    uppercase: bool,
-    phred_offset: i32,
-    get_rec: F,
-) -> BlFastqParseResult
-where
-    F: Fn(usize) -> (&'a [u8], RawRecSpan) + Sync,
-{
-    if n_out == 0 {
-        return BlFastqParseResult::empty_ok();
-    }
-
-    let mut max_id = 1usize;
-    let mut id_spans: Vec<(usize, usize)> = Vec::with_capacity(n_out);
-    let mut offsets = Vec::with_capacity(n_out);
-    let mut lengths = Vec::with_capacity(n_out);
-    let mut tot_bases = 0usize;
-
-    for out_i in 0..n_out {
-        let (buf, sp) = get_rec(out_i);
-        if tot_bases.saturating_add(sp.seq_l) > (i32::MAX as usize) {
-            return BlFastqParseResult::fail();
-        }
-        let (id_s, id_l) =
-            extract_display_id(buf, sp.hdr_s, sp.hdr_e, truncate_id, strip_slash_mate);
-        if id_l > max_id {
-            max_id = id_l;
-        }
-        id_spans.push((id_s, id_l));
-        offsets.push(tot_bases as i32);
-        lengths.push(sp.seq_l as i32);
-        tot_bases += sp.seq_l;
-    }
-
-    let mut ids_u8 = vec![0u8; n_out * max_id];
-    let mut quals_u8: Vec<u8> = Vec::with_capacity(tot_bases);
-    let ids_ptr = SendMutPtr(ids_u8.as_mut_ptr());
-    let quals_ptr = SendMutPtr(quals_u8.spare_capacity_mut().as_mut_ptr() as *mut u8);
-    let id_spans_ref = &id_spans;
-    let offs_ref = &offsets;
-
-    let seqs_u8 = unsafe {
-        let s_vec = alloc_vec_with::<u8>(tot_bases, |raw_seqs_p| {
-            let seqs_ptr = SendMutPtr(raw_seqs_p);
-            parallel_for(n_out, 256, |ks, ke| {
-                for out_i in ks..ke {
-                    let (buf, sp) = get_rec(out_i);
-                    let (id_s, id_l) = id_spans_ref[out_i];
-                    if id_l > 0 {
-                        ptr::copy_nonoverlapping(
-                            buf.as_ptr().add(id_s),
-                            ids_ptr.ptr().add(out_i * max_id),
-                            id_l,
-                        );
-                    }
-                    if sp.seq_l > 0 {
-                        let dst = offs_ref[out_i] as usize;
-                        let s_out =
-                            core::slice::from_raw_parts_mut(seqs_ptr.ptr().add(dst), sp.seq_l);
-                        let q_out =
-                            core::slice::from_raw_parts_mut(quals_ptr.ptr().add(dst), sp.seq_l);
-                        pack_seq_qual_simd(
-                            &buf[sp.seq_s..sp.seq_s + sp.seq_l],
-                            &buf[sp.qual_s..sp.qual_s + sp.seq_l],
-                            s_out,
-                            q_out,
-                            uppercase,
-                            phred_offset,
-                        );
-                    }
-                }
-            });
-        });
-        quals_u8.set_len(tot_bases);
-        s_vec
-    };
-
-    BlFastqParseResult {
-        ok: FASTQ_OK,
-        n_records: n_out,
-        max_id,
-        ids: BlBuf::from_vec(ids_u8),
-        seqs: BlBuf::from_vec(seqs_u8),
-        quals: BlBuf::from_vec(quals_u8),
-        offsets: BlBuf::from_vec(offsets),
-        lengths: BlBuf::from_vec(lengths),
-    }
+    (recs, pos, tot_bases, true)
 }
 
 #[unsafe(no_mangle)]
@@ -481,11 +384,15 @@ pub unsafe extern "C" fn bl_fastq_format_batch(
                     wp += 3;
 
                     if sl > 0 {
-                        let q_dst = core::slice::from_raw_parts_mut(base_p.add(wp), sl);
+                        let q_dst = base_p.add(wp);
                         if has_q {
-                            format_qual_simd(&quals[src_off..src_off + sl], q_dst, phred_offset);
+                            format_qual_simd_ptr(
+                                &quals[src_off..src_off + sl],
+                                q_dst,
+                                phred_offset,
+                            );
                         } else {
-                            q_dst.fill(def_q);
+                            ptr::write_bytes(q_dst, def_q, sl);
                         }
                     }
                     wp += sl;

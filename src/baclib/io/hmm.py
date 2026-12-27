@@ -106,15 +106,10 @@ class HmmReader(BaseReader[HmmProfile, HmmProfiles]):
         count = 0
         pos = 0
         while count < limit:
-            sep = buf.find(b"\n//", pos)
-            if sep < 0:
+            rec_end, pos = cls._find_slash_terminator(buf, pos)
+            if rec_end < 0:
                 return mv
-            nl = buf.find(b"\n", sep + 3)
-            if nl < 0:
-                return mv
-            if buf[sep + 3 : nl].strip(b" \t\r") == b"":
-                count += 1
-            pos = nl + 1
+            count += 1
         return mv[:pos]
 
     @classmethod
@@ -167,19 +162,16 @@ class HmmReader(BaseReader[HmmProfile, HmmProfiles]):
 
     def _iter_records(self) -> Iterator[HmmProfile]:
         buf = bytearray()
+        scan_pos = 0
         while chunk := self._handle.read(self._chunk_size):
             buf.extend(chunk)
-            while (sep := buf.find(b"\n//")) >= 0:
-                nl = buf.find(b"\n", sep + 3)
-                if nl < 0:
+            while True:
+                rec_end, scan_pos = self._find_slash_terminator(buf, scan_pos)
+                if rec_end < 0:
                     break
-                if buf[sep + 3 : nl].strip(b" \t\r") != b"":
-                    nl_next = buf.find(b"\n//", sep + 3)
-                    if nl_next < 0:
-                        break
-                    continue
-                rec_bytes = bytes(buf[: nl + 1])
-                del buf[: nl + 1]
+                rec_bytes = bytes(buf[:rec_end])
+                del buf[:rec_end]
+                scan_pos = 0
                 if rec_bytes.strip():
                     yield from HmmProfiles.from_p7hmm(rec_bytes)
         if (tail := bytes(buf)).strip():

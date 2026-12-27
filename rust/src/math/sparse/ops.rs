@@ -37,40 +37,6 @@ pub fn csr_row_sums_into(n: usize, indptr: &[i32], data: &[f64], out: &mut [f64]
     }
 }
 
-#[inline]
-pub(super) fn kth_largest_abs(buf: &mut [f64], k: usize) -> f64 {
-    let n = buf.len();
-    let mut lo = 0isize;
-    let mut hi = (n as isize) - 1;
-    let target = (k as isize) - 1;
-    while lo < hi {
-        let pivot = buf[((lo + hi) >> 1) as usize];
-        let mut i = lo;
-        let mut j = hi;
-        while i <= j {
-            while buf[i as usize] > pivot {
-                i += 1;
-            }
-            while buf[j as usize] < pivot {
-                j -= 1;
-            }
-            if i <= j {
-                buf.swap(i as usize, j as usize);
-                i += 1;
-                j -= 1;
-            }
-        }
-        if target <= j {
-            hi = j;
-        } else if target >= i {
-            lo = i;
-        } else {
-            break;
-        }
-    }
-    buf[target as usize]
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prune_sorted_row_in_place(
     row_i: i32,
@@ -88,7 +54,7 @@ pub(crate) fn prune_sorted_row_in_place(
     for p in row_start..end {
         let c = out_idx[p];
         let v = out_val[p];
-        if drop_diagonal && c == row_i {
+        if (drop_diagonal && c == row_i) || v.is_nan() {
             continue;
         }
         let keep = if threshold > 0.0 {
@@ -106,7 +72,8 @@ pub(crate) fn prune_sorted_row_in_place(
     if max_keep > 0 && cnt > max_keep {
         scratch.clear();
         scratch.extend(out_val[row_start..write_pos].iter().copied().map(f64::abs));
-        let cutoff = kth_largest_abs(scratch, max_keep);
+        let (_, nth, _) = scratch.select_nth_unstable_by(max_keep - 1, |a, b| b.total_cmp(a));
+        let cutoff = *nth;
         let mut ties_left = max_keep as isize;
         for k in 0..cnt {
             if out_val[row_start + k].abs() > cutoff {
@@ -249,22 +216,31 @@ pub fn csr_transpose_core(
         };
     }
     let mut t_ptr = vec![0i32; n_cols + 1];
-    for &c in ix {
-        if c >= 0 && (c as usize) < n_cols {
-            t_ptr[(c as usize) + 1] += 1;
+    for i in 0..n_rows {
+        let s = ip[i].max(0) as usize;
+        let e = (ip[i + 1].max(0) as usize).min(ix.len()).min(vl.len());
+        for &c in &ix[s.min(e)..e] {
+            if c >= 0 && (c as usize) < n_cols {
+                t_ptr[(c as usize) + 1] += 1;
+            }
         }
     }
     for j in 0..n_cols {
         t_ptr[j + 1] += t_ptr[j];
     }
+    let out_nnz = t_ptr[n_cols] as usize;
     let mut heads = t_ptr[..n_cols].to_vec();
-    let mut t_idx = vec![0i32; nnz];
-    let mut t_val = vec![0.0f64; nnz];
+    let mut t_idx = vec![0i32; out_nnz];
+    let mut t_val = vec![0.0f64; out_nnz];
     for i in 0..n_rows {
         let s = ip[i].max(0) as usize;
-        let e = ip[i + 1].max(0) as usize;
-        for p in s..e {
-            let j = ix[p] as usize;
+        let e = (ip[i + 1].max(0) as usize).min(ix.len()).min(vl.len());
+        for p in s.min(e)..e {
+            let c = ix[p];
+            if c < 0 || (c as usize) >= n_cols {
+                continue;
+            }
+            let j = c as usize;
             let dst = heads[j] as usize;
             t_idx[dst] = i as i32;
             t_val[dst] = vl[p];

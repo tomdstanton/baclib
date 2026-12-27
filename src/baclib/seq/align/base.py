@@ -11,7 +11,7 @@ Separates coordinate-level mapping and base-level sequence alignment into three 
   [`Chains`][baclib.seq.align.chaining.Chains] and full
   [`ReadMappings`][baclib.seq.align.mapper.ReadMappings].
 - [`AlignedBase`][baclib.seq.align.base.AlignedBase]: Base- or state-level edit-path mixin
-  (`matches`, `mismatches`, `gaps`, `cigars`, `has_cigars`, `edit_distances`, `pidents`,
+  (`matches`, `mismatches`, `gaps`, `cigars`, `has_cigars`, `edit_distances`, `fidents`,
   `left_normalize()`, `pileup()`) shared by
   [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments],
   [`HmmHits`][baclib.seq.align.hmm.HmmHits], and
@@ -30,7 +30,7 @@ Examples:
     t = Seqs.from_parts([b"t0"], [b"ACGTACGTATGTACGT"])
     alns = PairwiseAligner(matrix=SubstitutionMatrix.DNA, emit_cigar=True)(q, t)
     assert isinstance(alns, AlignedBase) and isinstance(alns, PairMatchBase)
-    assert int(alns.edit_distances[0]) == 1 and float(alns.pidents[0]) > 90.0
+    assert int(alns.edit_distances[0]) == 1 and float(alns.fidents[0]) > 0.9
     ```
 """
 
@@ -221,7 +221,7 @@ class AlignedBase(PairMatchBase):
     Equips [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments],
     [`HmmHits`][baclib.seq.align.hmm.HmmHits], and
     [`ReadMappings`][baclib.seq.align.mapper.ReadMappings] with vectorized edit distance
-    (`edit_distances`), percent identity (`pidents`), `has_cigars`, $5'$
+    (`edit_distances`), fractional identity (`fidents`), `has_cigars`, $5'$
     [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) left-normalization
     (`left_normalize`), and base-resolution [`Pileups`][baclib.seq.align.pileup.Pileups]
     accumulation (`pileup`).
@@ -260,10 +260,10 @@ class AlignedBase(PairMatchBase):
         return (self.mismatches + self.gaps).astype(np.int32, copy=False)
 
     @property
-    def pidents(self) -> Types.Float32Array:
-        r"""Vectorized percent identity $100 \cdot n_{=} / (n_{=} + n_{\mathrm{X}} + n_{\mathrm{gaps}})$."""
+    def fidents(self) -> Types.Float32Array:
+        r"""Vectorized fractional identity $n_{=} / (n_{=} + n_{\mathrm{X}} + n_{\mathrm{gaps}}) \in [0, 1]$."""
         total = self.matches + self.mismatches + self.gaps
-        return np.divide(self.matches * 100.0, total, out=np.zeros(len(total), dtype=np.float32), where=total > 0)
+        return np.divide(self.matches, total, out=np.zeros(len(total), dtype=np.float32), where=total > 0)
 
     def left_normalize(
         self,
@@ -308,7 +308,7 @@ class AlignedBase(PairMatchBase):
         alphabet: Alphabet = Alphabet.DNA,
         min_mapq: int = 0,
         min_baseq: int = 13,
-        min_pident: float = 0.0,
+        min_fident: float = 0.0,
         edge_trim: int = 0,
         default_qual: int = 30,
     ) -> Pileups:
@@ -332,7 +332,7 @@ class AlignedBase(PairMatchBase):
             min_mapq: Minimum alignment `mapq` required to contribute to the pileup.
             min_baseq: Minimum [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) base
                 quality required to count a base observation.
-            min_pident: Minimum alignment identity fraction in [0, 1] required per alignment.
+            min_fident: Minimum alignment identity fraction in [0, 1] required per alignment.
             edge_trim: Number of bases to mask at both ends of each aligned query read.
             default_qual: Uniform Phred quality assigned when `queries` has no quality scores.
 
@@ -357,7 +357,7 @@ class AlignedBase(PairMatchBase):
             alphabet=alphabet,
             min_mapq=min_mapq,
             min_baseq=min_baseq,
-            min_pident=min_pident,
+            min_fident=min_fident,
             edge_trim=edge_trim,
             default_qual=default_qual,
         )

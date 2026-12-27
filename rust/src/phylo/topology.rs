@@ -10,6 +10,16 @@ use crate::soa::pool::parallel_map;
 
 // Unrooted Adjacency Contraction & Rerooting Helpers ------------------------------------------------------------------
 
+#[inline(always)]
+fn merge_support(s1: u8, s2: u8) -> u8 {
+    match (s1 < UNANNOTATED_SUPPORT, s2 < UNANNOTATED_SUPPORT) {
+        (true, true) => s1.max(s2),
+        (true, false) => s1,
+        (false, true) => s2,
+        (false, false) => UNANNOTATED_SUPPORT,
+    }
+}
+
 fn unrooted_adj_with_contraction(
     n_s: usize,
     n_e: usize,
@@ -18,13 +28,31 @@ fn unrooted_adj_with_contraction(
     edge_targets: &[u32],
     edge_types: &[u32],
     preserve_node: i32,
-) -> (Vec<u32>, Vec<i32>, Vec<i32>, Vec<f64>, Vec<i32>) {
+) -> (Vec<u32>, Vec<i32>, Vec<i32>, Vec<f64>, Vec<u8>, Vec<i32>) {
     let n = n_e.saturating_sub(n_s);
+    let mut orig_parent = vec![-1i32; n];
+    for u in 0..n {
+        let gu = n_s + u;
+        let ke = (edge_indptr[gu + 1] as usize)
+            .min(edge_targets.len())
+            .min(edge_types.len());
+        for k in (edge_indptr[gu] as usize)..ke {
+            let gv = edge_targets[k] as usize;
+            if gv >= n_s && gv < n_e {
+                let v = gv - n_s;
+                if v != u && edge_is_directed(edge_types[k]) {
+                    orig_parent[v] = u as i32;
+                }
+            }
+        }
+    }
+
     let raw = local_typed_csr(n_s, n_e, edge_indptr, edge_targets, edge_types, true, false);
     let cap = (raw.indptr[n] as usize) / 2 + 1;
     let mut eu = vec![0i32; cap];
     let mut ev = vec![0i32; cap];
     let mut el = vec![0.0f64; cap];
+    let mut esup = vec![UNANNOTATED_SUPPORT; cap];
     let mut deg = vec![0i32; n];
     let mut seen = vec![-1i32; n];
     let mut ne = 0usize;
@@ -38,6 +66,15 @@ fn unrooted_adj_with_contraction(
                 ev[ne] = v as i32;
                 let bl_bits = ((raw.etypes[k] >> 1) & 0xFFFF) as u16;
                 el[ne] = f16_bits_to_f64(bl_bits);
+                let sup_u = unpack_phylo_node(node_types[n_s + u]).1;
+                let sup_v = unpack_phylo_node(node_types[n_s + v]).1;
+                esup[ne] = if orig_parent[v] == u as i32 {
+                    sup_v
+                } else if orig_parent[u] == v as i32 {
+                    sup_u
+                } else {
+                    merge_support(sup_u, sup_v)
+                };
                 deg[u] += 1;
                 deg[v] += 1;
                 ne += 1;
@@ -90,11 +127,13 @@ fn unrooted_adj_with_contraction(
         let i1 = e1.unwrap();
         let i2 = e2.unwrap();
         let merged_len = el[i1] + el[i2];
+        let merged_sup = merge_support(esup[i1], esup[i2]);
         eu[i2] = -1;
         let mut placed = false;
         for e in 0..ne {
             if e != i1 && e != i2 && ((eu[e] == a && ev[e] == b) || (eu[e] == b && ev[e] == a)) {
                 el[e] = merged_len;
+                esup[e] = merge_support(esup[e], merged_sup);
                 eu[i1] = -1;
                 placed = true;
                 break;
@@ -104,6 +143,7 @@ fn unrooted_adj_with_contraction(
             eu[i1] = a;
             ev[i1] = b;
             el[i1] = merged_len;
+            esup[i1] = merged_sup;
         }
         let mut nnt = Vec::with_capacity(n - 1);
         let mut w_idx = 0i32;
@@ -137,23 +177,27 @@ fn unrooted_adj_with_contraction(
     let nnz = u_ptr[m] as usize;
     let mut u_dst = vec![0i32; nnz];
     let mut u_len = vec![0.0f64; nnz];
+    let mut u_sup = vec![UNANNOTATED_SUPPORT; nnz];
     let mut heads = u_ptr[..m].to_vec();
     for e in 0..ne {
         if eu[e] >= 0 {
             let nu = eu[e] as usize;
             let nv = ev[e] as usize;
             let le = el[e];
+            let se = esup[e];
             let pa = heads[nu] as usize;
             let pb = heads[nv] as usize;
             u_dst[pa] = nv as i32;
             u_len[pa] = le;
+            u_sup[pa] = se;
             heads[nu] += 1;
             u_dst[pb] = nu as i32;
             u_len[pb] = le;
+            u_sup[pb] = se;
             heads[nv] += 1;
         }
     }
-    (new_nt, u_ptr, u_dst, u_len, old_to_new)
+    (new_nt, u_ptr, u_dst, u_len, u_sup, old_to_new)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -162,6 +206,7 @@ fn orient_from_root_or_split(
     u_ptr: &[i32],
     u_dst: &[i32],
     u_len: &[f64],
+    u_sup: &[u8],
     root_a: usize,
     root_b: i32,
     len_a: f64,
@@ -175,18 +220,32 @@ fn orient_from_root_or_split(
     let out_n = if split { m + 1 } else { m };
     let mut parents = vec![-1i32; out_n];
     let mut bl_f16 = vec![0u16; out_n];
+    let mut supports = vec![UNANNOTATED_SUPPORT; out_n];
     let mut visited = vec![0u8; m];
     let mut queue = Vec::with_capacity(m);
 
     if split {
         let rb = root_b as usize;
         let syn_r = m as i32;
+        let mut split_sup = UNANNOTATED_SUPPORT;
+        for k in (u_ptr[root_a] as usize)..(u_ptr[root_a + 1] as usize) {
+            if u_dst[k] as usize == rb {
+                split_sup = u_sup[k];
+                break;
+            }
+        }
         visited[root_a] = 1;
         visited[rb] = 1;
         parents[root_a] = syn_r;
         parents[rb] = syn_r;
         bl_f16[root_a] = f64_to_f16_bits(len_a);
         bl_f16[rb] = f64_to_f16_bits(len_b);
+        if u_ptr[root_a + 1] - u_ptr[root_a] > 1 {
+            supports[root_a] = split_sup;
+        }
+        if u_ptr[rb + 1] - u_ptr[rb] > 1 {
+            supports[rb] = split_sup;
+        }
         queue.push(root_a);
         queue.push(rb);
     } else {
@@ -204,6 +263,7 @@ fn orient_from_root_or_split(
                 visited[v] = 1;
                 parents[v] = u as i32;
                 bl_f16[v] = f64_to_f16_bits(u_len[k]);
+                supports[v] = u_sup[k];
                 queue.push(v);
             }
         }
@@ -211,11 +271,9 @@ fn orient_from_root_or_split(
 
     let mut taxon_ids = vec![0u32; out_n];
     let mut ranks = vec![0u8; out_n];
-    let mut supports = vec![UNANNOTATED_SUPPORT; out_n];
     for (i, &w) in nt.iter().enumerate() {
-        let (rk, sup, tid) = unpack_phylo_node(w);
+        let (rk, _sup, tid) = unpack_phylo_node(w);
         ranks[i] = rk;
-        supports[i] = sup;
         taxon_ids[i] = tid;
     }
     let (out_nt, out_ip, out_tg, out_et) =
@@ -235,7 +293,7 @@ fn reroot_at_node_core(
     if n_e <= n_s {
         return BlPhyloTreeResult::empty();
     }
-    let (nt, u_ptr, u_dst, u_len, old_to_new) = unrooted_adj_with_contraction(
+    let (nt, u_ptr, u_dst, u_len, u_sup, old_to_new) = unrooted_adj_with_contraction(
         n_s,
         n_e,
         node_types,
@@ -249,6 +307,7 @@ fn reroot_at_node_core(
         &u_ptr,
         &u_dst,
         &u_len,
+        &u_sup,
         old_to_new[new_root_loc] as usize,
         -1,
         0.0,
@@ -311,7 +370,7 @@ pub(crate) fn reroot_midpoint_core(
             0,
         );
     }
-    let (nt, u_ptr, u_dst, u_len, _) = unrooted_adj_with_contraction(
+    let (nt, u_ptr, u_dst, u_len, u_sup, _) = unrooted_adj_with_contraction(
         n_s,
         n_e,
         node_types,
@@ -322,7 +381,7 @@ pub(crate) fn reroot_midpoint_core(
     );
     let m = nt.len();
     if m <= 1 {
-        return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, 0, -1, 0.0, 0.0);
+        return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, &u_sup, 0, -1, 0.0, 0.0);
     }
 
     let (far_a, _, _) = tree_bfs_farthest(0, &u_ptr, &u_dst, &u_len);
@@ -337,13 +396,17 @@ pub(crate) fn reroot_midpoint_core(
         }
         let mid_u = path[path.len() / 2];
         if u_ptr[mid_u + 1] - u_ptr[mid_u] > 1 {
-            return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, mid_u, -1, 0.0, 0.0);
+            return orient_from_root_or_split(
+                &nt, &u_ptr, &u_dst, &u_len, &u_sup, mid_u, -1, 0.0, 0.0,
+            );
         }
         let p_mid = parents[far_b];
         if p_mid >= 0 {
-            return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, far_b, p_mid, 0.0, 0.0);
+            return orient_from_root_or_split(
+                &nt, &u_ptr, &u_dst, &u_len, &u_sup, far_b, p_mid, 0.0, 0.0,
+            );
         }
-        return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, 0, -1, 0.0, 0.0);
+        return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, &u_sup, 0, -1, 0.0, 0.0);
     }
 
     let half_d = 0.5 * diameter;
@@ -357,20 +420,24 @@ pub(crate) fn reroot_midpoint_core(
         let pu = p as usize;
         if dists[pu] <= half_d && half_d <= dists[cu] {
             if (dists[cu] - half_d).abs() <= 1e-7 && (u_ptr[cu + 1] - u_ptr[cu]) > 1 {
-                return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, cu, -1, 0.0, 0.0);
+                return orient_from_root_or_split(
+                    &nt, &u_ptr, &u_dst, &u_len, &u_sup, cu, -1, 0.0, 0.0,
+                );
             }
             if (dists[pu] - half_d).abs() <= 1e-7 && (u_ptr[pu + 1] - u_ptr[pu]) > 1 {
-                return orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, pu, -1, 0.0, 0.0);
+                return orient_from_root_or_split(
+                    &nt, &u_ptr, &u_dst, &u_len, &u_sup, pu, -1, 0.0, 0.0,
+                );
             }
             let len_p = (half_d - dists[pu]).max(0.0);
             let len_c = ((dists[cu] - dists[pu]) - len_p).max(0.0);
             return orient_from_root_or_split(
-                &nt, &u_ptr, &u_dst, &u_len, pu, cu as i32, len_p, len_c,
+                &nt, &u_ptr, &u_dst, &u_len, &u_sup, pu, cu as i32, len_p, len_c,
             );
         }
         curr = p;
     }
-    orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, far_a, -1, 0.0, 0.0)
+    orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, &u_sup, far_a, -1, 0.0, 0.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,7 +605,7 @@ pub unsafe extern "C" fn bl_phylo_reroot_outgroup(
         }
     }
 
-    let (nt, u_ptr, u_dst, u_len, old_to_new) =
+    let (nt, u_ptr, u_dst, u_len, u_sup, old_to_new) =
         unrooted_adj_with_contraction(n_s, n_e, nt_all, ip, tg, et, outgroup_loc as i32);
     let og = old_to_new[outgroup_loc] as usize;
     let s_og = u_ptr[og] as usize;
@@ -547,7 +614,9 @@ pub unsafe extern "C" fn bl_phylo_reroot_outgroup(
         let nbr = u_dst[s_og];
         let half_l = 0.5 * u_len[s_og];
         unsafe {
-            *out = orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, og, nbr, half_l, half_l);
+            *out = orient_from_root_or_split(
+                &nt, &u_ptr, &u_dst, &u_len, &u_sup, og, nbr, half_l, half_l,
+            );
         }
         return;
     }
@@ -581,7 +650,7 @@ pub unsafe extern "C" fn bl_phylo_reroot_outgroup(
                     let half_l = 0.5 * u_len[k];
                     unsafe {
                         *out = orient_from_root_or_split(
-                            &nt, &u_ptr, &u_dst, &u_len, og, ing, half_l, half_l,
+                            &nt, &u_ptr, &u_dst, &u_len, &u_sup, og, ing, half_l, half_l,
                         );
                     }
                     return;
@@ -591,7 +660,7 @@ pub unsafe extern "C" fn bl_phylo_reroot_outgroup(
     }
 
     unsafe {
-        *out = orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, og, -1, 0.0, 0.0);
+        *out = orient_from_root_or_split(&nt, &u_ptr, &u_dst, &u_len, &u_sup, og, -1, 0.0, 0.0);
     }
 }
 
@@ -755,5 +824,118 @@ pub unsafe extern "C" fn bl_phylo_collapse_to_rank(
     unsafe {
         *out_node_offsets = BlBuf::from_vec(new_no);
         *out_tree = BlPhyloTreeResult::from_vecs(out_nt, out_ip, out_tg, out_et);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn canonical_bipartition_supports(
+        nt: &[u32],
+        ip: &[u32],
+        tg: &[u32],
+        all_leaves: &[u32],
+    ) -> BTreeMap<Vec<u32>, u8> {
+        fn collect(u: usize, nt: &[u32], ip: &[u32], tg: &[u32], out: &mut Vec<Vec<u32>>) {
+            let mut leaves = Vec::new();
+            let s = ip[u] as usize;
+            let e = ip[u + 1] as usize;
+            if s == e {
+                let (_, _, tid) = unpack_phylo_node(nt[u]);
+                leaves.push(tid);
+            } else {
+                for k in s..e {
+                    let v = tg[k] as usize;
+                    collect(v, nt, ip, tg, out);
+                    leaves.extend_from_slice(&out[v]);
+                }
+                leaves.sort_unstable();
+            }
+            out[u] = leaves;
+        }
+
+        let n = nt.len();
+        let root = (0..n).find(|&u| ((nt[u] >> 1) & 1) != 0).unwrap();
+        let mut desc = vec![Vec::new(); n];
+        collect(root, nt, ip, tg, &mut desc);
+
+        let mut split_map = BTreeMap::new();
+        for u in 0..n {
+            let is_leaf = (nt[u] & 1) != 0;
+            let is_root = ((nt[u] >> 1) & 1) != 0;
+            let (_, sup, _) = unpack_phylo_node(nt[u]);
+            if is_root || is_leaf {
+                assert_eq!(sup, UNANNOTATED_SUPPORT);
+                continue;
+            }
+            let side_a = &desc[u];
+            let side_b: Vec<u32> = all_leaves
+                .iter()
+                .copied()
+                .filter(|t| side_a.binary_search(t).is_err())
+                .collect();
+            let key = if side_a.len() < side_b.len()
+                || (side_a.len() == side_b.len() && side_a < &side_b)
+            {
+                side_a.clone()
+            } else {
+                side_b
+            };
+            if let Some(&prev) = split_map.get(&key) {
+                assert_eq!(prev, sup);
+            } else {
+                split_map.insert(key, sup);
+            }
+        }
+        split_map
+    }
+
+    #[test]
+    fn reroot_preserves_bipartition_supports() {
+        // 6-taxon tree: (((t1, t2):91, t3):82, (t4, (t5, t6):73))
+        // Nodes: 0=root, 1=clade123, 2=clade456, 3=clade12, 4=t3, 5=t1, 6=t2, 7=t4, 8=clade56, 9=t5, 10=t6
+        let parents = [-1, 0, 0, 1, 1, 3, 3, 2, 2, 8, 8];
+        let tids = [0, 0, 0, 0, 3, 1, 2, 4, 0, 5, 6];
+        let ranks = [0u8; 11];
+        let u = UNANNOTATED_SUPPORT;
+        let supports = [u, 82, u, 91, u, u, u, u, 73, u, u];
+        let bl = [0.0, 0.2, 0.2, 1.0, 0.2, 0.5, 0.5, 0.2, 0.2, 0.3, 0.3];
+        let bl_f16: Vec<u16> = bl.iter().map(|&x| f64_to_f16_bits(x)).collect();
+        let (nt, ip, tg, et) = build_csr_from_parents(&parents, &tids, &ranks, &supports, &bl_f16);
+        let all_leaves = [1u32, 2, 3, 4, 5, 6];
+
+        // 1. Outgroup reroot on leaf t1 (index 5) reverses edges along root -> clade123 -> clade12 -> t1.
+        let mut og_res = BlPhyloTreeResult::empty();
+        unsafe {
+            bl_phylo_reroot_outgroup(
+                0,
+                nt.len(),
+                nt.as_ptr(),
+                nt.len(),
+                ip.as_ptr(),
+                ip.len(),
+                tg.as_ptr(),
+                et.as_ptr(),
+                tg.len(),
+                5,
+                &mut og_res,
+            );
+        }
+        let (og_nt, og_ip, og_tg, _) = og_res.into_vecs();
+        let og_map = canonical_bipartition_supports(&og_nt, &og_ip, &og_tg, &all_leaves);
+        assert_eq!(og_map.get(&vec![1]), Some(&UNANNOTATED_SUPPORT));
+        assert_eq!(og_map.get(&vec![1, 2]), Some(&91));
+        assert_eq!(og_map.get(&vec![1, 2, 3]), Some(&82));
+        assert_eq!(og_map.get(&vec![5, 6]), Some(&73));
+
+        // 2. Midpoint reroot splits internal edge (clade12, clade123) carrying support 91.
+        let mid_res = reroot_midpoint_core(0, nt.len(), &nt, &ip, &tg, &et);
+        let (mid_nt, mid_ip, mid_tg, _) = mid_res.into_vecs();
+        let mid_map = canonical_bipartition_supports(&mid_nt, &mid_ip, &mid_tg, &all_leaves);
+        assert_eq!(mid_map.get(&vec![1, 2]), Some(&91));
+        assert_eq!(mid_map.get(&vec![1, 2, 3]), Some(&82));
+        assert_eq!(mid_map.get(&vec![5, 6]), Some(&73));
     }
 }

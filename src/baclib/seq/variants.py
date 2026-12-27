@@ -44,7 +44,7 @@ Examples:
 
     ```python
     from baclib.interval import Interval, Strand
-    from baclib.seq.genome import AnnotatedSeqs
+    from baclib.seq.annotated import AnnotatedSeqs
     from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
     from baclib.seq.variants import ConsequenceKind, Variant, Variants
 
@@ -81,7 +81,7 @@ from baclib.pipeline import Pipeline
 from baclib.seq.align.base import AlignedBase
 from baclib.seq.align.mapper import MapIndexer, ReadMapper
 from baclib.seq.alphabet import Alphabet, GeneticCode
-from baclib.seq.genome import AnnotatedSeqs
+from baclib.seq.annotated import AnnotatedSeqs
 from baclib.seq.models import FeatureKey, Seq, Seqs
 from baclib.seq.reads import Reads
 from baclib.struct import Batch, Column, RaggedBatch, View
@@ -448,7 +448,7 @@ class Variants(Batch[Variant], LocusBase):
         alphabet: Alphabet = Alphabet.DNA,
         min_mapq: int = 0,
         min_baseq: int = 13,
-        min_pident: float = 0.0,
+        min_fident: float = 0.0,
         edge_trim: int = 0,
         default_qual: int = 30,
         mode: Mode = "haploid",
@@ -462,9 +462,9 @@ class Variants(Batch[Variant], LocusBase):
         r"""Call SNPs and [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf)-style left-normalized indels from [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) `alignments` with [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) likelihoods and phasing.
 
         Walks CIGAR operations in parallel across [Rayon](https://github.com/rayon-rs/rayon)
-        workers, filters alignments by `min_mapq` and `min_pident`, trims `edge_trim` terminal
+        workers, filters alignments by `min_mapq` and `min_fident`, trims `edge_trim` terminal
         query bases, reconciles overlapping paired-end mates sharing `pair_ids` (summing
-        concordant Phred qualities up to Q = 60 and penalizing discordant overlaps to $|Q_1 - Q_2|$),
+        concordant Phred qualities up to Q = 93 and penalizing discordant overlaps to $|Q_1 - Q_2|$),
         left-normalizes indels (Tan, Abecasis & Kang, 2015), accumulates optional posterior
         `weights` in double precision, and scores Phred-scaled variant quality under a per-base
         sequencing error likelihood (Li, 2011; [breseq](https://barricklab.org/breseq), Deatherage
@@ -492,7 +492,7 @@ class Variants(Batch[Variant], LocusBase):
                 validation and reverse-strand extraction.
             min_mapq: Minimum alignment `mapq` required to enter variant calling.
             min_baseq: Minimum numeric Phred base quality required when `queries` is `Reads`.
-            min_pident: Minimum alignment percent identity (0 to 100) required per alignment.
+            min_fident: Minimum alignment fractional identity in [0.0, 1.0] required per alignment.
             edge_trim: Number of bases excluded from both 5' and 3' ends of each aligned query.
             default_qual: Default Phred quality assigned when `queries` lacks per-base Phred
                 scores.
@@ -541,6 +541,9 @@ class Variants(Batch[Variant], LocusBase):
         min_af_f = float(min_af)
         if not (0.0 <= min_af_f <= 1.0):
             raise ValueError(f"min_af must be in [0.0, 1.0], got {min_af_f}.")
+        min_fid = float(min_fident)
+        if not (0.0 <= min_fid <= 1.0):
+            raise ValueError(f"min_fident must be in [0.0, 1.0], got {min_fid}.")
         min_q = float(min_qual)
         if min_q < 0.0 or not np.isfinite(min_q):
             raise ValueError(f"min_qual must be finite and >= 0.0, got {min_q}.")
@@ -564,7 +567,7 @@ class Variants(Batch[Variant], LocusBase):
             alphabet,
             int(min_mapq),
             int(min_baseq),
-            float(min_pident),
+            min_fid,
             int(edge_trim),
             int(default_qual),
             mode_code,
@@ -589,7 +592,7 @@ class Variants(Batch[Variant], LocusBase):
             return Consequences.empty(), (Types.EMPTY_U8, Types.EMPTY_I32, Types.EMPTY_I32), Types.EMPTY_BYTES
         if not alphabet.supports_canonical:
             raise ValueError(f"Variants.csq requires a complement-capable nucleotide alphabet, got {alphabet}.")
-        contigs, circ_u8, f_seq, f_keys, f_intervals, f_shifts, feat_ids = annotated_seqs._csq_tables(
+        contigs, circ_u8, f_seq, f_keys, f_intervals, f_shifts, feat_ids = annotated_seqs.csq_tables(
             emit_prot_ids=emit_proteins
         )
         start_mask, _ = code.codon_masks_64(alphabet)
@@ -630,7 +633,7 @@ class Variants(Batch[Variant], LocusBase):
         amino-acid diffs and [`ConsequenceKind`][baclib.seq.variants.ConsequenceKind] bitmasks.
 
         Args:
-            annotated_seqs: [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] pairing reference
+            annotated_seqs: [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] pairing reference
                 contigs/replicons with annotated `Features` (for example, parsed from
                 [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) or
                 [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)).
@@ -694,7 +697,7 @@ class Variants(Batch[Variant], LocusBase):
         whenever `haplotype_id >= 0`.
 
         Args:
-            annotated_seqs: [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] carrying reference
+            annotated_seqs: [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] carrying reference
                 sequences and annotated CDS features.
             alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
             code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] used for translation.
@@ -939,6 +942,10 @@ class Polisher(Pipeline[tuple[Seqs[Any], Seqs], Seqs]):
 
         Returns:
             Polished [`Seqs`][baclib.seq.models.Seqs] batch aligned 1-to-1 with `targets`.
+
+        Raises:
+            ValueError: If `self.alphabet` does not support reverse-strand alignments or if a
+                called variant fails reference verification against `targets`.
         """
         if len(targets) == 0:
             return Seqs.empty()

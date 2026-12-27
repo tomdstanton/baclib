@@ -90,7 +90,6 @@ pub unsafe extern "C" fn bl_read_mappings_junctions(
     let j_rs = unsafe { slice_or_empty(j_rs_ptr, n_junctions) };
     let j_re = unsafe { slice_or_empty(j_re_ptr, n_junctions) };
 
-    let max_tid = j_t.iter().copied().max().unwrap_or(0) as usize + 1;
     let m_q = unsafe { slice_or_empty(map_query_ptr, n_mappings) };
     let m_t = unsafe { slice_or_empty(map_target_ptr, n_mappings) };
     let m_ts = unsafe { slice_or_empty(map_tstart_ptr, n_mappings) };
@@ -99,6 +98,18 @@ pub unsafe extern "C" fn bl_read_mappings_junctions(
     let m_info = unsafe { slice_or_empty(map_info_ptr, n_mappings) };
     let m_mq = unsafe { slice_or_empty(map_mapq_ptr, n_mappings) };
     let m_w = unsafe { slice_or_empty(map_weight_ptr, n_mappings) };
+
+    let max_j_tid = j_t
+        .iter()
+        .copied()
+        .max()
+        .map_or(0, |t| (t as usize).saturating_add(1));
+    let max_m_tid = m_t
+        .iter()
+        .copied()
+        .max()
+        .map_or(0, |t| (t as usize).saturating_add(1));
+    let max_tid = max_j_tid.min(max_m_tid);
 
     let mut per_t_reads: Vec<Vec<JuncAln>> = vec![Vec::new(); max_tid];
     for i in 0..n_mappings {
@@ -364,15 +375,18 @@ pub unsafe extern "C" fn bl_read_mappings_breakpoints(
 
     let win = merge_window.max(0);
     let min_sup = min_support.max(1);
+    let evs_ptr = SendMutPtr(per_t_events.as_mut_ptr());
+    let segs_ptr = SendMutPtr(per_t_segs.as_mut_ptr());
     let per_t_bps: Vec<Vec<(u32, i32, u32, u32, u32, f32, f32, f32)>> =
         parallel_map(n_targets, |tid| {
-            let mut evs = per_t_events[tid].clone();
+            let mut evs = core::mem::take(unsafe { &mut *evs_ptr.ptr().add(tid) });
             if evs.is_empty() {
+                let _ = core::mem::take(unsafe { &mut *segs_ptr.ptr().add(tid) });
                 return Vec::new();
             }
             evs.sort_unstable_by_key(|e| e.pos);
             let t_len = t_lens[tid].max(0) as usize;
-            let mut segs = per_t_segs[tid].clone();
+            let mut segs = core::mem::take(unsafe { &mut *segs_ptr.ptr().add(tid) });
             let depth = build_target_depth_profile(t_len, &mut segs);
 
             let mut out_t = Vec::new();

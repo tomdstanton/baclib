@@ -116,11 +116,6 @@ fn scan_oriented_strand(
                 } else {
                     let allow_5prime_partial = include_partial && seg_open == frame;
                     if longest_per_stop {
-                        let cand = if allow_5prime_partial {
-                            Some((seg_open, 1u8))
-                        } else {
-                            starts_in_seg.first().map(|&s| (s, 0u8))
-                        };
                         let chosen = if let Some(&s0) = starts_in_seg.first() {
                             if orf_end - s0 >= min_len {
                                 Some((s0, 0u8))
@@ -129,10 +124,8 @@ fn scan_oriented_strand(
                             } else {
                                 None
                             }
-                        } else if let Some((s_p, flg)) = cand
-                            && orf_end - s_p >= min_len
-                        {
-                            Some((s_p, flg))
+                        } else if allow_5prime_partial && orf_end - seg_open >= min_len {
+                            Some((seg_open, 1u8))
                         } else {
                             None
                         };

@@ -142,7 +142,7 @@ class HmmProfile(View["HmmProfiles"]):
             raise ValueError(f"match_emissions must have shape (M, 20), got {me.shape}.")
         m = len(me)
         ie = (
-            np.tile(HmmProfiles.AMINO_BG, (m, 1))
+            np.tile(HmmProfiles.AMINO_BG.astype(np.float32), (m, 1))
             if insert_emissions is None
             else np.ascontiguousarray(insert_emissions, dtype=np.float32)
         )
@@ -158,7 +158,7 @@ class HmmProfile(View["HmmProfiles"]):
         if m > 0 and transitions is None:
             tr[-1] = HmmProfiles.DEFAULT_END_TRANS
         eie = (
-            HmmProfiles.AMINO_BG.reshape(1, 20).copy()
+            HmmProfiles.AMINO_BG.astype(np.float32).reshape(1, 20)
             if entry_insert_emissions is None
             else np.ascontiguousarray(entry_insert_emissions, dtype=np.float32).reshape(1, 20)
         )
@@ -268,21 +268,14 @@ class HmmProfiles(RaggedBatch[HmmProfile], KeyedBase):
             raise ValueError(f"Unsupported HMM cutoff tier: {cutoff!r}. Expected one of {tuple(cls._CUTOFF_OPCODES)}.")
         return cut_id
 
-    AMINO_BG: ClassVar[Types.Float32Array] = Types._locked(
-        np.fromstring(
-            "0.0787945 0.0151600 0.0535222 0.0668298 0.0397062 0.0695071 0.0229198 0.0590092 0.0594422 0.0963728 "
-            "0.0237718 0.0414386 0.0482904 0.0395639 0.0540978 0.0683364 0.0540687 0.0673417 0.0114135 0.0304133",
-            dtype=np.float32,
-            sep=" ",
-        )
-    )
-    DEFAULT_ENTRY_TRANS: ClassVar[Types.Float32Array] = Types._locked(
+    AMINO_BG: ClassVar[Types.Float64Array] = Alphabet.AMINO_BACKGROUND
+    DEFAULT_ENTRY_TRANS: ClassVar[Types.Float32Array] = Types.locked(
         np.array([0.96, 0.60, 0.02, 1.0, 0.40, 0.02, 0.0], dtype=np.float32)
     )
-    DEFAULT_COL_TRANS: ClassVar[Types.Float32Array] = Types._locked(
+    DEFAULT_COL_TRANS: ClassVar[Types.Float32Array] = Types.locked(
         np.array([0.96, 0.60, 0.02, 0.60, 0.40, 0.02, 0.40], dtype=np.float32)
     )
-    DEFAULT_END_TRANS: ClassVar[Types.Float32Array] = Types._locked(
+    DEFAULT_END_TRANS: ClassVar[Types.Float32Array] = Types.locked(
         np.array([0.98, 0.60, 0.02, 1.0, 0.40, 0.0, 0.0], dtype=np.float32)
     )
 
@@ -317,7 +310,9 @@ class HmmProfiles(RaggedBatch[HmmProfile], KeyedBase):
 
         ie = self.insert_emissions
         if ie.size == 0 and (tot > 0 or ie.shape != (0, 20)):
-            ie = np.empty((0, 20), dtype=np.float32) if tot == 0 else np.tile(self.AMINO_BG, (tot, 1))
+            ie = (
+                np.empty((0, 20), dtype=np.float32) if tot == 0 else np.tile(self.AMINO_BG.astype(np.float32), (tot, 1))
+            )
             object.__setattr__(self, "insert_emissions", ie)
         if ie.shape != (tot, 20):
             raise ValueError(f"Expected insert_emissions ({tot}, 20), got {ie.shape}.")
@@ -335,7 +330,9 @@ class HmmProfiles(RaggedBatch[HmmProfile], KeyedBase):
                 object.__setattr__(
                     self,
                     "entry_insert_emissions",
-                    np.empty((0, 20), dtype=np.float32) if n == 0 else np.tile(self.AMINO_BG, (n, 1)),
+                    np.empty((0, 20), dtype=np.float32)
+                    if n == 0
+                    else np.tile(self.AMINO_BG.astype(np.float32), (n, 1)),
                 )
         elif eie.shape != (n, 20):
             object.__setattr__(self, "entry_insert_emissions", eie.reshape(n, 20))
@@ -620,7 +617,7 @@ class HmmProfiles(RaggedBatch[HmmProfile], KeyedBase):
             offsets=norm_offs,
             lengths=self.lengths,
             alphabet=Alphabet.AMINO,
-            background=self.AMINO_BG,
+            background=self.AMINO_BG.astype(np.float32),
         )
         return Profiles.from_motifs(motifs, gap_open=gap_open, matrix=SubstitutionMatrix.BLOSUM62)
 
@@ -1234,6 +1231,10 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
         multi_domain: bool = True,
         emit_cigar: bool | None = None,
     ) -> HmmHits:
+        if m_dom is not None and len(m_dom) != len(hmms):
+            raise ValueError(f"model_min_bits length ({len(m_dom)}) must match len(queries) ({len(hmms)}).")
+        if m_seq is not None and len(m_seq) != len(hmms):
+            raise ValueError(f"model_min_seq_bits length ({len(m_seq)}) must match len(queries) ({len(hmms)}).")
         eff_seq_ev = self.max_evalue if max_evalue is None else float(max_evalue)
         base_dom_ev = eff_seq_ev if self.dom_evalue is None else float(self.dom_evalue)
         eff_dom_ev = base_dom_ev if dom_evalue is None else float(dom_evalue)
@@ -1316,6 +1317,10 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
         Returns:
             [`HmmHits`][baclib.seq.align.hmm.HmmHits] batch of passing domain hits.
 
+        Raises:
+            ValueError: If `model_min_bits` or `model_min_seq_bits` length differs from
+                `len(queries)`, or if explicit `(query_indices, target_indices)` fail bounds checks.
+
         Examples:
             Evaluate specific `(profile, target)` candidate pairs with a fixed database size $Z$:
 
@@ -1332,12 +1337,16 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
             assert len(hits) == 2
             ```
         """
-        if len(queries) == 0 or len(targets) == 0:
-            return HmmHits.empty()
         m_dom = None if model_min_bits is None else np.ascontiguousarray(model_min_bits, dtype=np.float32).ravel()
+        if m_dom is not None and len(m_dom) != len(queries):
+            raise ValueError(f"model_min_bits length ({len(m_dom)}) must match len(queries) ({len(queries)}).")
         m_seq = (
             None if model_min_seq_bits is None else np.ascontiguousarray(model_min_seq_bits, dtype=np.float32).ravel()
         )
+        if m_seq is not None and len(m_seq) != len(queries):
+            raise ValueError(f"model_min_seq_bits length ({len(m_seq)}) must match len(queries) ({len(queries)}).")
+        if len(queries) == 0 or len(targets) == 0:
+            return HmmHits.empty()
         if isinstance(guide, Anchors):
             if len(guide) == 0:
                 return HmmHits.empty()
@@ -1492,11 +1501,22 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
             emit_cigar=emit_cigar,
         )
         if cut_id != 0 and len(hits) > 0:
-            hits = hits.filter_cutoffs(hmms, eff_cut, domain=domain_cutoff, fallback_bits=fallback_bits)
-            if has_nan_cut and max_evalue is None and len(hits) > 0:
-                nan_m = np.isnan(hmms.stats[hits.query_indices, 2 * cut_id + 1])
-                if bool(np.any(nan_m)):
-                    hits = hits[~nan_m | (hits.evalues <= self.max_evalue)]
+            q_idx = hits.query_indices
+            seq_ev_cap = float(self.max_evalue)
+            dom_ev_cap = seq_ev_cap if self.dom_evalue is None else float(self.dom_evalue)
+            apply_ev_fallback = has_nan_cut and max_evalue is None and dom_evalue is None
+            ev_ok = (hits.seq_evalues <= seq_ev_cap) & (hits.evalues <= dom_ev_cap)
+            keep = np.ones(len(hits), dtype=np.bool_)
+            if m_seq_floors is not None:
+                seq_cuts = m_seq_floors[q_idx]
+                seq_nan = np.isnan(seq_cuts)
+                keep &= np.where(seq_nan, ev_ok if apply_ev_fallback else True, hits.seq_bit_scores >= seq_cuts)
+            if m_dom_floors is not None:
+                dom_cuts = m_dom_floors[q_idx]
+                dom_nan = np.isnan(dom_cuts)
+                keep &= np.where(dom_nan, ev_ok if apply_ev_fallback else True, hits.bit_scores >= dom_cuts)
+            if not bool(np.all(keep)):
+                hits = hits[keep]
         if len(hits) <= 1:
             return hits
         return hits[np.lexsort((-hits.bit_scores, hits.evalues, hits.query_indices))]

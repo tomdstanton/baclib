@@ -39,7 +39,7 @@ Examples:
     sample = Reads.concat([pe, ont])
     assert len(sample) == 5 and sample.n_pairs == 2 and sample.n_templates == 3
     assert sample.run_names.tolist() == [b"lane1", b"ont_r10"]
-    assert sample[0].mate is ReadMate.R1 and sample[1].mate is ReadMate.R2 and sample[4].is_long
+    assert sample[0].info.mate is ReadMate.R1 and sample[1].info.mate is ReadMate.R2 and sample[4].info.is_long
 
     kept = ReadTrimmer(mode="none", min_mean_qual=30.0, keep_orphans=True)(sample)
     assert len(kept) == 4 and kept.n_pairs == 1 and kept.n_templates == 3
@@ -53,6 +53,7 @@ from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
+from baclib._native.loader import Native
 from baclib._native.reads import NativeReads
 from baclib.bitfield import BitField, BitPacked
 from baclib.interval import Strand
@@ -145,6 +146,36 @@ class ReadInfo(BitPacked, total_bits=32):
     IS_LONG = BitField(shift=8, width=1)
     RUN_ID = BitField(shift=9, width=7)
     PAIR_TAG = BitField(shift=16, width=16)
+
+    @property
+    def mate(self) -> ReadMate:
+        r"""Template mate role as a [`ReadMate`][baclib.seq.reads.ReadMate]."""
+        return ReadMate(ReadInfo.MATE.extract(self))
+
+    @property
+    def orientation(self) -> PairOrientation:
+        r"""Expected pair orientation as a [`PairOrientation`][baclib.seq.reads.PairOrientation]."""
+        return PairOrientation(ReadInfo.ORIENTATION.extract(self))
+
+    @property
+    def chemistry(self) -> ReadChemistry:
+        r"""Sequencing chemistry and platform as a [`ReadChemistry`][baclib.seq.reads.ReadChemistry]."""
+        return ReadChemistry(ReadInfo.CHEMISTRY.extract(self))
+
+    @property
+    def is_long(self) -> bool:
+        r"""Whether this read belongs to a long-read regime."""
+        return bool(ReadInfo.IS_LONG.extract(self))
+
+    @property
+    def run_id(self) -> int:
+        r"""0-based run/file provenance index (0 to 127) into `Reads.run_names`."""
+        return ReadInfo.RUN_ID.extract(self)
+
+    @property
+    def pair_tag(self) -> int:
+        r"""16-bit cycling template tag (0 for unpaired/orphaned, 1 to 65535 for paired)."""
+        return ReadInfo.PAIR_TAG.extract(self)
 
     @classmethod
     def encode_base(
@@ -246,9 +277,9 @@ class ReadInfo(BitPacked, total_bits=32):
 class Read(Seq["Reads"]):
     r"""Immutable zero-copy cursor over a single quality-scored read in a [`Reads`][baclib.seq.reads.Reads] batch.
 
-    Extends [`Seq`][baclib.seq.models.Seq] with a base-aligned `qual` property and zero-copy
-    [`ReadInfo`][baclib.seq.reads.ReadInfo] metadata accessors (`info`, `mate`, `orientation`,
-    `chemistry`, `is_long`, `run_id`, `run_name`, `is_paired`).
+    Extends [`Seq`][baclib.seq.models.Seq] with a base-aligned `qual` property, the bit-packed
+    [`ReadInfo`][baclib.seq.reads.ReadInfo] word (`info`, exposing `mate`, `orientation`,
+    `chemistry`, `is_long`, `run_id`, and `pair_tag`), `run_name`, and `is_paired`.
     """
 
     __slots__ = ()
@@ -287,7 +318,7 @@ class Read(Seq["Reads"]):
                 lengths=np.array([len(seq_arr)], dtype=np.int32),
                 quals=qual_arr,
                 infos=np.array([word], dtype=np.uint32),
-                run_names=Reads._coerce_run_names(run_name),
+                run_names=Reads.coerce_run_names(run_name),
             ),
             0,
         )
@@ -299,35 +330,10 @@ class Read(Seq["Reads"]):
         return self._batch.quals[off : off + int(self._batch.lengths[self._index])]
 
     @property
-    def mate(self) -> ReadMate:
-        r"""Template mate role as a [`ReadMate`][baclib.seq.reads.ReadMate]."""
-        return ReadMate(ReadInfo.MATE.extract(int(self._batch.infos[self._index])))
-
-    @property
-    def orientation(self) -> PairOrientation:
-        r"""Expected pair orientation as a [`PairOrientation`][baclib.seq.reads.PairOrientation]."""
-        return PairOrientation(ReadInfo.ORIENTATION.extract(int(self._batch.infos[self._index])))
-
-    @property
-    def chemistry(self) -> ReadChemistry:
-        r"""Sequencing chemistry and platform as a [`ReadChemistry`][baclib.seq.reads.ReadChemistry]."""
-        return ReadChemistry(ReadInfo.CHEMISTRY.extract(int(self._batch.infos[self._index])))
-
-    @property
-    def is_long(self) -> bool:
-        r"""Whether this read belongs to a long-read regime."""
-        return bool(ReadInfo.IS_LONG.extract(int(self._batch.infos[self._index])))
-
-    @property
-    def run_id(self) -> int:
-        r"""0-based run/file provenance index (0 to 127) into `Reads.run_names`."""
-        return ReadInfo.RUN_ID.extract(int(self._batch.infos[self._index]))
-
-    @property
     def run_name(self) -> bytes:
-        r"""Provenance name from `Reads.run_names[self.run_id]`, or `b""` if unnamed."""
+        r"""Provenance name from `Reads.run_names[self.info.run_id]`, or `b""` if unnamed."""
         rn = self._batch.run_names
-        rid = self.run_id
+        rid = self.info.run_id
         return bytes(rn[rid]) if 0 <= rid < len(rn) else b""
 
     @property
@@ -406,7 +412,7 @@ class Reads(Seqs[Read]):
     _ragged_fields: ClassVar[tuple[str, ...]] = ("seqs", "quals")
     _shared_fields: ClassVar[tuple[str, ...]] = ("run_names",)
     _view_type: ClassVar[type[Any] | None] = Read
-    PHRED_ERR_LUT: ClassVar[Types.Float64Array] = Types._locked(10.0 ** (-np.arange(256, dtype=np.float64) / 10.0))
+    PHRED_ERR_LUT: ClassVar[Types.Float64Array] = Types.locked(10.0 ** (-np.arange(256, dtype=np.float64) / 10.0))
 
     quals: Types.UInt8Array = field(default_factory=lambda: Types.EMPTY_U8)
     infos: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
@@ -423,9 +429,10 @@ class Reads(Seqs[Read]):
             raise ValueError(f"Reads.infos length ({len(self.infos)}) must match offsets length ({n}).")
 
     @staticmethod
-    def _coerce_run_names(
+    def coerce_run_names(
         run_name: bytes | str | Sequence[bytes | str] | Types.BytesArray | None,
     ) -> Types.BytesArray:
+        r"""Coerce an optional run name or sequence of run names into a contiguous fixed-width `BytesArray`."""
         if run_name is None:
             return Types.EMPTY_BYTES
         if isinstance(run_name, (bytes, bytearray, memoryview)):
@@ -445,8 +452,8 @@ class Reads(Seqs[Read]):
 
     @staticmethod
     def strip_mate_suffix(raw_id: bytes) -> bytes:
-        r"""Strip a trailing `b"/1"` or `b"/2"` mate suffix when present (leaving stems of length >= 1)."""
-        if len(raw_id) >= 3 and raw_id[-2] == 47 and raw_id[-1] in (49, 50):
+        r"""Strip a trailing `b"/1"`, `b"/2"`, `b".1"`, or `b".2"` mate suffix when present (leaving stems of length >= 1)."""
+        if len(raw_id) >= 3 and raw_id[-2] in (47, 46) and raw_id[-1] in (49, 50):
             return raw_id[:-2]
         return raw_id
 
@@ -465,18 +472,42 @@ class Reads(Seqs[Read]):
         seqs: Seqs[Any],
         *,
         default_qual: int = 40,
-        chemistry: ReadChemistry = ReadChemistry.UNKNOWN,
+        chemistry: ReadChemistry | None = None,
         is_long: bool | None = None,
         run_name: bytes | str | None = None,
     ) -> Self:
-        r"""Promote a [`Seqs`][baclib.seq.models.Seqs] batch into `Reads` with uniform [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality and metadata."""
-        rn = cls._coerce_run_names(run_name)
-        base_word = ReadInfo.encode_base(chemistry=chemistry, is_long=is_long)
+        r"""Promote a [`Seqs`][baclib.seq.models.Seqs] batch into `Reads` with uniform [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality and metadata.
+
+        When `seqs` is already a `Reads` batch, preserves existing qualities, pairing metadata, and
+        run provenance, updating only explicitly provided `chemistry`, `is_long`, or `run_name`
+        fields.
+        """
+        rn = cls.coerce_run_names(run_name)
         if isinstance(seqs, cls):
-            if base_word == 0 and len(rn) == 0:
+            if chemistry is None and is_long is None and run_name is None:
                 return seqs
-            infos = np.full(len(seqs), np.uint32(base_word), dtype=np.uint32) if base_word != 0 else seqs.infos
-            return seqs.replace(infos=infos, run_names=rn if len(rn) > 0 else seqs.run_names)
+            infos = seqs.infos
+            clear_bits = 0
+            set_bits = 0
+            if chemistry is not None:
+                chem = ReadChemistry(chemistry)
+                clear_bits |= ReadInfo.CHEMISTRY.mask
+                set_bits |= ReadInfo.CHEMISTRY.pack(int(chem))
+                if is_long is None:
+                    clear_bits |= ReadInfo.IS_LONG.mask
+                    set_bits |= ReadInfo.IS_LONG.pack(int(chem.is_long_default))
+            if is_long is not None:
+                clear_bits |= ReadInfo.IS_LONG.mask
+                set_bits |= ReadInfo.IS_LONG.pack(int(bool(is_long)))
+            if run_name is not None:
+                clear_bits |= ReadInfo.RUN_ID.mask
+            if clear_bits != 0:
+                keep_mask = np.uint32(~clear_bits & 0xFFFFFFFF)
+                infos = (infos & keep_mask) | np.uint32(set_bits)
+            out_rn = rn if run_name is not None else seqs.run_names
+            return seqs.replace(infos=infos, run_names=out_rn)
+        eff_chem = ReadChemistry.UNKNOWN if chemistry is None else ReadChemistry(chemistry)
+        base_word = ReadInfo.encode_base(chemistry=eff_chem, is_long=is_long)
         q_val = np.uint8(min(max(int(default_qual), 0), 93))
         infos = np.full(len(seqs), np.uint32(base_word), dtype=np.uint32)
         s, e = seqs.active_bounds
@@ -519,7 +550,7 @@ class Reads(Seqs[Read]):
     ) -> Self:
         r"""Pack aligned `ids`, `seq_parts`, `qual_parts`, and optional `ReadInfo` metadata into a `Reads` batch."""
         base = Seqs.from_parts(ids, seq_parts, normalize=normalize, uppercase=uppercase)
-        rn = cls._coerce_run_names(run_name)
+        rn = cls.coerce_run_names(run_name)
         if qual_parts is None:
             out = cls.from_seqs(
                 base, default_qual=default_qual, chemistry=chemistry, is_long=is_long, run_name=run_name
@@ -576,8 +607,8 @@ class Reads(Seqs[Read]):
         r"""Interleave equal-length `r1` and `r2` batches into lockstep paired `Reads` with shared `PAIR_TAG` values.
 
         Validates mate-ID synchronization (allowing identical IDs, `b"/1"`/`b"/2"`, or
-        `b".1"`/`b".2"` pairs) and strips trailing `b"/1"` and `b"/2"` suffixes so both mates
-        share one canonical template identifier.
+        `b".1"`/`b".2"` pairs) and strips trailing `b"/1"`, `b"/2"`, `b".1"`, and `b".2"` suffixes
+        so both mates share one canonical template identifier.
 
         Args:
             r1: Forward (R1) read or sequence batch.
@@ -601,24 +632,136 @@ class Reads(Seqs[Read]):
         n = len(b1)
         if len(b2) != n:
             raise ValueError(f"Paired R1 ({n}) and R2 ({len(b2)}) batches must have equal length.")
-        rn = cls._coerce_run_names(run_name)
+        rn = cls.coerce_run_names(run_name)
         if n == 0:
             return cls.empty().replace(run_names=rn)
-        id_out: list[bytes] = []
-        for i in range(n):
-            k1, k2 = bytes(b1.ids[i]), bytes(b2.ids[i])
-            if validate_mates and not cls.mates_match_bytes(k1, k2):
-                raise ValueError(f"Paired mate ID mismatch at pair {i}: {k1!r} vs {k2!r}.")
-            id_out.append(cls.strip_mate_suffix(k1))
-            id_out.append(cls.strip_mate_suffix(k2))
-        stacked = super().concat((b1, b2))
-        order = np.empty(2 * n, dtype=np.int32)
-        order[0::2] = np.arange(n, dtype=np.int32)
-        order[1::2] = np.arange(n, 2 * n, dtype=np.int32)
-        inter = super(Reads, stacked)._get_slice(order)
-        id_arr = np.array(id_out, dtype="S")
-        if id_arr.dtype.itemsize == 0:
-            id_arr = id_arr.astype("|S1")
+
+        # Vectorized 2D uint8 mate ID validation and suffix stripping
+        w1 = max(b1.ids.dtype.itemsize, 1)
+        w2 = max(b2.ids.dtype.itemsize, 1)
+        w = max(w1, w2)
+        m1 = b1.ids.view(np.uint8).reshape(n, w1)
+        m2 = b2.ids.view(np.uint8).reshape(n, w2)
+        nz1 = m1 != 0
+        nz2 = m2 != 0
+        len1 = np.where(np.any(nz1, axis=1), w1 - np.argmax(nz1[:, ::-1], axis=1), 0)
+        len2 = np.where(np.any(nz2, axis=1), w2 - np.argmax(nz2[:, ::-1], axis=1), 0)
+
+        rows = np.arange(n)
+        has3_1 = len1 >= 3
+        has3_2 = len2 >= 3
+        c1_prev = m1[rows, np.maximum(len1 - 2, 0)]
+        c1_last = m1[rows, np.maximum(len1 - 1, 0)]
+        c2_prev = m2[rows, np.maximum(len2 - 2, 0)]
+        c2_last = m2[rows, np.maximum(len2 - 1, 0)]
+
+        strip1 = has3_1 & ((c1_prev == 47) | (c1_prev == 46)) & ((c1_last == 49) | (c1_last == 50))
+        strip2 = has3_2 & ((c2_prev == 47) | (c2_prev == 46)) & ((c2_last == 49) | (c2_last == 50))
+
+        out_mat = np.zeros((2 * n, w), dtype=np.uint8)
+        view1 = out_mat[0::2]
+        view2 = out_mat[1::2]
+        view1[:, :w1] = m1
+        view2[:, :w2] = m2
+
+        exact_eq = np.all(view1 == view2, axis=1) if validate_mates else None
+        if bool(np.any(strip1)):
+            r1_s = rows[strip1]
+            l1_s = len1[strip1]
+            view1[r1_s, l1_s - 2] = 0
+            view1[r1_s, l1_s - 1] = 0
+        if bool(np.any(strip2)):
+            r2_s = rows[strip2]
+            l2_s = len2[strip2]
+            view2[r2_s, l2_s - 2] = 0
+            view2[r2_s, l2_s - 1] = 0
+
+        if validate_mates:
+            assert exact_eq is not None
+            suf1_slash1 = has3_1 & (c1_prev == 47) & (c1_last == 49)
+            suf2_slash2 = has3_2 & (c2_prev == 47) & (c2_last == 50)
+            suf1_dot1 = has3_1 & (c1_prev == 46) & (c1_last == 49)
+            suf2_dot2 = has3_2 & (c2_prev == 46) & (c2_last == 50)
+            pair_suf = (len1 == len2) & ((suf1_slash1 & suf2_slash2) | (suf1_dot1 & suf2_dot2))
+            ok = exact_eq.copy()
+            need_stem = (~ok) & pair_suf
+            if bool(np.any(need_stem)):
+                ok[need_stem] = np.all(view1[need_stem] == view2[need_stem], axis=1)
+            if not bool(np.all(ok)):
+                bad_i = int(np.flatnonzero(~ok)[0])
+                raise ValueError(
+                    f"Paired mate ID mismatch at pair {bad_i}: {bytes(b1.ids[bad_i])!r} vs {bytes(b2.ids[bad_i])!r}."
+                )
+
+        new_len1 = np.where(strip1, len1 - 2, len1)
+        new_len2 = np.where(strip2, len2 - 2, len2)
+        out_w = max(int(np.max(new_len1)), int(np.max(new_len2)), 1)
+        if out_w < w:
+            out_mat = np.ascontiguousarray(out_mat[:, :out_w])
+        id_arr = out_mat.view(f"|S{out_w}").reshape(2 * n)
+
+        # Single-allocation interleaved seqs and quals assembly
+        out_lens = np.empty(2 * n, dtype=np.int32)
+        out_lens[0::2] = b1.lengths
+        out_lens[1::2] = b2.lengths
+        out_offs = cls.lengths_to_offsets(out_lens)
+        s1, e1 = b1.active_bounds
+        s2, e2 = b2.active_bounds
+        n1_bp = int(np.sum(b1.lengths, dtype=np.int64))
+        n2_bp = int(np.sum(b2.lengths, dtype=np.int64))
+        total_bp = n1_bp + n2_bp
+        if total_bp == 0:
+            out_seqs = Types.EMPTY_U8
+            out_quals = Types.EMPTY_U8
+        else:
+            out_seqs = np.empty(total_bp, dtype=np.uint8)
+            out_quals = np.empty(total_bp, dtype=np.uint8)
+            packed1 = (e1 - s1 == n1_bp) and (
+                n == 1 or bool(np.all(b1.offsets[1:] == b1.offsets[:-1] + b1.lengths[:-1]))
+            )
+            packed2 = (e2 - s2 == n2_bp) and (
+                n == 1 or bool(np.all(b2.offsets[1:] == b2.offsets[:-1] + b2.lengths[:-1]))
+            )
+            l1_0 = int(b1.lengths[0])
+            l2_0 = int(b2.lengths[0])
+            uniform = (
+                packed1
+                and packed2
+                and n1_bp == n * l1_0
+                and n2_bp == n * l2_0
+                and bool(np.all(b1.lengths == l1_0))
+                and bool(np.all(b2.lengths == l2_0))
+            )
+            if uniform:
+                s_2d = out_seqs.reshape(n, l1_0 + l2_0)
+                q_2d = out_quals.reshape(n, l1_0 + l2_0)
+                if l1_0 > 0:
+                    s_2d[:, :l1_0] = b1.seqs[s1:e1].reshape(n, l1_0)
+                    q_2d[:, :l1_0] = b1.quals[s1:e1].reshape(n, l1_0)
+                if l2_0 > 0:
+                    s_2d[:, l1_0:] = b2.seqs[s2:e2].reshape(n, l2_0)
+                    q_2d[:, l1_0:] = b2.quals[s2:e2].reshape(n, l2_0)
+            else:
+                is_r1 = (cls.expand_offsets_u32(out_offs, out_lens) & np.uint32(1)) == 0
+                if packed1:
+                    out_seqs[is_r1] = b1.seqs[s1:e1]
+                    out_quals[is_r1] = b1.quals[s1:e1]
+                else:
+                    idx1 = Native.ragged_expand_indices(
+                        b1.offsets, cls.lengths_to_offsets(b1.lengths), b1.lengths, np.arange(n, dtype=np.int32), n1_bp
+                    )
+                    out_seqs[is_r1] = b1.seqs[idx1]
+                    out_quals[is_r1] = b1.quals[idx1]
+                if packed2:
+                    out_seqs[~is_r1] = b2.seqs[s2:e2]
+                    out_quals[~is_r1] = b2.quals[s2:e2]
+                else:
+                    idx2 = Native.ragged_expand_indices(
+                        b2.offsets, cls.lengths_to_offsets(b2.lengths), b2.lengths, np.arange(n, dtype=np.int32), n2_bp
+                    )
+                    out_seqs[~is_r1] = b2.seqs[idx2]
+                    out_quals[~is_r1] = b2.quals[idx2]
+
         pair_infos = ReadInfo.make_paired_infos(
             n,
             orientation=orientation,
@@ -627,10 +770,10 @@ class Reads(Seqs[Read]):
         )
         return cls(
             ids=id_arr,
-            seqs=inter.seqs,
-            offsets=inter.offsets,
-            lengths=inter.lengths,
-            quals=inter.quals,
+            seqs=out_seqs,
+            offsets=out_offs,
+            lengths=out_lens,
+            quals=out_quals,
             infos=pair_infos,
             run_names=rn,
         )
@@ -820,7 +963,7 @@ class Reads(Seqs[Read]):
                         merged_list.append(b"")
                     lut[:] = np.uint32(ReadInfo.RUN_ID.pack(name_to_id[b""]))
                 remapped_infos.append((b.infos & clear_run) | lut[rids])
-            merged_rn = cls._coerce_run_names(merged_list)
+            merged_rn = cls.coerce_run_names(merged_list)
 
         out = super().concat(batches_list)
         infos_cat = np.concatenate(remapped_infos) if not same_rn else out.infos.copy()

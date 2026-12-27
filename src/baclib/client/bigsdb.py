@@ -122,7 +122,7 @@ class BigsdbDatabases(Batch[BigsdbDatabase], KeyedBase):
 
     @classmethod
     def _infer_db_type(cls, item: Mapping[str, Any], name_b: bytes, desc_b: bytes) -> bytes:
-        if explicit := Client._clean_bytes(item.get("db_type") or item.get("type")):
+        if explicit := Client.clean_bytes(item.get("db_type") or item.get("type")):
             return explicit
         low_name, low_desc = name_b.lower(), desc_b.lower()
         if low_name.endswith(b"_seqdef") or b"seqdef" in low_name or b"sequence definition" in low_desc:
@@ -159,12 +159,12 @@ class BigsdbDatabases(Batch[BigsdbDatabase], KeyedBase):
                 flat_entries.append(entry)
 
         for db_obj in flat_entries:
-            href_b = Client._clean_bytes(db_obj.get("href") or db_obj.get("database"))
+            href_b = Client.clean_bytes(db_obj.get("href") or db_obj.get("database"))
             if not (
-                name_b := Client._clean_bytes(db_obj.get("name")) or cls._trailing_uri_token(href_b).encode("utf-8")
+                name_b := Client.clean_bytes(db_obj.get("name")) or cls._trailing_uri_token(href_b).encode("utf-8")
             ):
                 continue
-            desc_b = Client._clean_bytes(db_obj.get("description"))
+            desc_b = Client.clean_bytes(db_obj.get("description"))
             name_list.append(name_b)
             desc_list.append(desc_b)
             type_list.append(cls._infer_db_type(db_obj, name_b, desc_b))
@@ -282,7 +282,7 @@ class BigsdbSchemes(Batch[BigsdbScheme]):
             if sid < 0:
                 continue
 
-            desc_b = Client._clean_bytes(item.get("description") or item.get("name"))
+            desc_b = Client.clean_bytes(item.get("description") or item.get("name"))
             if (lc_raw := item.get("locus_count")) is not None:
                 lcnt = max(0, cls._parse_int(lc_raw, 0))
             else:
@@ -395,7 +395,7 @@ class BigsdbLoci(Batch[BigsdbLocus], KeyedBase):
                 continue
             if not isinstance(item, Mapping):
                 continue
-            loc_id = Client._clean_bytes(item.get("id") or item.get("name")) or (
+            loc_id = Client.clean_bytes(item.get("id") or item.get("name")) or (
                 BigsdbDatabases._trailing_uri_token(item.get("locus") or item.get("href")).encode("utf-8")
             )
             if not loc_id:
@@ -408,7 +408,7 @@ class BigsdbLoci(Batch[BigsdbLocus], KeyedBase):
             rows.append(
                 (
                     loc_id,
-                    Client._clean_bytes(item.get("data_type")) or b"DNA",
+                    Client.clean_bytes(item.get("data_type")) or b"DNA",
                     max(0, BigsdbSchemes._parse_int(ac_raw, 0)),
                     max(0, BigsdbSchemes._parse_int(item.get("length"), 0)),
                     bool(item.get("length_varies")),
@@ -756,14 +756,14 @@ class BigsdbIsolates(Batch[BigsdbIsolate]):
                 if sbin.get("total_length") is not None
                 else (sbin.get("length") or item.get("total_length"))
             )
-            nm = Client._clean_bytes(prov.get("isolate") or prov.get("strain") or prov.get("name") or item.get("name"))
-            pc = Client._clean_bytes(
+            nm = Client.clean_bytes(prov.get("isolate") or prov.get("strain") or prov.get("name") or item.get("name"))
+            pc = Client.clean_bytes(
                 prov.get("provenance_code")
                 or prov.get("region")
                 or prov.get("continent")
                 or item.get("provenance_code")
             )
-            ct = Client._clean_bytes(prov.get("country") or item.get("country"))
+            ct = Client.clean_bytes(prov.get("country") or item.get("country"))
             yr = max(0, BigsdbSchemes._parse_int(prov.get("year") or item.get("year"), 0))
             rows.append(
                 (
@@ -885,7 +885,7 @@ class AlleleHits(Batch[AlleleHit], LocusBase):
         cls, hit: Any, *, default_locus: bytes, default_identity: float
     ) -> tuple[bytes, bytes, float, int, bytes, int, int, Strand] | None:
         if isinstance(hit, (str, bytes, int)) and not isinstance(hit, bool):
-            aid = Client._clean_bytes(hit)
+            aid = Client.clean_bytes(hit)
             return (
                 (default_locus, aid, float(default_identity), 0, b"", 0, 0, Strand.UNSTRANDED)
                 if (aid and default_locus)
@@ -894,8 +894,8 @@ class AlleleHits(Batch[AlleleHit], LocusBase):
         if not isinstance(hit, Mapping):
             return None
 
-        loc_b = Client._clean_bytes(hit.get("locus")) or default_locus
-        aid_b = Client._clean_bytes(hit.get("allele_id") if hit.get("allele_id") is not None else hit.get("allele"))
+        loc_b = Client.clean_bytes(hit.get("locus")) or default_locus
+        aid_b = Client.clean_bytes(hit.get("allele_id") if hit.get("allele_id") is not None else hit.get("allele"))
         if not loc_b or not aid_b:
             return None
 
@@ -910,7 +910,7 @@ class AlleleHits(Batch[AlleleHit], LocusBase):
             else (hit.get("alignment_length") if hit.get("alignment_length") is not None else hit.get("length"))
         )
         aln_len = max(0, BigsdbSchemes._parse_int(aln_raw, 0))
-        contig_b = Client._clean_bytes(hit.get("contig"))
+        contig_b = Client.clean_bytes(hit.get("contig"))
         strand = cls._parse_strand(hit.get("orientation") or hit.get("strand"))
 
         raw_s = hit.get("start") if hit.get("start") is not None else hit.get("query_start")
@@ -962,7 +962,7 @@ class AlleleHits(Batch[AlleleHit], LocusBase):
         ):
             if isinstance(sec_val, Mapping) and ("allele_id" not in sec_val and "allele" not in sec_val):
                 for loc_k, matches in sec_val.items():
-                    lb = Client._clean_bytes(loc_k) or default_locus
+                    lb = Client.clean_bytes(loc_k) or default_locus
                     for m in matches if isinstance(matches, list) else (matches,):
                         _collect(m, lb, def_ident)
             elif isinstance(sec_val, list):
@@ -1070,7 +1070,7 @@ class BIGSdbClient(Client):
         return cls(base_url=cls.PASTEUR_URL, **kwargs)
 
     def _quote_token(self, token: bytes | str, label: str) -> str:
-        if not (clean := self._to_str(token).strip()):
+        if not (clean := self.to_str(token).strip()):
             raise ValueError(f"BIGSdb {label} must not be empty.")
         return urllib.parse.quote(clean, safe="")
 
@@ -1526,7 +1526,7 @@ class BIGSdbClient(Client):
             return AlleleHits.empty()
         if isinstance(sequence, (Seqs, Seq)):
             seq_str = FastaWriter.to_bytes(sequence).decode("ascii")
-        elif not (seq_str := self._to_str(sequence).strip()):
+        elif not (seq_str := self.to_str(sequence).strip()):
             return AlleleHits.empty()
 
         db_q = self._quote_token(database, "database")
@@ -1566,10 +1566,10 @@ class BIGSdbClient(Client):
             return {}
         formatted: dict[str, list[dict[str, str]]] = {}
         for loc_key, raw_val in designations.items():
-            if not (loc_str := self._to_str(loc_key).strip()):
+            if not (loc_str := self.to_str(loc_key).strip()):
                 continue
             if isinstance(raw_val, (str, bytes, int)) and not isinstance(raw_val, bool):
-                tok = str(raw_val) if isinstance(raw_val, int) else self._to_str(raw_val).strip()
+                tok = str(raw_val) if isinstance(raw_val, int) else self.to_str(raw_val).strip()
                 formatted[loc_str] = [{"allele": tok}]
             elif isinstance(raw_val, Sequence):
                 entries: list[dict[str, str]] = []
@@ -1578,7 +1578,7 @@ class BIGSdbClient(Client):
                         a_val = elem.get("allele") if elem.get("allele") is not None else elem.get("allele_id")
                         if a_val is not None:
                             entries.append({"allele": str(a_val).strip()})
-                    elif tok := (str(elem) if isinstance(elem, int) else self._to_str(elem).strip()):
+                    elif tok := (str(elem) if isinstance(elem, int) else self.to_str(elem).strip()):
                         entries.append({"allele": tok})
                 if entries:
                     formatted[loc_str] = entries

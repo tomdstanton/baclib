@@ -638,19 +638,29 @@ pub unsafe extern "C" fn bl_graphs_faq_match_pairs(
                 faq_solve_sparse(n1, n2, kernel, seeds_buf, params, sc, s_only)
             } else if has_label_sim != 0 || use_sparse {
                 let q_slice: &[u32] = if let Some(ql) = q_lbl {
-                    &ql[q_rel_s..q_rel_s + n1]
+                    let Some(s) = ql.get(q_rel_s..q_rel_s + n1) else {
+                        return FaqOutcome::empty();
+                    };
+                    s
                 } else {
+                    let Some(q_nt_s) = q_nt.get(qs..qe) else {
+                        return FaqOutcome::empty();
+                    };
                     sc.q_lbl_buf.clear();
-                    sc.q_lbl_buf
-                        .extend(q_nt[qs..qe].iter().map(|&v| v & node_mask));
+                    sc.q_lbl_buf.extend(q_nt_s.iter().map(|&v| v & node_mask));
                     &sc.q_lbl_buf
                 };
                 let t_slice: &[u32] = if let Some(tl) = t_lbl {
-                    &tl[t_rel_s..t_rel_s + n2]
+                    let Some(s) = tl.get(t_rel_s..t_rel_s + n2) else {
+                        return FaqOutcome::empty();
+                    };
+                    s
                 } else {
+                    let Some(t_nt_s) = t_nt.get(ts..te) else {
+                        return FaqOutcome::empty();
+                    };
                     sc.t_lbl_buf.clear();
-                    sc.t_lbl_buf
-                        .extend(t_nt[ts..te].iter().map(|&v| v & node_mask));
+                    sc.t_lbl_buf.extend(t_nt_s.iter().map(|&v| v & node_mask));
                     &sc.t_lbl_buf
                 };
                 if has_label_sim != 0 {

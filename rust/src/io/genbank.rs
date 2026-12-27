@@ -790,22 +790,26 @@ fn parse_single_genbank_record(rec_raw: &[u8], uppercase: bool) -> Result<Option
         } else if let Some(rest) = ln.strip_prefix(b"  ORGANISM  ") {
             org_b = trim_ascii_ws(rest).to_vec();
             in_org = true;
-        } else if pubmed_b.is_empty() && ln.starts_with(b" ") {
-            let mut s = 0usize;
-            while s < ln.len() && ln[s].is_ascii_whitespace() {
-                s += 1;
-            }
-            if ln[s..].starts_with(b"PUBMED") {
-                let mut toks = ln[s..]
-                    .split(u8::is_ascii_whitespace)
-                    .filter(|t| !t.is_empty());
-                let _ = toks.next();
-                if let Some(pm) = toks.next()
-                    && pm.iter().all(u8::is_ascii_digit)
-                {
-                    pubmed_b = pm.to_vec();
+        } else if ln.starts_with(b" ") {
+            if pubmed_b.is_empty() {
+                let mut s = 0usize;
+                while s < ln.len() && ln[s].is_ascii_whitespace() {
+                    s += 1;
                 }
-            } else if biosample_b.is_empty()
+                if ln[s..].starts_with(b"PUBMED") {
+                    let mut toks = ln[s..]
+                        .split(u8::is_ascii_whitespace)
+                        .filter(|t| !t.is_empty());
+                    let _ = toks.next();
+                    if let Some(pm) = toks.next()
+                        && pm.iter().all(u8::is_ascii_digit)
+                    {
+                        pubmed_b = pm.to_vec();
+                    }
+                    continue;
+                }
+            }
+            if biosample_b.is_empty()
                 && ln.starts_with(b"            ")
                 && let Some(bs) = find_biosample_token(ln)
             {
@@ -892,12 +896,14 @@ pub unsafe extern "C" fn bl_genbank_parse(
 
     let upper = uppercase != 0;
     let mut records: Vec<RawRecord> = Vec::new();
-    let mut cursor = 0usize;
+    let mut rec_start = 0usize;
+    let mut scan_pos = 0usize;
     let n = buf.len();
 
-    while cursor < n && (max_records == 0 || records.len() < max_records) {
-        let Some(slash) = find_subslice_simd(&buf[cursor..], b"\n//").map(|p| cursor + p) else {
-            let mut rem = trim_ascii_ws(&buf[cursor..]);
+    while rec_start < n && (max_records == 0 || records.len() < max_records) {
+        let Some(slash) = find_subslice_simd(&buf[scan_pos..], b"\n//").map(|p| scan_pos + p)
+        else {
+            let mut rem = trim_ascii_ws(&buf[rec_start..]);
             if let Some(stripped) = rem.strip_suffix(b"//") {
                 rem = stripped;
             }
@@ -915,7 +921,7 @@ pub unsafe extern "C" fn bl_genbank_parse(
         };
 
         let after = slash + 3;
-        let (end_line, next_cursor) = match find_newline(&buf[after..]) {
+        let (end_line, next_pos) = match find_newline(&buf[after..]) {
             Some(rel) => (after + rel, after + rel + 1),
             None => (n, n),
         };
@@ -923,8 +929,9 @@ pub unsafe extern "C" fn bl_genbank_parse(
             .iter()
             .all(|&b| b == b'\r' || b == b' ');
         if trailing_ok {
-            let raw_rec = &buf[cursor..slash];
-            cursor = next_cursor;
+            let raw_rec = &buf[rec_start..slash];
+            rec_start = next_pos;
+            scan_pos = next_pos;
             match parse_single_genbank_record(raw_rec, upper) {
                 Ok(Some(rec)) => records.push(rec),
                 Ok(None) => {}
@@ -934,7 +941,7 @@ pub unsafe extern "C" fn bl_genbank_parse(
                 }
             }
         } else {
-            cursor = after;
+            scan_pos = end_line;
         }
     }
 

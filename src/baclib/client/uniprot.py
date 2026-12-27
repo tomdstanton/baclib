@@ -42,6 +42,7 @@ Examples:
     ```
 """
 
+import io
 from collections.abc import Iterator, Sequence
 from itertools import islice
 from typing import Any, ClassVar, Literal, Self
@@ -357,7 +358,7 @@ class UniProtClient(Client):
         include_fragments: bool,
     ) -> str:
         """Normalize a [UniProt](https://www.uniprot.org/) query, appending `AND fragment:false` for UniProtKB when requested."""
-        if not (q := cls._to_str(query).strip()):
+        if not (q := cls.to_str(query).strip()):
             raise ValueError("UniProt query must not be empty.")
         if database == "uniprotkb" and not include_fragments and "fragment:" not in q.lower():
             return f"({q}) AND fragment:false"
@@ -568,11 +569,10 @@ class UniProtClient(Client):
             return Seqs.empty()
 
         key_field = self._accession_field(database)
-        batches: list[Seqs] = []
-        for start in range(0, len(clean_accs), 100):
-            chunk = clean_accs[start : start + 100]
+
+        def _fetch_chunk(chunk: Sequence[str]) -> Seqs:
             query = " OR ".join(f"{key_field}:{acc}" for acc in chunk)
-            batch = self.search_seqs(
+            return self.search_seqs(
                 query,
                 database=database,
                 limit=None if include_isoform else len(chunk),
@@ -582,9 +582,8 @@ class UniProtClient(Client):
                 truncate_id=truncate_id,
                 uppercase=uppercase,
             )
-            if len(batch) > 0:
-                batches.append(batch)
 
+        batches = [b for b in self.map_batches(clean_accs, 100, _fetch_chunk, label="UniProt FASTA") if len(b) > 0]
         result = batches[0] if len(batches) == 1 else (Seqs.concat(batches) if batches else Seqs.empty())
         if not allow_missing:
             found: set[str] = set()
@@ -628,13 +627,13 @@ class UniProtClient(Client):
         Raises:
             ValueError: If `query` is empty or whitespace-only.
         """
-        if limit <= 0:
+        if limit is not None and limit <= 0:
             return UniProtEntries.empty()
         formatted_query = self._format_query(query, database, include_fragments)
-        use_search = limit <= self._MAX_SEARCH_SIZE
+        use_search = limit is not None and limit <= self._MAX_SEARCH_SIZE
         endpoint = f"{database}/search" if use_search else f"{database}/stream"
         resolved_fields = (
-            ",".join(s for f in fields if (s := self._to_str(f).strip()))
+            ",".join(s for f in fields if (s := self.to_str(f).strip()))
             if fields
             else self.DEFAULT_TSV_FIELDS.get(database, self.DEFAULT_TSV_FIELDS["uniprotkb"])
         )
@@ -643,18 +642,50 @@ class UniProtClient(Client):
             "format": "tsv",
             "fields": resolved_fields,
         }
-        if use_search:
+        if use_search and limit is not None:
             params["size"] = str(limit)
         if compressed:
             params["compressed"] = "true"
 
-        raw = self.get_bytes(
-            endpoint,
-            params=params,
-            headers={"Accept": "text/plain; format=tsv"},
-            allow_404=True,
-            decompress=True,
-        )
+        headers = {"Accept": "text/plain; format=tsv"}
+        if not use_search and limit is not None:
+            collected: list[bytes] = []
+            with self.stream_reader(
+                "GET",
+                endpoint,
+                params=params,
+                headers=headers,
+                allow_404=True,
+                decompress=True,
+            ) as raw_stream:
+                reader: Any = io.BufferedReader(raw_stream) if isinstance(raw_stream, io.RawIOBase) else raw_stream
+                try:
+                    has_header = False
+                    for raw_line in reader:
+                        if raw_line.strip():
+                            collected.append(raw_line)
+                            has_header = True
+                            break
+                    if has_header:
+                        n_rows = 0
+                        for raw_line in reader:
+                            if raw_line.strip():
+                                collected.append(raw_line)
+                                n_rows += 1
+                                if n_rows >= limit:
+                                    break
+                finally:
+                    if reader is not raw_stream:
+                        reader.detach()
+            raw = b"".join(collected)
+        else:
+            raw = self.get_bytes(
+                endpoint,
+                params=params,
+                headers=headers,
+                allow_404=True,
+                decompress=True,
+            )
         return UniProtEntries.from_tsv_bytes(raw, limit=limit)
 
     def fetch_entries(
@@ -696,21 +727,21 @@ class UniProtClient(Client):
             return UniProtEntries.empty()
 
         key_field = self._accession_field(database)
-        batches: list[UniProtEntries] = []
-        for start in range(0, len(clean_accs), 100):
-            chunk = clean_accs[start : start + 100]
+
+        def _fetch_chunk(chunk: Sequence[str]) -> UniProtEntries:
             query = " OR ".join(f"{key_field}:{acc}" for acc in chunk)
-            batch = self.search_entries(
+            return self.search_entries(
                 query,
                 database=database,
                 limit=len(chunk),
                 include_fragments=True,
                 fields=fields,
             )
-            if len(batch) > 0:
-                batches.append(batch)
 
-        result = UniProtEntries.concat(batches) if batches else UniProtEntries.empty()
+        batches = [b for b in self.map_batches(clean_accs, 100, _fetch_chunk, label="UniProt entries") if len(b) > 0]
+        result = (
+            batches[0] if len(batches) == 1 else (UniProtEntries.concat(batches) if batches else UniProtEntries.empty())
+        )
         if not allow_missing:
             found: set[str] = set()
             for raw_acc in result.accessions.tolist():

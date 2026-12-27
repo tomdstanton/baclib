@@ -11,7 +11,40 @@ RUST_MAX_LOC = 1000
 PYTHON_MAX_LOC = 1100
 TEST_MAX_LOC = 350
 
-_RUST_EXTERN_RE = re.compile(r'extern\s+"C"\s+fn\s+(bl_[a-z0-9_]+)\b')
+_RUST_EXTERN_RE = re.compile(r'extern\s+"C"\s+fn\s+(bl_[A-Za-z0-9_]+)\b')
+_RUST_COMMENT_START_RE = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'"
+    r'|r(#*)"[\s\S]*?"\1'
+    r'|"(?:\\.|[^"\\])*"'
+    r"|//[^\n]*"
+    r"|/\*"
+)
+_RUST_BLOCK_DELIM_RE = re.compile(r"/\*|\*/")
+
+
+def _strip_rust_comments(source: str) -> str:
+    """Strip Rust `//` line comments and nested `/* ... */` block comments while preserving literals."""
+    out: list[str] = []
+    pos = 0
+    while m := _RUST_COMMENT_START_RE.search(source, pos):
+        tok = m.group(0)
+        if tok.startswith("//"):
+            out.append(source[pos : m.start()])
+            pos = m.end()
+        elif tok == "/*":
+            out.append(source[pos : m.start()])
+            depth = 1
+            scan = m.end()
+            while depth > 0 and (bm := _RUST_BLOCK_DELIM_RE.search(source, scan)):
+                depth += 1 if bm.group(0) == "/*" else -1
+                scan = bm.end()
+            out.append(" ")
+            pos = scan if depth == 0 else len(source)
+        else:
+            out.append(source[pos : m.end()])
+            pos = m.end()
+    out.append(source[pos:])
+    return "".join(out)
 
 
 def _count_lines(path: Path) -> int:
@@ -112,52 +145,145 @@ def _has_dataclass_decorator(cls_node: ast.ClassDef) -> bool:
     return False
 
 
+def _collect_native_imports(tree: ast.Module) -> tuple[dict[str, str], set[str], set[str]]:
+    """Return `(local_native_aliases, local_native_mod_aliases, imported_native_symbols)` for a module."""
+    local_native_aliases: dict[str, str] = {}
+    local_native_mod_aliases: set[str] = set()
+    imported_native_symbols: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("baclib._native"):
+            for alias in node.names:
+                imported_native_symbols.add(alias.name)
+                if alias.name.startswith("Native"):
+                    local_native_aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "baclib._native" or alias.name.startswith("baclib._native."):
+                    local_native_mod_aliases.add(alias.asname or alias.name)
+    return local_native_aliases, local_native_mod_aliases, imported_native_symbols
+
+
+def _collect_qualified_native_refs(
+    tree: ast.AST,
+    native_class_names: set[str],
+    local_native_aliases: dict[str, str],
+    local_native_mod_aliases: set[str],
+) -> set[tuple[str, str]]:
+    """Collect qualified `(NativeClassName, attr_name)` references within `tree`."""
+    refs: set[tuple[str, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name):
+                cls_name = local_native_aliases.get(node.value.id)
+                if cls_name is None and node.value.id in native_class_names:
+                    cls_name = node.value.id
+                if cls_name is not None:
+                    refs.add((cls_name, node.attr))
+            elif (
+                isinstance(node.value, ast.Attribute)
+                and isinstance(node.value.value, ast.Name)
+                and node.value.value.id in local_native_mod_aliases
+                and node.value.attr in native_class_names
+            ):
+                refs.add((node.value.attr, node.attr))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Name)
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            cls_name = local_native_aliases.get(node.args[0].id)
+            if cls_name is None and node.args[0].id in native_class_names:
+                cls_name = node.args[0].id
+            if cls_name is not None:
+                refs.add((cls_name, node.args[1].value))
+    return refs
+
+
 def _check_ffi_and_struct_invariants(root: Path, errors: list[str]) -> None:
     rust_exports: dict[str, Path] = {}
     for rs_file in sorted((root / "rust/src").rglob("*.rs")):
-        text = rs_file.read_text(encoding="utf-8")
+        text = _strip_rust_comments(rs_file.read_text(encoding="utf-8"))
         for match in _RUST_EXTERN_RE.finditer(text):
             rust_exports[match.group(1)] = rs_file
 
+    native_dir = root / "src/baclib/_native"
     native_bl_calls: set[str] = set()
     native_bl_specs: dict[str, Path] = {}
     native_methods: list[tuple[Path, str, str, int]] = []
-    all_attr_refs: set[str] = set()
-    class_defs: list[tuple[Path, str, tuple[str, ...], bool, int]] = []
+    native_class_names: set[str] = set()
+    native_helper_classes: dict[str, tuple[Path, ast.ClassDef]] = {}
+    native_base_refs: set[tuple[str, str]] = set()
+    src_trees: list[tuple[Path, ast.Module, bool]] = []
+    src_class_defs: list[tuple[Path, str, tuple[str, ...], bool, int]] = []
+    test_class_defs: list[tuple[Path, str, tuple[str, ...], bool, int]] = []
     src_class_nodes: list[tuple[Path, ast.ClassDef]] = []
 
     for py_file in sorted((root / "src/baclib").rglob("*.py")):
         if py_file.name in ("_version.py", "__init__.py"):
             continue
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        is_native = py_file.parent == (root / "src/baclib/_native")
+        is_native = py_file.parent == native_dir
+        src_trees.append((py_file, tree, is_native))
 
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute):
-                all_attr_refs.add(node.attr)
-                if is_native and node.attr.startswith("bl_"):
+        if is_native:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr.startswith("bl_"):
                     native_bl_calls.add(node.attr)
-            elif is_native and isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if node.value.startswith("bl_"):
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("bl_"):
                     native_bl_specs[node.value] = py_file
 
         for node in tree.body:
             if not isinstance(node, ast.ClassDef):
                 continue
             bases = tuple(b for base in node.bases if (b := _base_name(base)) is not None)
-            class_defs.append((py_file, node.name, bases, _has_dataclass_decorator(node), node.lineno))
+            src_class_defs.append((py_file, node.name, bases, _has_dataclass_decorator(node), node.lineno))
             src_class_nodes.append((py_file, node))
-            if is_native and node.name.startswith("Native"):
-                for item in node.body:
-                    if isinstance(item, ast.FunctionDef) and not item.name.startswith("_"):
-                        native_methods.append((py_file, node.name, item.name, item.lineno))
+            if is_native:
+                if node.name.startswith("Native"):
+                    native_class_names.add(node.name)
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
+                            native_methods.append((py_file, node.name, item.name, item.lineno))
+                    if node.name == "Native":
+                        for sub in ast.walk(node):
+                            if (
+                                isinstance(sub, ast.Attribute)
+                                and isinstance(sub.value, ast.Name)
+                                and sub.value.id == "cls"
+                            ):
+                                native_base_refs.add(("Native", sub.attr))
+                else:
+                    native_helper_classes[node.name] = (py_file, node)
+
+    outside_native_refs: set[tuple[str, str]] = set()
+    outside_imported_symbols: set[str] = set()
+    file_native_aliases: dict[Path, set[str]] = {}
+    for py_file, tree, is_native in src_trees:
+        aliases, mod_aliases, imported_syms = _collect_native_imports(tree)
+        if is_native:
+            for cls_name, attr_name in _collect_qualified_native_refs(tree, {"Native"}, aliases, mod_aliases):
+                if cls_name == "Native":
+                    native_base_refs.add((cls_name, attr_name))
+        else:
+            outside_imported_symbols |= imported_syms
+            file_native_aliases[py_file] = set(aliases) | mod_aliases
+            outside_native_refs |= _collect_qualified_native_refs(tree, native_class_names, aliases, mod_aliases)
+
+    live_handle_refs: set[tuple[str, str]] = set()
+    for helper_name, (_h_file, helper_node) in native_helper_classes.items():
+        if helper_name in outside_imported_symbols:
+            live_handle_refs |= _collect_qualified_native_refs(helper_node, native_class_names, {}, set())
 
     for test_file in sorted((root / "tests").rglob("*.py")):
         tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 bases = tuple(b for base in node.bases if (b := _base_name(base)) is not None)
-                class_defs.append((test_file, node.name, bases, _has_dataclass_decorator(node), node.lineno))
+                test_class_defs.append((test_file, node.name, bases, _has_dataclass_decorator(node), node.lineno))
 
     for sym, rs_file in sorted(rust_exports.items()):
         if sym not in native_bl_calls:
@@ -169,31 +295,84 @@ def _check_ffi_and_struct_invariants(root: Path, errors: list[str]) -> None:
         elif sym not in native_bl_calls:
             errors.append(f"{py_file}: bound C-ABI symbol `{sym}` is never invoked in `src/baclib/_native/*.py`")
 
+    live_non_base_refs = outside_native_refs | live_handle_refs
+    live_base_refs = outside_native_refs | native_base_refs
     for py_file, cls_name, method_name, lineno in native_methods:
-        if method_name not in all_attr_refs:
-            errors.append(f"{py_file}:{lineno}: `{cls_name}.{method_name}` has 0 callers across `src/baclib/`")
+        if cls_name == "Native":
+            if (cls_name, method_name) not in live_base_refs:
+                errors.append(f"{py_file}:{lineno}: `{cls_name}.{method_name}` has 0 callers across `src/baclib/`")
+        elif (cls_name, method_name) not in live_non_base_refs:
+            errors.append(f"{py_file}:{lineno}: `{cls_name}.{method_name}` has 0 callers outside `src/baclib/_native/`")
 
-    struct_classes: set[str] = {"Struct", "Batch", "RaggedBatch", "Tool", "Pipeline", "BoundTool", "ChainPipeline"}
+    src_struct_classes: set[str] = {"Struct", "Batch", "RaggedBatch", "Tool", "Pipeline", "BoundTool", "ChainPipeline"}
     changed = True
     while changed:
         changed = False
-        for _pf, cname, bases, _has_dc, _ln in class_defs:
-            if cname not in struct_classes and any(b in struct_classes for b in bases):
-                struct_classes.add(cname)
+        for _pf, cname, bases, _has_dc, _ln in src_class_defs:
+            if cname not in src_struct_classes and any(b in src_struct_classes for b in bases):
+                src_struct_classes.add(cname)
                 changed = True
 
-    for py_file, cname, _bases, has_dc, lineno in class_defs:
-        if has_dc and cname in struct_classes:
+    all_struct_classes = set(src_struct_classes)
+    changed = True
+    while changed:
+        changed = False
+        for _pf, cname, bases, _has_dc, _ln in test_class_defs:
+            if cname not in all_struct_classes and any(b in all_struct_classes for b in bases):
+                all_struct_classes.add(cname)
+                changed = True
+
+    for py_file, cname, _bases, has_dc, lineno in (*src_class_defs, *test_class_defs):
+        if has_dc and cname in all_struct_classes:
             errors.append(f"{py_file}:{lineno}: `{cname}` inherits from `Struct` and must not carry `@dataclass`")
 
     view_classes: set[str] = {"View"}
     changed = True
     while changed:
         changed = False
-        for _pf, cname, bases, _has_dc, _ln in class_defs:
+        for _pf, cname, bases, _has_dc, _ln in src_class_defs:
             if cname not in view_classes and any(b in view_classes for b in bases):
                 view_classes.add(cname)
                 changed = True
+
+    view_struct_overlap = view_classes & src_struct_classes
+    if view_struct_overlap:
+        for py_file, cls_node in src_class_nodes:
+            if cls_node.name in view_struct_overlap:
+                errors.append(
+                    f"{py_file}:{cls_node.lineno}: `{cls_node.name}` inherits from both `View` and `Struct`; "
+                    "`View` cursors must not inherit from `Struct`"
+                )
+
+    for py_file, cls_node in src_class_nodes:
+        if cls_node.name not in view_classes or cls_node.name == "View":
+            continue
+        local_aliases = file_native_aliases.get(py_file, set())
+        for node in ast.walk(cls_node):
+            if isinstance(node, ast.Name) and (node.id in native_class_names or node.id in local_aliases):
+                errors.append(
+                    f"{py_file}:{node.lineno}: `View` subclass `{cls_node.name}` must not reference `{node.id}`"
+                )
+            elif isinstance(node, ast.Attribute) and node.attr in native_class_names:
+                errors.append(
+                    f"{py_file}:{node.lineno}: `View` subclass `{cls_node.name}` must not reference `{node.attr}`"
+                )
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "to_batch"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "self"
+            ):
+                errors.append(
+                    f"{py_file}:{node.lineno}: `View` subclass `{cls_node.name}` must not call `self.to_batch()`"
+                )
+        for item in cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("from_"):
+                errors.append(
+                    f"{py_file}:{item.lineno}: `View` subclass `{cls_node.name}` must not define factory "
+                    f"`{item.name}`; place `from_*` factories on the owning `Batch`"
+                )
 
     allowed_cursor_methods = frozenset({"__getitem__", "__next__", "_get_view"})
     for py_file, cls_node in src_class_nodes:
@@ -216,7 +395,7 @@ def _check_ffi_and_struct_invariants(root: Path, errors: list[str]) -> None:
     changed = True
     while changed:
         changed = False
-        for _pf, cname, bases, _has_dc, _ln in class_defs:
+        for _pf, cname, bases, _has_dc, _ln in src_class_defs:
             if cname not in engine_classes and any(b in engine_classes for b in bases):
                 engine_classes.add(cname)
                 changed = True

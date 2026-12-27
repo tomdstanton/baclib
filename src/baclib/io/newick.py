@@ -612,7 +612,7 @@ class NewickWriter(_BaseNewick, BaseWriter[PhyloTree, PhyloTrees]):
                 v = int(targets[ei])
                 if not visited[v]:
                     visited[v] = 1
-                    bl = PhyloEdge._decode_branch_length(PhyloEdge.BRANCH_LENGTH_F16.extract(int(etypes[ei])))
+                    bl = PhyloEdge.decode_branch_length(PhyloEdge.BRANCH_LENGTH_F16.extract(int(etypes[ei])))
                     children[u].append((v, bl))
                     bfs.append(v)
 

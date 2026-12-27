@@ -294,6 +294,7 @@ fn mcl_single_graph(
     }
 
     let mut labels = vec![0i32; n_v];
+    let mut fallback: Vec<(usize, usize)> = Vec::new();
     for j in 0..n_v {
         if is_attractor[j] {
             labels[j] = attr_root[j] as i32;
@@ -325,7 +326,7 @@ fn mcl_single_graph(
         if best_group != usize::MAX {
             labels[j] = best_group as i32;
         } else {
-            // Fallback for non-converged periodic column: union with argmax target in column j
+            // Fallback for non-converged periodic column: link to argmax target (resolved after pass 1).
             let mut arg_i = j;
             let mut arg_v = -1.0f64;
             for p in col_ptr[j]..col_ptr[j + 1] {
@@ -334,13 +335,32 @@ fn mcl_single_graph(
                     arg_i = row_idx[p] as usize;
                 }
             }
-            uf_union(&mut parent, j, arg_i);
-            labels[j] = usize::MAX as i32;
+            fallback.push((j, arg_i));
+            labels[j] = -1;
         }
     }
-    for j in 0..n_v {
-        if labels[j] < 0 || !is_attractor[labels[j] as usize] {
-            labels[j] = uf_find(&mut parent, j) as i32;
+    if !fallback.is_empty() {
+        for &(j, arg_i) in &fallback {
+            let target = if labels[arg_i] >= 0 {
+                labels[arg_i] as usize
+            } else {
+                arg_i
+            };
+            uf_union(&mut parent, j, target);
+        }
+        let mut comp_group = vec![-1i32; n_v];
+        for a in 0..n_v {
+            if is_attractor[a] && attr_root[a] == a {
+                comp_group[uf_find(&mut parent, a)] = a as i32;
+            }
+        }
+        for &(j, _) in &fallback {
+            let r = uf_find(&mut parent, j);
+            labels[j] = if comp_group[r] >= 0 {
+                comp_group[r]
+            } else {
+                r as i32
+            };
         }
     }
 

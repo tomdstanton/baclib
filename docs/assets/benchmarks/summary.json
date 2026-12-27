@@ -249,7 +249,7 @@
       "name": "BedWriter (Rayon TsvWriter)",
       "short_name": "BedWriter (Rayon TsvWriter)",
       "category": "Columnar & Bio I/O",
-      "description": "Rayon-parallel `BedWriter.intervals_to_bytes` formatting 25,000 genomic intervals to BED3.",
+      "description": "Rayon-parallel `BedWriter.to_bytes` formatting 25,000 genomic intervals to BED3.",
       "median_ms": 0.3701,
       "iqr_ms": 0.0583,
       "mean_ms": 0.5314,

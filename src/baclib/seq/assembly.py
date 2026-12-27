@@ -87,7 +87,8 @@ from baclib.math.clustering import Clusters
 from baclib.pipeline import Pipeline, Tool
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.alphabet import Alphabet
-from baclib.seq.genome import AnnotatedSeqs, Genomes
+from baclib.seq.annotated import AnnotatedSeqs
+from baclib.seq.genome import Genomes
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder, SeederBase, SyncmerSeeder
 from baclib.seq.models import FeatureKey, Features, Seqs
@@ -497,7 +498,9 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
                 is_cyc[srcs[self_loops]] = 1
         d_f_out, d_r_out = out_deg[0::2], out_deg[1::2]
         d_f_in, d_r_in = in_deg[0::2], in_deg[1::2]
-        is_tip = (((d_f_out == 0) ^ (d_f_in == 0)) & (is_cyc == 0)).astype(np.uint32)
+        deg_3p = (d_f_out + d_r_in) > 0
+        deg_5p = (d_f_in + d_r_out) > 0
+        is_tip = ((deg_3p ^ deg_5p) & (is_cyc == 0)).astype(np.uint32)
         is_br = ((d_f_out > 1) | (d_f_in > 1) | (d_r_out > 1) | (d_r_in > 1)).astype(np.uint32)
         return (
             ContigNode.COVERAGE.pack_array(cov)
@@ -553,8 +556,8 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
                 `ContigEdge.WEIGHT.max_val` (filled with 1 when `None`).
             cigars: [`Cigars`][baclib.seq.align.cigar.Cigars] overlap batch aligned with
                 `sources`/`targets` (uses unknown-overlap sentinel -1 when `None`).
-            paths: [`Walks`][baclib.graph.walks.Walks] scaffold paths attached to the last
-                assembly record in `node_offsets`.
+            paths: [`Walks`][baclib.graph.walks.Walks] scaffold paths partitioned across assemblies
+                in `node_offsets` via `paths.graph_indices`.
             color_ids: Per-contig color-set row indices (filled with zeros when `None`).
             color_sets: Shared [`ColorSets`][baclib.coloring.ColorSets] table of unique sorted
                 sample/genome color subsets.
@@ -567,6 +570,12 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
 
         Returns:
             A compacted, deduplicated [`Assemblies`][baclib.seq.assembly.Assemblies] batch.
+
+        Raises:
+            ValueError: If only one of `sources`/`targets` is provided, if COO link arrays
+                (`targets`, `src_revs`, `tgt_revs`, `weights`, `cigars`) have mismatched lengths,
+                or if `names` length disagrees with the assembly count.
+            IndexError: If any `sources`, `targets`, or `paths.graph_indices` entry is out of bounds.
 
         Examples:
             Build a 3-contig branching assembly graph and verify the branch vertex flag:
@@ -587,6 +596,8 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
             assert asm[0].nnz == 4
             ```
         """
+        if (sources is None) != (targets is None):
+            raise ValueError("sources and targets must both be provided or both be None.")
         n_v = len(contigs)
         eff_paths = Walks.empty() if paths is None else paths
         cs = ColorSets.empty() if color_sets is None else color_sets
@@ -596,10 +607,40 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
             else np.ascontiguousarray(node_offsets, dtype=np.uint32).ravel()
         )
         n_g = max(len(eff_no) - 1, 0)
-        p_offs = np.zeros(n_g + 1, dtype=np.uint32)
-        if n_g > 0:
-            p_offs[-1] = np.uint32(len(eff_paths))
+        if n_g == 0 or len(eff_paths) == 0:
+            p_offs = np.zeros(n_g + 1, dtype=np.uint32)
+        elif n_g == 1:
+            p_offs = np.array([0, len(eff_paths)], dtype=np.uint32)
+        else:
+            g_idx = eff_paths.graph_indices
+            if int(np.max(g_idx)) >= n_g:
+                raise IndexError(f"paths.graph_indices out of bounds for {n_g} assemblies.")
+            if len(g_idx) > 1 and not bool(np.all(g_idx[:-1] <= g_idx[1:])):
+                eff_paths = eff_paths[np.argsort(g_idx, kind="stable").astype(np.int32)]
+                g_idx = eff_paths.graph_indices
+            p_offs = np.cumulative_sum(np.bincount(g_idx, minlength=n_g), dtype=np.uint32, include_initial=True)
         eff_names = cls._coerce_names(names, n_g if n_g > 0 else 1)
+
+        u_i64 = Types.EMPTY_I64 if sources is None else np.ascontiguousarray(sources, dtype=np.int64).ravel()
+        v_i64 = Types.EMPTY_I64 if targets is None else np.ascontiguousarray(targets, dtype=np.int64).ravel()
+        m = len(u_i64)
+        sr_in = None if src_revs is None else np.ascontiguousarray(src_revs, dtype=np.uint8).ravel()
+        tr_in = None if tgt_revs is None else np.ascontiguousarray(tgt_revs, dtype=np.uint8).ravel()
+        w_in = None if weights is None else np.ascontiguousarray(weights, dtype=np.uint32).ravel()
+        for label, col in (
+            ("targets", v_i64),
+            ("src_revs", sr_in),
+            ("tgt_revs", tr_in),
+            ("weights", w_in),
+            ("cigars", cigars),
+        ):
+            if col is not None and len(col) != m:
+                raise ValueError(f"{label} length ({len(col)}) must match sources length ({m}).")
+        if m > 0:
+            for label, idx_arr in (("sources", u_i64), ("targets", v_i64)):
+                if int(np.min(idx_arr)) < 0 or int(np.max(idx_arr)) >= n_v:
+                    raise IndexError(f"{label} indices out of bounds for {n_v} contigs.")
+
         if n_v == 0:
             e = Types.EMPTY_U32
             return cls(
@@ -608,12 +649,6 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
                 edge_indptr=Types.ZERO_INDPTR_U32.copy(),
                 edge_targets=e,
                 edge_types=e,
-                contigs=Seqs.empty(),
-                contig_lengths=Types.EMPTY_I32,
-                kmer_counts=e,
-                depths=Types.EMPTY_F32,
-                color_ids=e,
-                edge_cigars=Cigars.empty(),
                 paths=eff_paths,
                 path_offsets=p_offs if n_g > 0 else np.zeros(2, dtype=np.uint32),
                 names=eff_names,
@@ -633,21 +668,17 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         dp = np.ones(n_v, dtype=np.float32) if depths is None else np.ascontiguousarray(depths, dtype=np.float32)
         cids = np.zeros(n_v, dtype=np.uint32) if color_ids is None else np.ascontiguousarray(color_ids, dtype=np.uint32)
 
-        m = 0 if sources is None else len(sources)
-        if m == 0 or sources is None or targets is None:
-            ip, tg, et, out_cig = np.zeros(n_v + 1, dtype=np.uint32), Types.EMPTY_U32, Types.EMPTY_U32, Cigars.empty()
+        if m == 0:
+            ip = np.zeros(n_v + 1, dtype=np.uint32)
+            tg = Types.EMPTY_U32
+            et = Types.EMPTY_U32
+            out_cig = Cigars.empty()
         else:
-            u_a, v_a = (
-                np.ascontiguousarray(sources, dtype=np.uint32).ravel(),
-                np.ascontiguousarray(targets, dtype=np.uint32).ravel(),
-            )
-            sr_a = np.zeros(m, dtype=np.uint8) if src_revs is None else np.ascontiguousarray(src_revs, dtype=np.uint8)
-            tr_a = np.zeros(m, dtype=np.uint8) if tgt_revs is None else np.ascontiguousarray(tgt_revs, dtype=np.uint8)
-            w_a = (
-                np.ones(m, dtype=np.uint32)
-                if weights is None
-                else np.maximum(np.ascontiguousarray(weights, dtype=np.uint32), 1)
-            )
+            u_a = u_i64.astype(np.uint32)
+            v_a = v_i64.astype(np.uint32)
+            sr_a = np.zeros(m, dtype=np.uint8) if sr_in is None else sr_in
+            tr_a = np.zeros(m, dtype=np.uint8) if tr_in is None else tr_in
+            w_a = np.ones(m, dtype=np.uint32) if w_in is None else np.maximum(w_in, 1)
             in_cig = Cigars.from_exact_matches(np.full(m, -1, dtype=np.int32)) if cigars is None else cigars
             if expand_twins and np.any(ns := ~((u_a == v_a) & (sr_a != tr_a))):
                 u_orig = u_a
@@ -782,7 +813,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         names: bytes | str | Sequence[bytes | str] | Types.BytesArray | None = None,
         expand_twins: bool = True,
     ) -> Self:
-        r"""Construct an [`Assemblies`][baclib.seq.assembly.Assemblies] batch from [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs].
+        r"""Construct an [`Assemblies`][baclib.seq.assembly.Assemblies] batch from [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs].
 
         Preserves each record's `circular` replicon topology by forwarding `annotated.seqs`
         and `annotated.circular` to [`from_seqs`][baclib.seq.assembly.Assemblies.from_seqs].
@@ -839,10 +870,31 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         out = super().subgraphs(subsets, remove_self_loops=remove_self_loops, min_edge_weight=min_edge_weight)
         return out if names is None else out.replace(names=self._coerce_names(names, len(out)))
 
-    def _resolve_walks(self, walker: GraphWalker, *, node_cover: bool = True) -> Walks:
+    def _modal_overlap(self) -> int:
+        if len(self) == 0 or len(self.edge_cigars) == 0:
+            return 0
+        e0 = int(self.edge_indptr[int(self.node_offsets[0])])
+        e1 = int(self.edge_indptr[int(self.node_offsets[-1])])
+        if e1 <= e0:
+            return 0
+        t_lens = self.edge_cigars[e0:e1].target_lengths
+        pos = t_lens[t_lens > 0]
+        return int(np.median(pos)) if len(pos) > 0 else 0
+
+    def resolve_walks(self, walker: GraphWalker, *, node_cover: bool = True) -> Walks:
+        r"""Run `walker` over `self`, optionally adapting covering walkers to unitig node-covering mode.
+
+        Args:
+            walker: Concrete [`GraphWalker`][baclib.graph.walks.GraphWalker] engine selecting walks.
+            node_cover: When `True`, adapt `SafeWalker`, `EulerianWalker`, and `PostmanWalker` to
+                unitig node-covering mode with overlap-derived weights and `break_cost`.
+
+        Returns:
+            Resolved [`Walks`][baclib.graph.walks.Walks] batch across `self`.
+        """
         if isinstance(walker, PostmanWalker):
             eff_cover: GraphWalker.Cover = "nodes" if node_cover else walker.cover
-            ov = WalkSpeller._modal_overlap(self)
+            ov = self._modal_overlap()
             eff_bc = ov if walker.break_cost is None else int(walker.break_cost)
             eff_w = PostmanWalker(
                 cover=eff_cover,
@@ -883,7 +935,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         n_g = len(self)
         if n_g == 0 or self.total_nodes == 0:
             return self.replace(paths=Walks.empty(), path_offsets=np.zeros(n_g + 1, dtype=np.uint32))
-        walks = self._resolve_walks(self._DEFAULT_WALKER if walker is None else walker, node_cover=node_cover)
+        walks = self.resolve_walks(self._DEFAULT_WALKER if walker is None else walker, node_cover=node_cover)
         if len(walks) == 0:
             return self.replace(paths=Walks.empty(), path_offsets=np.zeros(n_g + 1, dtype=np.uint32))
         g_idx = walks.graph_indices
@@ -913,7 +965,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         r"""Project this compacted assembly graph onto a positional [`Genomes`][baclib.seq.genome.Genomes] synteny graph.
 
         Maps annotated features, predicted [`Orfs`][baclib.seq.orf.Orfs], or
-        [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] onto contig coordinates and bridges
+        [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] onto contig coordinates and bridges
         contig boundaries along bidirected overlap links using bounded
         [Dijkstra](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm) search
         (`max_bridge_bp`, `max_bridge_hops`) in [Rust](https://www.rust-lang.org/). For a direct
@@ -927,7 +979,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         Args:
             features: Feature annotations ([`Features`][baclib.seq.models.Features]), predicted
                 ORFs ([`Orfs`][baclib.seq.orf.Orfs]), or
-                [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] to project onto this assembly's
+                [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] to project onto this assembly's
                 contigs.
             contig_indices: 0-based contig index per feature (required when projecting raw
                 `Features` onto a multi-contig batch; inferred automatically from `Orfs`,
@@ -998,10 +1050,10 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         raw_seqs: Seqs | None = None
         raw_feats: Features | None = None
         if isinstance(features, AnnotatedSeqs):
-            raw_feats, ann_cidx, _, _ = features._select_features(key, include_pseudo)
+            raw_feats, ann_cidx, _, _ = features.select_features(key, include_pseudo)
             key = None
             raw_ivs = raw_feats.intervals
-            raw_seqs = features._extract_feature_seqs(raw_feats, ann_cidx)
+            raw_seqs = features.extract_feature_seqs(raw_feats, ann_cidx)
             eff_cidx = (
                 ann_cidx if contig_indices is None else np.ascontiguousarray(contig_indices, dtype=np.uint32).ravel()
             )
@@ -1031,7 +1083,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
             raise ValueError(f"contig_indices length ({len(eff_cidx)}) must match features length ({len(raw_ivs)}).")
 
         if raw_feats is not None and (key is not None or not include_pseudo):
-            pseudo_all = Genomes._is_pseudo_mask(raw_feats)
+            pseudo_all = Genomes.is_pseudo_mask(raw_feats)
             mask = np.ones(len(raw_feats), dtype=np.bool_)
             if key is not None:
                 mask &= raw_feats.keys == np.uint8(int(FeatureKey(int(key))))
@@ -1056,7 +1108,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
             raise IndexError(f"contig_indices out of bounds for Assemblies batch with {n_contigs} total contigs.")
 
         if raw_feats is not None:
-            inf_part, inf_fs, inf_sp, inf_ps = Genomes._infer_feature_flags(raw_feats)
+            inf_part, inf_fs, inf_sp, inf_ps = Genomes.infer_feature_flags(raw_feats)
             use_part = inf_part if eff_part is None else eff_part
             use_fs = inf_fs if is_frameshifted is None else is_frameshifted
             use_sp = inf_sp if is_split is None else is_split
@@ -1089,7 +1141,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         feat_cids = self.color_ids[s0:s1][eff_cidx] if (self.is_colored and len(eff_cidx) > 0) else None
         feat_cs = self.color_sets if self.is_colored else None
 
-        return Genomes._build_projected_batch(
+        return Genomes.build_projected_batch(
             raw_ivs,
             eff_cidx,
             asm_c_offs,
@@ -1114,6 +1166,16 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
             max_cross_gap=max_cross_gap,
             expand_twins=expand_twins,
         )
+
+    @staticmethod
+    def _expand_csr_spans(
+        indptr: Types.UInt32Array, indices: Types.Int32Array
+    ) -> tuple[Types.Int32Array, Types.Int32Array, int]:
+        sel_lens = (indptr[indices + 1] - indptr[indices]).astype(np.int32)
+        new_offs = RaggedBatch.lengths_to_offsets(sel_lens)
+        tot = int(new_offs[-1] + sel_lens[-1])
+        flat_idx = Native.ragged_expand_indices(indptr[:-1].astype(np.int32), new_offs, sel_lens, indices, tot)
+        return flat_idx, sel_lens, tot
 
     def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
         n_g = len(self)
@@ -1158,24 +1220,9 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
             return self._empty_preserving_shared()
 
         nt, no, ip, tg, et = self._concat_soa_base([self._slice_span(int(i), int(i) + 1) for i in indices])
-        old_n_offs = self.node_offsets[:-1].astype(np.int32)
-        sel_n_lens = (self.node_offsets[indices + 1] - self.node_offsets[indices]).astype(np.int32)
-        new_n_offs = RaggedBatch.lengths_to_offsets(sel_n_lens)
-        tot_n = int(new_n_offs[-1] + sel_n_lens[-1])
-        n_idx = Native.ragged_expand_indices(old_n_offs, new_n_offs, sel_n_lens, indices, tot_n)
-
-        g_e_ptr = self.edge_indptr[self.node_offsets]
-        old_e_offs = g_e_ptr[:-1].astype(np.int32)
-        sel_e_lens = (g_e_ptr[indices + 1] - g_e_ptr[indices]).astype(np.int32)
-        new_e_offs = RaggedBatch.lengths_to_offsets(sel_e_lens)
-        tot_e = int(new_e_offs[-1] + sel_e_lens[-1])
-        e_idx = Native.ragged_expand_indices(old_e_offs, new_e_offs, sel_e_lens, indices, tot_e)
-
-        old_p_offs = self.path_offsets[:-1].astype(np.int32)
-        sel_p_lens = (self.path_offsets[indices + 1] - self.path_offsets[indices]).astype(np.int32)
-        new_p_offs = RaggedBatch.lengths_to_offsets(sel_p_lens)
-        tot_p = int(new_p_offs[-1] + sel_p_lens[-1])
-        p_idx = Native.ragged_expand_indices(old_p_offs, new_p_offs, sel_p_lens, indices, tot_p)
+        n_idx, _, tot_n = self._expand_csr_spans(self.node_offsets, indices)
+        e_idx, _, tot_e = self._expand_csr_spans(self.edge_indptr[self.node_offsets], indices)
+        p_idx, sel_p_lens, tot_p = self._expand_csr_spans(self.path_offsets, indices)
         p_cnts = np.cumulative_sum(sel_p_lens, dtype=np.uint32, include_initial=True)
 
         rec_kw = {f: getattr(self, f)[indices] for f in self._record_fields}
@@ -1345,30 +1392,13 @@ class Assembler(Tool[Seqs[Any], Assemblies]):
             num_colors = max(len(seqs.run_names), int(seq_colors.max()) + 1 if len(seq_colors) > 0 else 0)
             if eff_names is None and len(seqs.run_names) > 0:
                 eff_names = seqs.run_names
-        names_arr, num_colors = ColorSets._coerce_names(eff_names, num_colors)
+        names_arr, num_colors = ColorSets.coerce_names(eff_names, num_colors)
         return seq_colors, names_arr, num_colors
 
     @staticmethod
     def _build_result_assemblies(
-        res: tuple[
-            int,
-            Types.UInt8Array,
-            Types.Int32Array,
-            Types.Int32Array,
-            Types.UInt32Array,
-            Types.Float32Array,
-            Types.UInt32Array,
-            Types.Int32Array,
-            Types.Int32Array,
-            Types.UInt8Array,
-            Types.UInt8Array,
-            Types.Int32Array,
-            Types.Int32Array,
-            Types.Int32Array,
-            Types.Int32Array,
-        ],
+        res: tuple[Any, ...],
         *,
-        canonical: bool,
         has_colors: bool,
         num_colors: int,
         names_arr: Types.BytesArray,
@@ -1401,7 +1431,7 @@ class Assembler(Tool[Seqs[Any], Assemblies]):
             cigars=cigs,
             color_ids=cids if has_colors else None,
             color_sets=color_sets,
-            expand_twins=canonical,
+            expand_twins=False,
         )
 
     def __call__(
@@ -1453,7 +1483,6 @@ class Assembler(Tool[Seqs[Any], Assemblies]):
         )
         return self._build_result_assemblies(
             res,
-            canonical=bool(self.canonical),
             has_colors=seq_colors is not None,
             num_colors=num_colors,
             names_arr=names_arr,
@@ -1537,7 +1566,7 @@ class SeederAssembler(Pipeline[Seqs[Any], Assemblies]):
             raise ValueError(
                 f"SeederAssembler requires odd seeder.k when canonical=True to prevent palindromic seeds, got {self.seeder.k}."
             )
-        if self.seeder._is_canonical != bool(self.canonical):
+        if self.seeder.is_canonical != bool(self.canonical):
             object.__setattr__(self, "seeder", self.seeder.replace(canonical=bool(self.canonical)))
         Assembler._validate_common(
             "SeederAssembler",
@@ -1593,7 +1622,7 @@ class SeederAssembler(Pipeline[Seqs[Any], Assemblies]):
         seq_colors, names_arr, num_colors = Assembler._prepare_colors(
             seqs, self.color_by, colors, color_names, owner_name="SeederAssembler"
         )
-        hk, seq_hasher = self.seeder._resolve_hasher(canonical=bool(self.canonical))
+        hk, seq_hasher = self.seeder.resolve_hasher(canonical=bool(self.canonical))
         is_sync = isinstance(self.seeder, SyncmerSeeder)
         seed_param = int(self.seeder.s) if is_sync else int(cast(MinimizerSeeder, self.seeder).w)
         res = NativeAssembly.assemble_mdbg(
@@ -1618,7 +1647,6 @@ class SeederAssembler(Pipeline[Seqs[Any], Assemblies]):
         )
         return Assembler._build_result_assemblies(
             res,
-            canonical=bool(self.canonical),
             has_colors=seq_colors is not None,
             num_colors=num_colors,
             names_arr=names_arr,
@@ -1678,18 +1706,6 @@ class WalkSpeller(Pipeline[Assemblies, Seqs]):
     walker: GraphWalker = field(default_factory=NonBranchingWalker)
     node_cover: bool = True
 
-    @staticmethod
-    def _modal_overlap(assemblies: Assemblies) -> int:
-        if len(assemblies) == 0 or len(assemblies.edge_cigars) == 0:
-            return 0
-        e0 = int(assemblies.edge_indptr[int(assemblies.node_offsets[0])])
-        e1 = int(assemblies.edge_indptr[int(assemblies.node_offsets[-1])])
-        if e1 <= e0:
-            return 0
-        t_lens = assemblies.edge_cigars[e0:e1].target_lengths
-        pos = t_lens[t_lens > 0]
-        return int(np.median(pos)) if len(pos) > 0 else 0
-
     def __call__(self, assemblies: Assemblies, /) -> Seqs[Any]:
         r"""Walk `assemblies` using `self.walker` and spell every walk into nucleotide `Seqs`.
 
@@ -1703,7 +1719,7 @@ class WalkSpeller(Pipeline[Assemblies, Seqs]):
         """
         if len(assemblies) == 0 or assemblies.total_nodes == 0:
             return Seqs.empty()
-        walks = assemblies._resolve_walks(self.walker, node_cover=self.node_cover)
+        walks = assemblies.resolve_walks(self.walker, node_cover=self.node_cover)
         if len(walks) == 0:
             return Seqs.empty()
         seqs_u8, offs, lens = NativeAssembly.spell_walks(assemblies, walks, Alphabet.DNA.complement_lut)

@@ -84,7 +84,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import numpy as np
 
 from baclib.client.progress import ProgressReporter
-from baclib.io.base import _BaseIO
+from baclib.io.base import BaseReader
 from baclib.types import Types
 
 
@@ -212,7 +212,7 @@ class HttpStreamReader(RawIOBase):
 
             if not self._checked_magic:
                 self._checked_magic = True
-                if self._decompress and chunk.startswith(_BaseIO.MAGIC_GZIP):
+                if self._decompress and chunk.startswith(BaseReader.MAGIC_GZIP):
                     self._decompressor = zlib.decompressobj(Client.GZIP_WBITS)
 
             if self._decompressor is None:
@@ -492,11 +492,11 @@ class Client:
         recorder: Any | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> None:
-        clean_base = self._to_str(base_url).rstrip("/")
+        clean_base = self.to_str(base_url).rstrip("/")
         self.base_url: str = clean_base
-        self.api_key_header: str | None = self._to_str(api_key_header) if api_key_header is not None else None
-        self._api_key: str | None = self._to_str(api_key) if api_key is not None else None
-        self.user_agent: str = self._to_str(user_agent)
+        self.api_key_header: str | None = self.to_str(api_key_header) if api_key_header is not None else None
+        self._api_key: str | None = self.to_str(api_key) if api_key is not None else None
+        self.user_agent: str = self.to_str(user_agent)
         self.timeout = float(timeout)
         self.follow_redirects = bool(follow_redirects)
         self.max_concurrency = max(1, int(max_concurrency))
@@ -524,7 +524,7 @@ class Client:
         self.headers: dict[str, str] = req_headers
 
     @staticmethod
-    def _to_str(val: str | bytes | np.bytes_) -> str:
+    def to_str(val: str | bytes | np.bytes_) -> str:
         """Convert an ASCII/UTF-8 `bytes` or `str` token to `str` for URL and header builders."""
         return val.decode("utf-8") if isinstance(val, (bytes, np.bytes_)) else val
 
@@ -538,7 +538,7 @@ class Client:
         return bytes(val)
 
     @staticmethod
-    def _clean_bytes(val: Any, *, collapse_whitespace: bool = False) -> bytes:
+    def clean_bytes(val: Any, *, collapse_whitespace: bool = False) -> bytes:
         """Normalize an optional JSON scalar (`str` or `bytes`, excluding `None`/`bool`) to stripped UTF-8 `bytes`."""
         if val is None or isinstance(val, bool):
             return b""
@@ -559,7 +559,7 @@ class Client:
             raw_iter = values.tolist()
         else:
             raw_iter = values
-        tokens = [s for item in raw_iter if (s := cls._to_str(item).strip())]
+        tokens = [s for item in raw_iter if (s := cls.to_str(item).strip())]
         return list(dict.fromkeys(tokens)) if deduplicate else tokens
 
     @classmethod
@@ -752,13 +752,13 @@ class Client:
         include_default_headers: bool = True,
     ) -> tuple[str, str, dict[str, str], bytes | memoryview | None]:
         """Resolve `(method_str, full_url, headers_dict, body)` for `http.client` dispatch."""
-        method_str = self._to_str(method).upper()
-        ep_str = self._to_str(endpoint)
+        method_str = self.to_str(method).upper()
+        ep_str = self.to_str(endpoint)
         full_url = ep_str if ep_str.startswith(("http://", "https://")) else f"{self.base_url}/{ep_str.lstrip('/')}"
 
         if params:
             p_items = params.items() if isinstance(params, Mapping) else params
-            if query_str := urlencode([(self._to_str(k), self._to_str(v)) for k, v in p_items], doseq=True):
+            if query_str := urlencode([(self.to_str(k), self.to_str(v)) for k, v in p_items], doseq=True):
                 sep = "&" if "?" in full_url else "?"
                 full_url = f"{full_url}{sep}{query_str}"
 
@@ -766,7 +766,7 @@ class Client:
         if headers:
             h_items = headers.items() if isinstance(headers, Mapping) else headers
             for k, v in h_items:
-                req_headers[self._to_str(k)] = self._to_str(v)
+                req_headers[self.to_str(k)] = self.to_str(v)
 
         body: bytes | memoryview | None = None
         if json is not None:
@@ -779,7 +779,7 @@ class Client:
                 body = memoryview(data)
             else:
                 d_items = data.items() if isinstance(data, Mapping) else data
-                body = urlencode([(self._to_str(k), self._to_str(v)) for k, v in d_items], doseq=True).encode("utf-8")
+                body = urlencode([(self.to_str(k), self.to_str(v)) for k, v in d_items], doseq=True).encode("utf-8")
                 req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
         elif content is not None:
             body = content if isinstance(content, bytes) else memoryview(content)
@@ -897,7 +897,7 @@ class Client:
     @classmethod
     def _maybe_gunzip(cls, raw: bytes, decompress: bool) -> bytes:
         """Decompress `raw` if `decompress` is enabled and `raw` starts with the gzip magic header."""
-        if decompress and raw.startswith(_BaseIO.MAGIC_GZIP):
+        if decompress and raw.startswith(BaseReader.MAGIC_GZIP):
             return zlib.decompress(raw, cls.GZIP_WBITS)
         return raw
 
@@ -1288,7 +1288,7 @@ class Client:
                 assert len(seqs) == 1
             ```
         """
-        ep_str = self._to_str(endpoint)
+        ep_str = self.to_str(endpoint)
         return HttpStreamReader(
             self,
             lambda: self._open_with_retry(method, ep_str, **kwargs),

@@ -1,8 +1,7 @@
-"""Opt-in isolated tests verifying packaged wheel installation and real `pyarrow` / `polars` Arrow C Stream interop."""
+"""Opt-in isolated tests verifying real `pyarrow` / `polars` Arrow C Stream interop."""
 
 import importlib
 import os
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -52,15 +51,6 @@ def _sample_batches() -> tuple[Intervals, Seqs[Any], Variants, Features]:
         ]
     )
     return ivs, seqs, variants, feats
-
-
-def test_installed_wheel_origin_when_required() -> None:
-    if os.environ.get("BACLIB_REQUIRE_WHEEL") != "1":
-        pytest.skip("Editable checkout allowed unless BACLIB_REQUIRE_WHEEL=1")
-    mod_file = importlib.import_module("baclib.interval").__file__
-    assert mod_file is not None
-    parts = Path(mod_file).resolve().parts
-    assert "site-packages" in parts, f"Expected baclib loaded from installed wheel, got {mod_file}"
 
 
 def test_pyarrow_c_stream_roundtrip() -> None:

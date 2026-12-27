@@ -13,7 +13,7 @@ import pytest
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.auto import BioIO
 from baclib.io.bacz import BaczWriter
-from baclib.io.base import BioFormat, _BaseIO
+from baclib.io.base import BioFormat
 from baclib.io.bed import BedReader, BedWriter
 from baclib.io.paf import PafReader, PafWriter
 from baclib.io.tsv import TsvWriter
@@ -80,20 +80,16 @@ class _ExpandedProjectionWriter(TsvWriter[Interval, Intervals]):
 
 class TestTsvWriterCore:
     def test_auto_discovery_nested_alleles_cigars_and_ragged(self) -> None:
-        ivs = Intervals(
-            starts=np.array([10, 100], dtype=np.int32),
-            ends=np.array([90, 220], dtype=np.int32),
-            strands=np.array([Strand.FORWARD, Strand.REVERSE], dtype=np.int8),
-        )
+        ivs = Intervals(np.array([10, 100], np.int32), np.array([90, 220], np.int32), np.array([1, -1], np.int8))
         genes = Genes(
             intervals=ivs,
             seqs=Seqs.from_parts([b"g1", b"g2"], [b"ATGAAA", b"ATGCCC"]),
-            contig_indices=np.array([0, 1], dtype=np.uint32),
-            is_partial=np.array([False, True], dtype=np.bool_),
-            partial_5p=np.array([False, True], dtype=np.bool_),
-            partial_3p=np.array([False, False], dtype=np.bool_),
-            scores=np.array([42.5, 19.25], dtype=np.float32),
-            translation_tables=np.array([11, 4], dtype=np.uint8),
+            contig_indices=np.array([0, 1], np.uint32),
+            is_partial=np.array([False, True], np.bool_),
+            partial_5p=np.array([False, True], np.bool_),
+            partial_3p=np.array([False, False], np.bool_),
+            scores=np.array([42.5, 19.25], np.float32),
+            translation_tables=np.array([11, 4], np.uint8),
         )
         raw = TsvWriter.to_bytes(genes, float_precision=2)
         lines = raw.decode().splitlines()
@@ -126,11 +122,7 @@ class TestTsvWriterCore:
         assert aln_tsv == b"scores\tcigars\tquery_intervals_starts\n20\t10=\t0\n"
 
     def test_columns_validation_csv_sanitization_and_flags(self) -> None:
-        ivs = Intervals(
-            starts=np.array([5, 25], dtype=np.int32),
-            ends=np.array([15, 45], dtype=np.int32),
-            strands=np.array([1, -1], dtype=np.int8),
-        )
+        ivs = Intervals(np.array([5, 25], np.int32), np.array([15, 45], np.int32), np.array([1, -1], np.int8))
         csv_bytes = TsvWriter.to_bytes(ivs, columns=["ends", "starts"], sep=",", header=False)
         assert csv_bytes == b"15,5\n45,25\n"
 
@@ -163,23 +155,19 @@ class TestTsvWriterCore:
         )
 
         # Custom subclass must never overwrite BioFormat.TSV in the central registry.
-        assert _BaseIO._WRITER_REGISTRY[BioFormat.TSV] is TsvWriter
-        assert _BaseIO._WRITER_REGISTRY[BioFormat.BED] is BedWriter
-        assert _BaseIO._WRITER_REGISTRY[BioFormat.VCF] is VcfWriter
-        assert _BaseIO._WRITER_REGISTRY[BioFormat.PAF] is PafWriter
-        assert BedWriter._EXTENSIONS == ("bed",)
-        assert VcfWriter._EXTENSIONS == ("vcf",)
-        assert PafWriter._EXTENSIONS == ("paf",)
+        assert BioFormat.TSV.writer_cls is TsvWriter
+        assert BioFormat.BED.writer_cls is BedWriter
+        assert BioFormat.VCF.writer_cls is VcfWriter
+        assert BioFormat.PAF.writer_cls is PafWriter
+        assert BioFormat.BED.extensions == ("bed",)
+        assert BioFormat.VCF.extensions == ("vcf",)
+        assert BioFormat.PAF.extensions == ("paf",)
 
     def test_from_store_compression_stdout_and_bioio_dispatch(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        ivs1 = Intervals(
-            np.array([0, 10], dtype=np.int32), np.array([5, 20], dtype=np.int32), np.array([1, -1], dtype=np.int8)
-        )
-        ivs2 = Intervals(np.array([30], dtype=np.int32), np.array([45], dtype=np.int32), np.array([0], dtype=np.int8))
+        ivs1 = Intervals(np.array([0, 10], np.int32), np.array([5, 20], np.int32), np.array([1, -1], np.int8))
+        ivs2 = Intervals(np.array([30], np.int32), np.array([45], np.int32), np.array([0], np.int8))
 
         store_path = tmp_path / "loci.bacz"
         with BaczWriter(store_path, Intervals) as bw:
@@ -226,16 +214,12 @@ class TestTsvWriterCore:
 
 class TestTabularWriterSubclasses:
     def test_bed_writer_intervals_features_and_subsetting(self) -> None:
-        ivs = Intervals(
-            starts=np.array([0, 100], dtype=np.int32),
-            ends=np.array([50, 250], dtype=np.int32),
-            strands=np.array([Strand.FORWARD, Strand.REVERSE], dtype=np.int8),
-        )
+        ivs = Intervals(np.array([0, 100], np.int32), np.array([50, 250], np.int32), np.array([1, -1], np.int8))
         assert (
             BedWriter.to_bytes(ivs, seqid=b"NC_000913.3", bed6=False) == b"NC_000913.3\t0\t50\nNC_000913.3\t100\t250\n"
         )
         assert BedWriter.to_bytes(ivs[1], seqid=b"ctg1", bed6=True) == b"ctg1\t100\t250\t.\t0\t-\n"
-        assert BedWriter.intervals_to_bytes(ivs, seqid=b"ctg1") == b"ctg1\t0\t50\nctg1\t100\t250\n"
+        assert BedWriter.to_bytes(ivs, seqid=b"ctg1") == b"ctg1\t0\t50\t.\t0\t+\nctg1\t100\t250\t.\t0\t-\n"
 
         feats = Features.from_list(
             [

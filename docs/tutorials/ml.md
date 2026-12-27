@@ -95,7 +95,8 @@ from baclib.seq.orf import Translator
 from baclib.seq.tokenize import Tokenizer
 
 pipe = GeneFinder(meta=True) | Translator() | Tokenizer(alphabet=Alphabet.AMINO, max_len=512)
-store = pipe.to_store(BioIO.iter_batches("metagenome.fna.gz", Seqs, batch_size=256), "proteins_tok.bacz")
+with pipe.to_store(BioIO.iter_batches("metagenome.fna.gz", Seqs, batch_size=256), "proteins_tok.bacz") as store:
+    print(f"Indexed {len(store)} tokenized proteins")
 ```
 
 === ":lucide-lambda: JAX"

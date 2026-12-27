@@ -337,13 +337,13 @@ class PathogenwatchClient(Client):
         recorder: Any | None = None,
     ) -> None:
         clean_key = (
-            self._to_str(api_key).strip()
+            self.to_str(api_key).strip()
             if api_key is not None
             else (os.environ.get("PW_API_KEY") or os.environ.get("PATHOGENWATCH_API_KEY") or "").strip()
         )
         if not clean_key:
             raise ValueError("A non-empty Pathogenwatch API key is required (pass api_key or set PW_API_KEY).")
-        resolved_url = f"{self._to_str(base_url).rstrip('/').removesuffix('/api')}/api"
+        resolved_url = f"{self.to_str(base_url).rstrip('/').removesuffix('/api')}/api"
 
         super().__init__(
             base_url=resolved_url,
@@ -400,13 +400,13 @@ class PathogenwatchClient(Client):
             [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
             batch.
         """
-        owner_str = self._to_str(owner).strip() if owner is not None else None
+        owner_str = self.to_str(owner).strip() if owner is not None else None
         if organism_id is None:
             oid_str: str | None = None
         elif isinstance(organism_id, int):
             oid_str = str(organism_id)
         else:
-            oid_str = self._to_str(organism_id).strip() or None
+            oid_str = self.to_str(organism_id).strip() or None
 
         list_params: dict[str, str] = {}
         if owner_str:
@@ -469,7 +469,7 @@ class PathogenwatchClient(Client):
             Parsed JSON dictionary from collection details, or `{}` if the payload is not a JSON
             object.
         """
-        res = self.get_json("collections/details", params={"uuid": self._to_str(uuid)})
+        res = self.get_json("collections/details", params={"uuid": self.to_str(uuid)})
         return res if isinstance(res, dict) else {}
 
     def get_collection_genomes(
@@ -498,8 +498,8 @@ class PathogenwatchClient(Client):
         all_records: list[dict[str, Any]] = []
         current_page = page
         prog = ProgressReporter.current()
-        uuid_str = self._to_str(uuid)
-        share_str = self._to_str(share_id) if share_id is not None else None
+        uuid_str = self.to_str(uuid)
+        share_str = self.to_str(share_id) if share_id is not None else None
 
         while True:
             params: dict[str, str] = {"uuid": uuid_str, "page": str(current_page)}
@@ -538,8 +538,8 @@ class PathogenwatchClient(Client):
         Returns:
             Raw CSV payload bytes.
         """
-        m_type = self._to_str(matrix_type)
-        return self.get_bytes(f"downloads/matrix/{m_type}", params={"uuid": self._to_str(uuid)})
+        m_type = self.to_str(matrix_type)
+        return self.get_bytes(f"downloads/matrix/{m_type}", params={"uuid": self.to_str(uuid)})
 
     def download_analysis(
         self,
@@ -571,9 +571,9 @@ class PathogenwatchClient(Client):
             ValueError: If `download_type` is not listed in the collection's available downloads
                 or no genome IDs exist for the collection.
         """
-        uuid_str = self._to_str(uuid)
-        dtype_str = self._to_str(download_type).lower()
-        job_str = self._to_str(job) if job is not None else None
+        uuid_str = self.to_str(uuid)
+        dtype_str = self.to_str(download_type).lower()
+        job_str = self.to_str(job) if job is not None else None
 
         if job_str is None:
             details = self.get_collection(uuid_str)
@@ -603,12 +603,12 @@ class PathogenwatchClient(Client):
         prefix: str | bytes | None = None,
         extra_params: dict[str, str] | None = None,
     ) -> bytes:
-        uuid_str = self._to_str(uuid)
+        uuid_str = self.to_str(uuid)
         if genome_ids is None:
             records = self.get_collection_genomes(uuid_str, all_pages=True)
             g_ids = [str(r["id"]) for r in records if "id" in r]
         else:
-            g_ids = [self._to_str(x) for x in genome_ids]
+            g_ids = [self.to_str(x) for x in genome_ids]
         if not g_ids:
             raise ValueError(f"No genomes found for collection '{uuid_str}'.")
 
@@ -616,7 +616,7 @@ class PathogenwatchClient(Client):
         if extra_params:
             params.update(extra_params)
         if prefix is not None:
-            params["prefix"] = self._to_str(prefix)
+            params["prefix"] = self.to_str(prefix)
 
         return self.post_bytes(
             endpoint,
@@ -700,9 +700,9 @@ class PathogenwatchClient(Client):
                 assert bundle.metadata_csv or bundle.matrix_csv
             ```
         """
-        uuid_str = self._to_str(uuid)
+        uuid_str = self.to_str(uuid)
         uuid_b = self._to_bytes(uuid)
-        m_type_str = self._to_str(matrix_type)
+        m_type_str = self.to_str(matrix_type)
         prog = ProgressReporter.current()
         prog.report(
             0.05,
@@ -724,7 +724,7 @@ class PathogenwatchClient(Client):
             records: list[dict[str, Any]] = stage1[1]
 
         resolved_name_str = (
-            self._to_str(dataset_name)
+            self.to_str(dataset_name)
             if dataset_name is not None
             else (str(details.get("name") or "") or f"Pathogenwatch {uuid_str}")
         )
@@ -743,14 +743,14 @@ class PathogenwatchClient(Client):
             case None:
                 requested_analyses: list[str] = []
             case str() | bytes():
-                clean_a = self._to_str(analysis_types).strip().lower()
+                clean_a = self.to_str(analysis_types).strip().lower()
                 requested_analyses = [clean_a] if clean_a in available_downloads else []
             case _:
                 requested_analyses = list(
                     dict.fromkeys(
                         clean_a
                         for a in analysis_types
-                        if (clean_a := self._to_str(a).strip().lower()) in available_downloads
+                        if (clean_a := self.to_str(a).strip().lower()) in available_downloads
                     )
                 )
 
@@ -814,10 +814,15 @@ class PathogenwatchClient(Client):
                 dist_csv = payload
 
         prog.report(1.0, message=f"Downloaded '{resolved_name_str}'", force=True)
-        if not geno_items and not meta_csv and not dist_csv:
+        if (
+            not geno_items
+            and not meta_csv
+            and not dist_csv
+            and not (with_distances and not strict_distances and fallback_newick)
+        ):
             raise ValueError(f"Collection '{uuid_str}' has no genotype or metadata exports available.")
 
-        detail_record = {"uuid": uuid_str, "name": resolved_name_str, **details}
+        detail_record = {**details, "uuid": uuid_str, "name": resolved_name_str}
         return PathogenwatchCollectionBundle(
             uuid=uuid_b,
             name=resolved_name_str.encode("utf-8"),

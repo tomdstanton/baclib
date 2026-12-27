@@ -10,7 +10,7 @@ use crate::soa::ascii::decimal_digits_usize;
 use crate::soa::buf::{BlBuf, alloc_vec_with, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 use crate::soa::simd::{
-    copy_uppercase_simd, find_byte, find_newline, find_space_or_tab, trimmed_nul_span,
+    copy_uppercase_simd_ptr, find_byte, find_newline, find_space_or_tab, trimmed_nul_span,
 };
 
 #[repr(C)]
@@ -174,27 +174,27 @@ fn count_non_ws_bytes(src: &[u8]) -> (usize, u8) {
 }
 
 #[inline]
-fn copy_seq_slice(src: &[u8], dst: &mut [u8], uppercase: bool) {
+unsafe fn copy_seq_slice_ptr(src: &[u8], dst: *mut u8, uppercase: bool) {
     if uppercase {
-        copy_uppercase_simd(src, dst);
-    } else {
-        dst.copy_from_slice(src);
+        unsafe { copy_uppercase_simd_ptr(src, dst) };
+    } else if !src.is_empty() {
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
     }
 }
 
 #[inline]
-fn copy_strip_sp_tb(mut rem: &[u8], dst: &mut [u8], wp: &mut usize, upper: bool) {
+unsafe fn copy_strip_sp_tb(mut rem: &[u8], dst: *mut u8, wp: &mut usize, upper: bool) {
     while !rem.is_empty() {
         match find_space_or_tab(rem) {
             None => {
                 let sl = rem.len();
-                copy_seq_slice(rem, &mut dst[*wp..*wp + sl], upper);
+                unsafe { copy_seq_slice_ptr(rem, dst.add(*wp), upper) };
                 *wp += sl;
                 break;
             }
             Some(p) => {
                 if p > 0 {
-                    copy_seq_slice(&rem[..p], &mut dst[*wp..*wp + p], upper);
+                    unsafe { copy_seq_slice_ptr(&rem[..p], dst.add(*wp), upper) };
                     *wp += p;
                 }
                 let mut next = p + 1;
@@ -208,18 +208,18 @@ fn copy_strip_sp_tb(mut rem: &[u8], dst: &mut [u8], wp: &mut usize, upper: bool)
 }
 
 #[inline]
-fn copy_strip_cr(mut rem: &[u8], dst: &mut [u8], wp: &mut usize, upper: bool) {
+unsafe fn copy_strip_cr(mut rem: &[u8], dst: *mut u8, wp: &mut usize, upper: bool) {
     while !rem.is_empty() {
         match find_byte(rem, b'\r') {
             None => {
                 let sl = rem.len();
-                copy_seq_slice(rem, &mut dst[*wp..*wp + sl], upper);
+                unsafe { copy_seq_slice_ptr(rem, dst.add(*wp), upper) };
                 *wp += sl;
                 break;
             }
             Some(p) => {
                 if p > 0 {
-                    copy_seq_slice(&rem[..p], &mut dst[*wp..*wp + p], upper);
+                    unsafe { copy_seq_slice_ptr(&rem[..p], dst.add(*wp), upper) };
                     *wp += p;
                 }
                 rem = &rem[p + 1..];
@@ -228,7 +228,7 @@ fn copy_strip_cr(mut rem: &[u8], dst: &mut [u8], wp: &mut usize, upper: bool) {
     }
 }
 
-fn copy_wrapped_fasta(raw_slice: &[u8], dst: &mut [u8], ws_kind: u8, upper: bool) {
+unsafe fn copy_wrapped_fasta(raw_slice: &[u8], dst: *mut u8, ws_kind: u8, upper: bool) {
     let rn = raw_slice.len();
     let mut wp = 0usize;
     let mut cur = 0usize;
@@ -242,7 +242,7 @@ fn copy_wrapped_fasta(raw_slice: &[u8], dst: &mut [u8], ws_kind: u8, upper: bool
                 };
                 let sl = line_end - cur;
                 if sl > 0 {
-                    copy_seq_slice(&raw_slice[cur..line_end], &mut dst[wp..wp + sl], upper);
+                    unsafe { copy_seq_slice_ptr(&raw_slice[cur..line_end], dst.add(wp), upper) };
                     wp += sl;
                 }
                 cur = line_end + 1;
@@ -260,7 +260,7 @@ fn copy_wrapped_fasta(raw_slice: &[u8], dst: &mut [u8], ws_kind: u8, upper: bool
                     line_end
                 };
                 if cur < le {
-                    copy_strip_cr(&raw_slice[cur..le], dst, &mut wp, upper);
+                    unsafe { copy_strip_cr(&raw_slice[cur..le], dst, &mut wp, upper) };
                 }
                 cur = line_end + 1;
             }
@@ -272,7 +272,7 @@ fn copy_wrapped_fasta(raw_slice: &[u8], dst: &mut [u8], ws_kind: u8, upper: bool
                     None => rn,
                 };
                 if cur < line_end {
-                    copy_strip_sp_tb(&raw_slice[cur..line_end], dst, &mut wp, upper);
+                    unsafe { copy_strip_sp_tb(&raw_slice[cur..line_end], dst, &mut wp, upper) };
                 }
                 cur = line_end + 1;
             }
@@ -294,15 +294,16 @@ fn copy_wrapped_fasta(raw_slice: &[u8], dst: &mut [u8], ws_kind: u8, upper: bool
                 if ls < le {
                     let sub = &raw_slice[ls..le];
                     if find_byte(sub, b'\r').is_none() {
-                        copy_strip_sp_tb(sub, dst, &mut wp, upper);
+                        unsafe { copy_strip_sp_tb(sub, dst, &mut wp, upper) };
                     } else {
                         for &b in sub {
                             if !is_fasta_ws(b) {
-                                dst[wp] = if upper && b.wrapping_sub(b'a') < 26 {
+                                let out_b = if upper && b.wrapping_sub(b'a') < 26 {
                                     b & !0x20
                                 } else {
                                     b
                                 };
+                                unsafe { dst.add(wp).write(out_b) };
                                 wp += 1;
                             }
                         }
@@ -468,10 +469,10 @@ pub unsafe extern "C" fn bl_fasta_parse(
                         continue;
                     }
                     let dst_off = *offs_ref.get_unchecked(r) as usize;
-                    let dst = core::slice::from_raw_parts_mut(seqs_ptr.ptr().add(dst_off), ln);
+                    let dst = seqs_ptr.ptr().add(dst_off);
                     let raw_slice = &buf[m.seq_s as usize..m.seq_e as usize];
                     if m.ws_kind == WS_NONE {
-                        copy_seq_slice(raw_slice, dst, upper);
+                        copy_seq_slice_ptr(raw_slice, dst, upper);
                     } else {
                         copy_wrapped_fasta(raw_slice, dst, m.ws_kind, upper);
                     }

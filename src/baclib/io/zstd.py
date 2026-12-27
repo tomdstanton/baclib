@@ -104,7 +104,6 @@ class SeekableZstdFile(BufferedIOBase):
 
     __slots__ = (
         "_closed",
-        "_close_fp",
         "_enc",
         "_fallback",
         "_fp",
@@ -151,7 +150,6 @@ class SeekableZstdFile(BufferedIOBase):
             raise ValueError(f"frame_size must be >= 1024 bytes, got {frame_size}.")
 
         self._closed: bool = False
-        self._close_fp: bool = False
         self._mode: str = norm_mode
         self._pos: int = 0
         self._path: Path | None = None
@@ -226,6 +224,11 @@ class SeekableZstdFile(BufferedIOBase):
     def closed(self) -> bool:
         """Whether this stream has been closed."""
         return self._closed
+
+    @property
+    def path(self) -> Path | None:
+        """Backing filesystem path if opened from a path, else `None`."""
+        return self._path
 
     @property
     def name(self) -> str:
@@ -594,6 +597,26 @@ class SeekableZstdFile(BufferedIOBase):
         if self._mode != "r" and self._fp is not None and hasattr(self._fp, "flush"):
             self._fp.flush()
 
+    def abort(self) -> None:
+        """Abort any active encoder or reader cleanly without emitting a trailing seek table."""
+        if self._closed:
+            return
+        try:
+            if self._enc is not None:
+                enc = self._enc
+                self._enc = None
+                enc.close_raw()
+            if self._rdr is not None:
+                self._rdr.close_raw()
+                self._rdr = None
+            if self._fallback is not None:
+                self._fallback.close()
+                self._fallback = None
+        finally:
+            self._rbuf = b""
+            self._fp = None
+            self._closed = True
+
     def close(self) -> None:
         r"""Finalize any active encoder frame, append the `0x8F92EAB1` seek table, and release resources."""
         if self._closed:
@@ -616,13 +639,8 @@ class SeekableZstdFile(BufferedIOBase):
                 self._fallback = None
         finally:
             self._rbuf = b""
+            self._fp = None
             self._closed = True
-            if self._close_fp and self._fp is not None:
-                fp = self._fp
-                self._fp = None
-                fp.close()
-            else:
-                self._fp = None
 
 
 @final

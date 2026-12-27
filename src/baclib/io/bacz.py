@@ -230,7 +230,7 @@ class BaczReader(BaseReader[View[Any], Batch[Any]]):
         if self._raw_bytes is not None and isinstance(self._handle, BytesIO) and self._handle.tell() == 0:
             return True
         if isinstance(self._handle, SeekableZstdFile) and self._handle.is_seekable_zstd and self._handle.tell() == 0:
-            return self._handle._path is not None
+            return self._handle.path is not None
         return (
             not isinstance(self._handle, (BytesIO, SeekableZstdFile))
             and hasattr(self._handle, "seekable")
@@ -664,10 +664,7 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
         self._pending.clear()
         self._pending_rows = 0
         if self._zstd is not None:
-            if self._zstd._enc is not None:
-                self._zstd._enc.close_raw()
-                self._zstd._enc = None
-            self._zstd._closed = True
+            self._zstd.abort()
             self._zstd = None
         if self._close_raw and self._raw_fp is not None:
             self._raw_fp.close()

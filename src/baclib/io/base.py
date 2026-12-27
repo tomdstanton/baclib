@@ -62,7 +62,7 @@ import importlib
 import mmap
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Buffer, Callable, Iterable, Iterator
+from collections.abc import Buffer, Callable, Iterable, Iterator, Mapping, Sequence
 from compression import bz2, gzip, lzma, zstd
 from enum import StrEnum
 from io import BufferedIOBase, BytesIO, RawIOBase
@@ -73,7 +73,8 @@ from re import IGNORECASE, Pattern
 from re import compile as re_compile
 from re import escape as re_escape
 from stat import S_ISREG
-from typing import IO, Any, ClassVar, Self, TypeIs, cast, get_args, get_origin
+from types import MappingProxyType
+from typing import IO, Any, ClassVar, Literal, Self, TypeIs, cast, get_args, get_origin
 
 from baclib.io.zstd import SeekableZstd, SeekableZstdFile
 from baclib.struct import Batch, View
@@ -299,7 +300,14 @@ class PeekableReader(BufferedIOBase):
         """Return the logical byte position adjusted for unread lookahead buffer bytes."""
         return int(self._raw.tell()) - len(self._buf)
 
-    def _is_seekable_raw(self) -> bool:
+    @property
+    def raw(self) -> IO[bytes] | BufferedIOBase | RawIOBase:
+        """Underlying binary stream wrapped by this lookahead reader."""
+        return self._raw
+
+    @property
+    def is_seekable_raw(self) -> bool:
+        """Whether the underlying wrapped stream supports random-access `seek()`."""
         return bool(hasattr(self._raw, "seekable") and self._raw.seekable())
 
     def peek(self, size: int = 8192) -> bytes:
@@ -317,7 +325,7 @@ class PeekableReader(BufferedIOBase):
             Byte slice of at most `max(size, 1)` bytes.
         """
         target = max(int(size), 1)
-        min_need = target if self._is_seekable_raw() else min(target, 8)
+        min_need = target if self.is_seekable_raw else min(target, 8)
         while len(self._buf) < min_need:
             req = max(target - len(self._buf), 8192)
             read1 = getattr(self._raw, "read1", None)
@@ -349,7 +357,7 @@ class PeekableReader(BufferedIOBase):
             out = bytes(self._buf[:size])
             del self._buf[:size]
             return out
-        if not self._is_seekable_raw():
+        if not self.is_seekable_raw:
             if self._buf:
                 out = bytes(self._buf)
                 self._buf.clear()
@@ -446,6 +454,8 @@ class _BaseIO:
         MAGIC_ZSTD: Leading 4-byte Zstandard frame magic (`b"\x28\xb5\x2f\xfd"`).
     """
 
+    type Compression = Literal["gz", "bz2", "xz", "zst"]
+
     _FORMAT: ClassVar[BioFormat | None] = None
     _EXTENSIONS: ClassVar[tuple[str, ...]] = ()
     _FILE_REGEX: ClassVar[Pattern[str] | None] = None
@@ -489,7 +499,7 @@ class _BaseIO:
         "zst": SeekableZstd.open,
         "zstd": SeekableZstd.open,
     }
-    _COMPRESSION_SUFFIXES: ClassVar[dict[str, str]] = {
+    _COMPRESSION_SUFFIXES: ClassVar[dict[str, Compression]] = {
         "gz": "gz",
         "gzip": "gz",
         "bz2": "bz2",
@@ -560,16 +570,15 @@ class _BaseIO:
         return val.encode("utf-8") if isinstance(val, str) else bytes(val)
 
     @classmethod
-    def normalize_compression(cls, compression: str | None) -> str | None:
-        """Normalize a compression specifier to canonical short form (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or `None`).
+    def normalize_compression(cls, compression: str | None) -> Compression | None:
+        """Normalize a compression specifier to a canonical `_BaseIO.Compression` key or `None`.
 
         Args:
             compression: Compression codec name or suffix (for example `".gzip"`, `"zstd"`,
                 `"none"`, `"plain"`, or `None`).
 
         Returns:
-            Canonical codec key (`"gz"`, `"bz2"`, `"xz"`, `"zst"`), or `None` for uncompressed
-            I/O.
+            Canonical `_BaseIO.Compression` key, or `None` for uncompressed I/O.
 
         Raises:
             ValueError: If `compression` is not a recognized codec name.
@@ -584,7 +593,7 @@ class _BaseIO:
         raise ValueError(f"Unsupported compression codec {compression!r}; expected 'gz', 'bz2', 'xz', or 'zst'.")
 
     @classmethod
-    def strip_compression(cls, name: str | Path) -> tuple[str, str | None]:
+    def strip_compression(cls, name: str | Path) -> tuple[str, Compression | None]:
         r"""Split an optional trailing compression suffix from a path or filename string.
 
         Args:
@@ -592,7 +601,7 @@ class _BaseIO:
 
         Returns:
             Tuple `(stem, codec)` where `stem` has the recognized compression extension removed
-            and `codec` is the canonical key (`"gz"`, `"bz2"`, `"xz"`, `"zst"`) or `None`.
+            and `codec` is a canonical `_BaseIO.Compression` key or `None`.
         """
         s = str(name)
         if "." not in s:
@@ -612,7 +621,7 @@ class _BaseIO:
 
         Args:
             handle: Writable binary output stream.
-            compression: Compression specifier (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or aliases).
+            compression: Supported compression codec name or alias (`_BaseIO.Compression`).
 
         Returns:
             Writable compressed binary stream wrapping `handle`.
@@ -643,14 +652,12 @@ class _BaseIO:
         """Open a writable binary stream for a path, stdout (`"-"`), or existing handle.
 
         When `dest` is a filesystem path and `compression` is `None`, compression is inferred
-        from any trailing `.gz`, `.bz2`, `.xz`, or `.zst` suffix. Explicit `compression` always
-        takes precedence.
+        from any recognized trailing suffix. Explicit `compression` always takes precedence.
 
         Args:
             dest: Destination filesystem path, `"-"` for `sys.stdout.buffer`, or an open
                 writable binary handle.
-            compression: Explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or
-                `None`).
+            compression: Explicit compression codec (`_BaseIO.Compression` or alias), or `None`.
 
         Returns:
             Tuple `(handle, close_on_exit)` indicating the opened writable binary stream and
@@ -673,7 +680,7 @@ class _BaseIO:
         return cast(IO[bytes], dest), False
 
     @classmethod
-    def detect_compression(cls, header: bytes) -> str | None:
+    def detect_compression(cls, header: bytes) -> Compression | None:
         r"""Identify compression codec strictly from leading magic bytes.
 
         Checks [gzip](https://www.gnu.org/software/gzip/) (`b"\x1f\x8b"`),
@@ -685,7 +692,7 @@ class _BaseIO:
             header: Leading byte slice (up to 6 bytes) peeked from a stream or buffer.
 
         Returns:
-            Canonical codec key (`"gz"`, `"zst"`, `"bz2"`, `"xz"`), or `None` if uncompressed.
+            Canonical `_BaseIO.Compression` key, or `None` if uncompressed.
         """
         if header.startswith(cls.MAGIC_GZIP):
             return "gz"
@@ -826,6 +833,16 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         self._stream: Iterator[T] = self._iter_records()
 
     @classmethod
+    def registered_readers(cls) -> Mapping[BioFormat, type[BaseReader[Any, Any]]]:
+        """Return a read-only mapping from `BioFormat` to registered `BaseReader` subclasses."""
+        return MappingProxyType(cls._READER_REGISTRY)
+
+    @classmethod
+    def matches_filename(cls, name: str) -> bool:
+        """Return `True` when `name` matches this reader's registered extension pattern."""
+        return cls._FILE_REGEX is not None and cls._FILE_REGEX.search(name) is not None
+
+    @classmethod
     def sniff(cls, peek: bytes) -> bool:
         r"""Return `True` when `peek` matches this reader's uncompressed leading byte grammar.
 
@@ -838,6 +855,11 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         """
         del peek
         return False
+
+    @classmethod
+    def registered_writers(cls) -> Mapping[BioFormat, type[BaseWriter[Any, Any]]]:
+        """Return a read-only mapping from `BioFormat` to registered `BaseWriter` subclasses."""
+        return MappingProxyType(cls._WRITER_REGISTRY)
 
     @classmethod
     def from_bytes(
@@ -873,8 +895,8 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
             return raw
 
         if isinstance(self._handle, SeekableZstdFile) and self._handle.is_seekable_zstd and self._handle.tell() == 0:
-            if self._handle._path is not None:
-                buf = SeekableZstd.decompress_file(self._handle._path)
+            if self._handle.path is not None:
+                buf = SeekableZstd.decompress_file(self._handle.path)
                 self._handle.seek(self._handle.uncompressed_size)
                 return buf
 
@@ -921,7 +943,12 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
             NotImplementedError: If neither the filename extension nor sniffed header matches
                 this reader's format.
         """
-        return cls(cls._open_path(filepath, mode="rb"), **kwargs)
+        handle = cls._open_path(filepath, mode="rb")
+        try:
+            return cls(handle, **kwargs)
+        except BaseException:
+            handle.close()
+            raise
 
     def __iter__(self) -> Self:
         """Return the stateful iterator object itself."""
@@ -967,6 +994,66 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
                 yield block
         if buf:
             yield bytes(buf)
+
+    @staticmethod
+    def _find_slash_terminator(buf: bytearray | bytes, scan_pos: int = 0) -> tuple[int, int]:
+        r"""Locate the next column-0 `//` terminator line in `buf`.
+
+        Returns `(rec_end_exclusive, next_scan_pos)` where `rec_end_exclusive >= 0` is `nl + 1`
+        after a `\n//` line with only trailing `[ \t\r]`, or `(-1, next_scan_pos)` advancing
+        past interior `\n// <non-ws>` lines while keeping trailing partial `\n//` sequences
+        resumable across chunk boundaries.
+        """
+        pos = max(0, scan_pos)
+        while True:
+            sep = buf.find(b"\n//", pos)
+            if sep < 0:
+                return -1, max(pos, len(buf) - 2)
+            after = sep + 3
+            nl = buf.find(b"\n", after)
+            if nl < 0:
+                return -1, sep
+            if buf[after:nl].strip(b" \t\r") == b"":
+                return nl + 1, nl + 1
+            pos = nl
+
+    @staticmethod
+    def _iter_rechunked[C: Batch[Any]](
+        pull_fn: Callable[[], C | None],
+        batch_size: int,
+        concat_fn: Callable[[Sequence[C]], C],
+        set_rem: Callable[[C | None], None],
+    ) -> Iterator[C]:
+        r"""Re-slice chunked batches from `pull_fn` into exact `batch_size`-record chunks while preserving remainder state."""
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+        target = int(batch_size)
+        acc: list[C] = []
+        acc_n = 0
+        while (batch := pull_fn()) is not None:
+            pos = 0
+            n_b = len(batch)
+            while pos < n_b:
+                need = target - acc_n
+                take = min(need, n_b - pos)
+                sub = batch if (pos == 0 and take == n_b) else batch[pos : pos + take]
+                pos += take
+                if acc_n == 0 and take == target:
+                    out: C | None = sub
+                else:
+                    acc.append(sub)
+                    acc_n += take
+                    out = None if acc_n < target else (acc[0] if len(acc) == 1 else concat_fn(acc))
+                    if out is not None:
+                        acc.clear()
+                        acc_n = 0
+                if out is not None:
+                    if pos < n_b:
+                        set_rem(batch[pos:])
+                    yield out
+                    break
+        if acc:
+            yield acc[0] if len(acc) == 1 else concat_fn(acc)
 
     @abstractmethod
     def _iter_records(self) -> Iterator[T]:
@@ -1066,6 +1153,11 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         self._close_handle = True
 
     @classmethod
+    def registered_writers(cls) -> Mapping[BioFormat, type[BaseWriter[Any, Any]]]:
+        """Return a read-only mapping from `BioFormat` to registered `BaseWriter` subclasses."""
+        return MappingProxyType(cls._WRITER_REGISTRY)
+
+    @classmethod
     def from_bytes(
         cls,
         buf: BytesIO | None = None,
@@ -1102,8 +1194,8 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
 
         Args:
             filepath: Destination file path, `"-"` for stdout, or open writable binary handle.
-            compression: Explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or
-                `None`), overriding any extension-derived codec.
+            compression: Explicit compression codec (`_BaseIO.Compression` or alias), overriding
+                any extension-derived codec.
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:
@@ -1257,10 +1349,9 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
 
         Args:
             filepath: Output file path or `"-"` (stdout). Compression is inferred automatically
-                from `.gz`, `.bz2`, `.xz`, or `.zst` suffix unless overridden.
+                from any recognized compression suffix unless overridden.
             data: Record, `Batch`, or iterable of records or batches to serialize.
-            compression: Explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or
-                `None`).
+            compression: Explicit compression codec (`_BaseIO.Compression` or alias), or `None`.
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:
@@ -1290,8 +1381,7 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
             source: Path to a `.bacz` archive or an already-open
                 [`BatchStore`][baclib.io.store.BatchStore] (borrowed without closing).
             dest: Destination file path, `"-"` (stdout), or open writable binary stream.
-            compression: Explicit compression codec (`"gz"`, `"bz2"`, `"xz"`, `"zst"`, or
-                `None`).
+            compression: Explicit compression codec (`_BaseIO.Compression` or alias), or `None`.
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:

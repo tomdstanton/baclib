@@ -284,13 +284,26 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
             assert [int(p) for p in variants.positions] == [11, 11]
             ```
         """
+        return cls._parse_with_map(raw, seqs=seqs, pass_only=pass_only, default_qual=default_qual, limit=limit)
+
+    @classmethod
+    def _parse_with_map(
+        cls,
+        raw: Buffer,
+        *,
+        seqs: Seqs[Any] | None = None,
+        pass_only: bool = False,
+        default_qual: float = 100.0,
+        limit: int | None = None,
+        contig_map: dict[bytes, int] | None = None,
+    ) -> tuple[Variants, Types.BytesArray]:
         if limit is not None and limit <= 0:
             return Variants.empty(), Types.EMPTY_BYTES
         text = bytes(raw)
         if not text.strip():
             return Variants.empty(), Types.EMPTY_BYTES
 
-        contig_map: dict[bytes, int] = {}
+        contig_map = {} if contig_map is None else contig_map
         contig_names: list[bytes] = []
 
         parsed_rows: list[
@@ -307,10 +320,11 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
                 body = ln[10:].rstrip(b">")
                 for kv in body.split(b","):
                     k, sep, v = kv.partition(b"=")
-                    if sep and k.strip() == b"ID" and v.strip() not in contig_map:
+                    if sep and k.strip() == b"ID":
                         cid = v.strip()
-                        contig_map[cid] = len(contig_names)
-                        contig_names.append(cid)
+                        if cid not in contig_map:
+                            contig_map[cid] = len(contig_map)
+                            contig_names.append(cid)
                 continue
             if ln.startswith(b"#"):
                 continue
@@ -353,7 +367,7 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
             raw_alts = [a.strip().upper() for a in alt_raw.split(b",") if a.strip() and a.strip() != b"."]
             valid_alts = [(a_idx, alt_up) for a_idx, alt_up in enumerate(raw_alts) if alt_up != b"*"]
             if seqs is None and chrom not in contig_map:
-                contig_map[chrom] = len(contig_names)
+                contig_map[chrom] = len(contig_map)
                 contig_names.append(chrom)
             if not valid_alts:
                 continue
@@ -469,21 +483,15 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
         return cls.parse_with_chroms(raw, seqs=seqs, pass_only=pass_only, default_qual=default_qual, limit=limit)[0]
 
     def _iter_records(self) -> Iterator[Variant]:
-        if self._seqs is None:
-            yield from self.parse_bytes(
-                self._read_all_bytes(),
-                seqs=self._seqs,
-                pass_only=self._pass_only,
-                default_qual=self._default_qual,
-            )
-            return
+        contig_map: dict[bytes, int] | None = {} if self._seqs is None else None
         for block in self._iter_line_chunks():
-            yield from self.parse_bytes(
+            yield from self._parse_with_map(
                 block,
                 seqs=self._seqs,
                 pass_only=self._pass_only,
                 default_qual=self._default_qual,
-            )
+                contig_map=contig_map,
+            )[0]
 
     def load(self, limit: int | None = None) -> Variants:
         r"""Load the [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) stream into a contiguous `Variants` batch.

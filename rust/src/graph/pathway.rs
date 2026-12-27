@@ -44,9 +44,12 @@ pub unsafe extern "C" fn bl_dnf_evaluate(
     n_cats: usize,
     active_out_ptr: *mut u8,
 ) {
+    if n_rxns == 0 || active_out_ptr.is_null() {
+        return;
+    }
     let active = unsafe { slice_mut_or_empty(active_out_ptr, n_rxns) };
     active.fill(0);
-    if n_rxns == 0 {
+    if rxn_c_ip_ptr.is_null() {
         return;
     }
     let rxn_c_ip = unsafe { slice_or_empty(rxn_c_ip_ptr, n_rxns + 1) };
@@ -146,9 +149,12 @@ pub unsafe extern "C" fn bl_pathways_completeness(
     main_only: u8,
     out_ptr: *mut f32,
 ) {
+    if n_graphs == 0 || out_ptr.is_null() {
+        return;
+    }
     let out = unsafe { slice_mut_or_empty(out_ptr, n_graphs) };
     out.fill(0.0);
-    if n_graphs == 0 {
+    if node_offsets_ptr.is_null() || edge_indptr_ptr.is_null() {
         return;
     }
     let no = unsafe { slice_or_empty(node_offsets_ptr, n_graphs + 1) };
@@ -231,7 +237,7 @@ pub unsafe extern "C" fn bl_pathways_scope(
     ignore_cofactors: u8,
     out_reach_ptr: *mut u8,
 ) {
-    if n_total_nodes == 0 || out_reach_ptr.is_null() {
+    if n_total_nodes == 0 || out_reach_ptr.is_null() || init_reach_ptr.is_null() {
         return;
     }
     let no = unsafe { slice_or_empty(node_offsets_ptr, n_graphs + 1) };

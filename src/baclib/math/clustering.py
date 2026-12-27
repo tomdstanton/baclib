@@ -345,15 +345,30 @@ class Clusters(RaggedBatch[Cluster]):
         k_t = len(t_sizes)
         k_p = len(p_sizes)
 
-        pairs = (t_comp.astype(np.uint64) << np.uint64(32)) | p_comp.astype(np.uint64)
-        uniq_pairs, mij = np.unique(pairs, return_counts=True)
-        ti = (uniq_pairs >> np.uint64(32)).astype(np.intp)
-        pj = (uniq_pairs & np.uint64(0xFFFFFFFF)).astype(np.intp)
-
-        row_max = np.zeros(k_t, dtype=np.int64)
-        col_max = np.zeros(k_p, dtype=np.int64)
-        np.maximum.at(row_max, ti, mij)
-        np.maximum.at(col_max, pj, mij)
+        if k_t * k_p <= 1_000_000:
+            pair_keys = t_comp * k_p + p_comp
+            counts_1d = np.bincount(pair_keys, minlength=k_t * k_p)
+            mat = counts_1d.reshape(k_t, k_p)
+            row_max = mat.max(axis=1)
+            col_max = mat.max(axis=0)
+            nz = np.flatnonzero(counts_1d)
+            mij = counts_1d[nz]
+            ti, pj = np.divmod(nz, k_p)
+        else:
+            pairs = t_comp.astype(np.uint64) * np.uint64(k_p) + p_comp.astype(np.uint64)
+            uniq_pairs, mij = np.unique(pairs, return_counts=True)
+            ti = (uniq_pairs // np.uint64(k_p)).astype(np.intp)
+            pj = (uniq_pairs % np.uint64(k_p)).astype(np.intp)
+            row_starts = np.empty(len(ti), dtype=np.bool_)
+            row_starts[0] = True
+            row_starts[1:] = ti[1:] != ti[:-1]
+            row_max = np.maximum.reduceat(mij, np.flatnonzero(row_starts))
+            p_ord = np.argsort(pj)
+            pj_s = pj[p_ord]
+            col_starts = np.empty(len(pj_s), dtype=np.bool_)
+            col_starts[0] = True
+            col_starts[1:] = pj_s[1:] != pj_s[:-1]
+            col_max = np.maximum.reduceat(mij[p_ord], np.flatnonzero(col_starts))
 
         split_err = int(n - int(np.sum(row_max)))
         join_err = int(n - int(np.sum(col_max)))
@@ -498,65 +513,30 @@ class Clusters(RaggedBatch[Cluster]):
         if m == 0:
             return PartitionComparisons.empty()
 
-        n_items = np.empty(m, dtype=np.uint32)
-        n_true = np.empty(m, dtype=np.uint32)
-        n_pred = np.empty(m, dtype=np.uint32)
-        split_errors = np.empty(m, dtype=np.uint32)
-        join_errors = np.empty(m, dtype=np.uint32)
-        split_joins = np.empty(m, dtype=np.uint32)
-        van_dongen_fracs = np.empty(m, dtype=np.float64)
-        normalized_split_joins = np.empty(m, dtype=np.float64)
-        purities = np.empty(m, dtype=np.float64)
-        inverse_purities = np.empty(m, dtype=np.float64)
-        bcubed_precisions = np.empty(m, dtype=np.float64)
-        bcubed_recalls = np.empty(m, dtype=np.float64)
-        bcubed_f1s = np.empty(m, dtype=np.float64)
-        homogeneities = np.empty(m, dtype=np.float64)
-        completenesses = np.empty(m, dtype=np.float64)
-        v_measures = np.empty(m, dtype=np.float64)
-        aris = np.empty(m, dtype=np.float64)
-        fmis = np.empty(m, dtype=np.float64)
-
-        for i in range(m):
-            row = cls._compare_pair_arrays(t_2d[i], p_2d[i], unassigned_as_singletons=unassigned_as_singletons)
-            n_items[i] = row[0]
-            n_true[i] = row[1]
-            n_pred[i] = row[2]
-            split_errors[i] = row[3]
-            join_errors[i] = row[4]
-            split_joins[i] = row[5]
-            van_dongen_fracs[i] = row[6]
-            normalized_split_joins[i] = row[7]
-            purities[i] = row[8]
-            inverse_purities[i] = row[9]
-            bcubed_precisions[i] = row[10]
-            bcubed_recalls[i] = row[11]
-            bcubed_f1s[i] = row[12]
-            homogeneities[i] = row[13]
-            completenesses[i] = row[14]
-            v_measures[i] = row[15]
-            aris[i] = row[16]
-            fmis[i] = row[17]
-
+        rows = [
+            cls._compare_pair_arrays(t_2d[i], p_2d[i], unassigned_as_singletons=unassigned_as_singletons)
+            for i in range(m)
+        ]
+        cols = tuple(zip(*rows, strict=True))
         return PartitionComparisons(
-            n_items=n_items,
-            n_true=n_true,
-            n_pred=n_pred,
-            split_errors=split_errors,
-            join_errors=join_errors,
-            split_joins=split_joins,
-            van_dongen_fracs=van_dongen_fracs,
-            normalized_split_joins=normalized_split_joins,
-            purities=purities,
-            inverse_purities=inverse_purities,
-            bcubed_precisions=bcubed_precisions,
-            bcubed_recalls=bcubed_recalls,
-            bcubed_f1s=bcubed_f1s,
-            homogeneities=homogeneities,
-            completenesses=completenesses,
-            v_measures=v_measures,
-            aris=aris,
-            fmis=fmis,
+            n_items=np.array(cols[0], dtype=np.uint32),
+            n_true=np.array(cols[1], dtype=np.uint32),
+            n_pred=np.array(cols[2], dtype=np.uint32),
+            split_errors=np.array(cols[3], dtype=np.uint32),
+            join_errors=np.array(cols[4], dtype=np.uint32),
+            split_joins=np.array(cols[5], dtype=np.uint32),
+            van_dongen_fracs=np.array(cols[6], dtype=np.float64),
+            normalized_split_joins=np.array(cols[7], dtype=np.float64),
+            purities=np.array(cols[8], dtype=np.float64),
+            inverse_purities=np.array(cols[9], dtype=np.float64),
+            bcubed_precisions=np.array(cols[10], dtype=np.float64),
+            bcubed_recalls=np.array(cols[11], dtype=np.float64),
+            bcubed_f1s=np.array(cols[12], dtype=np.float64),
+            homogeneities=np.array(cols[13], dtype=np.float64),
+            completenesses=np.array(cols[14], dtype=np.float64),
+            v_measures=np.array(cols[15], dtype=np.float64),
+            aris=np.array(cols[16], dtype=np.float64),
+            fmis=np.array(cols[17], dtype=np.float64),
         )
 
     def compare(

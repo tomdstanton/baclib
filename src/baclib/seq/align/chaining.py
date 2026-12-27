@@ -304,6 +304,22 @@ class Chainer(Tool[Anchors, Chains]):
     max_skip: int = 25
     mask_level: float = 0.5
 
+    def __post_init__(self) -> None:
+        if self.min_cnt < 1:
+            raise ValueError(f"min_cnt must be >= 1; got {self.min_cnt}.")
+        if self.min_score < 0:
+            raise ValueError(f"min_score must be >= 0; got {self.min_score}.")
+        if self.max_dist_x < 1:
+            raise ValueError(f"max_dist_x must be >= 1; got {self.max_dist_x}.")
+        if self.max_dist_y < 1:
+            raise ValueError(f"max_dist_y must be >= 1; got {self.max_dist_y}.")
+        if self.max_band < 0:
+            raise ValueError(f"max_band must be >= 0; got {self.max_band}.")
+        if self.max_skip < 1:
+            raise ValueError(f"max_skip must be >= 1; got {self.max_skip}.")
+        if not (0.0 <= float(self.mask_level) <= 1.0):
+            raise ValueError(f"mask_level must be in [0.0, 1.0]; got {self.mask_level}.")
+
     def __call__(
         self,
         anchors: Anchors,

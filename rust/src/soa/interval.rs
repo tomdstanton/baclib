@@ -412,8 +412,16 @@ pub unsafe extern "C" fn bl_intervals_select_non_overlapping(
     let mut kept: Vec<i32> = Vec::new();
     let mut proper: Vec<SchedIv> = Vec::with_capacity(n);
 
-    let has_ambig_strand =
-        sa && (0..n).any(|i| ends[i] > starts[i] && scores[i] > 0.0 && strands[i] == 0);
+    let mut ambig_cids: Vec<i32> = Vec::new();
+    if sa {
+        for i in 0..n {
+            if ends[i] > starts[i] && scores[i] > 0.0 && strands[i] == 0 {
+                ambig_cids.push(seq_ids.map_or(0, |c| c[i]));
+            }
+        }
+        ambig_cids.sort_unstable();
+        ambig_cids.dedup();
+    }
 
     for i in 0..n {
         let s = starts[i];
@@ -427,8 +435,10 @@ pub unsafe extern "C" fn bl_intervals_select_non_overlapping(
             kept.push(i as i32);
             continue;
         }
-        let cid = i64::from(seq_ids.map_or(0, |c| c[i]));
-        let st_bucket = if sa && !has_ambig_strand {
+        let cid_i32 = seq_ids.map_or(0, |c| c[i]);
+        let cid = i64::from(cid_i32);
+        let contig_ambig = !ambig_cids.is_empty() && ambig_cids.binary_search(&cid_i32).is_ok();
+        let st_bucket = if sa && !contig_ambig {
             i64::from(if strands[i] < 0 { -1i8 } else { 1i8 })
         } else {
             0i64

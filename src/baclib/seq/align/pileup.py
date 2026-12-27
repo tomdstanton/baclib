@@ -11,7 +11,7 @@ The [Rust](https://www.rust-lang.org/) builder walks
 [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) alignments with
 paired-end overlap reconciliation via `pair_ids`, alignment and
 [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) base-quality filtering (`min_mapq`,
-`min_baseq`, `min_pident`, `edge_trim`), and parsimony indel left-alignment (Tan et al., 2015).
+`min_baseq`, `min_fident`, `edge_trim`), and parsimony indel left-alignment (Tan et al., 2015).
 Strand-separated counts and quality sums across target coordinates (for example on NC_000913.3)
 support allele-frequency and [Shannon entropy](https://en.wikipedia.org/wiki/Entropy_(information_theory))
 analysis, quality-weighted majority-vote consensus
@@ -460,8 +460,13 @@ class Pileups(RaggedBatch[Pileup]):
         new_t = np.repeat(np.arange(len(indices), dtype=np.uint32)[nz], cnts_nz)
         return self.indels[flat_i.astype(np.int32)].replace(target_indices=new_t)
 
+    @property
+    def n_syms(self) -> int:
+        r"""Alphabet symbol width $K$ (second dimension of `counts_fwd`)."""
+        return int(self.counts_fwd.shape[1]) if self.counts_fwd.ndim == 2 else 4
+
     def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
-        n_syms = int(self.counts_fwd.shape[1]) if self.counts_fwd.ndim == 2 else 4
+        n_syms = self.n_syms
         if isinstance(item, slice) and item.step in (None, 1):
             start, stop, _ = item.indices(len(self))
             if stop <= start:
@@ -507,10 +512,18 @@ class Pileups(RaggedBatch[Pileup]):
         Returns:
             Single concatenated [`Pileups`][baclib.seq.align.pileup.Pileups] batch containing all
             targets and shifted `indels` in order.
+
+        Raises:
+            ValueError: If non-empty input batches have mismatched alphabet widths `n_syms`.
         """
-        batches_list = [b for b in batches if len(b) > 0]
+        all_b = list(batches)
+        batches_list = [b for b in all_b if len(b) > 0]
         if not batches_list:
-            return cls.empty()
+            return cls.empty(all_b[0].n_syms) if all_b else cls.empty()
+        first_k = batches_list[0].n_syms
+        for b in batches_list[1:]:
+            if b.n_syms != first_k:
+                raise ValueError(f"Cannot concatenate Pileups with mismatched symbol widths: {first_k} vs {b.n_syms}.")
         if len(batches_list) == 1:
             return batches_list[0]
         all_lengths = np.concatenate([b.lengths for b in batches_list]).astype(np.int32, copy=False)
@@ -610,7 +623,7 @@ class Pileups(RaggedBatch[Pileup]):
         alphabet: Alphabet = Alphabet.DNA,
         min_mapq: int = 0,
         min_baseq: int = 13,
-        min_pident: float = 0.0,
+        min_fident: float = 0.0,
         edge_trim: int = 0,
         default_qual: int = 30,
     ) -> Self:
@@ -619,7 +632,7 @@ class Pileups(RaggedBatch[Pileup]):
         Walks every [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
         alignment in parallel in [Rust](https://www.rust-lang.org/) ($O\!\left(\sum_j L_j\right)$),
         reverse-complementing negative-strand query slices, filtering alignments by `min_mapq` and
-        `min_pident`, masking `edge_trim` bases at both query termini, filtering bases below
+        `min_fident`, masking `edge_trim` bases at both query termini, filtering bases below
         `min_baseq`, reconciling overlapping mates sharing a `pair_id` (keeping the higher-quality
         base call), and left-aligning insertions and deletions (Tan et al., 2015). When `queries` is
         a [`Reads`][baclib.seq.reads.Reads] batch, per-base
@@ -646,7 +659,7 @@ class Pileups(RaggedBatch[Pileup]):
                 pileup symbol columns and complement mapping.
             min_mapq: Minimum alignment `mapq` required to enter the pileup.
             min_baseq: Minimum Phred base quality required to count a residue observation.
-            min_pident: Minimum alignment identity fraction in [0, 1] required per alignment.
+            min_fident: Minimum alignment identity fraction in [0, 1] required per alignment.
             edge_trim: Number of bases excluded from both $5'$ and $3'$ ends of each aligned read.
             default_qual: Uniform Phred quality assigned when `queries` does not store `quals`.
 
@@ -655,8 +668,9 @@ class Pileups(RaggedBatch[Pileup]):
             target-sorted, left-normalized [`Indels`][baclib.seq.align.pileup.Indels].
 
         Raises:
-            ValueError: If index, `pair_ids`, or `mapq` lengths mismatch `len(cigars)`, indices are
-                out of bounds, or reverse-strand alignments use a non-complementable alphabet.
+            ValueError: If `min_fident` lies outside [0, 1], index, `pair_ids`, or `mapq` lengths
+                mismatch `len(cigars)`, indices are out of bounds, or reverse-strand alignments use
+                a non-complementable alphabet.
 
         References:
             - Tan, A., Abecasis, G. R., & Kang, H. M. (2015). Unified representation of genetic
@@ -682,6 +696,8 @@ class Pileups(RaggedBatch[Pileup]):
             assert int(pile.depths[0]) == 1  # overlapping mates share pair_id=7 -> counted once
             ```
         """
+        if not (0.0 <= float(min_fident) <= 1.0):
+            raise ValueError(f"min_fident must be in [0.0, 1.0], got {min_fident}.")
         n_t = len(targets)
         k = len(alphabet.symbols)
         if n_t == 0:
@@ -706,7 +722,7 @@ class Pileups(RaggedBatch[Pileup]):
             alphabet,
             min_mapq,
             min_baseq,
-            min_pident,
+            float(min_fident),
             edge_trim,
             default_qual,
             cls,
@@ -715,7 +731,7 @@ class Pileups(RaggedBatch[Pileup]):
 
     def interval_coverage(
         self,
-        intervals: Intervals | None = None,
+        intervals: Intervals | LocusBase | None = None,
         *,
         target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
         min_depth: float = 1.0,
@@ -728,10 +744,10 @@ class Pileups(RaggedBatch[Pileup]):
         compute mean depth, coverage breadth meeting $d_{\min}$ in [0, 1], and minimum depth.
 
         Args:
-            intervals: Query [`Intervals`][baclib.interval.Intervals]; spans full targets when
-                `None`.
-            target_indices: Target sequence index per interval; uses all targets when `intervals`
-                is `None`, or 0 for every interval otherwise when `None`.
+            intervals: Query [`Intervals`][baclib.interval.Intervals] or
+                [`LocusBase`][baclib.interval.LocusBase] batch; spans full targets when `None`.
+            target_indices: Target sequence index per interval; uses `intervals.locus_seq_indices`
+                for an indexed `LocusBase`, all targets when `intervals` is `None`, or 0 otherwise.
             min_depth: Minimum depth threshold $d_{\min}$ used to evaluate coverage breadth.
             include_deletions: If `True`, include spanning deletions (`del_fwd + del_rev`) in the
                 effective position depth; if `False`, count only base calls.
@@ -770,11 +786,16 @@ class Pileups(RaggedBatch[Pileup]):
                 strands=np.full(n_t, int(Strand.FORWARD), dtype=np.int8),
             )
         else:
-            ivs = intervals
-            if target_indices is None:
+            if isinstance(intervals, LocusBase):
+                ivs = intervals.intervals
+                eff_t = intervals.locus_seq_indices if target_indices is None else target_indices
+            else:
+                ivs = intervals
+                eff_t = target_indices
+            if eff_t is None:
                 iv_t = np.zeros(len(ivs), dtype=np.uint32)
             else:
-                raw_t = np.ascontiguousarray(target_indices).ravel()
+                raw_t = np.ascontiguousarray(eff_t).ravel()
                 if len(raw_t) != len(ivs):
                     raise ValueError(f"target_indices length ({len(raw_t)}) must match len(intervals) ({len(ivs)}).")
                 if len(raw_t) > 0 and np.any(raw_t < 0):
@@ -823,7 +844,8 @@ class Pileups(RaggedBatch[Pileup]):
             per-target mean base-call depths.
 
         Raises:
-            ValueError: If `len(targets) != len(self)`.
+            ValueError: If `len(targets) != len(self)` or `targets.lengths` differs from
+                `self.lengths`.
 
         Examples:
             Polish a 4 bp reference sequence where positions below `min_depth` keep the reference
@@ -848,22 +870,36 @@ class Pileups(RaggedBatch[Pileup]):
             raise ValueError(f"len(targets) ({len(targets)}) must match len(pileups) ({n_t}).")
         if n_t == 0:
             return Seqs.empty(), np.empty(0, dtype=np.float32)
-        s, e = self.active_bounds
-        if s >= e:
-            return Seqs(targets.ids, targets.seqs, targets.offsets, targets.lengths), np.zeros(n_t, dtype=np.float32)
+        if not np.array_equal(targets.lengths, self.lengths):
+            raise ValueError("targets.lengths must match pileups.lengths.")
+        out_offs = self.lengths_to_offsets(self.lengths)
+        total_len = int(out_offs[-1] + self.lengths[-1])
+        if total_len == 0:
+            return Seqs(targets.ids, Types.EMPTY_U8, out_offs, self.lengths), np.zeros(n_t, dtype=np.float32)
 
-        cf = self.counts_fwd[s:e]
-        cr = self.counts_rev[s:e]
+        s, e = self.active_bounds
+        if e - s != total_len or not np.array_equal(self.offsets - s, out_offs):
+            idx_all = np.arange(n_t, dtype=np.int32)
+            cf = Native.ragged_gather(self.counts_fwd, self.offsets, out_offs, self.lengths, idx_all, total_len)
+            cr = Native.ragged_gather(self.counts_rev, self.offsets, out_offs, self.lengths, idx_all, total_len)
+            qs = Native.ragged_gather(self.qual_sums, self.offsets, out_offs, self.lengths, idx_all, total_len)
+        else:
+            cf = self.counts_fwd[s:e]
+            cr = self.counts_rev[s:e]
+            qs = self.qual_sums[s:e]
         tot_sym = cf + cr
         col_depth = np.add.reduce(tot_sym, axis=1, dtype=np.uint32)
-        qs = self.qual_sums[s:e]
         best_sym = np.argmax(qs.astype(np.uint64) * np.uint64(1024) + tot_sym.astype(np.uint64), axis=1)
         called_bytes = alphabet.symbols[best_sym]
 
         t_s, t_e = targets.active_bounds
-        ref_slice = targets.seqs[t_s:t_e]
+        if t_e - t_s != total_len or not np.array_equal(targets.offsets - t_s, out_offs):
+            ref_slice = Native.ragged_gather(
+                targets.seqs, targets.offsets, out_offs, targets.lengths, np.arange(n_t, dtype=np.int32), total_len
+            )
+        else:
+            ref_slice = targets.seqs[t_s:t_e]
         out_seqs = np.where(col_depth >= np.uint32(max(1, int(min_depth))), called_bytes, ref_slice).astype(np.uint8)
-        out_offs = self.lengths_to_offsets(self.lengths)
         mean_d = Native.ragged_reduce_f64(col_depth.astype(np.float64)[:, None], out_offs, self.lengths, 0)[
             :, 0
         ].astype(np.float32)

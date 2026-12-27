@@ -135,12 +135,16 @@ class SubstitutionMatrix(Struct, eq=False):
     DNA: ClassVar[SubstitutionMatrix]
 
     def __post_init__(self) -> None:
-        r"""Populate and lock the $256 \times 256$ ASCII lookup table directly from `self.alphabet`."""
+        r"""Validate Karlin-Altschul parameters and populate the read-only $256 \times 256$ ASCII lookup table."""
         n_syms = len(self.alphabet)
         if self.scores.shape != (n_syms, n_syms):
             raise ValueError(
                 f"SubstitutionMatrix.scores shape {self.scores.shape} must match alphabet size ({n_syms}, {n_syms})."
             )
+        if not (math.isfinite(self.lambda_) and float(self.lambda_) > 0.0):
+            raise ValueError(f"SubstitutionMatrix.lambda_ must be finite and > 0.0, got {self.lambda_}.")
+        if not (math.isfinite(self.k) and float(self.k) > 0.0):
+            raise ValueError(f"SubstitutionMatrix.k must be finite and > 0.0, got {self.k}.")
         lut = np.full((256, 256), self.default_score, dtype=np.int8)
         bins = self.alphabet.kmer_lut
         valid = np.flatnonzero(bins < n_syms)
@@ -619,6 +623,10 @@ class SubstitutionMatrix(Struct, eq=False):
         Returns:
             Two-tuple `(best_scores, best_diagonals)` aligned with the input pairs.
 
+        Raises:
+            ValueError: If `query_indices`, `target_indices`, and `diagonals` do not have equal
+                lengths or if any index falls outside `[0, len(queries))` or `[0, len(targets))`.
+
         Examples:
             Refine an off-by-1 diagonal offset back onto the true ungapped match diagonal:
 
@@ -637,12 +645,12 @@ class SubstitutionMatrix(Struct, eq=False):
             assert int(sc[0]) == 40
             ```
         """
-        n = len(query_indices)
-        if n == 0:
-            return Types.EMPTY_I32, Types.EMPTY_I32
-        q_idx = np.ascontiguousarray(query_indices, dtype=np.uint32).ravel()
-        t_idx = np.ascontiguousarray(target_indices, dtype=np.uint32).ravel()
         diags = np.ascontiguousarray(diagonals, dtype=np.int32).ravel()
+        q_idx, t_idx = self.validate_pairs(
+            query_indices, target_indices, len(queries), len(targets), expected_len=len(diags)
+        )
+        if len(diags) == 0:
+            return Types.EMPTY_I32, Types.EMPTY_I32
         return NativeAlign.score_diagonals(queries, targets, q_idx, t_idx, diags, int(window), int(min_span), self.lut)
 
     def _resolve_cigar_inputs(

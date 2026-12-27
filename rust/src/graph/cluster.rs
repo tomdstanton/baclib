@@ -394,3 +394,48 @@ pub unsafe extern "C" fn bl_graphs_batch_modularity(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modularity_handles_uncompacted_arbitrary_i32_labels() {
+        // Path graph 0-1-2-3 with two communities {0, 1} and {2, 3}.
+        let no = [0u32, 4];
+        let ip = [0u32, 1, 3, 5, 6];
+        let tg = [1u32, 0, 2, 1, 3, 2];
+        let et = [0u32; 6];
+
+        let eval = |labels: &[i32]| -> f64 {
+            let mut score = [0.0f64; 1];
+            unsafe {
+                bl_graphs_batch_modularity(
+                    no.as_ptr(),
+                    1,
+                    ip.as_ptr(),
+                    ip.len(),
+                    tg.as_ptr(),
+                    et.as_ptr(),
+                    tg.len(),
+                    labels.as_ptr(),
+                    labels.len(),
+                    1.0,
+                    OBJ_MODULARITY,
+                    -1,
+                    0,
+                    score.as_mut_ptr(),
+                );
+            }
+            score[0]
+        };
+
+        let q_compact = eval(&[0, 0, 1, 1]);
+        let q_uncompacted = eval(&[10, 10, -5, -5]);
+        let q_extreme = eval(&[-1_000_000_000, -1_000_000_000, 2_000_000_000, 2_000_000_000]);
+
+        assert!((q_compact - (1.0 / 6.0)).abs() < 1e-12);
+        assert!((q_uncompacted - q_compact).abs() < 1e-12);
+        assert!((q_extreme - q_compact).abs() < 1e-12);
+    }
+}

@@ -64,7 +64,7 @@ import numpy as np
 
 from baclib._native.io import NativeIO
 from baclib.io.base import BaseReader, BioFormat
-from baclib.seq.genome import AnnotatedSeq, AnnotatedSeqs
+from baclib.seq.annotated import AnnotatedSeq, AnnotatedSeqs
 
 
 class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
@@ -90,7 +90,7 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
 
     Note:
         GenBank I/O is intentionally read-only. To write annotated replicons to disk, serialize
-        [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] with
+        [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] with
         [`GffWriter`][baclib.io.gff.GffWriter].
 
     Examples:
@@ -157,22 +157,6 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         s = peek.lstrip(b" \t\r\n")
         return s.startswith((b"LOCUS ", b"LOCUS\t")) or b"\nLOCUS " in peek[:2048]
 
-    @staticmethod
-    def _find_record_end(buf: bytearray | bytes, search_from: int = 0) -> tuple[int, int]:
-        r"""Locate the next column-0 `//` record terminator in `buf`, returning `(rec_end, next_pos)` or `(-1, -1)`."""
-        pos = search_from
-        while True:
-            slash = buf.find(b"\n//", pos)
-            if slash < 0:
-                return -1, -1
-            after = slash + 3
-            nl = buf.find(b"\n", after)
-            if nl < 0:
-                return -1, -1
-            if buf[after:nl].strip(b"\r ") == b"":
-                return slash, nl + 1
-            pos = after
-
     @classmethod
     def parse_bytes(
         cls,
@@ -190,7 +174,7 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
             limit: Maximum number of GenBank records to parse (`None` parses all records).
 
         Returns:
-            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch with 0-based
+            Contiguous [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch with 0-based
             half-open feature intervals.
 
         Raises:
@@ -222,7 +206,7 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         unpacked = NativeIO.genbank_parse(u8, bool(uppercase), int(limit) if limit is not None else 0)
         if unpacked[0] == 1:
             raise ValueError("GenBankReader supports nucleotide records only; got protein ('aa') LOCUS.")
-        return AnnotatedSeqs._from_unpacked(unpacked)
+        return AnnotatedSeqs.from_unpacked(unpacked)
 
     def _iter_records(self) -> Iterator[AnnotatedSeq]:
         r"""Stream `AnnotatedSeq` records across chunk boundaries in linear time."""
@@ -231,12 +215,11 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         while chunk := self._handle.read(self._chunk_size):
             buf.extend(chunk)
             while True:
-                rec_end, next_pos = self._find_record_end(buf, scan_pos)
+                rec_end, scan_pos = self._find_slash_terminator(buf, scan_pos)
                 if rec_end < 0:
-                    scan_pos = max(0, len(buf) - 64)
                     break
                 raw_rec = bytes(buf[:rec_end])
-                del buf[:next_pos]
+                del buf[:rec_end]
                 scan_pos = 0
                 batch = self.parse_bytes(raw_rec, uppercase=self._uppercase, limit=1)
                 if len(batch) > 0:
@@ -256,7 +239,7 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
                 records in a single [Rust](https://www.rust-lang.org/) pass when unread).
 
         Returns:
-            Contiguous [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
+            Contiguous [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch.
 
         Raises:
             ValueError: If any record declares a protein (aa) `LOCUS` line.

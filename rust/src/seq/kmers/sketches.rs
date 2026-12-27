@@ -141,15 +141,17 @@ unsafe fn qual_slice_for<'a>(seqs: &BlSeqsView, quals: &'a [u8], i: usize) -> Op
     }
 }
 
-/// Detect the first abundance valley separating singleton sequencing errors from the genomic coverage mode.
+/// Detect the first abundance valley separating singleton sequencing errors from the genomic coverage mode,
+/// returning `(effective_min_count, solid_distinct)`.
 ///
-/// Falls back to 1 when fewer than 32 distinct hashes exist, when no singleton error spike is present,
-/// or when no secondary mode carries at least 25% of weighted k-mer occurrences (protecting 1x assemblies).
-fn detect_abundance_valley(counts: &[u32]) -> u32 {
+/// Falls back to `effective_min_count = 1` when fewer than 32 distinct hashes exist, when no singleton error
+/// spike is present, or when no secondary mode carries at least 25% of weighted k-mer occurrences (protecting
+/// 1x assemblies).
+fn detect_abundance_valley(counts: &[u32]) -> (u32, usize) {
     const MAX_C: usize = 256;
     let m = counts.len();
     if m < 32 {
-        return 1;
+        return (1, 0);
     }
     let mut hist = [0usize; MAX_C + 1];
     let mut total_occ = 0u64;
@@ -158,7 +160,7 @@ fn detect_abundance_valley(counts: &[u32]) -> u32 {
         total_occ += u64::from(c);
     }
     if hist[1] <= hist[2] || total_occ == 0 {
-        return 1;
+        return (1, m);
     }
     let mut smooth = [0usize; MAX_C];
     smooth[1] = hist[1].saturating_mul(2).saturating_add(hist[2]);
@@ -178,7 +180,7 @@ fn detect_abundance_valley(counts: &[u32]) -> u32 {
         }
     }
     if peak_c <= 2 || peak_sm == 0 {
-        return 1;
+        return (1, hist[2..].iter().sum());
     }
     let mut valley_c = 2usize;
     let mut valley_sm = smooth[2];
@@ -199,9 +201,9 @@ fn detect_abundance_valley(counts: &[u32]) -> u32 {
         && solid_distinct >= 16
         && solid_occ.saturating_mul(4) >= total_occ
     {
-        valley_c as u32
+        (valley_c as u32, solid_distinct)
     } else {
-        1
+        (1, solid_distinct)
     }
 }
 
@@ -255,41 +257,65 @@ fn merge_rle_parts(parts: Vec<Vec<(u64, u32)>>) -> (Vec<u64>, Vec<u32>) {
     (out_h, out_c)
 }
 
-fn filter_counted(hashes: Vec<u64>, counts: Vec<u32>, min_count: u32) -> Vec<u64> {
+fn filter_counted(hashes: Vec<u64>, counts: Vec<u32>, min_count: u32) -> (Vec<u64>, usize) {
     if hashes.is_empty() {
-        return hashes;
+        return (hashes, 0);
     }
-    let eff_min = if min_count == 0 {
+    let (eff_min, solid_distinct) = if min_count == 0 {
         detect_abundance_valley(&counts)
     } else {
-        min_count
+        (min_count, usize::MAX)
     };
     if eff_min <= 1 {
-        return hashes;
+        let sd = if min_count == 0 {
+            solid_distinct
+        } else {
+            hashes.len()
+        };
+        return (hashes, sd);
     }
-    hashes
+    let kept: Vec<u64> = hashes
         .into_iter()
         .zip(counts)
         .filter_map(|(h, c)| (c >= eff_min).then_some(h))
-        .collect()
+        .collect();
+    let sd = if min_count == 0 {
+        solid_distinct
+    } else {
+        kept.len()
+    };
+    (kept, sd)
 }
 
-fn filter_rle_single(rle: Vec<(u64, u32)>, min_count: u32) -> Vec<u64> {
+fn filter_rle_single(rle: Vec<(u64, u32)>, min_count: u32) -> (Vec<u64>, usize) {
     if rle.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    let counts: Vec<u32> = rle.iter().map(|&(_, c)| c).collect();
-    let eff_min = if min_count == 0 {
+    let (eff_min, solid_distinct) = if min_count == 0 {
+        let counts: Vec<u32> = rle.iter().map(|&(_, c)| c).collect();
         detect_abundance_valley(&counts)
     } else {
-        min_count
+        (min_count, usize::MAX)
     };
     if eff_min <= 1 {
-        return rle.into_iter().map(|(h, _)| h).collect();
+        let kept: Vec<u64> = rle.into_iter().map(|(h, _)| h).collect();
+        let sd = if min_count == 0 {
+            solid_distinct
+        } else {
+            kept.len()
+        };
+        return (kept, sd);
     }
-    rle.into_iter()
+    let kept: Vec<u64> = rle
+        .into_iter()
         .filter_map(|(h, c)| (c >= eff_min).then_some(h))
-        .collect()
+        .collect();
+    let sd = if min_count == 0 {
+        solid_distinct
+    } else {
+        kept.len()
+    };
+    (kept, sd)
 }
 
 #[inline]
@@ -375,7 +401,7 @@ fn sketch_records_frac_counted(
         });
     }
     let rle = rle_hashes(&mut local);
-    filter_rle_single(rle, min_count)
+    filter_rle_single(rle, min_count).0
 }
 
 fn sketch_records_minhash_counted(
@@ -409,8 +435,9 @@ fn sketch_records_minhash_counted(
             });
         }
         let rle = rle_hashes(&mut local);
-        let mut solid = filter_rle_single(rle, min_count);
-        if solid.len() >= s_max || bound == u64::MAX {
+        let (mut solid, solid_distinct) = filter_rle_single(rle, min_count);
+        let need_auto_widen = min_count == 0 && solid_distinct < 16;
+        if bound == u64::MAX || (!need_auto_widen && solid.len() >= s_max) {
             solid.truncate(s_max);
             return solid;
         }
@@ -446,7 +473,8 @@ pub unsafe extern "C" fn bl_sketch_fracminhash(
     }
     let n_seqs = seqs.n_seqs;
     if n_seqs == 0 || k == 0 {
-        unsafe { *out = BlSketchesResult::empty(n_groups) };
+        let n_out = if n_groups >= 1 { n_groups } else { n_seqs };
+        unsafe { *out = BlSketchesResult::empty(n_out) };
         return;
     }
 
@@ -558,7 +586,7 @@ pub unsafe extern "C" fn bl_sketch_fracminhash(
                 rle_hashes(&mut local)
             });
             let (h_all, c_all) = merge_rle_parts(parts);
-            let solid = filter_counted(h_all, c_all, min_count);
+            let (solid, _) = filter_counted(h_all, c_all, min_count);
             unsafe { *out = BlSketchesResult::from_single(solid) };
         }
         return;
@@ -588,7 +616,7 @@ pub unsafe extern "C" fn bl_sketch_fracminhash(
                 blk.extend_from_slice(&scratch);
             } else {
                 let rle = rle_hashes(&mut scratch);
-                let solid = filter_rle_single(rle, min_count);
+                let (solid, _) = filter_rle_single(rle, min_count);
                 tile_lens.push(solid.len() as i32);
                 blk.extend_from_slice(&solid);
             }
@@ -628,7 +656,8 @@ pub unsafe extern "C" fn bl_sketch_minhash(
     let n_seqs = seqs.n_seqs;
     let s_max = num_hashes.max(1);
     if n_seqs == 0 || k == 0 {
-        unsafe { *out = BlSketchesResult::empty(n_groups) };
+        let n_out = if n_groups >= 1 { n_groups } else { n_seqs };
+        unsafe { *out = BlSketchesResult::empty(n_out) };
         return;
     }
 
@@ -746,8 +775,9 @@ pub unsafe extern "C" fn bl_sketch_minhash(
                     rle_hashes(&mut local)
                 });
                 let (h_all, c_all) = merge_rle_parts(parts);
-                let mut solid = filter_counted(h_all, c_all, min_count);
-                if solid.len() >= s_max || bound == u64::MAX {
+                let (mut solid, solid_distinct) = filter_counted(h_all, c_all, min_count);
+                let need_auto_widen = min_count == 0 && solid_distinct < 16;
+                if bound == u64::MAX || (!need_auto_widen && solid.len() >= s_max) {
                     solid.truncate(s_max);
                     unsafe { *out = BlSketchesResult::from_single(solid) };
                     break;
@@ -788,8 +818,9 @@ pub unsafe extern "C" fn bl_sketch_minhash(
                         }
                     });
                     let rle = rle_hashes(&mut scratch);
-                    let mut cand = filter_rle_single(rle, min_count);
-                    if cand.len() >= s_max || bound == u64::MAX {
+                    let (mut cand, solid_distinct) = filter_rle_single(rle, min_count);
+                    let need_auto_widen = min_count == 0 && solid_distinct < 16;
+                    if bound == u64::MAX || (!need_auto_widen && cand.len() >= s_max) {
                         cand.truncate(s_max);
                         break cand;
                     }

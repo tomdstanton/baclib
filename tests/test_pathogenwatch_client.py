@@ -1,10 +1,7 @@
-"""Offline deterministic tests for `baclib.client.pathogenwatch`."""
+r"""Offline deterministic tests for `baclib.client.pathogenwatch`."""
 
-import json
-import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -15,55 +12,14 @@ from baclib.client.pathogenwatch import (
     PathogenwatchCollections,
 )
 
-
-class MockPathogenwatchClient(PathogenwatchClient):
-    """Deterministic offline `PathogenwatchClient` stubbing `request_bytes` against in-memory routes."""
-
-    def __init__(self, routes: Mapping[tuple[str, str, str], bytes]) -> None:
-        super().__init__(api_key="test-key", polite_delay=0.0, max_concurrency=4)
-        self._routes = dict(routes)
-        self._lock = threading.Lock()
-        self.calls: list[tuple[str, str, str]] = []
-
-    def request_bytes(
-        self,
-        method: str | bytes,
-        endpoint: str | bytes,
-        *,
-        allow_404: bool = False,
-        decompress: bool = False,
-        **kwargs: Any,
-    ) -> bytes:
-        verb = self._to_str(method).upper()
-        ep_str = self._to_str(endpoint)
-        full_url = ep_str if ep_str.startswith(("http://", "https://")) else f"{self.base_url}/{ep_str.lstrip('/')}"
-        parsed = urlsplit(full_url)
-        qmap = {k: v[-1] for k, v in parse_qs(parsed.query).items() if v}
-        params = kwargs.get("params")
-        if isinstance(params, Mapping):
-            for k, v in params.items():
-                qmap[self._to_str(k)] = self._to_str(v)
-        norm_q = "&".join(f"{k}={qmap[k]}" for k in sorted(qmap))
-        key = (verb, parsed.path.rstrip("/"), norm_q)
-        with self._lock:
-            self.calls.append(key)
-        raw = self._routes.get(key)
-        if raw is None:
-            if allow_404:
-                return b""
-            raise ValueError(f"Unstubbed route: {key!r}")
-        return self._maybe_gunzip(raw, decompress)
+type _StubFn = Callable[[Any, Mapping[Any, Any]], list[Any]]
 
 
 class TestPathogenwatchClient:
     """Offline tests covering OpenAPI 3.0 schema parsing, routing, caching, and bundle assembly."""
 
-    @staticmethod
-    def _json_bytes(payload: Any) -> bytes:
-        return json.dumps(payload).encode("utf-8")
-
     def test_from_dicts_formats_and_roundtrips(self) -> None:
-        raw_items = [
+        raw_items: list[dict[str, Any]] = [
             {
                 "uuid": "kM6bbYZYy3HGXqdsCswLc2",
                 "name": "Panel 573-A",
@@ -104,7 +60,10 @@ class TestPathogenwatchClient:
                 "showcase": False,
                 "createdAt": "2024-05-01T00:00:00.000Z",
             },
-            {"id": 99999, "name": "Missing UUID should be skipped"},
+            {
+                "id": 99999,
+                "name": "Missing UUID should be skipped",
+            },
         ]
         batch = PathogenwatchCollections.from_dicts(raw_items, organism_names={573: b"Taxon 573"})
         assert len(batch) == 3
@@ -145,21 +104,31 @@ class TestPathogenwatchClient:
         )
         assert row_direct.showcase is True and row_direct.organism_name == b"Taxon 573"
 
-        bundle = PathogenwatchCollectionBundle(uuid=b"kM6bbYZYy3HGXqdsCswLc2", name=b"Panel 573-A", collections=batch)
+        bundle = PathogenwatchCollectionBundle(
+            uuid=b"kM6bbYZYy3HGXqdsCswLc2",
+            name=b"Panel 573-A",
+            collections=batch,
+            fallback_newick=b"(1:0.1,2:0.1);",
+        )
         assert PathogenwatchCollectionBundle.from_bytes(bundle.to_bytes()) == bundle
 
-    def test_list_collections_organism_caching_and_routing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_list_collections_caching_routing_and_degradation(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        stub_client: _StubFn,
+    ) -> None:
         monkeypatch.setenv("PW_API_KEY", "env-key-1")
         assert PathogenwatchClient().api_key == "env-key-1"
         monkeypatch.delenv("PW_API_KEY", raising=False)
         monkeypatch.delenv("PATHOGENWATCH_API_KEY", raising=False)
         with pytest.raises(ValueError, match="PW_API_KEY"):
             PathogenwatchClient()
+
         orgs_payload = [
             {"organismId": "573", "fullName": "Taxon 573"},
             {"organismId": "562", "fullName": "Taxon 562"},
         ]
-        list_payload = [
+        active_payload = [
             {
                 "uuid": "col-active-573",
                 "name": "Active 573",
@@ -173,7 +142,7 @@ class TestPathogenwatchClient:
                 "createdAt": "2026-01-01T00:00:00.000Z",
             }
         ]
-        filtered_list_payload = [
+        filtered_payload = [
             {
                 "uuid": "col-filtered-573",
                 "name": "Filtered 573",
@@ -232,43 +201,39 @@ class TestPathogenwatchClient:
             },
         ]
 
-        routes = {
-            ("GET", "/api/organisms/supported", ""): self._json_bytes(orgs_payload),
-            ("GET", "/api/collections/list", ""): self._json_bytes(list_payload),
-            ("GET", "/api/collections/list", "limit=5&organismId=573&owner=me,shared"): self._json_bytes(
-                filtered_list_payload
-            ),
-            ("GET", "/api/collections/binned", ""): self._json_bytes(binned_payload),
-            ("GET", "/api/collections/binned", "limit=2"): self._json_bytes(binned_payload[:2]),
-        }
-        client = MockPathogenwatchClient(routes)
+        client = PathogenwatchClient(api_key="test-key", polite_delay=0.0, max_concurrency=4)
+        calls = stub_client(
+            client,
+            {
+                ("/api/organisms/supported", ""): orgs_payload,
+                ("/api/collections/list", ""): active_payload,
+                ("/api/collections/list", "limit=5&organismId=573&owner=me,shared"): filtered_payload,
+                ("/api/collections/binned", ""): binned_payload,
+                ("/api/collections/binned", "limit=2"): binned_payload[:2],
+            },
+        )
 
-        # First call fetches collections/list and organisms/supported concurrently
         active = client.list_collections()
         assert len(active) == 1
         assert active[0].organism_name == b"Taxon 573"
-        assert active[0].showcase is True
-        assert active[0].binned is False
-        assert sum(1 for _, p, _ in client.calls if p == "/api/organisms/supported") == 1
+        assert active[0].showcase is True and active[0].binned is False
+        assert sum(1 for c in calls if c.path == "/api/organisms/supported") == 1
+        assert calls[0].headers["X-API-Key"] == "test-key"
 
-        # Second call reuses cached organism lookup and forwards owner + organismId + limit
         filtered = client.list_collections(owner="me,shared", organism_id=573, limit=5)
         assert filtered.uuids.tolist() == [b"col-filtered-573"]
         assert filtered.organism_names.tolist() == [b"Taxon 573"]
-        assert sum(1 for _, p, _ in client.calls if p == "/api/organisms/supported") == 1
+        assert sum(1 for c in calls if c.path == "/api/organisms/supported") == 1
 
-        # binned=True without owner/organism_id forwards limit directly to collections/binned
         binned_direct = client.list_collections(binned=True, limit=2)
         assert binned_direct.uuids.tolist() == [b"col-binned-562", b"col-binned-573-a"]
         assert binned_direct.sizes.tolist() == [2, 3]
         assert binned_direct.organism_names.tolist() == [b"Taxon 562", b"Taxon 573"]
         assert binned_direct.binned.tolist() == [True, True]
 
-        # binned=True with organism_id + owner filters client-side without unsupported query params
         binned_filtered = client.list_collections(binned=True, organism_id=573, owner="me", limit=1)
         assert binned_filtered.uuids.tolist() == [b"col-binned-573-a"]
 
-        # binned=None merges active and binned collections concurrently
         merged = client.list_collections(binned=None)
         assert merged.uuids.tolist() == [
             b"col-active-573",
@@ -278,52 +243,84 @@ class TestPathogenwatchClient:
         ]
         assert merged.binned.tolist() == [False, True, True, True]
 
-    def test_list_collections_degrades_gracefully_without_organisms_endpoint(self) -> None:
-        routes = {
-            ("GET", "/api/collections/list", ""): self._json_bytes(
-                [{"uuid": "col-no-org", "name": "No org lookup", "size": 4, "organismId": "573", "showcase": False}]
-            )
-        }
-        client = MockPathogenwatchClient(routes)
-        cols = client.list_collections()
-        assert len(cols) == 1
-        assert cols[0].organism_id == 573
-        assert cols[0].organism_name == b""
-
-        # Primary collections/list errors still propagate
+        no_org = PathogenwatchClient(api_key="test-key", polite_delay=0.0, max_concurrency=4)
+        stub_client(
+            no_org,
+            {
+                ("/api/organisms/supported", ""): 404,
+                ("/api/collections/list", ""): [
+                    {
+                        "uuid": "col-no-org",
+                        "name": "No org lookup",
+                        "size": 4,
+                        "organismId": "573",
+                        "showcase": False,
+                    }
+                ],
+            },
+        )
+        cols = no_org.list_collections()
+        assert len(cols) == 1 and cols[0].organism_id == 573 and cols[0].organism_name == b""
         with pytest.raises(ValueError, match="Unstubbed route"):
-            client.list_collections(limit=99)
+            no_org.list_collections(limit=99)
 
-    def test_fetch_collection_bundle_passes_collection_param_on_downloads(self) -> None:
+    def test_fetch_collection_bundle_dataset_name_and_fallback_newick(self, stub_client: _StubFn) -> None:
         uuid = "kM6bbYZYy3HGXqdsCswLc2"
-        routes = {
-            ("GET", "/api/collections/details", f"uuid={uuid}"): self._json_bytes(
-                {
-                    "id": 10537,
-                    "uuid": uuid,
-                    "name": "Panel 573",
-                    "size": 2,
-                    "organismId": "573",
-                    "organismName": "Taxon 573",
-                    "access": "PUBLIC",
-                    "binned": False,
-                    "downloads": [{"name": "mlst", "job": "mlst-573-1"}],
-                    "trees": [{"name": "Tree", "newick": "(1:0.1,2:0.1);"}],
-                }
-            ),
-            ("GET", "/api/collections/genomes", f"page=1&uuid={uuid}"): self._json_bytes(
-                {"genomes": [{"id": 1001}, {"id": 1002}], "hasMore": False}
-            ),
-            ("POST", "/api/downloads/mlst", f"collection={uuid}&job=mlst-573-1"): b"id,ST\n1001,39\n1002,39\n",
-            ("POST", "/api/downloads/metadata", f"collection={uuid}"): b"id,year\n1001,2025\n1002,2025\n",
-            ("GET", "/api/downloads/matrix/difference", f"uuid={uuid}"): b",1001,1002\n1001,0,2\n1002,2,0\n",
+        details = {
+            "id": 10537,
+            "uuid": uuid,
+            "name": "Panel 573",
+            "size": 2,
+            "organismId": "573",
+            "organismName": "Taxon 573",
+            "access": "PUBLIC",
+            "binned": False,
+            "downloads": [{"name": "mlst", "job": "mlst-573-1"}],
+            "trees": [{"name": "Tree", "newick": "(1:0.1,2:0.1);"}],
         }
-        client = MockPathogenwatchClient(routes)
-        bundle = client.fetch_collection_bundle(uuid, analysis_types=["mlst"])
+        genomes = {"genomes": [{"id": 1001}, {"id": 1002}], "hasMore": False}
+
+        client = PathogenwatchClient(api_key="test-key", polite_delay=0.0, max_concurrency=4)
+        stub_client(
+            client,
+            {
+                ("/api/collections/details", f"uuid={uuid}"): details,
+                ("/api/collections/genomes", f"page=1&uuid={uuid}"): genomes,
+                ("POST", "/api/downloads/mlst", f"collection={uuid}&job=mlst-573-1"): b"id,ST\n1001,39\n1002,39\n",
+                ("POST", "/api/downloads/metadata", f"collection={uuid}"): b"id,year\n1001,2025\n1002,2025\n",
+                ("/api/downloads/matrix/difference", f"uuid={uuid}"): b",1001,1002\n1001,0,2\n1002,2,0\n",
+            },
+        )
+        bundle = client.fetch_collection_bundle(
+            uuid,
+            analysis_types=["mlst"],
+            dataset_name="Custom Panel 573",
+        )
         assert bundle.uuid == uuid.encode("utf-8")
+        assert bundle.name == b"Custom Panel 573"
         assert len(bundle.collections) == 1
+        assert bundle.collections[0].name == b"Custom Panel 573"
         assert bundle.collections[0].organism_name == b"Taxon 573"
         assert bundle.analyses == ((b"mlst", b"id,ST\n1001,39\n1002,39\n"),)
         assert bundle.metadata_csv == b"id,year\n1001,2025\n1002,2025\n"
         assert bundle.matrix_csv == b",1001,1002\n1001,0,2\n1002,2,0\n"
         assert bundle.fallback_newick == b"(1:0.1,2:0.1);"
+
+        fallback_client = PathogenwatchClient(api_key="test-key", polite_delay=0.0, max_concurrency=4)
+        stub_client(
+            fallback_client,
+            {
+                ("/api/collections/details", f"uuid={uuid}"): details,
+                ("/api/collections/genomes", f"page=1&uuid={uuid}"): genomes,
+                ("/api/downloads/matrix/difference", f"uuid={uuid}"): 404,
+            },
+        )
+        fb_bundle = fallback_client.fetch_collection_bundle(
+            uuid,
+            with_distances=True,
+            with_metadata=False,
+            strict_distances=False,
+        )
+        assert fb_bundle.name == b"Panel 573"
+        assert fb_bundle.matrix_csv == b""
+        assert fb_bundle.fallback_newick == b"(1:0.1,2:0.1);"

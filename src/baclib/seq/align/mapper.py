@@ -65,7 +65,8 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
-from baclib._native.mapper import BlReadMapCfg, NativeMapper
+from baclib._native.loader import Native
+from baclib._native.mapper import NativeMapper
 from baclib._native.seq import NativeSeq
 from baclib.bitfield import BitField, BitPacked
 from baclib.coloring import ColoredBase, ColorSets
@@ -80,7 +81,7 @@ from baclib.seq.align.cigar import Cigar, CigarOp, Cigars, CigarStep
 from baclib.seq.align.pairwise import PairwiseAligner
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
-from baclib.seq.hashing import NtHash2, SeqHasherBase
+from baclib.seq.hashing import AAHash, NtHash2, SeqHasherBase
 from baclib.seq.kmers.seeds import (
     ColoredSeed,
     ColoredSeeds,
@@ -206,8 +207,11 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
             with `targets` (directly usable with [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner]).
         color_ids: Contig-level color indices into `color_sets`.
         color_sets: Shared [`ColorSets`][baclib.coloring.ColorSets] for target contig grouping.
-        config: Shared 9-element seeder descriptor storing seeder kind, hasher code, $k$, $w$, $s$,
-            $w_{\min}$, $w_{\max}$, canonical flag, and `max_occurrences`.
+        config: Shared 10-element seeder descriptor storing seeder kind, hasher code, $k$, $w$,
+            $s$, $w_{\min}$, $w_{\max}$, canonical flag, `max_occurrences`, and signed 64-bit
+            hasher seed bit pattern.
+        alphabet_symbols: Shared symbol byte array encoding `seeder.alphabet` (empty defaults to
+            `Alphabet.DNA`).
         sorted_hashes: Shared hash-sorted seed lookup table.
         sorted_target_indices: Shared target sequence indices aligned with `sorted_hashes`.
         sorted_positions: Shared 0-based target coordinates aligned with `sorted_hashes`.
@@ -217,10 +221,23 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
     SEEDER_MINIMIZER: ClassVar[int] = 0
     SEEDER_SYNCMER: ClassVar[int] = 1
     SEEDER_RANDSTROBE: ClassVar[int] = 2
+    _HASHER_AAHASH_BASE: ClassVar[int] = 10
+    _PRESET_ALPHABETS: ClassVar[dict[bytes, Alphabet]] = {
+        a.symbols.tobytes(): a
+        for a in (
+            Alphabet.DNA,
+            Alphabet.RNA,
+            Alphabet.AMINO,
+            Alphabet.DAYHOFF,
+            Alphabet.MURPHY,
+            Alphabet.MMSEQS,
+        )
+    }
 
     _shared_fields: ClassVar[tuple[str, ...]] = (
         "color_sets",
         "config",
+        "alphabet_symbols",
         "sorted_hashes",
         "sorted_target_indices",
         "sorted_positions",
@@ -231,7 +248,8 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
     seeds: ColoredSeeds
     color_ids: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
     color_sets: ColorSets = field(default_factory=ColorSets.empty)
-    config: Types.Int32Array = field(default_factory=lambda: np.zeros(9, dtype=np.int32))
+    config: Types.Int64Array = field(default_factory=lambda: np.zeros(10, dtype=np.int64))
+    alphabet_symbols: Types.UInt8Array = field(default_factory=lambda: Types.EMPTY_U8)
     sorted_hashes: Types.UInt64Array = field(default_factory=lambda: Types.EMPTY_U64)
     sorted_target_indices: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
     sorted_positions: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
@@ -243,11 +261,16 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
         if n > 0 and len(self.color_ids) == 0:
             object.__setattr__(self, "color_ids", np.zeros(n, dtype=np.uint32))
         if len(self.config) == 0:
-            object.__setattr__(self, "config", np.zeros(9, dtype=np.int32))
-        elif len(self.config) != 9:
-            raise ValueError(f"MapIndex.config must have length 9, got {len(self.config)}.")
-        if len(self.config) == 9:
-            object.__setattr__(self.seeds, "_is_canonical", bool(int(self.config[7])))
+            object.__setattr__(self, "config", np.zeros(10, dtype=np.int64))
+        elif len(self.config) != 10:
+            raise ValueError(f"MapIndex.config must have length 10, got {len(self.config)}.")
+        object.__setattr__(self.seeds, "_is_canonical", bool(int(self.config[7])))
+        if len(self.sorted_hashes) == 0 and self.seeds.total_elements > 0:
+            h, ti, pos, st = self.seeds.sorted_soa()
+            object.__setattr__(self, "sorted_hashes", h)
+            object.__setattr__(self, "sorted_target_indices", ti)
+            object.__setattr__(self, "sorted_positions", pos)
+            object.__setattr__(self, "sorted_strands", st)
 
     def _rebuild_sorted(self) -> Self:
         h, ti, pos, st = self.seeds.sorted_soa()
@@ -272,8 +295,14 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
         if len(non_empty) == 1:
             return non_empty[0]
         ref_cfg = non_empty[0].config[:8]
+        ref_seed = int(non_empty[0].config[9])
+        ref_alpha = non_empty[0].alphabet_symbols
         for b in non_empty[1:]:
-            if not np.array_equal(b.config[:8], ref_cfg):
+            if (
+                not np.array_equal(b.config[:8], ref_cfg)
+                or int(b.config[9]) != ref_seed
+                or not np.array_equal(b.alphabet_symbols, ref_alpha)
+            ):
                 raise ValueError("Cannot concatenate MapIndex batches built with incompatible seeder configurations.")
         out = super().concat(non_empty)
         merged_cfg = non_empty[0].config.copy()
@@ -281,29 +310,49 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
         return out.replace(config=merged_cfg)._rebuild_sorted()
 
     @property
+    def alphabet(self) -> Alphabet:
+        r"""Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] encoded by `alphabet_symbols` (`Alphabet.DNA` when empty)."""
+        if len(self.alphabet_symbols) == 0:
+            return Alphabet.DNA
+        if (preset := self._PRESET_ALPHABETS.get(self.alphabet_symbols.tobytes())) is not None:
+            return preset
+        return Alphabet(self.alphabet_symbols)
+
+    @property
     def seeder_kind(self) -> int:
         r"""Seeder kind (`SEEDER_MINIMIZER`, `SEEDER_SYNCMER`, or `SEEDER_RANDSTROBE`)."""
-        return int(self.config[0]) if len(self.config) == 9 else 0
+        return int(self.config[0]) if len(self.config) == 10 else 0
 
     @property
     def k(self) -> int:
         r"""Seed $k$-mer length used to construct this index."""
-        return int(self.config[2]) if len(self.config) == 9 else 21
+        return int(self.config[2]) if len(self.config) == 10 else 21
 
     @property
     def is_canonical(self) -> bool:
         r"""Whether target seeds encode strand-canonical hashes in a single pass."""
-        return bool(int(self.config[7])) if len(self.config) == 9 else True
+        return bool(int(self.config[7])) if len(self.config) == 10 else True
 
     @property
     def max_occurrences(self) -> int:
         r"""Repetitive-seed occurrence cap (0 disables filtering)."""
-        return int(self.config[8]) if len(self.config) == 9 else 0
+        return int(self.config[8]) if len(self.config) == 10 else 0
 
-    @staticmethod
-    def _decode_hasher(code: int) -> type[HasherBase] | SeqHasherBase:
+    @classmethod
+    def _decode_hasher(cls, code: int, alpha: Alphabet, seed_u64: int) -> type[HasherBase] | SeqHasherBase:
+        if code in (cls._HASHER_AAHASH_BASE + 1, cls._HASHER_AAHASH_BASE + 2, cls._HASHER_AAHASH_BASE + 3):
+            level = code - cls._HASHER_AAHASH_BASE
+            if seed_u64 == 0:
+                return (AAHash.LEVEL1, AAHash.LEVEL2, AAHash.LEVEL3)[level - 1]
+            return AAHash(level=level, seed=seed_u64)
         if code == NativeSeq.HASHER_SEQ:
-            return NtHash2.DNA
+            if alpha.supports_canonical and len(alpha.symbols) == 4:
+                if seed_u64 == 0 and alpha is Alphabet.DNA:
+                    return NtHash2.DNA
+                if seed_u64 == 0 and alpha is Alphabet.RNA:
+                    return NtHash2.RNA
+                return NtHash2(alphabet=alpha, seed=seed_u64)
+            return AAHash.LEVEL1 if seed_u64 == 0 else AAHash(level=1, seed=seed_u64)
         if code == NativeSeq.HASHER_WANG64:
             return Wang64
         if code == NativeSeq.HASHER_FNV1A64:
@@ -314,12 +363,14 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
     def seeder(self) -> SeederBase:
         r"""Reconstruct the exact [`SeederBase`][baclib.seq.kmers.seeds.SeederBase] instance encoded in `config`."""
         kind, h_code, k, w, s, w_min, w_max, canon = (int(x) for x in self.config[:8])
-        hasher = self._decode_hasher(h_code)
+        alpha = self.alphabet
+        seed_u64 = int(np.int64(self.config[9]).view(np.uint64))
+        hasher = self._decode_hasher(h_code, alpha, seed_u64)
         if kind == self.SEEDER_RANDSTROBE:
-            return RandstrobeSeeder(k=k, s=s, w_min=w_min, w_max=w_max, hasher=hasher)
+            return RandstrobeSeeder(alphabet=alpha, k=k, s=s, w_min=w_min, w_max=w_max, hasher=hasher)
         if kind == self.SEEDER_SYNCMER:
-            return SyncmerSeeder(k=k, s=s, canonical=bool(canon), hasher=hasher)
-        return MinimizerSeeder(k=k, w=max(1, w), canonical=bool(canon), hasher=hasher)
+            return SyncmerSeeder(alphabet=alpha, k=k, s=s, canonical=bool(canon), hasher=hasher)
+        return MinimizerSeeder(alphabet=alpha, k=k, w=max(1, w), canonical=bool(canon), hasher=hasher)
 
     def extract_query_seeds(self, queries: Seqs[Any], *, both_strands: bool = True) -> tuple[Seeds, Seeds | None]:
         r"""Extract query [`Seeds`][baclib.seq.kmers.seeds.Seeds] guaranteed to match this index's seeder.
@@ -339,32 +390,49 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
         sd = self.seeder
         q_seeds = sd(queries)
         if not self.is_canonical and both_strands:
-            return q_seeds, sd(queries.reverse_complement())
+            return q_seeds, sd(queries.reverse_complement(self.alphabet))
         return q_seeds, None
 
-    def bloom_filter(self, *, fpr: float = 0.01) -> BloomFilter:
-        r"""Build and cache an `NtHash2.DNA`-compatible [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) for FASTQ pre-sieving.
+    def bloom_filter(self, *, fpr: float = 0.01, dense: bool = False) -> BloomFilter:
+        r"""Build and cache a [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) for FASTQ pre-sieving.
 
-        For canonical `NtHash2.DNA` minimizer indices, inserts `self.sorted_hashes` directly. For
-        non-canonical syncmer, randstrobe, or integer-hashed indices, extracts canonical
-        `NtHash2.DNA` minimizers at `k=self.k` so `FastqReader(..., bloom=index.bloom_filter(), k=index.k)`
-        retains full recall.
+        When `dense=False` (default), inserts `self.sorted_hashes` directly for canonical or
+        non-complementable indices, or unions `self.sorted_hashes` with reverse-complement target
+        seeds for non-canonical complementable indices so
+        `FastqReader(..., bloom=index.bloom_filter(), seeder=index.seeder)` retains full recall on
+        both strands across minimizer, syncmer, and randstrobe indices. When `dense=True`, builds a
+        dense (`w=1`) canonical `NtHash2` k-mer Bloom filter for direct `k=index.k` probing.
 
         Args:
-            fpr: Target false-positive probability in (0, 1); cached at the default rate.
+            fpr: Target false-positive probability in (0, 1); cached at the default rate when
+                `dense=False`.
+            dense: If `True`, index all dense (`w=1`) canonical `NtHash2` k-mers instead of
+                seeder-matched hashes.
 
         Returns:
-            Cache-blocked [`BloomFilter`][baclib.hashing.BloomFilter] over reference $k$-mer hashes.
+            Cache-blocked [`BloomFilter`][baclib.hashing.BloomFilter] over reference hashes.
+
+        Raises:
+            ValueError: If `dense=True` is requested on a non-complementable alphabet.
         """
-        if fpr == 0.01 and (cached := self._bloom_cache) is not None:
+        if not dense and fpr == 0.01 and (cached := self._bloom_cache) is not None:
             return cached
-        h_code = int(self.config[1]) if len(self.config) == 9 else NativeSeq.HASHER_SEQ
-        if self.seeder_kind == self.SEEDER_MINIMIZER and self.is_canonical and h_code == NativeSeq.HASHER_SEQ:
+        alpha = self.alphabet
+        if dense:
+            if not alpha.supports_canonical:
+                raise ValueError(f"dense=True requires a complement-capable nucleotide alphabet, got {alpha}.")
+            nt_hasher = (
+                NtHash2.DNA
+                if alpha == Alphabet.DNA
+                else (NtHash2.RNA if alpha == Alphabet.RNA else NtHash2(alphabet=alpha))
+            )
+            dense_seeds = MinimizerSeeder(alphabet=alpha, hasher=nt_hasher, k=self.k, w=1, canonical=True)(self.targets)
+            return BloomFilter.from_hashes(dense_seeds.hashes, fpr=fpr)
+        if self.is_canonical or not alpha.supports_canonical:
             bf = BloomFilter.from_hashes(self.sorted_hashes, fpr=fpr)
         else:
-            w_eff = max(1, self.k - max(1, int(self.config[4])) + 1) if int(self.config[4]) > 0 else 1
-            canon_seeds = MinimizerSeeder(k=self.k, w=w_eff, canonical=True, hasher=NtHash2.DNA)(self.targets)
-            bf = BloomFilter.from_hashes(canon_seeds.hashes, fpr=fpr)
+            rc_hashes = self.seeder(self.targets.reverse_complement(alpha)).hashes
+            bf = BloomFilter.from_hash_arrays([self.sorted_hashes, rc_hashes], fpr=fpr)
         if fpr == 0.01:
             object.__setattr__(self, "_bloom_cache", bf)
         return bf
@@ -398,19 +466,34 @@ class MapIndexer(Pipeline[Seqs, MapIndex]):
     max_occurrences: int = 0
     occ_frac: float = 1e-4
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.seeder, (MinimizerSeeder, SyncmerSeeder, RandstrobeSeeder)):
+            raise TypeError(f"Unsupported seeder type for MapIndexer: {type(self.seeder).__name__}.")
+        if int(self.max_occurrences) < 0:
+            raise ValueError(f"max_occurrences must be >= 0, got {self.max_occurrences}.")
+        if not (0.0 < float(self.occ_frac) < 1.0):
+            raise ValueError(f"occ_frac must be in (0.0, 1.0), got {self.occ_frac}.")
+
     @classmethod
-    def _encode_config(cls, sd: SeederBase, max_occurrences: int) -> Types.Int32Array:
-        is_canon = sd._is_canonical
-        h_code, _ = sd._resolve_hasher(canonical=is_canon)
+    def _encode_config(cls, sd: SeederBase, max_occurrences: int) -> Types.Int64Array:
+        is_canon = sd.is_canonical
+        h_code, seq_hasher = sd.resolve_hasher(canonical=is_canon)
+        if h_code == NativeSeq.HASHER_SEQ:
+            seed_u64 = int(seq_hasher.seed) & HasherBase.MASK64
+            seed_i64 = int(np.uint64(seed_u64).view(np.int64))
+            enc_h = MapIndex._HASHER_AAHASH_BASE + int(seq_hasher.level) if isinstance(seq_hasher, AAHash) else h_code
+        else:
+            seed_i64 = 0
+            enc_h = h_code
         if isinstance(sd, RandstrobeSeeder):
-            vals = (MapIndex.SEEDER_RANDSTROBE, h_code, sd.k, 0, sd.s, sd.w_min, sd.w_max, 0, max_occurrences)
+            vals = (MapIndex.SEEDER_RANDSTROBE, enc_h, sd.k, 0, sd.s, sd.w_min, sd.w_max, 0, max_occurrences, seed_i64)
         elif isinstance(sd, SyncmerSeeder):
-            vals = (MapIndex.SEEDER_SYNCMER, h_code, sd.k, 0, sd.s, 0, 0, int(is_canon), max_occurrences)
+            vals = (MapIndex.SEEDER_SYNCMER, enc_h, sd.k, 0, sd.s, 0, 0, int(is_canon), max_occurrences, seed_i64)
         elif isinstance(sd, MinimizerSeeder):
-            vals = (MapIndex.SEEDER_MINIMIZER, h_code, sd.k, sd.w, 0, 0, 0, int(is_canon), max_occurrences)
+            vals = (MapIndex.SEEDER_MINIMIZER, enc_h, sd.k, sd.w, 0, 0, 0, int(is_canon), max_occurrences, seed_i64)
         else:
             raise TypeError(f"Unsupported seeder type for MapIndexer: {type(sd).__name__}.")
-        return np.array(vals, dtype=np.int32)
+        return np.array(vals, dtype=np.int64)
 
     @classmethod
     def _auto_max_occurrences(cls, sorted_hashes: Types.UInt64Array, occ_frac: float) -> int:
@@ -463,7 +546,7 @@ class MapIndexer(Pipeline[Seqs, MapIndex]):
                 offsets=raw_seeds.offsets,
                 lengths=raw_seeds.lengths,
             )
-        object.__setattr__(c_seeds, "_is_canonical", raw_seeds._is_canonical)
+        object.__setattr__(c_seeds, "_is_canonical", raw_seeds.is_canonical)
         t_hashes, t_seq_idx, t_pos, t_str = c_seeds.sorted_soa()
         eff_max_occ = (
             int(self.max_occurrences)
@@ -483,6 +566,7 @@ class MapIndexer(Pipeline[Seqs, MapIndex]):
             color_ids=c_ids,
             color_sets=c_sets,
             config=cfg,
+            alphabet_symbols=self.seeder.alphabet.symbols,
             sorted_hashes=t_hashes,
             sorted_target_indices=t_seq_idx,
             sorted_positions=t_pos,
@@ -665,7 +749,7 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
     Composes [`MappedBase`][baclib.seq.align.base.MappedBase] (locus placement, `mapq`, primary /
     supplementary / proper-pair flags, `pair_ids`, signed `template_lengths`, soft-clip overhangs,
     and multi-mapper posterior `weights`) with [`AlignedBase`][baclib.seq.align.base.AlignedBase]
-    (`matches`, `mismatches`, `gaps`, `cigars`, `pidents`, `edit_distances`, `left_normalize`, and
+    (`matches`, `mismatches`, `gaps`, `cigars`, `fidents`, `edit_distances`, `left_normalize`, and
     overlap-deduplicated `pileup`). Accepted directly by [`PafWriter`][baclib.io.paf.PafWriter] and
     [`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments].
     """
@@ -750,31 +834,44 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
         n = len(self)
         if n == 0 or not self.has_cigars:
             return self.cigars
-        ops_parts: list[Types.UInt32Array] = []
-        lens = np.empty(n, dtype=np.int32)
         src_ops = self.cigars.ops
         src_offs = self.cigars.offsets
         src_lens = self.cigars.lengths
-        for i in range(n):
-            o = int(src_offs[i])
-            ln = int(src_lens[i])
-            if ln == 0:
-                lens[i] = 0
-                continue
-            cl = int(self.clip_lefts[i])
-            cr = int(self.clip_rights[i])
-            body = src_ops[o : o + ln]
-            segs: list[Types.UInt32Array] = []
-            if cl > 0:
-                segs.append(np.array([int(CigarStep(cl, CigarOp.S))], dtype=np.uint32))
-            segs.append(body)
-            if cr > 0:
-                segs.append(np.array([int(CigarStep(cr, CigarOp.S))], dtype=np.uint32))
-            merged = segs[0] if len(segs) == 1 else np.concatenate(segs)
-            ops_parts.append(merged)
-            lens[i] = len(merged)
-        flat = np.concatenate(ops_parts) if ops_parts else Types.EMPTY_U32
-        return Cigars(ops=flat, offsets=Cigars.lengths_to_offsets(lens), lengths=lens)
+        has_body = src_lens > 0
+        add_l = has_body & (self.clip_lefts > 0)
+        add_r = has_body & (self.clip_rights > 0)
+        if not bool(np.any(add_l)) and not bool(np.any(add_r)):
+            return self.cigars
+
+        add_l_i32 = add_l.astype(np.int32)
+        add_r_i32 = add_r.astype(np.int32)
+        out_lens = (src_lens + add_l_i32 + add_r_i32).astype(np.int32, copy=False)
+        out_offs = Cigars.lengths_to_offsets(out_lens)
+        total_out = int(out_offs[-1] + out_lens[-1])
+        out_ops = np.empty(total_out, dtype=np.uint32)
+
+        body_offs = Cigars.lengths_to_offsets(src_lens)
+        total_body = int(body_offs[-1] + src_lens[-1])
+        if total_body > 0:
+            s, e = self.cigars.active_bounds
+            if e - s == total_body and np.array_equal(src_offs - s, body_offs):
+                body_flat = src_ops[s:e]
+            else:
+                body_flat = Native.ragged_gather(
+                    src_ops, src_offs, body_offs, src_lens, np.arange(n, dtype=np.int32), total_body
+                )
+            seg_ids = Cigars.expand_offsets_u32(body_offs, src_lens)
+            dest_pos = np.arange(total_body, dtype=np.int32) + (out_offs + add_l_i32 - body_offs)[seg_ids]
+            out_ops[dest_pos] = body_flat
+
+        s_op = np.uint32(CigarStep.OP.pack(int(CigarOp.S)))
+        if bool(np.any(add_l)):
+            out_ops[out_offs[add_l]] = CigarStep.LENGTH.pack_array(self.clip_lefts[add_l].astype(np.uint32)) | s_op
+        if bool(np.any(add_r)):
+            out_ops[out_offs[add_r] + out_lens[add_r] - 1] = (
+                CigarStep.LENGTH.pack_array(self.clip_rights[add_r].astype(np.uint32)) | s_op
+            )
+        return Cigars(ops=out_ops, offsets=out_offs, lengths=out_lens)
 
     def _template_keys(self) -> Types.Int64Array:
         r"""Template identifier per mapping (`pair_id` for pairs, `-(query_index + 1)` for singletons)."""
@@ -783,6 +880,30 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
             self.pair_ids.astype(np.int64),
             -(self.query_indices.astype(np.int64) + 1),
         )
+
+    def _group_template_targets(
+        self,
+        idx: np.ndarray[Any, Any],
+        values: Types.Float64Array | None = None,
+    ) -> tuple[
+        np.ndarray[Any, Any],
+        Types.Int64Array,
+        Types.Int32Array,
+        Types.Float64Array,
+        np.ndarray[Any, Any],
+    ]:
+        r"""Collapse mate duplicates sharing `(template_key, target_index)` by maximum observation value."""
+        t_keys = self._template_keys()[idx]
+        t_ids = self.target_indices[idx].astype(np.int32, copy=False)
+        vals = self.weights[idx].astype(np.float64, copy=False) if values is None else values[idx]
+        order = np.lexsort((t_ids, t_keys))
+        sk, st, sv = t_keys[order], t_ids[order], vals[order]
+        starts_mask = np.empty(len(order), dtype=np.bool_)
+        starts_mask[0] = True
+        starts_mask[1:] = (sk[1:] != sk[:-1]) | (st[1:] != st[:-1])
+        starts = np.flatnonzero(starts_mask)
+        group_ids = np.cumsum(starts_mask) - 1
+        return order, sk[starts], st[starts], np.maximum.reduceat(sv, starts), group_ids
 
     def reweight(self, target_priors: Types.Float64Array | Types.Float32Array | Sequence[float]) -> Self:
         r"""Re-weight multi-mapper alignments by target abundance priors $\pi_t$ and re-normalize per template.
@@ -808,27 +929,11 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
             raise ValueError(f"target_priors length ({len(priors)}) must exceed max target_index ({max_t}).")
         raw = self.weights.astype(np.float64) * priors[self.target_indices]
         is_supp = self.is_supplementary
-        t_keys = self._template_keys()
-        # Group non-supplementary records by (template_key, target_index) so mate pairs share one denominator.
         non_supp_idx = np.flatnonzero(~is_supp)
         if len(non_supp_idx) == 0:
             return self.replace(weights=raw.astype(np.float32))
-        ns_keys = t_keys[non_supp_idx]
-        ns_targets = self.target_indices[non_supp_idx]
-        ns_raw = raw[non_supp_idx]
 
-        # Collapse mate pairs hitting the same target before computing template normalization sum.
-        order = np.lexsort((ns_targets, ns_keys))
-        sk = ns_keys[order]
-        st = ns_targets[order]
-        sr = ns_raw[order]
-        pair_start = np.empty(len(order), dtype=np.bool_)
-        pair_start[0] = True
-        pair_start[1:] = (sk[1:] != sk[:-1]) | (st[1:] != st[:-1])
-        pair_ids_local = np.cumsum(pair_start) - 1
-        pair_max = np.maximum.reduceat(sr, np.flatnonzero(pair_start))
-        pair_tkey = sk[pair_start]
-
+        order, pair_tkey, _, pair_max, pair_ids_local = self._group_template_targets(non_supp_idx, raw)
         uniq_tkeys, inv_tkey = np.unique(pair_tkey, return_inverse=True)
         denom_per_tmpl = np.zeros(len(uniq_tkeys), dtype=np.float64)
         np.add.at(denom_per_tmpl, inv_tkey, pair_max)
@@ -840,6 +945,7 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
         new_w[non_supp_idx[order]] = norm_pair_w[pair_ids_local]
 
         if np.any(is_supp):
+            t_keys = self._template_keys()
             supp_idx = np.flatnonzero(is_supp)
             pos_map = np.searchsorted(uniq_tkeys, t_keys[supp_idx])
             valid = (pos_map < len(uniq_tkeys)) & (
@@ -902,18 +1008,7 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
                 doc_topic_prior=prior,
             )
             return self, empty_model.deconvolve(Types.EMPTY_F64, solver=solver, max_iter=max_iter, tol=tol)
-        t_keys = self._template_keys()[ns_idx]
-        t_ids = self.target_indices[ns_idx].astype(np.int32, copy=False)
-        w_vals = self.weights[ns_idx].astype(np.float64, copy=False)
-        order = np.lexsort((t_ids, t_keys))
-        sk, st, sw = t_keys[order], t_ids[order], w_vals[order]
-        uniq_mask = np.empty(len(order), dtype=np.bool_)
-        uniq_mask[0] = True
-        uniq_mask[1:] = (sk[1:] != sk[:-1]) | (st[1:] != st[:-1])
-        starts = np.flatnonzero(uniq_mask)
-        u_keys = sk[starts]
-        u_targets = st[starts]
-        u_weights = np.maximum.reduceat(sw, starts)
+        _, u_keys, u_targets, u_weights, _ = self._group_template_targets(ns_idx)
         _, row_ids = np.unique(u_keys, return_inverse=True)
         n_rows = int(row_ids[-1]) + 1 if len(row_ids) > 0 else 0
         row_counts = np.bincount(row_ids, minlength=n_rows)
@@ -1092,6 +1187,20 @@ class ReadMapper(Pipeline[tuple[Seqs, MapIndex], ReadMappings]):
     rescue_min_mapq: int = 10
     split_reads: bool = True
 
+    def __post_init__(self) -> None:
+        if self.max_occurrences is not None and int(self.max_occurrences) < 0:
+            raise ValueError(f"max_occurrences must be >= 0, got {self.max_occurrences}.")
+        if int(self.max_secondary) < 0:
+            raise ValueError(f"max_secondary must be >= 0, got {self.max_secondary}.")
+        if not (0.0 <= float(self.secondary_ratio) <= 1.0):
+            raise ValueError(f"secondary_ratio must be in [0.0, 1.0], got {self.secondary_ratio}.")
+        if not (float(self.softmax_temp) > 0.0):
+            raise ValueError(f"softmax_temp must be > 0.0, got {self.softmax_temp}.")
+        if int(self.min_insert) < 0 or int(self.max_insert) < int(self.min_insert):
+            raise ValueError(f"Expected 0 <= min_insert <= max_insert, got ({self.min_insert}, {self.max_insert}).")
+        if not (0 <= int(self.rescue_min_mapq) <= 255):
+            raise ValueError(f"rescue_min_mapq must be in [0, 255], got {self.rescue_min_mapq}.")
+
     def __call__(self, queries: Seqs[Any], index: MapIndex) -> ReadMappings:
         r"""Map query `Seqs` or paired/long `Reads` against a pre-built `MapIndex`.
 
@@ -1133,35 +1242,6 @@ class ReadMapper(Pipeline[tuple[Seqs, MapIndex], ReadMappings]):
         q_seeds, rc_seeds = index.extract_query_seeds(queries, both_strands=eff_both)
         read_infos = queries.infos if isinstance(queries, Reads) and len(queries.infos) == len(queries) else None
         eff_max_occ = index.max_occurrences if self.max_occurrences is None else max(0, int(self.max_occurrences))
-        cfg = BlReadMapCfg(
-            k=int(index.k),
-            max_occ=max(0, int(eff_max_occ)),
-            is_canonical=int(index.is_canonical),
-            both_strands=int(eff_both),
-            run_align=int(run_align),
-            emit_cigar=int(emit_cigar),
-            mate_rescue=int(bool(self.mate_rescue) and run_align),
-            split_reads=int(bool(self.split_reads)),
-            rescue_min_mapq=max(0, min(int(self.rescue_min_mapq), 255)),
-            gap_open=max(0, int(aln.gap_open if aln is not None else 4)),
-            gap_extend=max(1, int(aln.gap_extend if aln is not None else 2)),
-            block_size=max(32, int(aln.block_size if aln is not None else 64)),
-            z_drop=max(0, int(aln.z_drop if aln is not None else 200)),
-            max_dist_x=int(ch.max_dist_x),
-            max_dist_y=int(ch.max_dist_y),
-            max_band=int(ch.max_band),
-            min_cnt=max(1, int(ch.min_cnt)),
-            min_chain_score=max(1, int(ch.min_score)),
-            min_aln_score=max(1, int(self.min_aln_score)),
-            max_skip=max(1, int(ch.max_skip)),
-            max_secondary=max(0, int(self.max_secondary)),
-            min_insert=max(0, int(self.min_insert)),
-            max_insert=max(int(self.min_insert), int(self.max_insert)),
-            gap_scale=float(ch.gap_scale),
-            mask_level=float(ch.mask_level),
-            secondary_ratio=float(self.secondary_ratio),
-            softmax_temp=max(1e-3, float(self.softmax_temp)),
-        )
         return NativeMapper.map_reads(
             queries,
             read_infos,
@@ -1172,8 +1252,34 @@ class ReadMapper(Pipeline[tuple[Seqs, MapIndex], ReadMappings]):
             index.sorted_target_indices,
             index.sorted_positions,
             index.sorted_strands,
-            cfg,
             mat.lut,
             comp_lut,
             ReadMappings,
+            k=int(index.k),
+            max_occ=max(0, int(eff_max_occ)),
+            is_canonical=bool(index.is_canonical),
+            both_strands=bool(eff_both),
+            run_align=bool(run_align),
+            emit_cigar=bool(emit_cigar),
+            mate_rescue=bool(self.mate_rescue) and run_align,
+            split_reads=bool(self.split_reads),
+            rescue_min_mapq=int(self.rescue_min_mapq),
+            gap_open=int(aln.gap_open if aln is not None else 4),
+            gap_extend=int(aln.gap_extend if aln is not None else 2),
+            block_size=int(aln.block_size if aln is not None else 64),
+            z_drop=int(aln.z_drop if aln is not None else 200),
+            max_dist_x=int(ch.max_dist_x),
+            max_dist_y=int(ch.max_dist_y),
+            max_band=int(ch.max_band),
+            min_cnt=int(ch.min_cnt),
+            min_chain_score=int(ch.min_score),
+            min_aln_score=int(self.min_aln_score),
+            max_skip=int(ch.max_skip),
+            max_secondary=int(self.max_secondary),
+            min_insert=int(self.min_insert),
+            max_insert=int(self.max_insert),
+            gap_scale=float(ch.gap_scale),
+            mask_level=float(ch.mask_level),
+            secondary_ratio=float(self.secondary_ratio),
+            softmax_temp=float(self.softmax_temp),
         )

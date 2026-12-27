@@ -463,7 +463,8 @@ pub unsafe extern "C" fn bl_refine_cigars(
                 }
                 continue;
             }
-            let dst_slice = unsafe { core::slice::from_raw_parts_mut(p_ops.ptr(), tot) };
+            let dst_slice =
+                unsafe { core::slice::from_raw_parts_mut(p_ops.ptr().add(base_o), expected) };
             let q_seq = unsafe { queries.seq_slice_checked(q_idx[i] as usize) }.unwrap_or(&[]);
             let t_seq = unsafe { targets.seq_slice_checked(t_idx[i] as usize) }.unwrap_or(&[]);
             let qs = (q_starts[i].max(0) as usize).min(q_seq.len());
@@ -501,13 +502,13 @@ pub unsafe extern "C" fn bl_refine_cigars(
                         let qs_run = &q_sub[q_cur..q_cur + steps];
                         let ts_run = &t_sub[t_cur..t_cur + steps];
                         split_match_run_eqx(qs_run, ts_run, &em, lut, |run_len, run_op| {
-                            ns = push_cigar_slice(dst_slice, base_o, ns, run_len, run_op);
+                            ns = push_cigar_slice(dst_slice, 0, ns, run_len, run_op);
                         });
                     }
                     q_cur += ln;
                     t_cur += ln;
                 } else {
-                    ns = push_cigar_slice(dst_slice, base_o, ns, ln, op_c);
+                    ns = push_cigar_slice(dst_slice, 0, ns, ln, op_c);
                     if op_c == OP_I || op_c == OP_S {
                         q_cur += ln;
                     } else if op_c == OP_D || op_c == OP_N {

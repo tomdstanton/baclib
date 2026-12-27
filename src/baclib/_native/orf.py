@@ -144,12 +144,16 @@ class NativeOrf:
     ]:
         res = BlOrfFindResult()
         _c_arr, c_ptr = cls._circ_ptr(circular)
+        kl_c = np.ascontiguousarray(kmer_lut, dtype=np.uint8)
+        cl_c = np.ascontiguousarray(comp_lut, dtype=np.uint8)
+        sm_c = np.ascontiguousarray(start_mask_64, dtype=np.uint8)
+        stm_c = np.ascontiguousarray(stop_mask_64, dtype=np.uint8)
         cls._lib().bl_orf_find_6frame(
             Native.seqs_view(seqs),
-            Native.ptr(np.ascontiguousarray(kmer_lut, dtype=np.uint8)),
-            Native.ptr(np.ascontiguousarray(comp_lut, dtype=np.uint8)),
-            Native.ptr(np.ascontiguousarray(start_mask_64, dtype=np.uint8)),
-            Native.ptr(np.ascontiguousarray(stop_mask_64, dtype=np.uint8)),
+            Native.ptr(kl_c),
+            Native.ptr(cl_c),
+            Native.ptr(sm_c),
+            Native.ptr(stm_c),
             c_ptr,
             max(3, int(min_length)),
             int(bool(require_start)),
@@ -238,11 +242,12 @@ class NativeOrf:
     ]:
         res = BlGeneFindResult()
         _c_arr, c_ptr = cls._circ_ptr(circular)
+        cl_c = np.ascontiguousarray(comp_lut, dtype=np.uint8)
         has_t = training_weights is not None and len(training_weights) > 0
         t_arr = np.ascontiguousarray(training_weights, dtype=np.uint8) if has_t else Types.EMPTY_U8
         cls._lib().bl_gene_find_prodigal(
             Native.seqs_view(seqs),
-            Native.ptr(np.ascontiguousarray(comp_lut, dtype=np.uint8)),
+            Native.ptr(cl_c),
             c_ptr,
             int(bool(meta)),
             int(bool(closed)),

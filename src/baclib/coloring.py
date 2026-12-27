@@ -140,10 +140,11 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
         super().__post_init__()
 
     @staticmethod
-    def _coerce_names(
+    def coerce_names(
         names: Sequence[bytes | str] | Types.BytesArray | None,
         num_colors: int,
     ) -> tuple[Types.BytesArray, int]:
+        r"""Coerce optional color names into a fixed-width `BytesArray` validated against `num_colors`."""
         if names is None:
             return Types.EMPTY_BYTES, num_colors
         if isinstance(names, np.ndarray) and names.dtype.kind == "S":
@@ -185,7 +186,7 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
 
     def with_names(self, names: Sequence[bytes | str] | Types.BytesArray) -> Self:
         r"""Return a copy attaching fixed-width ASCII/UTF-8 `names` to colors 0 to `num_colors - 1`."""
-        arr, eff_nc = self._coerce_names(names, self.num_colors)
+        arr, eff_nc = self.coerce_names(names, self.num_colors)
         return self.replace(meta=np.array([eff_nc], dtype=np.int32), names=arr)
 
     def to_csr(self, values: Types.Float64Array | Sequence[float] | None = None) -> CSRMatrix:
@@ -230,7 +231,7 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
         Returns:
             [`ColorSets`][baclib.coloring.ColorSets] batch sharing `csr.indices` zero-copy.
         """
-        arr_names, eff_nc = cls._coerce_names(names, int(csr.n_cols))
+        arr_names, eff_nc = cls.coerce_names(names, int(csr.n_cols))
         if csr.n_rows == 0:
             return cls(meta=np.array([eff_nc], dtype=np.int32), names=arr_names)
         offs = np.ascontiguousarray(csr.indptr[:-1], dtype=np.int32)
@@ -263,7 +264,7 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
             of deduplicated `color_sets`.
         """
         min_nc = 0 if num_colors is None else max(0, int(num_colors))
-        arr_names, min_nc = cls._coerce_names(names, min_nc)
+        arr_names, min_nc = cls.coerce_names(names, min_nc)
         if len(sets) == 0:
             return Types.EMPTY_U32, ColorSets(meta=np.array([min_nc], dtype=np.int32), names=arr_names)
         parts = [np.ascontiguousarray(s, dtype=np.int32).ravel() for s in sets]
@@ -313,7 +314,7 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
             raise ValueError(f"item_ids length ({len(it_arr)}) must match colors length ({len(cl_arr)}).")
         eff_n = (int(it_arr.max()) + 1 if len(it_arr) > 0 else 0) if n_items is None else max(0, int(n_items))
         min_nc = 0 if num_colors is None else max(0, int(num_colors))
-        arr_names, min_nc = cls._coerce_names(names, min_nc)
+        arr_names, min_nc = cls.coerce_names(names, min_nc)
         nc, cids, cols, c_offs, c_lens = NativeHash.color_sets_from_pairs(eff_n, it_arr, cl_arr, min_nc)
         if len(arr_names) > 0 and len(arr_names) != nc:
             raise ValueError(f"Color names length ({len(arr_names)}) must match num_colors ({nc}).")
@@ -411,9 +412,11 @@ class ColoredBase:
         if e <= s:
             return np.zeros(n_colors, dtype=np.uint32)
         elem_cls = RaggedBatch.expand_offsets_u32(cs.offsets, cs.lengths)
-        out = np.zeros(n_colors, dtype=np.uint64)
-        np.add.at(out, cs.colors[s:e], class_w[elem_cls])
-        return out.astype(np.uint32)
+        return np.bincount(
+            cs.colors[s:e],
+            weights=class_w[elem_cls].astype(np.float64),
+            minlength=n_colors,
+        ).astype(np.uint32)
 
     def color_matrix(self) -> CSRMatrix:
         r"""Materialize the `(len(active_color_ids), num_colors)` binary indicator [`CSRMatrix`][baclib.math.sparse.CSRMatrix]."""

@@ -632,32 +632,47 @@ pub unsafe extern "C" fn bl_variants_apply(
                         continue;
                     }
                     let t_seq = targets.seq_slice(ti);
-                    let dst =
-                        std::slice::from_raw_parts_mut(dst_all.ptr().add(oo_ref[ti] as usize), ln);
+                    let dst = dst_all.ptr().add(oo_ref[ti] as usize);
                     let edits = &acc_ref[ti];
                     if edits.is_empty() {
-                        dst.copy_from_slice(t_seq);
+                        let n_copy = ln.min(t_seq.len());
+                        core::ptr::copy_nonoverlapping(t_seq.as_ptr(), dst, n_copy);
+                        if n_copy < ln {
+                            core::ptr::write_bytes(dst.add(n_copy), 0, ln - n_copy);
+                        }
                         continue;
                     }
                     let mut cur = 0usize;
                     let mut wp = 0usize;
                     for &(pos, rl, vi) in edits {
-                        let chunk = pos - cur;
+                        let chunk = pos.saturating_sub(cur).min(ln.saturating_sub(wp));
                         if chunk > 0 {
-                            dst[wp..wp + chunk].copy_from_slice(&t_seq[cur..pos]);
+                            core::ptr::copy_nonoverlapping(
+                                t_seq.as_ptr().add(cur),
+                                dst.add(wp),
+                                chunk,
+                            );
                             wp += chunk;
                         }
                         let ao = a_offs[vi].max(0) as usize;
-                        let al = a_lens[vi].max(0) as usize;
+                        let al = (a_lens[vi].max(0) as usize).min(ln.saturating_sub(wp));
                         if al > 0 {
-                            dst[wp..wp + al].copy_from_slice(&a_bytes[ao..ao + al]);
+                            core::ptr::copy_nonoverlapping(
+                                a_bytes.as_ptr().add(ao),
+                                dst.add(wp),
+                                al,
+                            );
                             wp += al;
                         }
                         cur = pos + rl;
                     }
-                    let tail = t_seq.len() - cur;
+                    let tail = t_seq.len().saturating_sub(cur).min(ln.saturating_sub(wp));
                     if tail > 0 {
-                        dst[wp..wp + tail].copy_from_slice(&t_seq[cur..]);
+                        core::ptr::copy_nonoverlapping(t_seq.as_ptr().add(cur), dst.add(wp), tail);
+                        wp += tail;
+                    }
+                    if wp < ln {
+                        core::ptr::write_bytes(dst.add(wp), 0, ln - wp);
                     }
                 }
             });

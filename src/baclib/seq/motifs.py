@@ -90,27 +90,6 @@ class Motif[B: Motifs[Any] = Any](View[B]):
     _batch: B
     id: Column[bytes] = Column("ids", bytes)
 
-    @staticmethod
-    def _prepare_single(
-        id: bytes,
-        probs: Types.Float32Array[int, int] | Sequence[Sequence[float]],
-        log_odds: Types.Float32Array[int, int] | None,
-        alphabet: Alphabet,
-        background: Types.Float32Array | Sequence[float] | None,
-    ) -> tuple[Types.BytesArray, Types.Float32Array[int, int], Types.Float32Array[int, int], Types.Float32Array]:
-        p_arr = np.ascontiguousarray(probs, dtype=np.float32)
-        if p_arr.ndim != 2 or p_arr.shape[1] != len(alphabet):
-            raise ValueError(f"probs shape {p_arr.shape} must be (L, {len(alphabet)}) for {alphabet}.")
-        bg_arr = Motifs._resolve_background(len(alphabet), background)
-        lo_arr = (
-            Motifs._compute_log_odds(p_arr, bg_arr)
-            if log_odds is None
-            else np.ascontiguousarray(log_odds, dtype=np.float32)
-        )
-        raw_id = bytes(id)
-        ids_arr = np.array([raw_id], dtype=f"|S{max(len(raw_id), 1)}")
-        return ids_arr, p_arr, lo_arr, bg_arr
-
     def __init__(
         self,
         id: bytes,
@@ -120,7 +99,7 @@ class Motif[B: Motifs[Any] = Any](View[B]):
         alphabet: Alphabet = Alphabet.DNA,
         background: Types.Float32Array | Sequence[float] | None = None,
     ) -> None:
-        ids_arr, p_arr, lo_arr, bg_arr = self._prepare_single(id, probs, log_odds, alphabet, background)
+        ids_arr, p_arr, lo_arr, bg_arr = Motifs._prepare_single(id, probs, log_odds, alphabet, background)
         self._bind_batch(
             Motifs(
                 ids=ids_arr,
@@ -213,14 +192,37 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
         for cand in (Alphabet.DNA, Alphabet.AMINO, Alphabet.MMSEQS, Alphabet.MURPHY, Alphabet.DAYHOFF):
             if len(cand) == k:
                 return cand
-        return Alphabet(symbols=np.arange(max(k, 1), dtype=np.uint8))
+        return Alphabet(symbols=np.arange(max(k, 2), dtype=np.uint8))
 
     @classmethod
-    def _resolve_alphabet_symbols(cls, symbols: Types.UInt8Array) -> Alphabet:
+    def resolve_alphabet_symbols(cls, symbols: Types.UInt8Array) -> Alphabet:
+        r"""Resolve a 1D primary symbol array to a predefined [`Alphabet`][baclib.seq.alphabet.Alphabet] singleton or a custom `Alphabet`."""
         for cand in (Alphabet.DNA, Alphabet.RNA, Alphabet.AMINO, Alphabet.MMSEQS, Alphabet.MURPHY, Alphabet.DAYHOFF):
             if np.array_equal(symbols, cand.symbols):
                 return cand
         return Alphabet(symbols=symbols.copy())
+
+    @classmethod
+    def _prepare_single(
+        cls,
+        id: bytes,
+        probs: Types.Float32Array[int, int] | Sequence[Sequence[float]],
+        log_odds: Types.Float32Array[int, int] | None,
+        alphabet: Alphabet,
+        background: Types.Float32Array | Sequence[float] | None,
+    ) -> tuple[Types.BytesArray, Types.Float32Array[int, int], Types.Float32Array[int, int], Types.Float32Array]:
+        p_arr = np.ascontiguousarray(probs, dtype=np.float32)
+        if p_arr.ndim != 2 or p_arr.shape[1] != len(alphabet):
+            raise ValueError(f"probs shape {p_arr.shape} must be (L, {len(alphabet)}) for {alphabet}.")
+        bg_arr = cls._resolve_background(len(alphabet), background)
+        lo_arr = (
+            cls._compute_log_odds(p_arr, bg_arr)
+            if log_odds is None
+            else np.ascontiguousarray(log_odds, dtype=np.float32)
+        )
+        raw_id = bytes(id)
+        ids_arr = np.array([raw_id], dtype=f"|S{max(len(raw_id), 1)}")
+        return ids_arr, p_arr, lo_arr, bg_arr
 
     @staticmethod
     def _resolve_background(k: int, background: Types.Float32Array | Sequence[float] | None) -> Types.Float32Array:
@@ -275,7 +277,7 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
     @property
     def alphabet(self) -> Alphabet:
         r"""Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] matching `self.symbols`."""
-        return self._resolve_alphabet_symbols(self.symbols)
+        return self.resolve_alphabet_symbols(self.symbols)
 
     @property
     def n_symbols(self) -> int:
@@ -583,21 +585,59 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
             Packed [`Motifs`][baclib.seq.motifs.Motifs] container.
 
         Raises:
-            ValueError: If `len(ids)` mismatches the number of motifs or `len(background)`
-                mismatches `len(alphabet)`.
+            ValueError: If any input matrix does not have shape `(L, len(alphabet))`, if a stacked
+                2D `probs` array with multiple `ids` omits both `lengths` and `offsets`, if
+                `offsets` is invalid, if `len(ids)` mismatches the number of motifs, or if
+                `len(background)` mismatches `len(alphabet)`.
         """
         k = len(alphabet)
         bg = cls._resolve_background(k, background)
         if isinstance(probs, np.ndarray) and probs.ndim == 2:
             p_raw = np.ascontiguousarray(probs, dtype=np.float64)
+            if p_raw.shape[1] != k:
+                raise ValueError(f"probs shape {p_raw.shape} must have {k} columns matching {alphabet}.")
+            n_ids = len(ids)
             if lengths is None:
-                lens = np.array([len(p_raw)], dtype=np.int32) if len(ids) == 1 else np.zeros(len(ids), dtype=np.int32)
+                if n_ids == 0:
+                    lens = Types.EMPTY_I32
+                    offs = Types.EMPTY_I32
+                elif n_ids == 1:
+                    lens = np.array([len(p_raw)], dtype=np.int32)
+                    offs = (
+                        np.array([0], dtype=np.int32)
+                        if offsets is None
+                        else np.ascontiguousarray(offsets, dtype=np.int32).ravel()
+                    )
+                elif offsets is not None:
+                    offs = np.ascontiguousarray(offsets, dtype=np.int32).ravel()
+                    if len(offs) != n_ids:
+                        raise ValueError(f"offsets length ({len(offs)}) must match ids length ({n_ids}).")
+                    lens = np.empty(n_ids, dtype=np.int32)
+                    lens[:-1] = offs[1:] - offs[:-1]
+                    lens[-1] = np.int32(len(p_raw)) - offs[-1]
+                    if bool(np.any(lens < 0)):
+                        raise ValueError("offsets must be non-decreasing and within len(probs).")
+                else:
+                    raise ValueError(
+                        f"lengths or offsets is required when passing a stacked 2D probs array with {n_ids} ids."
+                    )
             else:
                 lens = np.ascontiguousarray(lengths, dtype=np.int32).ravel()
-            offs = cls.lengths_to_offsets(lens) if offsets is None else np.ascontiguousarray(offsets, dtype=np.int32)
+                offs = (
+                    cls.lengths_to_offsets(lens)
+                    if offsets is None
+                    else np.ascontiguousarray(offsets, dtype=np.int32).ravel()
+                )
         else:
-            mats = [np.asarray(m, dtype=np.float64).reshape(-1, k) for m in probs]
+            mats: list[np.ndarray[Any, Any]] = []
+            for m_in in probs:
+                m = np.asarray(m_in, dtype=np.float64)
+                if m.ndim != 2 or m.shape[1] != k:
+                    raise ValueError(f"Each motif matrix must have shape (L, {k}) for {alphabet}, got {m.shape}.")
+                mats.append(m)
             if not mats:
+                if len(ids) != 0:
+                    raise ValueError(f"ids length ({len(ids)}) must match motif count (0).")
                 return cls.empty(alphabet=alphabet)
             lens = np.array([len(m) for m in mats], dtype=np.int32)
             offs = cls.lengths_to_offsets(lens)
@@ -651,16 +691,25 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
         Returns:
             Packed [`Motifs`][baclib.seq.motifs.Motifs] container with Dirichlet-smoothed `probs`
             and `log_odds`.
+
+        Raises:
+            ValueError: If any count matrix does not have shape `(L, len(alphabet))`, if `len(ids)`
+                mismatches the number of motifs, or if `len(background)` mismatches `len(alphabet)`.
         """
         k = len(alphabet)
         bg = cls._resolve_background(k, background)
         prior = max(float(pseudocount), 1e-9) * bg.astype(np.float64)[None, :]
         if isinstance(counts, np.ndarray) and counts.ndim == 2:
-            smoothed: np.ndarray[Any, Any] | list[np.ndarray[Any, Any]] = (
-                np.maximum(counts.astype(np.float64), 0.0) + prior
-            )
+            if counts.shape[1] != k:
+                raise ValueError(f"counts shape {counts.shape} must have {k} columns matching {alphabet}.")
+            smoothed = np.maximum(counts.astype(np.float64), 0.0) + prior
             return cls.from_probs(ids, smoothed, offsets=offsets, lengths=lengths, alphabet=alphabet, background=bg)
-        mats = [np.maximum(np.asarray(m, dtype=np.float64).reshape(-1, k), 0.0) + prior for m in counts]
+        mats: list[np.ndarray[Any, Any]] = []
+        for m_in in counts:
+            m = np.asarray(m_in, dtype=np.float64)
+            if m.ndim != 2 or m.shape[1] != k:
+                raise ValueError(f"Each count matrix must have shape (L, {k}) for {alphabet}, got {m.shape}.")
+            mats.append(np.maximum(m, 0.0) + prior)
         return cls.from_probs(ids, mats, alphabet=alphabet, background=bg)
 
     @classmethod
@@ -750,7 +799,7 @@ class Profile(Motif["Profiles"]):
         karlin_stats: Types.Float32Array | Sequence[float] | None = None,
         default_gap_open: int = 11,
     ) -> None:
-        ids_arr, p_arr, lo_arr, bg_arr = self._prepare_single(id, probs, log_odds, alphabet, background)
+        ids_arr, p_arr, lo_arr, bg_arr = Motifs._prepare_single(id, probs, log_odds, alphabet, background)
         ln = len(p_arr)
         g_def = max(1, min(int(default_gap_open), 127))
         gd = (
@@ -854,10 +903,12 @@ class Profiles(Motifs[Profile]):
     karlin_stats: Types.Float32Array = field(default_factory=lambda: SubstitutionMatrix.BLOSUM62.karlin_stats.copy())
 
     def __post_init__(self) -> None:
-        r"""Validate `karlin_stats` length, backfill omitted `neff`, and delegate to `Motifs.__post_init__`.
+        r"""Validate `karlin_stats`, `neff`, and gap-penalty alignment before delegating to `Motifs.__post_init__`.
 
         Raises:
-            ValueError: If `karlin_stats` is non-empty and its length is not 3.
+            ValueError: If `karlin_stats` is non-empty and its length is not 3, if `neff` is
+                non-empty and its length differs from `len(offsets)`, or if `gap_open_del` or
+                `gap_open_ins` is non-empty and its length differs from `len(probs)`.
         """
         if len(self.karlin_stats) == 0:
             object.__setattr__(self, "karlin_stats", SubstitutionMatrix.BLOSUM62.karlin_stats)
@@ -867,7 +918,20 @@ class Profiles(Motifs[Profile]):
             )
         if len(self.neff) == 0 and len(self.offsets) > 0:
             object.__setattr__(self, "neff", np.ones(len(self.offsets), dtype=np.float32))
+        elif len(self.neff) != 0 and len(self.neff) != len(self.offsets):
+            raise ValueError(
+                f"Profiles.neff length ({len(self.neff)}) must match offsets length ({len(self.offsets)})."
+            )
         super().__post_init__()
+        n_cols = len(self.probs)
+        if len(self.gap_open_del) != 0 and len(self.gap_open_del) != n_cols:
+            raise ValueError(
+                f"Profiles.gap_open_del length ({len(self.gap_open_del)}) must match probs length ({n_cols})."
+            )
+        if len(self.gap_open_ins) != 0 and len(self.gap_open_ins) != n_cols:
+            raise ValueError(
+                f"Profiles.gap_open_ins length ({len(self.gap_open_ins)}) must match probs length ({n_cols})."
+            )
 
     @property
     def score_scale(self) -> float:

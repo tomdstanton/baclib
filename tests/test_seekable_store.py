@@ -1,55 +1,50 @@
-"""Tests for Seekable Zstandard (`SeekableZstdFile`), streaming `.npy(.zst)`, and single-file Parquet-style `BatchStore`."""
+r"""Tests for Seekable Zstandard (`SeekableZstdFile`), streaming `.npy(.zst)`, and `.bacz` v2 streaming/codec contracts."""
 
 import io
+import os
 from compression import zstd
 from pathlib import Path
-from typing import ClassVar
+from typing import Any
 
 import numpy as np
 import pytest
 
-from baclib.hashing import BloomFilter, KeyedBase
+from baclib.hashing import UInt64Index
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.array import NpyReader, NpyWriter
 from baclib.io.auto import BioIO
-from baclib.io.bacz import BaczWriter
-from baclib.io.fastq import FastqReader
+from baclib.io.bacz import BaczReader, BaczWriter
+from baclib.io.base import BioFormat
 from baclib.io.store import BatchStore
 from baclib.io.zstd import SeekableZstd, SeekableZstdFile
-from baclib.seq.align.hmm import HmmProfiles
-from baclib.seq.alphabet import Alphabet, GeneticCode
-from baclib.seq.gene import Genes
-from baclib.seq.genome import AnnotatedSeqs
-from baclib.seq.hashing import NtHash2
-from baclib.seq.kmers.seeds import MinimizerSeeder
+from baclib.seq.annotated import AnnotatedSeq
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
-from baclib.seq.motifs import Motifs
-from baclib.seq.reads import Reads
-from baclib.struct import Batch, Column, Struct, View
-from baclib.types import Types
+from baclib.struct import Struct
 
 
-class _DemoEntry(View["_DemoCatalog"]):
-    __slots__ = ()
-    _batch: _DemoCatalog
-    name: Column[bytes] = Column("names")
-    weight: Column[float] = Column("weights", float)
+class _TeePipeWriter(io.RawIOBase):
+    """Binary writer forwarding bytes to an OS pipe while mirroring them into a bytearray."""
+
+    def __init__(self, pipe_fp: Any, sink: bytearray) -> None:
+        self._fp = pipe_fp
+        self._sink = sink
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        raw = bytes(memoryview(data).cast("B"))
+        self._sink.extend(raw)
+        return int(self._fp.write(raw))
+
+    def flush(self) -> None:
+        if not self._fp.closed:
+            self._fp.flush()
 
 
-class _DemoCatalog(Batch[_DemoEntry], KeyedBase):
-    _key_field: ClassVar[str] = "names"
-    _key_strip_whitespace: ClassVar[bool] = True
-    _key_skip_empty: ClassVar[bool] = True
-
-    names: Types.BytesArray
-    weights: Types.Float32Array
-
-    @classmethod
-    def sample(cls) -> _DemoCatalog:
-        return cls(
-            names=np.array([b"PF00001", b"PF00593", b"NF007792"], dtype="|S12"),
-            weights=np.array([1.25, 4.5, 9.75], dtype=np.float32),
-        )
+class _DummyStdStream:
+    def __init__(self, payload: bytes = b"") -> None:
+        self.buffer = io.BytesIO(payload)
 
 
 def test_seekable_zstd_file_random_seek_and_stdlib_interop(tmp_path: Path) -> None:
@@ -66,36 +61,43 @@ def test_seekable_zstd_file_random_seek_and_stdlib_interop(tmp_path: Path) -> No
     assert zstd.decompress(zst_path.read_bytes()) == payload
 
     with SeekableZstdFile(zst_path, "rb") as rf:
-        assert rf.is_seekable_zstd
-        assert rf.n_frames >= 10
-        assert rf.uncompressed_size == len(payload)
+        assert rf.is_seekable_zstd and rf.n_frames >= 10 and rf.uncompressed_size == len(payload)
         assert rf.peek(16).startswith(b">rec_0000\n")
-        assert rf.readline() == lines[0].split(b"\n", 1)[0] + b"\n"
+        assert rf.readline(0) == b""
+        first_hdr = lines[0].split(b"\n", 1)[0] + b"\n"
+        assert rf.readline(5) == first_hdr[:5]
+        assert rf.readline() == first_hdr[5:]
+        assert rf.read1(32) == payload[len(first_hdr) : len(first_hdr) + 32]
+        assert rf.read1(-1) == payload[len(first_hdr) + 32 : len(first_hdr) + 32 + rf._READ_BUF_BYTES]
 
         for pos, length in ((0, 128), (2040, 250), (4990, 50), (15_123, 4096), (len(payload) - 73, 200)):
-            assert rf.seek(pos, io.SEEK_SET) == pos
-            assert rf.read(length) == payload[pos : pos + length]
+            assert rf.seek(pos, io.SEEK_SET) == pos and rf.read(length) == payload[pos : pos + length]
+
+        with pytest.raises(ValueError, match="Negative seek"):
+            rf.seek(-1, io.SEEK_SET)
+        with pytest.raises(ValueError, match="Negative seek"):
+            rf.seek(-(len(payload) + 1), io.SEEK_END)
 
         rf.seek(-120, io.SEEK_END)
         assert rf.tell() == len(payload) - 120
         buf = bytearray(60)
-        assert rf.readinto(buf) == 60
-        assert bytes(buf) == payload[len(payload) - 120 : len(payload) - 60]
+        assert rf.readinto(buf) == 60 and bytes(buf) == payload[len(payload) - 120 : len(payload) - 60]
         rf.seek(-30, io.SEEK_CUR)
         assert rf.read() == payload[len(payload) - 90 :]
 
-        offs = [12_000, 10, 2045, 10]
-        lens = [700, 45, 90, 45]
-        gathered = rf.read_ranges(offs, lens)
+        offs, lens = [12_000, 10, 2045, 10], [700, 45, 90, 45]
         expected = b"".join(payload[o : o + ln] for o, ln in zip(offs, lens, strict=True))
-        assert gathered.tobytes() == expected
+        assert rf.read_ranges(offs, lens).tobytes() == expected
+
+    assert bytes(SeekableZstd.decompress_file(zst_path)) == payload
 
     legacy_raw = zstd.compress(payload)
     legacy_path = tmp_path / "legacy.zst"
     legacy_path.write_bytes(legacy_raw)
+    assert bytes(SeekableZstd.decompress_file(legacy_path)) == payload
     with SeekableZstdFile(legacy_path, "rb") as lf:
-        assert not lf.is_seekable_zstd
-        assert lf.read() == payload
+        assert not lf.is_seekable_zstd and lf.read1(64) == payload[:64]
+        assert lf.read() == payload[64:]
     with SeekableZstdFile(io.BytesIO(legacy_raw), "rb") as bf:
         assert bf.read(256) == payload[:256]
 
@@ -109,42 +111,9 @@ def test_seekable_zstd_file_random_seek_and_stdlib_interop(tmp_path: Path) -> No
         assert mrf.read(333) == payload[7777 : 7777 + 333]
     assert SeekableZstd.decompress(SeekableZstd.compress(payload, frame_size=2048)) == payload
 
-
-def test_bioio_zstd_and_fastq_sieve_parity(tmp_path: Path) -> None:
-    seqs = Seqs.from_parts([b"s1", b"s2", b"s3"], [b"ACGT" * 20, b"TTAA" * 25, b"GGCC" * 18])
-    fna_zst = tmp_path / "contigs.fna.zst"
-    BioIO.write(fna_zst, seqs)
-    assert zstd.decompress(fna_zst.read_bytes()).startswith(b">s1\n")
-    assert BioIO.read_seqs(fna_zst) == seqs
-    assert seqs.to_bytes(compress=True)[:4] == b"\x28\xb5\x2f\xfd"
-    assert Seqs.from_bytes(seqs.to_bytes(compress=True)) == seqs
-
-    target_kmer = b"ACGTTGCATGCAAGTCGATCGATCGATCGAT"
-    reads = Reads.from_parts(
-        [b"r_hit1", b"r_miss", b"r_hit2"],
-        [b"TTTT" + target_kmer + b"AAAA", b"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", target_kmer + b"GGGGGG"],
-        [b"I" * 39, b"I" * 39, b"H" * 37],
-        phred_offset=33,
-    )
-    fq_plain = tmp_path / "reads.fastq"
-    fq_gz = tmp_path / "reads.fastq.gz"
-    fq_zst = tmp_path / "reads.fastq.zst"
-    for p in (fq_plain, fq_gz, fq_zst):
-        BioIO.write(p, reads)
-
-    seeder = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=31, w=1, canonical=True)
-    seeds = seeder(Seqs.from_parts([b"t"], [target_kmer]))
-    bloom = BloomFilter.from_hashes(seeds.hashes, fpr=1e-3)
-
-    with FastqReader.from_file(fq_plain, bloom=bloom, k=31) as r_p:
-        kept_plain = r_p.load()
-    with FastqReader.from_file(fq_gz, bloom=bloom, k=31) as r_g:
-        kept_gz = r_g.load()
-    with FastqReader.from_file(fq_zst, bloom=bloom, k=31) as r_z:
-        kept_zst = r_z.load()
-    assert kept_plain == kept_gz
-    assert kept_plain == kept_zst
-    assert list(kept_zst.ids) == [b"r_hit1", b"r_hit2"]
+    seqs = Seqs.from_parts([b"s1", b"s2"], [b"ACGT" * 20, b"TTAA" * 25])
+    comp_blob = seqs.to_bytes(compress=True)
+    assert comp_blob[:4] == b"\x28\xb5\x2f\xfd" and Seqs.from_bytes(comp_blob) == seqs
 
 
 def test_npy_writer_reader_streaming_and_np_load_parity(tmp_path: Path) -> None:
@@ -160,11 +129,8 @@ def test_npy_writer_reader_streaming_and_np_load_parity(tmp_path: Path) -> None:
         np.testing.assert_array_equal(np.load(io.BytesIO(raw_bytes), allow_pickle=False), expected)
 
         with NpyReader.open(out_path) as nr:
-            assert isinstance(nr, Struct)
-            assert nr.is_compressed is comp
-            assert nr.shape == expected.shape
-            assert nr.dtype == np.float32
-            assert len(nr) == len(expected)
+            assert isinstance(nr, Struct) and nr.is_compressed is comp
+            assert nr.shape == expected.shape and nr.dtype == np.float32 and len(nr) == len(expected)
             np.testing.assert_array_equal(nr[0], expected[0])
             np.testing.assert_array_equal(nr[-1], expected[-1])
             np.testing.assert_array_equal(nr[15:180], expected[15:180])
@@ -185,141 +151,97 @@ def test_npy_writer_reader_streaming_and_np_load_parity(tmp_path: Path) -> None:
         assert er.shape == (0, 3)
 
 
-def test_single_file_batch_store_multi_row_group_seqs(tmp_path: Path) -> None:
-    rng = np.random.default_rng(123)
-    bases = np.frombuffer(b"ACGT", dtype=np.uint8)
-    chunks: list[Seqs] = []
-    for c_idx in range(4):
-        ids = [f"s{c_idx}_{j:02d}".encode() for j in range(15)]
-        seqs = [bases[rng.integers(0, 4, size=int(rng.integers(25, 180)))].tobytes() for _ in range(15)]
-        batch = Seqs.from_parts(ids, seqs)
-        chunks.append(batch[3:12] if c_idx == 2 else batch)
-
-    long_id = b"contig_with_outlier_90_byte_identifier_" + (b"X" * 51)
-    chunks.append(Seqs.from_parts([b"short", long_id, b"empty_seq"], [b"ACGTACGT", b"TGCA" * 60, b""]))
-    expected = Seqs.concat(chunks)
-
-    store_path = tmp_path / "seqs.bacz"
-    with BaczWriter(store_path, Seqs, row_group_size=12, frame_size=1024) as bw:
-        for ch in chunks:
-            bw.write(ch)
-        bw.write(Seqs.empty())
-
-    assert store_path.is_file()
-    assert zstd.decompress(store_path.read_bytes())[:8] == b"BACZ\x02\x00\x00\x00"
-    assert Seqs.load(store_path) == expected
-    assert Struct.load(store_path) == expected
-
-    with BatchStore.open(store_path, Seqs) as store:
-        assert isinstance(store, Struct)
-        assert store.n_row_groups >= 4
-        assert len(store) == len(expected)
-        np.testing.assert_array_equal(store.read_column("lengths"), expected.lengths)
-        np.testing.assert_array_equal(store.read_column("offsets"), expected.offsets.astype(np.int64))
-        assert store[0] == expected[0]
-        assert store[19] == expected[19]
-        assert store[-1] == expected[-1]
-        assert store[5:38] == expected[5:38]
-        assert store[2:45:4] == expected[2:45:4]
-        fancy = [len(expected) - 2, 3, len(expected) - 2, 0, -1, 27]
-        assert store[fancy] == expected[fancy]
-        mask = expected.lengths > 80
-        assert store[mask] == expected[mask]
-        assert long_id in store and b"missing" not in store
-        assert store[long_id] == expected[long_id]
-        assert store[[b"s0_00", long_id, b"empty_seq"]] == expected[[b"s0_00", long_id, b"empty_seq"]]
-        assert Seqs.concat(store.iter_batches()) == expected
-        assert Seqs.concat(store.iter_batches(11)) == expected
-        assert store.to_batch() == expected
-
-    saved_path = tmp_path / "from_struct_save.bacz"
-    expected.save(saved_path)
-    with BatchStore.open(saved_path, Seqs) as s2:
-        assert s2[10:25] == expected[10:25]
-    with BatchStore.from_bytes(expected.to_bytes(), Seqs) as s_mem:
-        assert s_mem[long_id] == expected[long_id]
-
-
-def test_batch_store_nested_ragged_shared_and_records(tmp_path: Path) -> None:
-    ivs = Intervals(
-        starts=np.array([0, 50, 120, 300], dtype=np.int32),
-        ends=np.array([40, 90, 200, 450], dtype=np.int32),
-        strands=np.array([Strand.FORWARD, Strand.REVERSE, Strand.FORWARD, Strand.UNSTRANDED], dtype=np.int8),
+def test_bacz_live_pipe_streaming_and_random_access() -> None:
+    seqs = Seqs.from_parts(
+        [b"KL1_wzy", b"KL1_wzx", b"KL2_galF", b"OCL1_ugd"],
+        [b"ATGTCACTTTCG", b"ATGGCTATCGAC", b"ATGAACAAACCA", b"ATGTCGAATTCT"],
     )
-    with BatchStore.from_batch(tmp_path / "ivs.bacz", ivs, compress=False) as iv_store:
-        assert (tmp_path / "ivs.bacz").is_file()
-        assert not iv_store.is_compressed
-        assert iv_store[[3, 1, 0]] == ivs[[3, 1, 0]]
+    r_fd, w_fd = os.pipe()
+    captured = bytearray()
+    with os.fdopen(r_fd, "rb", buffering=0) as r_fp, os.fdopen(w_fd, "wb", buffering=0) as w_fp:
+        tee = _TeePipeWriter(w_fp, captured)
+        writer = BaczWriter(tee, Seqs, row_group_size=2, frame_size=1024, compress=True)
+        writer.write(seqs[:2])
+        assert writer.n_row_groups == 1 and not writer.closed
 
-    genes = Genes(
-        intervals=ivs[:2],
-        seqs=Seqs.from_parts([b"g1", b"g2"], [b"ATGTGATAA", b"ATGAAATAG"]),
-        scores=np.array([14.5, 22.0], dtype=np.float32),
-        translation_tables=np.array([4, 4], dtype=np.uint8),
-    ).with_genetic_code(GeneticCode.MYCOPLASMA)
-    with BatchStore.from_batch(tmp_path / "genes.bacz", genes) as g_store:
-        assert g_store.to_batch().genetic_code is GeneticCode.MYCOPLASMA
-        assert g_store[b"g2"] == genes[1]
-        assert g_store[[1, 0]].translate() == genes[[1, 0]].translate()
+        with BioIO.open(r_fp) as rdr:
+            assert isinstance(rdr, BaczReader) and rdr.format is BioFormat.BACZ
+            it = rdr.iter_batches(batch_size=4096)
+            assert next(it) == seqs[:2] and not writer.closed
 
-    motifs = Motifs.from_probs(
-        np.array([b"m1", b"m2"], dtype="|S4"),
-        np.full((7, 4), 0.25, dtype=np.float32),
-        offsets=np.array([0, 3], dtype=np.int32),
-        lengths=np.array([3, 4], dtype=np.int32),
-        alphabet=Alphabet.DNA,
+            writer.write(seqs[2:])
+            writer.close()
+            w_fp.close()
+
+            assert next(it) == seqs[2:] and next(it, None) is None
+
+    with BatchStore.from_bytes(bytes(captured), Seqs) as store:
+        assert store.n_row_groups == 2 and len(store) == 4
+        assert store.read_column("lengths").tolist() == [12, 12, 12, 12]
+        assert store[b"KL2_galF"].seq.tobytes() == b"ATGAACAAACCA" and store[1:3] == seqs[1:3]
+
+
+def test_bacz_bioio_stdio_coercions_generators_and_struct_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert BioFormat.BACZ == "bacz" and BioFormat.resolve("bacz") is BioFormat.BACZ
+    assert BioFormat.from_path("cohort.bacz") is BioFormat.BACZ
+    assert BioFormat.BACZ.reader_cls is BaczReader and BioFormat.BACZ.writer_cls is BaczWriter
+
+    seqs = Seqs.from_parts([b"c1", b"c2", b"c3"], [b"ATGCGTAC", b"GCTAGCTA", b"TTAACCGG"])
+    bacz_path = tmp_path / "streamed.bacz"
+    n_bytes = BioIO.write(bacz_path, (seqs[i : i + 1] for i in range(len(seqs))), row_group_size=2)
+    assert n_bytes == bacz_path.stat().st_size and n_bytes > 0
+    assert BioIO.sniff(bacz_path) is BioFormat.BACZ
+    assert BioIO.read(bacz_path) == seqs and BioIO.read(bacz_path, Seqs, limit=2) == seqs[:2]
+    assert [len(c) for c in BioIO.iter_batches(bacz_path, Seqs, batch_size=2)] == [2, 1]
+
+    ivs = Intervals(np.array([10, 50], np.int32), np.array([40, 120], np.int32), np.array([1, -1], np.int8))
+    iv_bytes = BioIO.to_bytes(ivs, fmt="bacz")
+    assert BioIO.sniff(iv_bytes) is BioFormat.BACZ and BioIO.read(iv_bytes, Intervals) == ivs
+    assert list(BioIO.iter_batches(iv_bytes, Intervals, batch_size=1)) == [ivs[:1], ivs[1:]]
+
+    feat = Feature(FeatureKey.CDS, Interval(0, 8, Strand.FORWARD), Qualifiers.from_mapping({b"gene": b"wzy"}))
+    ann_bacz = BioIO.to_bytes(
+        AnnotatedSeq(seqs[0], Features.from_list([feat]), is_circular=True).to_batch(), fmt="bacz"
     )
-    with BatchStore.from_batch(tmp_path / "motifs.bacz", motifs) as m_store:
-        assert m_store[[1, 0]] == motifs[[1, 0]]
+    assert BioIO.read(ann_bacz, Seqs) == seqs[:1] and len(BioIO.read(ann_bacz, Features)) == 1
 
-    hmms = HmmProfiles.from_seqs(Seqs.from_parts([b"h1", b"h2", b"h3"], [b"ACDEFGHIK", b"MNPQRST", b"VWYA"]))
-    with BatchStore.from_batch(tmp_path / "hmms.bacz", hmms, row_group_size=2, frame_size=1024) as h_store:
-        assert h_store.n_row_groups == 2
-        assert h_store[[2, 0, 2]] == hmms[[2, 0, 2]]
-        assert h_store[b"h2"] == hmms[1]
-    with BaczWriter(tmp_path / "empty_hmms.bacz", HmmProfiles) as ehw:
-        assert ehw.n_rows == 0
-    with BatchStore.open(tmp_path / "empty_hmms.bacz", HmmProfiles) as eh_store:
-        assert eh_store.to_batch() == HmmProfiles.empty()
+    fake_in = _DummyStdStream(BioIO.to_bytes(seqs, fmt="bacz"))
+    fake_out = _DummyStdStream()
+    monkeypatch.setattr("sys.stdin", fake_in)
+    monkeypatch.setattr("sys.stdout", fake_out)
+    with BioIO.open("-") as st_in:
+        assert st_in.format is BioFormat.BACZ
+        from_in = st_in.load()
+    assert from_in == seqs and not fake_in.buffer.closed
+    BioIO.write("-", from_in, fmt="bacz")
+    assert not fake_out.buffer.closed and BioIO.read(fake_out.buffer.getvalue(), Seqs) == seqs
 
-    f1 = Features.from_list(
-        [
-            Feature(
-                FeatureKey.CDS,
-                Interval(0, 9, Strand.FORWARD),
-                Qualifiers.from_mapping({b"ID": b"c1", b"gene": b"dnaA"}),
-            ),
-            Feature(FeatureKey.GENE, Interval(12, 21, Strand.REVERSE), Qualifiers.from_mapping({b"ID": b"c2"})),
-        ]
-    )
-    f2 = Features.from_list(
-        [Feature(FeatureKey.TRNA, Interval(3, 15, Strand.FORWARD), Qualifiers.from_mapping({b"note": b"tRNA-Ala"}))]
-    )
-    ann = AnnotatedSeqs.from_parts(
-        Seqs.from_parts([b"chr1", b"plasmid", b"unannot"], [b"ACGT" * 10, b"TGCA" * 8, b"GGGGCCCC"]),
-        [f1, f2, Features.empty()],
-        circular=[True, True, False],
-    )
-    with BatchStore.from_batch(tmp_path / "annot.bacz", ann, row_group_size=2, frame_size=1024) as a_store:
-        assert a_store[0] == ann[0]
-        assert a_store[b"plasmid"] == ann[1]
-        assert a_store[1:3] == ann[1:3]
-        assert a_store[[2, 0, 1, 0]] == ann[[2, 0, 1, 0]]
+    scalar_idx = UInt64Index.build(np.array([11, 22, 33], dtype=np.uint64))
+    scalar_blob = scalar_idx.to_bytes()
+    assert UInt64Index.from_bytes(scalar_blob) == scalar_idx
+    with pytest.raises(TypeError, match="scalar Struct"):
+        BioIO.read(scalar_blob)
+    with pytest.raises(TypeError, match="scalar Struct"):
+        list(BioIO.iter_batches(scalar_blob))
+    with pytest.raises(TypeError, match="scalar Struct"):
+        BatchStore.from_bytes(scalar_blob)
+    with pytest.raises(TypeError, match="scalar Struct"):
+        BioIO.write(tmp_path / "bad.bacz", scalar_idx)
 
-    cat = _DemoCatalog.sample()
-    assert b"PF00593" in cat and b"MISSING" not in cat
-    assert cat.index(b"NF007792") == 2 and cat[b"PF00593"].weight == 4.5
-    with BatchStore.from_batch(tmp_path / "cat.bacz", cat) as c_store:
-        assert b"PF00593" in c_store
-        assert c_store[b"PF00593"] == cat[b"PF00593"]
-        assert c_store[2] == cat[2]
-        assert c_store[[b"NF007792", b"PF00001"]] == cat[[b"NF007792", b"PF00001"]]
 
-    # 0-row batches with custom `_shared_fields` must retain shared metadata across `.to_bytes()` and `BaczWriter`.
-    empty_aa = Motifs.empty(alphabet=Alphabet.AMINO)
-    assert Motifs.from_bytes(empty_aa.to_bytes()) == empty_aa
-    empty_aa_path = tmp_path / "empty_aa_motifs.bacz"
-    with BaczWriter(empty_aa_path, Motifs) as writer:
-        assert writer.write(empty_aa) == 0
-    with BatchStore.open(empty_aa_path, Motifs) as empty_aa_store:
-        assert empty_aa_store.to_batch() == empty_aa
+def test_bacz_atomic_writes_and_error_cleanup(tmp_path: Path) -> None:
+    p = tmp_path / "cohort.bacz"
+    orig = Seqs.from_parts([b"KL1"], [b"ATGCGTACGT"])
+    other = Seqs.from_parts([b"KL2", b"KL3"], [b"GGGGCCCCAA", b"TTTTAAAACC"])
+    orig.save(p)
+    assert Seqs.load(p) == orig
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with BaczWriter(p, Seqs, row_group_size=1) as w:
+            w.write(other[:1])
+            raise RuntimeError("boom")
+
+    assert Seqs.load(p) == orig
+    assert [f.name for f in tmp_path.iterdir() if f.name.endswith(".tmp")] == []

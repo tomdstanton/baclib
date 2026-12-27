@@ -173,6 +173,9 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
                 return batch
         return None
 
+    def _set_rem(self, rem: Seqs | None) -> None:
+        self._rem = rem
+
     def iter_batches(self, batch_size: int = 4096) -> Iterator[Seqs]:
         r"""Stream [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [`Seqs`][baclib.seq.models.Seqs] batches of up to `batch_size` records.
 
@@ -203,43 +206,7 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
             assert batches[0][0].seq.tobytes() == b"ATGC"
             ```
         """
-        if batch_size < 1:
-            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
-        target = int(batch_size)
-        acc: list[Seqs] = []
-        acc_n = 0
-        while (batch := self._pull_chunk_batch()) is not None:
-            pos = 0
-            n_b = len(batch)
-            while pos < n_b:
-                need = target - acc_n
-                take = min(need, n_b - pos)
-                sub = batch if (pos == 0 and take == n_b) else batch[pos : pos + take]
-                pos += take
-                if acc_n == 0 and take == target:
-                    if pos < n_b:
-                        self._rem = batch[pos:]
-                    yield sub
-                    if self._rem is not None:
-                        batch = self._rem
-                        self._rem = None
-                        pos, n_b = 0, len(batch)
-                    continue
-                acc.append(sub)
-                acc_n += take
-                if acc_n == target:
-                    out = acc[0] if len(acc) == 1 else Seqs.concat(acc)
-                    acc.clear()
-                    acc_n = 0
-                    if pos < n_b:
-                        self._rem = batch[pos:]
-                    yield out
-                    if self._rem is not None:
-                        batch = self._rem
-                        self._rem = None
-                        pos, n_b = 0, len(batch)
-        if acc:
-            yield acc[0] if len(acc) == 1 else Seqs.concat(acc)
+        yield from self._iter_rechunked(self._pull_chunk_batch, batch_size, Seqs.concat, self._set_rem)
 
     def _iter_records(self) -> Iterator[Seq]:
         """Yield `Seq` records across chunk boundaries via [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) chunk parsing."""

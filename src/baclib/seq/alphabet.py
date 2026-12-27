@@ -98,16 +98,16 @@ class Alphabet(Struct, eq=False):
         MURPHY: 10-group Murphy amino-acid reduction for sensitive homology search.
         MMSEQS: 12-group [MMseqs2](https://github.com/soedinglab/MMseqs2) linclust reduction for
             fast protein clustering.
-        AMINO_BACKGROUND: Normalized 20-element Robinson-Robinson amino-acid background frequencies
-            aligned to `Alphabet.AMINO.symbols`.
+        AMINO_BACKGROUND: Normalized 20-element HMMER3 Swiss-Prot 50.8 `p7_bg` amino-acid
+            background frequencies aligned to `Alphabet.AMINO.symbols`.
 
     References:
         - Dayhoff, M. O., Schwartz, R. M., & Orcutt, B. C. (1978). A model of evolutionary change in
           proteins. *Atlas of Protein Sequence and Structure*, 5(3), 345-352.
-        - Robinson, A. B., & Robinson, L. R. (1991). Distribution of glutamine and asparagine residues
-          and their near neighbors in peptides and proteins. *PNAS*, 88(20), 8880-8884.
         - Murphy, L. R., Wallqvist, A., & Levy, R. M. (2000). Simplified amino acid alphabets for
           protein fold recognition and implications for folding. *Protein Engineering*, 13(3), 149-152.
+        - Eddy, S. R. (2011). Accelerated Profile HMM Searches. *PLoS Computational Biology*,
+          7(10), e1002195.
         - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching for
           the analysis of massive data sets. *Nature Biotechnology*, 35(11), 1026-1028.
 
@@ -145,6 +145,7 @@ class Alphabet(Struct, eq=False):
 
     @staticmethod
     def _init_amino_background() -> Types.Float64Array:
+        # HMMER3 Swiss-Prot 50.8 p7_bg frequencies aligned to Alphabet.AMINO.symbols (ACDEFGHIKLMNPQRSTVWY)
         bg = np.array(
             [
                 0.0787945,
@@ -154,25 +155,24 @@ class Alphabet(Struct, eq=False):
                 0.0397062,
                 0.0695071,
                 0.0229198,
-                0.0512952,
-                0.0580071,
-                0.0901919,
-                0.0231728,
-                0.0448742,
-                0.0484058,
+                0.0590092,
+                0.0594422,
+                0.0963728,
+                0.0237718,
+                0.0414386,
+                0.0482904,
                 0.0395639,
                 0.0540978,
                 0.0683364,
-                0.0562830,
-                0.0673464,
-                0.0127202,
-                0.0322659,
+                0.0540687,
+                0.0673417,
+                0.0114135,
+                0.0304133,
             ],
             dtype=np.float64,
         )
         bg /= float(bg.sum())
-        bg.flags.writeable = False
-        return bg
+        return Types.locked(bg)
 
     AMINO_BACKGROUND: ClassVar[Types.Float64Array] = _init_amino_background()
 
@@ -236,12 +236,17 @@ class Alphabet(Struct, eq=False):
         return lut
 
     def __post_init__(self) -> None:
-        r"""Validate `complement` length and populate read-only lookup tables and bit-depth metadata.
+        r"""Validate `symbols` and `complement`, and populate read-only lookup tables and bit-depth metadata.
 
         Raises:
-            ValueError: If `complement` is non-empty and its length differs from `len(symbols)`.
+            ValueError: If `len(symbols)` is outside [2, 255], `symbols` contains duplicate bytes,
+                or `complement` is non-empty and its length differs from `len(symbols)`.
         """
         n_syms = len(self.symbols)
+        if not (2 <= n_syms <= 255):
+            raise ValueError(f"Alphabet.symbols length must be in [2, 255], got {n_syms}.")
+        if len(np.unique(self.symbols)) != n_syms:
+            raise ValueError("Alphabet.symbols must contain unique bytes.")
         if len(self.complement) > 0 and len(self.complement) != n_syms:
             raise ValueError(
                 f"Alphabet.complement length ({len(self.complement)}) must match symbols ({n_syms}) when non-empty."
@@ -742,16 +747,11 @@ class GeneticCode(Struct, eq=False):
         ```
     """
 
-    @staticmethod
-    def _locked[A: np.ndarray[Any, Any]](arr: A) -> A:
-        arr.flags.writeable = False
-        return arr
-
     STOP_BYTE: ClassVar[np.uint8] = np.uint8(ord("*"))
-    DEFAULT_START_CODONS: ClassVar[Types.UInt8Array[int, int]] = _locked(
+    DEFAULT_START_CODONS: ClassVar[Types.UInt8Array[int, int]] = Types.locked(
         np.frombuffer(b"ATGGTGTTG", dtype=np.uint8).reshape(-1, 3)
     )
-    STANDARD_CODONS: ClassVar[Types.UInt8Array[int, int]] = _locked(
+    STANDARD_CODONS: ClassVar[Types.UInt8Array[int, int]] = Types.locked(
         np.frombuffer(
             b"TTTFTTCFTTALTTGLTCTSTCCSTCASTCGSTATYTACYTAA*TAG*TGTCTGCCTGA*TGGW"
             b"CTTLCTCLCTALCTGLCCTPCCCPCCAPCCGPCATHCACHCAAQCAGQCGTRCGCRCGARCGGR"
@@ -850,7 +850,7 @@ class GeneticCode(Struct, eq=False):
         stops = self.codons[self.codons[:, 3] == self.STOP_BYTE, :3]
         t_idx = self._triplet_indices_64(stops, alphabet.kmer_lut)
         stop_mask[t_idx[t_idx >= 0]] = 1
-        return self._locked(start_mask), self._locked(stop_mask)
+        return Types.locked(start_mask), Types.locked(stop_mask)
 
     @classmethod
     def from_table(cls, table_id: int) -> GeneticCode:

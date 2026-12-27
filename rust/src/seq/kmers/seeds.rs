@@ -1,5 +1,7 @@
 //! Parallel 1-pass strand-aware minimizer and closed-syncmer seed extractors (`bl_extract_minimizers`, `bl_extract_syncmers`).
 
+use core::ops::ControlFlow;
+
 use simd_minimizers::packed_seq::{PackedSeqVec, SeqVec};
 
 use crate::hash::index::{srol, srol1, sror1};
@@ -66,7 +68,14 @@ impl RingDeque {
     }
 
     #[inline(always)]
-    pub(crate) fn push_minimizer(&mut self, hash: u64, pos: u32, strand: i8, w: u32) {
+    pub(crate) fn push_minimizer(
+        &mut self,
+        hash: u64,
+        pos: u32,
+        strand: i8,
+        w: u32,
+        canonical: bool,
+    ) {
         while self.head != self.tail {
             let front = unsafe { *self.buf.get_unchecked(self.head & self.mask) };
             if front.pos.wrapping_add(w) <= pos {
@@ -81,8 +90,9 @@ impl RingDeque {
                     .buf
                     .get_unchecked(self.tail.wrapping_sub(1) & self.mask)
             };
-            // Strict `>`: equal hash preserves earlier (smaller) position on ties!
-            if back.hash > hash {
+            // Preserve earlier position on ties, breaking canonical reverse-strand ties symmetrically.
+            if back.hash > hash || (canonical && back.hash == hash && back.strand < 0 && strand < 0)
+            {
                 self.tail = self.tail.wrapping_sub(1);
             } else {
                 break;
@@ -206,26 +216,25 @@ pub(super) fn assemble_seeds_tiles(
 }
 
 #[inline]
-fn extract_simd_minimizers_seq(
+fn try_for_each_simd_minimizer_seq<F>(
     seq: &[u8],
     tables: &KmerTables,
     w_eff: usize,
+    packed_buf: &mut PackedSeqVec,
     pos_buf: &mut Vec<u32>,
-    out_h: &mut Vec<u64>,
-    out_p: &mut Vec<u32>,
-    out_st: &mut Vec<i8>,
-) {
+    on_seed: &mut F,
+) -> ControlFlow<()>
+where
+    F: FnMut(u64, u32, i8) -> ControlFlow<()>,
+{
     let k = tables.k;
     let win_bp = k + w_eff - 1;
-    let before = out_h.len();
     let mut i = 0usize;
     let n = seq.len();
-    let mut last_short_span: Option<(usize, usize)> = None;
 
     while i < n {
         if tables.seed_lut[seq[i] as usize] == 0 {
             i += 1;
-            last_short_span = None;
             continue;
         }
         let span_s = i;
@@ -236,54 +245,122 @@ fn extract_simd_minimizers_seq(
         let span_e = i;
         let span_len = span_e - span_s;
         if span_len >= win_bp {
-            last_short_span = None;
             let span = &seq[span_s..span_e];
-            let packed = PackedSeqVec::from_ascii(span);
+            packed_buf.clear();
+            packed_buf.push_ascii(span);
             pos_buf.clear();
             if tables.canonical {
-                simd_minimizers::canonical_minimizers(k, w_eff).run(packed.as_slice(), pos_buf);
+                simd_minimizers::canonical_minimizers(k, w_eff).run(packed_buf.as_slice(), pos_buf);
             } else {
-                simd_minimizers::minimizers(k, w_eff).run(packed.as_slice(), pos_buf);
+                simd_minimizers::minimizers(k, w_eff).run(packed_buf.as_slice(), pos_buf);
             }
             pos_buf.sort_unstable();
             pos_buf.dedup();
             let base_p = span_s as u32;
             for &rel_p in pos_buf.iter() {
                 let (h, st) = tables.eval_nthash_at(span, rel_p as usize);
-                out_h.push(h);
-                out_p.push(base_p + rel_p);
-                out_st.push(st);
+                on_seed(h, base_p + rel_p, st)?;
             }
         } else if span_len >= k {
-            last_short_span = Some((span_s, span_e));
-        } else {
-            last_short_span = None;
-        }
-    }
-
-    if out_h.len() == before
-        && let Some((ss, se)) = last_short_span
-    {
-        let span = &seq[ss..se];
-        let mut best_h = u64::MAX;
-        let mut best_p = 0u32;
-        let mut best_st = 0i8;
-        let mut any = false;
-        for rel in 0..=(span.len() - k) {
-            let (h, st) = tables.eval_nthash_at(span, rel);
-            if !any || h < best_h {
-                best_h = h;
-                best_p = (ss + rel) as u32;
-                best_st = st;
-                any = true;
+            let span = &seq[span_s..span_e];
+            let mut best_h = u64::MAX;
+            let mut best_p = 0u32;
+            let mut best_st = 0i8;
+            let mut any = false;
+            for rel in 0..=(span.len() - k) {
+                let (h, st) = tables.eval_nthash_at(span, rel);
+                if !any || h < best_h || (tables.canonical && h == best_h && best_st < 0 && st < 0)
+                {
+                    best_h = h;
+                    best_p = (span_s + rel) as u32;
+                    best_st = st;
+                    any = true;
+                }
+            }
+            if any {
+                on_seed(best_h, best_p, best_st)?;
             }
         }
-        if any {
-            out_h.push(best_h);
-            out_p.push(best_p);
-            out_st.push(best_st);
-        }
     }
+    ControlFlow::Continue(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn try_for_each_minimizer_seq<F>(
+    seq: &[u8],
+    tables: &KmerTables,
+    w_eff: usize,
+    deque: &mut RingDeque,
+    packed_buf: &mut PackedSeqVec,
+    pos_buf: &mut Vec<u32>,
+    mut on_seed: F,
+) -> ControlFlow<()>
+where
+    F: FnMut(u64, u32, i8) -> ControlFlow<()>,
+{
+    let k = tables.k;
+    if seq.len() < k || k == 0 {
+        return ControlFlow::Continue(());
+    }
+    let use_simd_dna = tables.is_default_dna_nthash
+        && k <= 32
+        && w_eff >= 2
+        && (!tables.canonical || (k + w_eff - 1) % 2 == 1);
+    if w_eff <= 1 {
+        return tables.try_for_each_kmer(seq, |pos, h, st, is_reset| {
+            if is_reset {
+                ControlFlow::Continue(())
+            } else {
+                on_seed(h, pos, st)
+            }
+        });
+    }
+    if use_simd_dna {
+        return try_for_each_simd_minimizer_seq(
+            seq,
+            tables,
+            w_eff,
+            packed_buf,
+            pos_buf,
+            &mut on_seed,
+        );
+    }
+    deque.clear();
+    let mut kmer_cnt = 0usize;
+    let mut last_emitted = u32::MAX;
+    let w_u32 = w_eff as u32;
+    let canonical = tables.canonical;
+    tables.try_for_each_kmer(seq, |pos, h, st, is_reset| {
+        if is_reset {
+            if kmer_cnt > 0 && kmer_cnt < w_eff {
+                let f = deque.front();
+                kmer_cnt = 0;
+                last_emitted = u32::MAX;
+                deque.clear();
+                return on_seed(f.hash, f.pos, f.strand);
+            }
+            kmer_cnt = 0;
+            last_emitted = u32::MAX;
+            deque.clear();
+        } else {
+            deque.push_minimizer(h, pos, st, w_u32, canonical);
+            kmer_cnt += 1;
+            if kmer_cnt >= w_eff {
+                let f = deque.front();
+                if f.pos != last_emitted {
+                    last_emitted = f.pos;
+                    return on_seed(f.hash, f.pos, f.strand);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    })?;
+    if kmer_cnt > 0 && kmer_cnt < w_eff {
+        let f = deque.front();
+        on_seed(f.hash, f.pos, f.strand)?;
+    }
+    ControlFlow::Continue(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -293,85 +370,52 @@ pub(crate) fn extract_minimizers_seq(
     tables: &KmerTables,
     w_eff: usize,
     deque: &mut RingDeque,
+    packed_buf: &mut PackedSeqVec,
     pos_buf: &mut Vec<u32>,
     out_h: &mut Vec<u64>,
     out_p: &mut Vec<u32>,
     out_st: &mut Vec<i8>,
 ) -> usize {
-    let k = tables.k;
     let before = out_h.len();
-    if seq.len() < k || k == 0 {
-        return 0;
-    }
-    let use_simd_dna = tables.hasher_kind == HASHER_SEQ
-        && tables.n_syms == 4
-        && k <= 32
-        && w_eff >= 2
-        && (!tables.canonical || (k + w_eff - 1) % 2 == 1);
-    if w_eff == 1 {
-        tables.for_each_kmer(seq, |pos, h, st, is_reset| {
-            if !is_reset {
-                out_h.push(h);
-                out_p.push(pos);
-                out_st.push(st);
-            }
-        });
-    } else if use_simd_dna {
-        extract_simd_minimizers_seq(seq, tables, w_eff, pos_buf, out_h, out_p, out_st);
-    } else {
-        deque.clear();
-        let mut kmer_cnt = 0usize;
-        let mut last_emitted = u32::MAX;
-        let w_u32 = w_eff as u32;
-        tables.for_each_kmer(seq, |pos, h, st, is_reset| {
-            if is_reset {
-                kmer_cnt = 0;
-                deque.clear();
-            } else {
-                deque.push_minimizer(h, pos, st, w_u32);
-                kmer_cnt += 1;
-                if kmer_cnt >= w_eff {
-                    let f = deque.front();
-                    if f.pos != last_emitted {
-                        out_h.push(f.hash);
-                        out_p.push(f.pos);
-                        out_st.push(f.strand);
-                        last_emitted = f.pos;
-                    }
-                }
-            }
-        });
-        if kmer_cnt > 0 && kmer_cnt < w_eff && out_h.len() == before {
-            let f = deque.front();
-            out_h.push(f.hash);
-            out_p.push(f.pos);
-            out_st.push(f.strand);
-        }
-    }
+    let _ = try_for_each_minimizer_seq(
+        seq,
+        tables,
+        w_eff,
+        deque,
+        packed_buf,
+        pos_buf,
+        |h, p, st| {
+            out_h.push(h);
+            out_p.push(p);
+            out_st.push(st);
+            ControlFlow::Continue(())
+        },
+    );
     out_h.len() - before
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn extract_closed_syncmers_seq(
+pub(super) fn try_for_each_closed_syncmer_seq<F>(
     seq: &[u8],
     s_tab: &KmerTables,
     k_tab: &KmerTables,
     deque: &mut RingDeque,
     s_ring: &mut Vec<u64>,
+    packed_buf: &mut PackedSeqVec,
     pos_buf: &mut Vec<u32>,
-    out_h: &mut Vec<u64>,
-    out_p: &mut Vec<u32>,
-    out_st: &mut Vec<i8>,
-) -> usize {
+    mut on_seed: F,
+) -> ControlFlow<()>
+where
+    F: FnMut(u64, u32, i8) -> ControlFlow<()>,
+{
     let k = k_tab.k;
     let s = s_tab.k;
     if seq.len() < k || s == 0 || s >= k {
-        return 0;
+        return ControlFlow::Continue(());
     }
-    let start_len = out_h.len();
 
-    if !k_tab.canonical && k_tab.hasher_kind == HASHER_SEQ && k_tab.n_syms == 4 && k <= 32 {
+    if !k_tab.canonical && k_tab.is_default_dna_nthash && s_tab.is_default_dna_nthash && k <= 32 {
         let w_sync = k - s + 1;
         let mut i = 0usize;
         let n = seq.len();
@@ -388,21 +432,20 @@ pub(crate) fn extract_closed_syncmers_seq(
             let span_e = i;
             if span_e - span_s >= k {
                 let span = &seq[span_s..span_e];
-                let packed = PackedSeqVec::from_ascii(span);
+                packed_buf.clear();
+                packed_buf.push_ascii(span);
                 pos_buf.clear();
-                simd_minimizers::closed_syncmers(s, w_sync).run(packed.as_slice(), pos_buf);
+                simd_minimizers::closed_syncmers(s, w_sync).run(packed_buf.as_slice(), pos_buf);
                 pos_buf.sort_unstable();
                 pos_buf.dedup();
                 let base_p = span_s as u32;
                 for &rel_p in pos_buf.iter() {
                     let (h, _) = k_tab.eval_nthash_at(span, rel_p as usize);
-                    out_h.push(h);
-                    out_p.push(base_p + rel_p);
-                    out_st.push(1i8);
+                    on_seed(h, base_p + rel_p, 1i8)?;
                 }
             }
         }
-        return out_h.len() - start_len;
+        return ControlFlow::Continue(());
     }
 
     let m_usize = k - s + 1;
@@ -459,7 +502,7 @@ pub(crate) fn extract_closed_syncmers_seq(
                     let s_h = s_fwd.wrapping_add(s_rev);
                     s_ring[s_step % m_usize] = s_h;
                     s_step += 1;
-                    deque.push_minimizer(s_h, s_pos, 1, m);
+                    deque.push_minimizer(s_h, s_pos, 1, m, false);
                     if k_valid >= k {
                         let min_h = deque.front().hash;
                         let first_h = s_ring[(s_step - m_usize) % m_usize];
@@ -471,9 +514,7 @@ pub(crate) fn extract_closed_syncmers_seq(
                             } else {
                                 0i8
                             };
-                            out_h.push(k_fwd.wrapping_add(k_rev));
-                            out_p.push((j + 1 - k) as u32);
-                            out_st.push(st);
+                            on_seed(k_fwd.wrapping_add(k_rev), (j + 1 - k) as u32, st)?;
                         }
                     }
                 }
@@ -506,14 +547,12 @@ pub(crate) fn extract_closed_syncmers_seq(
                 }
                 if s_valid >= s {
                     let s_pos = (j + 1 - s) as u32;
-                    deque.push_minimizer(s_fwd, s_pos, 1, m);
+                    deque.push_minimizer(s_fwd, s_pos, 1, m, false);
                     if k_valid >= k {
                         let k_pos = (j + 1 - k) as u32;
                         let min_s_pos = deque.front().pos;
                         if min_s_pos == k_pos || min_s_pos == s_pos {
-                            out_h.push(k_fwd);
-                            out_p.push(k_pos);
-                            out_st.push(1i8);
+                            on_seed(k_fwd, k_pos, 1i8)?;
                         }
                     }
                 }
@@ -565,7 +604,7 @@ pub(crate) fn extract_closed_syncmers_seq(
                     let s_h = mix_int(s_fwd.min(s_rev), hk);
                     s_ring[s_step % m_usize] = s_h;
                     s_step += 1;
-                    deque.push_minimizer(s_h, s_pos, 1, m);
+                    deque.push_minimizer(s_h, s_pos, 1, m, false);
                     if k_valid >= k {
                         let min_h = deque.front().hash;
                         let first_h = s_ring[(s_step - m_usize) % m_usize];
@@ -577,9 +616,7 @@ pub(crate) fn extract_closed_syncmers_seq(
                             } else {
                                 (k_fwd, 0i8)
                             };
-                            out_h.push(mix_int(raw_k, hk));
-                            out_p.push((j + 1 - k) as u32);
-                            out_st.push(st);
+                            on_seed(mix_int(raw_k, hk), (j + 1 - k) as u32, st)?;
                         }
                     }
                 }
@@ -605,14 +642,12 @@ pub(crate) fn extract_closed_syncmers_seq(
                 }
                 if s_valid >= s {
                     let s_pos = (j + 1 - s) as u32;
-                    deque.push_minimizer(mix_int(s_fwd, hk), s_pos, 1, m);
+                    deque.push_minimizer(mix_int(s_fwd, hk), s_pos, 1, m, false);
                     if k_valid >= k {
                         let k_pos = (j + 1 - k) as u32;
                         let min_s_pos = deque.front().pos;
                         if min_s_pos == k_pos || min_s_pos == s_pos {
-                            out_h.push(mix_int(k_fwd, hk));
-                            out_p.push(k_pos);
-                            out_st.push(1i8);
+                            on_seed(mix_int(k_fwd, hk), k_pos, 1i8)?;
                         }
                     }
                 }
@@ -620,6 +655,39 @@ pub(crate) fn extract_closed_syncmers_seq(
         }
     }
 
+    ControlFlow::Continue(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn extract_closed_syncmers_seq(
+    seq: &[u8],
+    s_tab: &KmerTables,
+    k_tab: &KmerTables,
+    deque: &mut RingDeque,
+    s_ring: &mut Vec<u64>,
+    packed_buf: &mut PackedSeqVec,
+    pos_buf: &mut Vec<u32>,
+    out_h: &mut Vec<u64>,
+    out_p: &mut Vec<u32>,
+    out_st: &mut Vec<i8>,
+) -> usize {
+    let start_len = out_h.len();
+    let _ = try_for_each_closed_syncmer_seq(
+        seq,
+        s_tab,
+        k_tab,
+        deque,
+        s_ring,
+        packed_buf,
+        pos_buf,
+        |h, p, st| {
+            out_h.push(h);
+            out_p.push(p);
+            out_st.push(st);
+            ControlFlow::Continue(())
+        },
+    );
     out_h.len() - start_len
 }
 
@@ -681,6 +749,7 @@ pub unsafe extern "C" fn bl_extract_minimizers(
         let mut blk = SeedBlock::with_capacity(est);
         let mut tile_lens = Vec::with_capacity(e_idx - s_idx);
         let mut deque = RingDeque::with_window(w_eff);
+        let mut packed_buf = PackedSeqVec::default();
         let mut pos_buf: Vec<u32> = Vec::new();
 
         for i in s_idx..e_idx {
@@ -690,6 +759,7 @@ pub unsafe extern "C" fn bl_extract_minimizers(
                 &tables,
                 w_eff,
                 &mut deque,
+                &mut packed_buf,
                 &mut pos_buf,
                 &mut blk.hashes,
                 &mut blk.positions,
@@ -768,6 +838,7 @@ pub unsafe extern "C" fn bl_extract_syncmers(
         let mut tile_lens = Vec::with_capacity(e_idx - s_idx);
         let mut deque = RingDeque::with_window(m);
         let mut s_ring = Vec::new();
+        let mut packed_buf = PackedSeqVec::default();
         let mut pos_buf: Vec<u32> = Vec::new();
 
         for i in s_idx..e_idx {
@@ -778,6 +849,7 @@ pub unsafe extern "C" fn bl_extract_syncmers(
                 &k_tab,
                 &mut deque,
                 &mut s_ring,
+                &mut packed_buf,
                 &mut pos_buf,
                 &mut blk.hashes,
                 &mut blk.positions,

@@ -5,11 +5,10 @@ use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-/// Hardware-accelerated reverse-complement (`dst[i] = comp_lut[src[n - 1 - i]]`) at 16–32 B/iter.
+/// Hardware-accelerated reverse-complement (`dst[i] = comp_lut[src[n - 1 - i]]`) at 16-32 B/iter.
 #[inline]
-pub fn reverse_complement_slice(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 256]) {
+pub unsafe fn reverse_complement_slice_ptr(src: &[u8], comp_lut: &[u8; 256], dst: *mut u8) {
     let n = src.len();
-    debug_assert_eq!(dst.len(), n);
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let lp = comp_lut.as_ptr();
@@ -27,7 +26,6 @@ pub fn reverse_complement_slice(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 256]
         );
         let v_64 = vdupq_n_u8(64);
         let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
         let mut i = 0usize;
         while i + 16 <= n {
             let v = vld1q_u8(sp.add(n - 16 - i));
@@ -38,18 +36,18 @@ pub fn reverse_complement_slice(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 256]
                     vqtbl4q_u8(lo_tbl, rev),
                     vqtbl4q_u8(hi_tbl, vsubq_u8(rev, v_64)),
                 );
-                vst1q_u8(dp.add(i), m);
+                vst1q_u8(dst.add(i), m);
             } else {
                 for k in 0..16 {
                     let b = *sp.add(n - 1 - (i + k));
-                    *dp.add(i + k) = *comp_lut.get_unchecked(b as usize);
+                    dst.add(i + k).write(*comp_lut.get_unchecked(b as usize));
                 }
             }
             i += 16;
         }
         while i < n {
             let b = *sp.add(n - 1 - i);
-            *dp.add(i) = *comp_lut.get_unchecked(b as usize);
+            dst.add(i).write(*comp_lut.get_unchecked(b as usize));
             i += 1;
         }
         return;
@@ -58,7 +56,7 @@ pub fn reverse_complement_slice(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 256]
     {
         if std::is_x86_feature_detected!("avx2") {
             unsafe {
-                reverse_complement_avx2(src, dst, comp_lut);
+                reverse_complement_avx2(src, comp_lut, dst);
             }
             return;
         }
@@ -67,14 +65,20 @@ pub fn reverse_complement_slice(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 256]
     for i in 0..n {
         unsafe {
             let b = *src.get_unchecked(n - 1 - i);
-            *dst.get_unchecked_mut(i) = *comp_lut.get_unchecked(b as usize);
+            dst.add(i).write(*comp_lut.get_unchecked(b as usize));
         }
     }
 }
 
+#[inline]
+pub fn reverse_complement_slice(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 256]) {
+    assert!(dst.len() >= src.len());
+    unsafe { reverse_complement_slice_ptr(src, comp_lut, dst.as_mut_ptr()) };
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn reverse_complement_avx2(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 256]) {
+unsafe fn reverse_complement_avx2(src: &[u8], comp_lut: &[u8; 256], dp: *mut u8) {
     let n = src.len();
     let lp = comp_lut.as_ptr();
     let q0 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lp as *const __m128i) });
@@ -91,7 +95,6 @@ unsafe fn reverse_complement_avx2(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 25
         5, 4, 3, 2, 1, 0,
     );
     let sp = src.as_ptr();
-    let dp = dst.as_mut_ptr();
     let mut i = 0usize;
     while i + 32 <= n {
         let raw = unsafe { _mm256_loadu_si256(sp.add(n - 32 - i) as *const __m256i) };
@@ -132,7 +135,7 @@ unsafe fn reverse_complement_avx2(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 25
             for k in 0..32 {
                 unsafe {
                     let b = *sp.add(n - 1 - (i + k));
-                    *dp.add(i + k) = *comp_lut.get_unchecked(b as usize);
+                    dp.add(i + k).write(*comp_lut.get_unchecked(b as usize));
                 }
             }
         }
@@ -141,7 +144,7 @@ unsafe fn reverse_complement_avx2(src: &[u8], dst: &mut [u8], comp_lut: &[u8; 25
     while i < n {
         unsafe {
             let b = *sp.add(n - 1 - i);
-            *dp.add(i) = *comp_lut.get_unchecked(b as usize);
+            dp.add(i).write(*comp_lut.get_unchecked(b as usize));
         }
         i += 1;
     }
@@ -152,70 +155,79 @@ pub fn reverse_complement_into(src: &[u8], comp_lut: &[u8; 256], dst: &mut Vec<u
     let n = src.len();
     dst.clear();
     dst.reserve(n);
-    let out_slice = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr(), n) };
-    reverse_complement_slice(src, out_slice, comp_lut);
-    unsafe { dst.set_len(n) };
+    unsafe {
+        reverse_complement_slice_ptr(src, comp_lut, dst.as_mut_ptr());
+        dst.set_len(n);
+    }
 }
 
 #[inline]
-pub fn pack_seq_qual_simd(
-    seq_in: &[u8],
-    qual_in: &[u8],
-    seq_out: &mut [u8],
-    qual_out: &mut [u8],
+pub unsafe fn pack_seq_qual_simd(
+    src_seq: &[u8],
+    src_qual: &[u8],
+    dst_seq: *mut u8,
+    dst_qual: *mut u8,
     uppercase: bool,
     phred_offset: i32,
 ) {
-    let n = seq_in.len();
-    debug_assert_eq!(qual_in.len(), n);
-    debug_assert_eq!(seq_out.len(), n);
-    debug_assert_eq!(qual_out.len(), n);
+    let n = src_seq.len();
+    assert_eq!(src_qual.len(), n);
+    let po = phred_offset.clamp(0, 127) as u8;
 
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        pack_seq_qual_neon(seq_in, qual_in, seq_out, qual_out, uppercase, phred_offset);
+        pack_seq_qual_neon(src_seq, src_qual, dst_seq, dst_qual, uppercase, po);
         return;
     }
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") {
             unsafe {
-                pack_seq_qual_avx2(seq_in, qual_in, seq_out, qual_out, uppercase, phred_offset);
+                pack_seq_qual_avx2(src_seq, src_qual, dst_seq, dst_qual, uppercase, po);
             }
             return;
         }
     }
     #[allow(unreachable_code)]
-    pack_seq_qual_scalar(seq_in, qual_in, seq_out, qual_out, uppercase, phred_offset);
+    unsafe {
+        if !uppercase && n > 0 {
+            std::ptr::copy_nonoverlapping(src_seq.as_ptr(), dst_seq, n);
+        }
+        pack_seq_qual_scalar_tail(src_seq, src_qual, dst_seq, dst_qual, 0, uppercase, po);
+    }
 }
 
 #[inline]
-fn pack_seq_qual_scalar(
-    seq_in: &[u8],
-    qual_in: &[u8],
-    seq_out: &mut [u8],
-    qual_out: &mut [u8],
+unsafe fn pack_seq_qual_scalar_tail(
+    src_seq: &[u8],
+    src_qual: &[u8],
+    dst_seq: *mut u8,
+    dst_qual: *mut u8,
+    start: usize,
     uppercase: bool,
-    phred_offset: i32,
+    po: u8,
 ) {
-    let n = seq_in.len();
+    let n = src_seq.len();
     if uppercase {
-        for j in 0..n {
-            let b = unsafe { *seq_in.get_unchecked(j) };
+        for j in start..n {
+            let b = unsafe { *src_seq.get_unchecked(j) };
             let up = if b.wrapping_sub(b'a') < 26 {
                 b & !0x20
             } else {
                 b
             };
-            unsafe { *seq_out.get_unchecked_mut(j) = up };
-            let qv = (unsafe { *qual_in.get_unchecked(j) } as i32) - phred_offset;
-            unsafe { *qual_out.get_unchecked_mut(j) = qv.clamp(0, 93) as u8 };
+            unsafe {
+                dst_seq.add(j).write(up);
+                let q = (*src_qual.get_unchecked(j)).saturating_sub(po).min(93);
+                dst_qual.add(j).write(q);
+            }
         }
     } else {
-        seq_out.copy_from_slice(seq_in);
-        for j in 0..n {
-            let qv = (unsafe { *qual_in.get_unchecked(j) } as i32) - phred_offset;
-            unsafe { *qual_out.get_unchecked_mut(j) = qv.clamp(0, 93) as u8 };
+        for j in start..n {
+            unsafe {
+                let q = (*src_qual.get_unchecked(j)).saturating_sub(po).min(93);
+                dst_qual.add(j).write(q);
+            }
         }
     }
 }
@@ -223,23 +235,21 @@ fn pack_seq_qual_scalar(
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn pack_seq_qual_neon(
-    seq_in: &[u8],
-    qual_in: &[u8],
-    seq_out: &mut [u8],
-    qual_out: &mut [u8],
+    src_seq: &[u8],
+    src_qual: &[u8],
+    dst_seq: *mut u8,
+    dst_qual: *mut u8,
     uppercase: bool,
-    phred_offset: i32,
+    po: u8,
 ) {
-    let n = seq_in.len();
-    let sp = seq_in.as_ptr();
-    let qp = qual_in.as_ptr();
-    let dp = seq_out.as_mut_ptr();
-    let dq = qual_out.as_mut_ptr();
+    let n = src_seq.len();
+    let sp = src_seq.as_ptr();
+    let qp = src_qual.as_ptr();
 
     let v_a = unsafe { vdupq_n_u8(b'a') };
     let v_26 = unsafe { vdupq_n_u8(26) };
     let v_32 = unsafe { vdupq_n_u8(0x20) };
-    let v_po = unsafe { vdupq_n_u8(phred_offset as u8) };
+    let v_po = unsafe { vdupq_n_u8(po) };
     let v_93 = unsafe { vdupq_n_u8(93) };
 
     let mut i = 0usize;
@@ -248,54 +258,49 @@ unsafe fn pack_seq_qual_neon(
             let vs = unsafe { vld1q_u8(sp.add(i)) };
             let is_low = unsafe { vcltq_u8(vsubq_u8(vs, v_a), v_26) };
             let v_up = unsafe { vbicq_u8(vs, vandq_u8(is_low, v_32)) };
-            unsafe { vst1q_u8(dp.add(i), v_up) };
+            unsafe { vst1q_u8(dst_seq.add(i), v_up) };
 
             let vq = unsafe { vld1q_u8(qp.add(i)) };
             let q_clamped = unsafe { vminq_u8(vqsubq_u8(vq, v_po), v_93) };
-            unsafe { vst1q_u8(dq.add(i), q_clamped) };
+            unsafe { vst1q_u8(dst_qual.add(i), q_clamped) };
             i += 16;
         }
     } else {
-        unsafe { std::ptr::copy_nonoverlapping(sp, dp, n) };
+        if n > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(sp, dst_seq, n) };
+        }
         while i + 16 <= n {
             let vq = unsafe { vld1q_u8(qp.add(i)) };
             let q_clamped = unsafe { vminq_u8(vqsubq_u8(vq, v_po), v_93) };
-            unsafe { vst1q_u8(dq.add(i), q_clamped) };
+            unsafe { vst1q_u8(dst_qual.add(i), q_clamped) };
             i += 16;
         }
     }
     if i < n {
-        pack_seq_qual_scalar(
-            &seq_in[i..],
-            &qual_in[i..],
-            &mut seq_out[i..],
-            &mut qual_out[i..],
-            uppercase,
-            phred_offset,
-        );
+        unsafe {
+            pack_seq_qual_scalar_tail(src_seq, src_qual, dst_seq, dst_qual, i, uppercase, po);
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn pack_seq_qual_avx2(
-    seq_in: &[u8],
-    qual_in: &[u8],
-    seq_out: &mut [u8],
-    qual_out: &mut [u8],
+    src_seq: &[u8],
+    src_qual: &[u8],
+    dst_seq: *mut u8,
+    dst_qual: *mut u8,
     uppercase: bool,
-    phred_offset: i32,
+    po: u8,
 ) {
-    let n = seq_in.len();
-    let sp = seq_in.as_ptr();
-    let qp = qual_in.as_ptr();
-    let dp = seq_out.as_mut_ptr();
-    let dq = qual_out.as_mut_ptr();
+    let n = src_seq.len();
+    let sp = src_seq.as_ptr();
+    let qp = src_qual.as_ptr();
 
     let v_a_bias = _mm256_set1_epi8((b'a'.wrapping_sub(128)) as i8);
     let v_26_bias = _mm256_set1_epi8((26u8.wrapping_sub(128)) as i8);
     let v_32 = _mm256_set1_epi8(0x20);
-    let v_po = _mm256_set1_epi8(phred_offset as i8);
+    let v_po = _mm256_set1_epi8(po as i8);
     let v_93 = _mm256_set1_epi8(93);
 
     let mut i = 0usize;
@@ -305,48 +310,44 @@ unsafe fn pack_seq_qual_avx2(
             let shifted = _mm256_sub_epi8(vs, v_a_bias);
             let is_low = _mm256_cmpgt_epi8(v_26_bias, shifted);
             let v_up = _mm256_andnot_si256(_mm256_and_si256(is_low, v_32), vs);
-            unsafe { _mm256_storeu_si256(dp.add(i) as *mut __m256i, v_up) };
+            unsafe { _mm256_storeu_si256(dst_seq.add(i) as *mut __m256i, v_up) };
 
             let vq = unsafe { _mm256_loadu_si256(qp.add(i) as *const __m256i) };
             let q_clamped = _mm256_min_epu8(_mm256_subs_epu8(vq, v_po), v_93);
-            unsafe { _mm256_storeu_si256(dq.add(i) as *mut __m256i, q_clamped) };
+            unsafe { _mm256_storeu_si256(dst_qual.add(i) as *mut __m256i, q_clamped) };
             i += 32;
         }
     } else {
-        unsafe { std::ptr::copy_nonoverlapping(sp, dp, n) };
+        if n > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(sp, dst_seq, n) };
+        }
         while i + 32 <= n {
             let vq = unsafe { _mm256_loadu_si256(qp.add(i) as *const __m256i) };
             let q_clamped = _mm256_min_epu8(_mm256_subs_epu8(vq, v_po), v_93);
-            unsafe { _mm256_storeu_si256(dq.add(i) as *mut __m256i, q_clamped) };
+            unsafe { _mm256_storeu_si256(dst_qual.add(i) as *mut __m256i, q_clamped) };
             i += 32;
         }
     }
     if i < n {
-        pack_seq_qual_scalar(
-            &seq_in[i..],
-            &qual_in[i..],
-            &mut seq_out[i..],
-            &mut qual_out[i..],
-            uppercase,
-            phred_offset,
-        );
+        unsafe {
+            pack_seq_qual_scalar_tail(src_seq, src_qual, dst_seq, dst_qual, i, uppercase, po);
+        }
     }
 }
 
 #[inline]
-pub fn format_qual_simd(qual_in: &[u8], out: &mut [u8], phred_offset: u8) {
-    let n = qual_in.len();
+pub unsafe fn format_qual_simd_ptr(src: &[u8], dst: *mut u8, phred_offset: u8) {
+    let n = src.len();
     let mut i = 0usize;
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let v_po = vdupq_n_u8(phred_offset);
         let v_max = vdupq_n_u8(126);
-        let qp = qual_in.as_ptr();
-        let dp = out.as_mut_ptr();
+        let qp = src.as_ptr();
         while i + 16 <= n {
             let v = vld1q_u8(qp.add(i));
             let res = vminq_u8(vqaddq_u8(v, v_po), v_max);
-            vst1q_u8(dp.add(i), res);
+            vst1q_u8(dst.add(i), res);
             i += 16;
         }
     }
@@ -354,25 +355,30 @@ pub fn format_qual_simd(qual_in: &[u8], out: &mut [u8], phred_offset: u8) {
     {
         if std::is_x86_feature_detected!("avx2") {
             unsafe {
-                i = format_qual_avx2_prefix(qual_in, out, phred_offset);
+                i = format_qual_avx2_prefix(src, dst, phred_offset);
             }
         }
     }
     while i < n {
-        let qa = (unsafe { *qual_in.get_unchecked(i) } as u16) + (phred_offset as u16);
-        unsafe { *out.get_unchecked_mut(i) = qa.min(126) as u8 };
+        let qa = (unsafe { *src.get_unchecked(i) } as u16) + (phred_offset as u16);
+        unsafe { dst.add(i).write(qa.min(126) as u8) };
         i += 1;
     }
 }
 
+#[inline]
+pub fn format_qual_simd(qual_in: &[u8], out: &mut [u8], phred_offset: u8) {
+    assert!(out.len() >= qual_in.len());
+    unsafe { format_qual_simd_ptr(qual_in, out.as_mut_ptr(), phred_offset) };
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn format_qual_avx2_prefix(qual_in: &[u8], out: &mut [u8], phred_offset: u8) -> usize {
-    let n = qual_in.len();
+unsafe fn format_qual_avx2_prefix(src: &[u8], dp: *mut u8, phred_offset: u8) -> usize {
+    let n = src.len();
     let v_po = _mm256_set1_epi8(phred_offset as i8);
     let v_max = _mm256_set1_epi8(126);
-    let qp = qual_in.as_ptr();
-    let dp = out.as_mut_ptr();
+    let qp = src.as_ptr();
     let mut i = 0usize;
     while i + 32 <= n {
         let v = unsafe { _mm256_loadu_si256(qp.add(i) as *const __m256i) };

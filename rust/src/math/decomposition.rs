@@ -722,6 +722,7 @@ pub unsafe extern "C" fn bl_lda_partial_fit(
         None,
     );
 
+    let kl = topic_kl_bound(lambda, k, n_features, eta, &e_log_beta_t);
     let rhot = (learning_offset + n_batch_iter as f64).powf(-learning_decay);
     let scale = (eff_total as f64) / (n_samples as f64);
     let keep = 1.0 - rhot;
@@ -732,7 +733,7 @@ pub unsafe extern "C" fn bl_lda_partial_fit(
         }
     }
     let sub_sample = (n_samples as f64) / (eff_total as f64);
-    let bound = doc_elbo + sub_sample * topic_kl_bound(lambda, k, n_features, eta, &e_log_beta_t);
+    let bound = doc_elbo + sub_sample * kl;
     BlLdaFitStats {
         n_iter: 1,
         n_batch_iter: n_batch_iter + 1,

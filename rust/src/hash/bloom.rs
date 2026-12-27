@@ -1,9 +1,6 @@
-//! 512-bit cache-line blocked `BloomFilter` kernels and early-exit rolling k-mer membership check.
-
-use core::ops::ControlFlow;
+//! 512-bit cache-line blocked `BloomFilter` kernels.
 
 use crate::math::prng::splitmix64;
-use crate::seq::kmers::tables::try_for_each_seed_kmer;
 use crate::soa::buf::{slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, num_threads, parallel_for, parallel_map_chunks};
 
@@ -94,6 +91,9 @@ fn bloom_insert_one(row: &mut [u64], key: u64, n_blocks: usize, k: usize) {
 
 #[inline(always)]
 pub fn bloom_contains_one(row: &[u64], key: u64, n_blocks: usize, k: usize) -> bool {
+    if k == 0 {
+        return false;
+    }
     let (w_base, base_bit, step) = bloom_block_and_probe(key, n_blocks);
     bloom_contains_prehashed(row, w_base, base_bit, step, k)
 }
@@ -153,7 +153,7 @@ pub unsafe extern "C" fn bl_bloom_contains_one(
     k: usize,
     key: u64,
 ) -> u8 {
-    if n_blocks == 0 || row_ptr.is_null() {
+    if n_blocks == 0 || k == 0 || row_ptr.is_null() {
         return 0;
     }
     let row = unsafe { slice_or_empty(row_ptr, n_blocks * 8) };
@@ -172,7 +172,7 @@ pub unsafe extern "C" fn bl_bloom_contains_batch(
     if m == 0 || out_ptr.is_null() {
         return;
     }
-    if n_blocks == 0 || row_ptr.is_null() || queries_ptr.is_null() {
+    if n_blocks == 0 || k == 0 || row_ptr.is_null() || queries_ptr.is_null() {
         unsafe { slice_mut_or_empty(out_ptr, m) }.fill(0);
         return;
     }
@@ -187,53 +187,4 @@ pub unsafe extern "C" fn bl_bloom_contains_batch(
             }
         }
     });
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub fn seq_has_min_bloom_hits(
-    seq: &[u8],
-    k: usize,
-    canonical: bool,
-    seed_lut: &[u64; 256],
-    comp_lut: Option<&[u64; 256]>,
-    bloom_row: &[u64],
-    n_blocks: usize,
-    num_hashes: usize,
-    min_hits: usize,
-) -> bool {
-    if min_hits == 0 {
-        return true;
-    }
-    let n = seq.len();
-    if k == 0
-        || n < k
-        || n_blocks == 0
-        || num_hashes == 0
-        || bloom_row.len() < n_blocks * 8
-        || (n - k + 1) < min_hits
-    {
-        return false;
-    }
-    let cl_opt = if canonical { comp_lut } else { None };
-    let mut hits = 0usize;
-    let res = try_for_each_seed_kmer(seq, k, seed_lut, cl_opt, |j, h_out, is_reset| {
-        if is_reset {
-            if hits + n.saturating_sub(j + k) < min_hits {
-                return ControlFlow::Break(false);
-            }
-            return ControlFlow::Continue(());
-        }
-        if bloom_contains_one(bloom_row, h_out, n_blocks, num_hashes) {
-            hits += 1;
-            if hits >= min_hits {
-                return ControlFlow::Break(true);
-            }
-        }
-        if hits + (n - 1 - j) < min_hits {
-            return ControlFlow::Break(false);
-        }
-        ControlFlow::Continue(())
-    });
-    matches!(res, ControlFlow::Break(true))
 }

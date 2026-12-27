@@ -1,13 +1,16 @@
-"""Tests for orthogonal zero-slot mixins (`LocusBase`, `KeyedBase`, `PairHitsBase`, `PairMatchBase`)."""
+r"""Tests for orthogonal zero-slot mixins (`LocusBase`, `KeyedBase`, `PairHitsBase`, `PairMatchBase`, `MappedBase`, `AlignedBase`)."""
 
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pytest
 
 from baclib.client.bigsdb import AlleleHit, AlleleHits
 from baclib.client.kegg import KeggEntries, KeggEntry, KeggOrganism, KeggOrganisms
+from baclib.client.ncbi import AssemblyReports
 from baclib.client.pathogenwatch import PathogenwatchCollection, PathogenwatchCollections
+from baclib.client.plsdb import PlsdbPlasmids
 from baclib.client.uniprot import UniProtEntries, UniProtEntry
 from baclib.graph.matching import GraphMatching, GraphMatchings
 from baclib.graph.pathway import Pathway, Pathways
@@ -17,25 +20,38 @@ from baclib.interval import Interval, Intervals, LocusBase, Strand
 from baclib.io.store import BatchStore
 from baclib.math.sparse import PairHitsBase
 from baclib.seq.align.anchors import Anchors
-from baclib.seq.align.base import PairMatchBase
+from baclib.seq.align.base import AlignedBase, MappedBase, PairMatchBase
+from baclib.seq.align.chaining import Chain, Chains
 from baclib.seq.align.cigar import Cigars
-from baclib.seq.align.hmm import HmmProfiles
 from baclib.seq.align.mapper import Breakpoint, Breakpoints
 from baclib.seq.align.motif import MotifHit, MotifHits
-from baclib.seq.align.pairwise import PairwiseAligner
+from baclib.seq.align.pairwise import PairwiseAligner, PairwiseAlignment, PairwiseAlignments
 from baclib.seq.align.pileup import Indel, Indels, IntervalCoverage, IntervalCoverages
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.assembly import Assemblies
-from baclib.seq.codons import CodonDeltas
 from baclib.seq.gene import Genes
 from baclib.seq.genome import Genomes
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
-from baclib.seq.motifs import Motifs, Profiles
 from baclib.seq.orf import Orfs
 from baclib.seq.reads import Reads
 from baclib.seq.variants import Variant, Variants
+from baclib.struct import Batch, Column, View
 from baclib.suffix import SuffixArray
+from baclib.types import Types
+
+
+class _LocusRow(View["_LocusTable"]):
+    __slots__ = ()
+    _batch: _LocusTable
+    name: Column[bytes] = Column("names", bytes)
+    score: Column[int] = Column("scores", int)
+
+
+class _LocusTable(Batch[_LocusRow], KeyedBase):
+    _key_field: ClassVar[str] = "names"
+    names: Types.BytesArray
+    scores: Types.Int32Array
 
 
 def test_locus_base_multi_contig_overlaps_filter_and_extraction() -> None:
@@ -56,23 +72,25 @@ def test_locus_base_multi_contig_overlaps_filter_and_extraction() -> None:
     )
     variants = Variants.from_list(
         [
-            Variant(0, 6, b"G", b"A", qual=40.0),  # inside gene 0 on contig 0
-            Variant(0, 21, b"A", b"T", qual=35.0),  # intergenic on contig 0
-            Variant(1, 10, b"A", b"G", qual=50.0),  # inside gene 1 on contig 1
-            Variant(1, 18, b"C", b"G", qual=30.0),  # intergenic on contig 1
+            Variant(0, 6, b"G", b"A", qual=40.0),
+            Variant(0, 21, b"A", b"T", qual=35.0),
+            Variant(1, 10, b"A", b"G", qual=50.0),
+            Variant(1, 18, b"C", b"G", qual=30.0),
         ]
     )
     assert isinstance(genes, LocusBase) and isinstance(variants, LocusBase)
-    assert genes.starts.tolist() == [4, 4] and genes.ends.tolist() == [19, 16]
+    assert genes.starts.tolist() == [4, 4]
+    assert genes.ends.tolist() == [19, 16]
     assert genes.strands.tolist() == [int(Strand.FORWARD), int(Strand.REVERSE)]
+    assert genes[:1].intervals == Intervals(
+        np.array([4], dtype=np.int32), np.array([19], dtype=np.int32), np.array([1], dtype=np.int8)
+    )
 
-    # Cross-contig overlaps must match strictly within matching contigs
     v_idx, g_idx = variants.overlaps(genes)
     assert v_idx.tolist() == [0, 2] and g_idx.tolist() == [0, 1]
     assert variants.overlapping(genes).positions.tolist() == [6, 10]
     assert variants.overlapping(genes, invert=True).positions.tolist() == [21, 18]
 
-    # Unindexed Features intersected against multi-contig Genes requires explicit seq_ids
     feats = Features.from_list(
         [
             Feature(FeatureKey.CDS, Interval(4, 19, Strand.FORWARD), Qualifiers.from_mapping({b"gene": b"dnaA"})),
@@ -85,33 +103,30 @@ def test_locus_base_multi_contig_overlaps_filter_and_extraction() -> None:
     fa, ga = feats.overlaps(genes, seq_ids_self=np.array([0, 0], dtype=np.int32))
     assert fa.tolist() == [0] and ga.tolist() == [0]
 
-    # extract_sequences works on both Seqs and Reads (preserving Phred qualities)
     extracted = genes.extract_sequences(seqs, new_ids=[b"g0", b"g1"])
     assert bytes(extracted[b"g0"].seq) == b"ATGCCCGGGTTTTAG"
     assert bytes(extracted[b"g1"].seq) == b"CTATTTCCCCAT"
-    reads = Reads.from_parts([b"r0"], [b"AAAAATGCCCGGGTTTTAGAAAA"], [b"IIIIIIIIIIIIIIIIIIIIIII"], phred_offset=33)
+    reads = Reads.from_parts([b"r0"], [seqs[0].seq.tobytes()], [b"I" * 23], phred_offset=33)
     sub_reads = feats.extract_sequences(reads)
     assert isinstance(sub_reads, Reads) and bytes(sub_reads[0].seq) == b"ATGCCCGGGTTTTAG"
     assert len(sub_reads[0].qual) == 15
 
 
 def test_locus_base_synthesized_indels_breakpoints_scheduling_and_assembly() -> None:
-    genes = Orfs(
+    fwd, rev = Strand.FORWARD, Strand.REVERSE
+    orfs = Orfs(
         intervals=Intervals.unstranded([10, 50], [40, 80]),
         contig_indices=np.array([0, 1], dtype=np.uint32),
     )
-    # Pure insertion (ref_length == 0) at pos 20 must overlap gene [10, 40) via [20, 21)
     indels = Indels.from_list(
         [
-            Indel(target_index=0, pos=20, ref_length=0, alt_allele=b"AT", count_fwd=4, count_rev=3),
-            Indel(target_index=0, pos=45, ref_length=2, alt_allele=b"", count_fwd=2, count_rev=2),
-            Indel(target_index=1, pos=60, ref_length=0, alt_allele=b"G", count_fwd=5, count_rev=5),
+            Indel(0, 20, 0, b"AT", 4, 3),
+            Indel(0, 45, 2, b"", 2, 2),
+            Indel(1, 60, 0, b"G", 5, 5),
         ]
     )
-    assert isinstance(indels, LocusBase)
-    assert indels.overlapping(genes).positions.tolist() == [20, 60]
-    assert indels.overlapping(genes, invert=True).positions.tolist() == [45]
-    # RaggedBatch.lengths (alt byte counts) stays intact alongside LocusBase
+    assert indels.overlapping(orfs).positions.tolist() == [20, 60]
+    assert indels.overlapping(orfs, invert=True).positions.tolist() == [45]
     assert indels.lengths.tolist() == [2, 0, 1]
 
     bps = Breakpoints.from_list(
@@ -120,83 +135,82 @@ def test_locus_base_synthesized_indels_breakpoints_scheduling_and_assembly() -> 
             Breakpoint(0, 90, 0, 4, 0, 18.0, 3.5, 0.2),
         ]
     )
-    assert isinstance(bps, LocusBase)
-    assert bps.overlapping(genes).positions.tolist() == [25]
+    assert bps.overlapping(orfs).positions.tolist() == [25]
 
-    # MotifHits inherits LocusBase.select_non_overlapping (including negative log-odds score shifting)
     mhits = MotifHits.from_list(
         [
-            MotifHit(0, 0, Interval(20, 32, Strand.FORWARD), score=-1.5, pvalue=1e-3, qvalue=1e-2),
-            MotifHit(0, 0, Interval(20, 32, Strand.REVERSE), score=-2.5, pvalue=2e-3, qvalue=2e-2),
-            MotifHit(0, 1, Interval(60, 72, Strand.FORWARD), score=-0.5, pvalue=5e-4, qvalue=5e-3),
+            MotifHit(0, 0, Interval(20, 32, fwd), score=-1.5, pvalue=1e-3, qvalue=1e-2),
+            MotifHit(0, 0, Interval(20, 32, rev), score=-2.5, pvalue=2e-3, qvalue=2e-2),
+            MotifHit(0, 1, Interval(60, 72, fwd), score=-0.5, pvalue=5e-4, qvalue=5e-3),
         ]
     )
-    assert isinstance(mhits, LocusBase)
     assert len(mhits.select_non_overlapping(strand_aware=False)) == 2
     assert len(mhits.select_non_overlapping(strand_aware=True)) == 3
 
-    covs = IntervalCoverages.from_list([IntervalCoverage(0, Interval(10, 40, Strand.FORWARD), 15.0, 1.0, 10.0)])
-    ahits = AlleleHits.from_list([AlleleHit(b"wzy", b"1", 99.5, 30, b"c0", Interval(10, 40, Strand.FORWARD))])
-    assert isinstance(covs, LocusBase) and isinstance(ahits, LocusBase)
-    assert covs.overlapping(genes).mean_depths.tolist() == [15.0]
-    assert ahits.overlapping(genes, seq_ids_self=np.array([0], dtype=np.int32)).allele_ids.tolist() == [b"1"]
+    covs = IntervalCoverages.from_list([IntervalCoverage(0, Interval(10, 40, fwd), 15.0, 1.0, 10.0)])
+    ahits = AlleleHits.from_list([AlleleHit(b"wzy", b"1", 99.5, 30, b"c0", Interval(10, 40, fwd))])
+    assert covs.overlapping(orfs).mean_depths.tolist() == [15.0]
+    assert ahits.overlapping(orfs, seq_ids_self=np.array([0], dtype=np.int32)).allele_ids.tolist() == [b"1"]
 
-    # Assemblies.to_genomes accepts any indexed LocusBase (e.g. MotifHits)
-    ctgs = Seqs.from_parts([b"c0", b"c1"], [b"A" * 100, b"G" * 100])
     asm = Assemblies.from_parts(
-        ctgs,
+        Seqs.from_parts([b"c0", b"c1"], [b"A" * 100, b"G" * 100]),
         sources=np.array([0], dtype=np.int32),
         targets=np.array([1], dtype=np.int32),
-        cigars=Cigars.from_exact_matches(np.array([15], dtype=np.int32)),
+        cigars=Cigars.from_exact_matches([15]),
     )
-    two_ctg_hits = MotifHits.from_list(
+    two_hits = MotifHits.from_list(
         [
-            MotifHit(0, 0, Interval(10, 30, Strand.FORWARD), score=12.0),
-            MotifHit(1, 0, Interval(20, 40, Strand.FORWARD), score=14.0),
+            MotifHit(0, 0, Interval(10, 30, fwd), score=12.0),
+            MotifHit(1, 0, Interval(20, 40, fwd), score=14.0),
         ]
     )
-    g_from_motifs = asm.to_genomes(two_ctg_hits)
+    g_from_motifs = asm.to_genomes(two_hits)
     assert len(g_from_motifs) == 1 and g_from_motifs.total_nodes == 2
 
 
-def test_keyed_base_across_core_graph_client_and_store(tmp_path: Path) -> None:
-    seqs = Seqs.from_parts([b"dnaA", b"recA", b"wzy"], [b"ATGCCC", b"ATGGGG", b"ATGTTT"])
-    assert isinstance(seqs, KeyedBase) and b"recA" in seqs and b"missing" not in seqs
-    assert seqs.index(b"wzy") == 2 and bytes(seqs[b"dnaA"].seq) == b"ATGCCC"
-    assert seqs[[b"wzy", b"dnaA"]].ids.tolist() == [b"wzy", b"dnaA"]
-
-    # Non-keyed Batch must reject byte keys with TypeError
-    ivs = Intervals.unstranded([0, 10], [5, 20])
+def test_keyed_base_archetypes_custom_key_and_batch_store(tmp_path: Path) -> None:
+    tbl = _LocusTable(np.array([b"KL1", b"KL2", b"KL3"], "S3"), np.array([10, 20, 30], np.int32))
+    assert isinstance(tbl, KeyedBase) and b"KL2" in tbl and b"KL9" not in tbl and tbl.index(b"KL3") == 2
+    assert tbl[[b"KL3", b"KL1"]].scores.tolist() == [30, 10]
+    assert tbl.drop(b"KL2").names.tolist() == [b"KL1", b"KL3"]
+    assert tbl.drop([b"KL1", b"KL9"], missing_ok=True).names.tolist() == [b"KL2", b"KL3"]
+    with pytest.raises(KeyError):
+        tbl.drop(b"KL9")
+    inc = _LocusTable(np.array([b"KL2", b"KL4", b"KL2"], "S3"), np.array([21, 40, 22], np.int32))
+    merged = tbl.upsert(inc)
+    assert merged.names.tolist() == [b"KL1", b"KL2", b"KL3", b"KL4"]
+    assert merged.scores.tolist() == [10, 22, 30, 40]
+    row1 = _LocusTable(np.array([b"KL1"], "S3"), np.array([99], np.int32))[0]
+    assert merged.upsert(row1).scores.tolist() == [99, 22, 30, 40]
     with pytest.raises(TypeError, match="byte-key indexing"):
-        _ = ivs[b"dnaA"]
+        _ = Intervals.unstranded([0, 10], [5, 20])[b"KL1"]
 
-    # Motifs, Profiles, HmmProfiles, CodonDeltas, Walks, Genomes, Pathways
-    motifs = Motifs.from_probs(
-        np.array([b"EcoRI", b"BamHI"], dtype="|S6"),
-        np.full((6, 4), 0.25, dtype=np.float32),
-        offsets=np.array([0, 3], dtype=np.int32),
-        lengths=np.array([3, 3], dtype=np.int32),
-        alphabet=Alphabet.DNA,
+    s_up = Seqs.from_parts([b"wzy", b"wzx"], [b"AAAA", b"CCCC"]).upsert(
+        Seqs.from_parts([b"wzx", b"galF"], [b"GGGGGG", b"TTTT"])
     )
-    assert isinstance(motifs, KeyedBase) and b"EcoRI" in motifs and motifs[b"BamHI"].id == b"BamHI"
-    profs = Profiles.from_motifs(motifs)
-    assert isinstance(profs, KeyedBase) and profs.index(b"EcoRI") == 0
-
-    hmms = HmmProfiles.from_seqs(Seqs.from_parts([b"PF00005", b"PF00593"], [b"ACDEFGHIK", b"MNPQRSTVW"]))
-    assert isinstance(hmms, KeyedBase) and hmms[b"PF00593"].id == b"PF00593"
-
-    cd = CodonDeltas.from_seqs(Seqs.from_parts([b"a0", b"a1"], [b"ATGGCTGAATAA", b"ATGGCAGAATAA"]))
-    assert isinstance(cd, KeyedBase) and b"a1" in cd and cd.index(b"a1") == 1
-
+    assert s_up.ids.tolist() == [b"wzy", b"wzx", b"galF"]
+    assert [s_up[i].seq.tobytes() for i in range(3)] == [b"AAAA", b"GGGGGG", b"TTTT"]
+    assert s_up.drop([b"wzy", b"galF"]).ids.tolist() == [b"wzx"]
     paths = Walks.from_list([Walk(b"chr1", [0, 1], [1, -1]), Walk(b"p1", [2], [1])])
     assert isinstance(paths, KeyedBase) and paths[b"p1"].nodes.tolist() == [2]
 
-    feats = Features.from_list(
-        [Feature(FeatureKey.CDS, Interval(0, 30, Strand.FORWARD), Qualifiers.from_mapping({b"gene": b"dnaA"}))]
+    f1 = Features.from_list([Feature(FeatureKey.CDS, Interval(0, 9, Strand.FORWARD), Qualifiers.empty())])
+    g_specs = (
+        (b"KL1", b"g1", b"ATGAAATAA"),
+        (b"KL2", b"g2", b"ATGCCCTAA"),
+        (b"KL1", b"g1n", b"ATGGGGTAA"),
+        (b"KL3", b"g3", b"ATGTTTTAA"),
     )
-    genomes = Genomes.from_features(feats, names=[b"NC_000913.3"], contig_lengths=[100])
-    assert isinstance(genomes, KeyedBase) and b"NC_000913.3" in genomes and genomes.index(b"NC_000913.3") == 0
-
+    g_parts = [
+        Genomes.from_features(f1, seqs=Seqs.from_parts([cid], [seq]), contig_lengths=[9]).replace(
+            names=np.array([nm], "S3")
+        )
+        for nm, cid, seq in g_specs
+    ]
+    cohort = Genomes.concat(g_parts[:2]).upsert(Genomes.concat(g_parts[2:]))
+    assert cohort.names.tolist() == [b"KL1", b"KL2", b"KL3"]
+    assert cohort[b"KL1"].seqs[0].seq.tobytes() == b"ATGGGGTAA"
+    assert cohort.drop(b"KL2").names.tolist() == [b"KL1", b"KL3"]
     pw = Pathways.concat(
         [
             Pathway([], [], code=b"map00010", name=b"Glycolysis").to_batch(),
@@ -205,7 +219,28 @@ def test_keyed_base_across_core_graph_client_and_store(tmp_path: Path) -> None:
     )
     assert isinstance(pw, KeyedBase) and pw[b"map00020"].name == b"TCA"
 
-    # Client batches with custom _key_field + BatchStore out-of-core byte-key lookup
+    reports = AssemblyReports.from_raw_dicts(
+        [
+            {"accession": "GCF_000005845.2", "organism": {"tax_id": 511145, "organism_name": "Taxon 511145"}},
+            {"accession": "GCF_000006945.2", "organism": {"tax_id": 99287, "organism_name": "Taxon 99287"}},
+        ]
+    )
+    assert isinstance(reports, KeyedBase) and reports[b"GCF_000006945.2"].ncbi_taxid == 99287
+    with BatchStore.from_batch(tmp_path / "reports.bacz", reports) as rep_store:
+        assert b"GCF_000005845.2" in rep_store
+        assert rep_store[b"GCF_000006945.2"] == reports[b"GCF_000006945.2"]
+        assert rep_store[[b"GCF_000006945.2", b"GCF_000005845.2"]] == reports[[1, 0]]
+
+    plasmids = PlsdbPlasmids.from_raw_dicts(
+        [
+            {"Metadata_annotations": {"NUCCORE": {"NUCCORE_ACC": "NZ_CP031107.1", "Length": 10000}}},
+            {"Metadata_annotations": {"NUCCORE": {"NUCCORE_ACC": "CP006002.1", "Length": 20000}}},
+        ]
+    )
+    assert isinstance(plasmids, KeyedBase) and plasmids[b"CP006002.1"].seq_length == 20000
+    with BatchStore.from_batch(tmp_path / "plasmids.bacz", plasmids) as p_store:
+        assert b"NZ_CP031107.1" in p_store and p_store[b"CP006002.1"] == plasmids[1]
+
     up = UniProtEntries.from_list(
         [
             UniProtEntry(
@@ -214,27 +249,25 @@ def test_keyed_base_across_core_graph_client_and_store(tmp_path: Path) -> None:
             UniProtEntry(b"P0A7G6", b"RECA_ECOLI", b"RecA", b"recA", b"NC_000913", 511145, 5, True, False, b"MAIDE"),
         ]
     )
-    assert isinstance(up, KeyedBase) and up[b"P0A7G6"].gene_names == b"recA"
+    assert up[b"P0A7G6"].gene_names == b"recA"
     with BatchStore.from_batch(tmp_path / "uniprot.bacz", up) as up_store:
-        assert b"P0A7G6" in up_store and up_store[b"P0A7G6"] == up[b"P0A7G6"]
-        assert up_store[[b"P0A7G6", b"P0ABB0"]] == up[[1, 0]]
+        assert up_store[b"P0A7G6"] == up[b"P0A7G6"]
 
     pw_col = PathogenwatchCollections.from_list(
         [
             PathogenwatchCollection(
-                b"uuid_01", b"SL39", b"", 10, 573, b"Kpn", b"me", b"PUBLIC", False, False, b"2026-01-01"
+                b"uuid_01", b"SL39", b"", 10, 573, b"Taxon 573", b"me", b"PUBLIC", False, False, b"2026-01-01"
             )
         ]
     )
     k_org = KeggOrganisms.from_list([KeggOrganism(b"T00007", b"eco", b"K-12", b"Prokaryotes")])
     k_ent = KeggEntries.from_list([KeggEntry(b"K02847", b"KO", b"waaL", b"O-antigen ligase", b"", b"", b"", b"", b"")])
-    assert pw_col[b"uuid_01"].name == b"SL39"
-    assert k_org[b"eco"].t_number == b"T00007"
-    assert k_ent[b"K02847"].names == b"waaL"
+    assert (
+        pw_col[b"uuid_01"].name == b"SL39" and k_org[b"eco"].t_number == b"T00007" and k_ent[b"K02847"].names == b"waaL"
+    )
 
 
-def test_pair_hits_and_pair_match_mixins() -> None:
-    # GraphMatchings: PairHitsBase (.top_hits, .to_csr, inherited _input_index_fields)
+def test_pair_hits_pair_match_mapped_and_aligned_mixins() -> None:
     gm = GraphMatchings.concat(
         [
             GraphMatching(
@@ -248,21 +281,17 @@ def test_pair_hits_and_pair_match_mixins() -> None:
             ).to_batch(),
         ]
     )
-    assert isinstance(gm, PairHitsBase)
-    assert GraphMatchings._input_index_fields == ("query_indices", "target_indices")
+    assert isinstance(gm, PairHitsBase) and GraphMatchings._input_index_fields == ("query_indices", "target_indices")
     assert gm.top_hits().target_indices.tolist() == [1, 0]
     assert gm.top_hits(min_score=5.0).target_indices.tolist() == [1]
     csr_gm = gm.to_csr(metric="edge_score")
     assert csr_gm.shape == (2, 2) and float(csr_gm.to_dense()[0, 1]) == 5.0
 
-    # ExactMatches: PairHitsBase (.scores, .top_hits, .to_csr, _input_index_fields)
     refs = Seqs.from_parts([b"r0", b"r1"], [b"ACGTACGTACGT", b"TTTTACGTACGTACGT"])
     sa = SuffixArray.from_u8(refs, both_strands=True, complement_lut=Alphabet.DNA.complement_lut)
     em = sa.mems(Seqs.from_parts([b"q0"], [b"ACGTACGTACGT"]), min_length=8)
-    assert isinstance(em, PairHitsBase) and em._input_index_fields == ("query_indices", "target_indices")
-    assert len(em.top_hits()) == 1 and em.to_csr(1, 2).nnz >= 1
+    assert isinstance(em, PairHitsBase) and len(em.top_hits()) == 1 and em.to_csr(1, 2).nnz >= 1
 
-    # Anchors: PairMatchBase (.query_intervals, .target_intervals, .to_csr, .extract_sequences, .interval_coverage)
     anc = Anchors(
         query_indices=np.array([0, 0, 1], dtype=np.uint32),
         target_indices=np.array([0, 1, 1], dtype=np.uint32),
@@ -275,20 +304,45 @@ def test_pair_hits_and_pair_match_mixins() -> None:
     )
     assert isinstance(anc, PairMatchBase) and isinstance(anc, PairHitsBase)
     assert anc.top_hits().target_indices.tolist() == [1, 1]
-    assert anc.query_intervals.ends.tolist() == [10, 10, 10]
-    assert anc.target_intervals.starts.tolist() == [0, 4, 2]
+    assert anc.strands.tolist() == [1, 1, -1]
+    assert anc.query_intervals.ends.tolist() == [10, 10, 10] and anc.target_intervals.starts.tolist() == [0, 4, 2]
     assert float(anc.to_csr(2, 2).to_dense()[0, 1]) == 12.0
+    sym_csr = anc.to_csr(2, 2, symmetric=True)
+    assert float(sym_csr.to_dense()[1, 0]) == 12.0
+
+    q = Seqs.from_parts([b"q0", b"q1"], [b"ACGTACGTACGT", b"TTTTACGTACGTACGT"])
+    mq, mt = anc.extract_sequences(q, refs)
+    assert mq.ids.tolist() == [b"q0", b"q0", b"q1"] and mt.ids.tolist() == [b"r0", b"r1", b"r1"]
     cov = anc.interval_coverage(refs)
     assert len(cov) == 2 and float(cov.breadths[0]) > 0.5
 
-    # PairMatchBase.interval_coverage accepts LocusBase directly (auto-wiring locus_seq_indices)
-    q = Seqs.from_parts([b"q0", b"q1"], [b"ACGTACGTACGT", b"TTTTACGTACGTACGT"])
+    iv12 = Interval(0, 12, Strand.FORWARD)
+    iv4_16 = Interval(4, 16, Strand.FORWARD)
+    chains = Chains.from_list(
+        [
+            Chain(0, 0, 100, iv12, iv12, True, [0], [0], [12], mapq=60),
+            Chain(0, 1, 40, iv12, iv4_16, False, [0], [4], [12], mapq=10),
+        ]
+    )
+    assert isinstance(chains, MappedBase) and len(chains.primary()) == 1 and len(chains.filter_mapq(30)) == 1
+
     alns = PairwiseAligner(matrix=SubstitutionMatrix.DNA, emit_cigar=True)(
         q, refs, query_indices=[0, 1], target_indices=[0, 1]
     )
-    loci = Orfs(
-        intervals=Intervals.unstranded([0, 4], [12, 16]),
-        contig_indices=np.array([0, 1], dtype=np.uint32),
+    assert isinstance(alns, AlignedBase) and alns.has_cigars
+    np.testing.assert_allclose(alns.fidents, np.array([1.0, 1.0], dtype=np.float32))
+    np.testing.assert_array_equal(alns.edit_distances, np.array([0, 0], dtype=np.int32))
+
+    mixed = PairwiseAlignments.from_list(
+        [
+            PairwiseAlignment(16, 8, 1, 1, Interval(0, 10, Strand.FORWARD), Interval(0, 10, Strand.FORWARD)),
+            PairwiseAlignment(0, 0, 0, 0, Interval(0, 0, Strand.FORWARD), Interval(0, 0, Strand.FORWARD)),
+        ]
     )
+    np.testing.assert_allclose(mixed.fidents, np.array([0.8, 0.0], dtype=np.float32))
+    assert np.all((mixed.fidents >= 0.0) & (mixed.fidents <= 1.0))
+    np.testing.assert_array_equal(mixed.edit_distances, np.array([2, 0], dtype=np.int32))
+
+    loci = Orfs(intervals=Intervals.unstranded([0, 4], [12, 16]), contig_indices=np.array([0, 1], dtype=np.uint32))
     locus_cov = alns.interval_coverage(refs, loci)
     assert locus_cov.target_indices.tolist() == [0, 1] and np.allclose(locus_cov.breadths, [1.0, 1.0])

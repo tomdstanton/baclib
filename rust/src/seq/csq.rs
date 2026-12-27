@@ -515,6 +515,8 @@ pub unsafe extern "C" fn bl_variants_csq(
         if cds_nt_len < 3 {
             continue;
         }
+        let wt_has_start = wt_tx.len() >= 3
+            && pack_codon6(&wt_tx[..3], &char_map5).is_some_and(|c6| start_mask[c6 as usize] != 0);
         let _wt_stop = translate_nt_to_stop_into(
             &wt_tx[..cds_nt_len],
             &char_map5,
@@ -522,7 +524,7 @@ pub unsafe extern "C" fn bl_variants_csq(
             &codon64,
             start_mask,
             stop_byte,
-            true,
+            wt_has_start,
             &mut wt_aa,
         );
         let wt_len_aa = wt_aa.len();
@@ -660,7 +662,7 @@ pub unsafe extern "C" fn bl_variants_csq(
 
             let mut start_lost = false;
             let mut start_retained = false;
-            if touched_start_codon {
+            if touched_start_codon && wt_has_start {
                 if mut_cds_nt < 3 {
                     start_lost = true;
                 } else if let Some(c6) = pack_codon6(&mut_tx[..3], &char_map5)
@@ -681,7 +683,7 @@ pub unsafe extern "C" fn bl_variants_csq(
                 &codon64,
                 start_mask,
                 stop_byte,
-                !start_lost,
+                wt_has_start && !start_lost,
                 &mut mut_aa,
             );
             let mut_len_aa = if start_lost { 0 } else { mut_aa.len() };

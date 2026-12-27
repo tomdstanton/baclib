@@ -211,7 +211,8 @@ class PhyloEdge(Edge, total_bits=64):
         return int(f16.view(np.uint16))
 
     @staticmethod
-    def _decode_branch_length(bits: int) -> float:
+    def decode_branch_length(bits: int) -> float:
+        """Decode a packed IEEE-754 binary16 `BRANCH_LENGTH_F16` bit field into a float."""
         return float(np.uint16(bits & PhyloEdge.BRANCH_LENGTH_F16.max_val).view(np.float16))
 
     def __new__(
@@ -254,7 +255,7 @@ class PhyloEdge(Edge, total_bits=64):
     @property
     def branch_length(self) -> float:
         """Decoded evolutionary branch length unpacked from `BRANCH_LENGTH_F16`."""
-        return self._decode_branch_length(PhyloEdge.BRANCH_LENGTH_F16.extract(int(self)))
+        return self.decode_branch_length(PhyloEdge.BRANCH_LENGTH_F16.extract(int(self)))
 
     def __repr__(self) -> str:
         arrow = "->" if self.directed else "--"
@@ -738,14 +739,6 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
     _type_mask: ClassVar[int] = PhyloNode.TAXONOMIC_MASK
 
     distances: Types.Float64Array = field(default_factory=lambda: Types.EMPTY_F64)
-
-    @property
-    def active_distances(self) -> Types.Float64Array:
-        """View of stored pairwise distances across the active slice of `self`."""
-        if len(self.node_offsets) <= 1:
-            return Types.EMPTY_F64
-        n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
-        return self.distances[int(self.edge_indptr[n_s]) : int(self.edge_indptr[n_e])]
 
     @property
     def taxon_ids(self) -> Types.UInt32Array:

@@ -38,7 +38,7 @@ Examples:
     t_nj = NeighborJoining()(dm)
     assert np.allclose(t_nj.patristic_distances(tips_only=True), d, atol=1e-2)
 
-    rf = RobinsonFoulds(unrooted=True).pair_distance(t_upgma[0], t_nj[0])
+    rf = float(RobinsonFoulds(unrooted=True)(PhyloTrees.concat([t_upgma, t_nj])).to_dense(0)[0, 1])
     assert rf == 0.0
     ```
 """
@@ -48,7 +48,7 @@ from typing import Any, ClassVar
 
 from baclib._native.phylo import NativePhylo
 from baclib.math.resampling import Resampler
-from baclib.phylo.models import DistanceMatrices, PhyloTree, PhyloTrees
+from baclib.phylo.models import DistanceMatrices, PhyloTrees
 from baclib.pipeline import Pipeline, Tool
 from baclib.struct import Batch
 
@@ -283,36 +283,6 @@ class RobinsonFoulds(Tool[PhyloTrees, DistanceMatrices]):
 
     normalize: bool = False
     unrooted: bool = False
-
-    def pair_distance(self, tree_a: PhyloTree, tree_b: PhyloTree) -> float:
-        r"""Compute the scalar [Robinson-Foulds](https://en.wikipedia.org/wiki/Robinson%E2%80%93Foulds_metric) distance between `tree_a` and `tree_b`.
-
-        Restricts both trees automatically to their shared leaf `taxon_ids` and evaluates
-        rooted or unrooted clade symmetric difference in $O(N \log N)$ time.
-
-        Args:
-            tree_a: First [`PhyloTree`][baclib.phylo.models.PhyloTree] cursor.
-            tree_b: Second [`PhyloTree`][baclib.phylo.models.PhyloTree] cursor.
-
-        Returns:
-            Non-negative Robinson-Foulds distance (in $[0, 1]$ when `self.normalize=True`).
-        """
-        bx, by = tree_a.to_batch(), tree_b.to_batch()
-        mat = NativePhylo.robinson_foulds(
-            bx.node_types,
-            bx.node_offsets,
-            bx.edge_indptr,
-            bx.edge_targets,
-            bx.edge_types,
-            by.node_types,
-            by.node_offsets,
-            by.edge_indptr,
-            by.edge_targets,
-            by.edge_types,
-            normalize=bool(self.normalize),
-            unrooted=bool(self.unrooted),
-        )
-        return float(mat[0, 0])
 
     def __call__(self, trees: PhyloTrees, /) -> DistanceMatrices:
         r"""Compute the all-pairs [Robinson-Foulds](https://en.wikipedia.org/wiki/Robinson%E2%80%93Foulds_metric) [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] batch across `trees`.

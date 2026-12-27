@@ -10,7 +10,7 @@ use crate::seq::align::cigar::{format_cigar_ops_into, parse_cigar_slice};
 use crate::soa::ascii::{fixed_id_slice, parse_u64_digits, write_u64_decimal};
 use crate::soa::buf::{BlBuf, BlSeqsView, alloc_vec_with, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
-use crate::soa::simd::{copy_uppercase_simd, find_byte, find_newline, trimmed_nul_span};
+use crate::soa::simd::{copy_uppercase_simd_ptr, find_byte, find_newline, trimmed_nul_span};
 
 #[repr(C)]
 pub struct BlGfaParseResult {
@@ -397,11 +397,11 @@ pub unsafe extern "C" fn bl_gfa_parse_block(
                     }
                     if !sq_b.is_empty() {
                         let dst_o = *offs_ref.get_unchecked(u) as usize;
-                        let dst = core::slice::from_raw_parts_mut(sp.ptr().add(dst_o), sq_b.len());
+                        let dst = sp.ptr().add(dst_o);
                         if upper {
-                            copy_uppercase_simd(sq_b, dst);
+                            copy_uppercase_simd_ptr(sq_b, dst);
                         } else {
-                            dst.copy_from_slice(sq_b);
+                            core::ptr::copy_nonoverlapping(sq_b.as_ptr(), dst, sq_b.len());
                         }
                     }
                 }

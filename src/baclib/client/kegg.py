@@ -48,6 +48,7 @@ Examples:
     ```
 """
 
+import re
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Sequence
@@ -338,6 +339,7 @@ class KeggEntries(Batch[KeggEntry], KeyedBase):
     """
 
     _key_field: ClassVar[str] = "entry_ids"
+    _RECORD_SEP_RE: ClassVar[re.Pattern[bytes]] = re.compile(rb"(?m)^///[ \t\r]*$")
     entry_ids: Types.BytesArray
     divisions: Types.BytesArray
     names: Types.BytesArray
@@ -382,7 +384,7 @@ class KeggEntries(Batch[KeggEntry], KeyedBase):
         for chunk in chunks:
             if not chunk:
                 continue
-            for block in chunk.split(b"///"):
+            for block in cls._RECORD_SEP_RE.split(chunk):
                 if not (cleaned := block.strip()):
                     continue
                 sec_lines = cls._parse_flatfile_sections(cleaned)

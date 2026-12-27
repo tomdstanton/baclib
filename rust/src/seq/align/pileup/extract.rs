@@ -54,7 +54,7 @@ pub struct BlAlnInputView {
     pub kmer_lut_ptr: *const u8,
     pub comp_lut_ptr: *const u8,
     pub n_syms: usize,
-    pub min_pident: f64,
+    pub min_fident: f64,
     pub edge_trim: usize,
     pub min_mapq: u8,
     pub min_baseq: u8,
@@ -125,7 +125,7 @@ pub(crate) fn extract_alignment_obs(
     comp_lut: &[u8; 256],
     n_syms: usize,
     min_baseq: u8,
-    min_pident: f64,
+    min_fident: f64,
     edge_trim: usize,
     default_qual: u8,
     q_ori_buf: &mut Vec<u8>,
@@ -213,8 +213,8 @@ pub(crate) fn extract_alignment_obs(
     if total_cols == 0 {
         return None;
     }
-    let pident_pct = (matches as f64) * 100.0 / (total_cols as f64);
-    if pident_pct < min_pident {
+    let fident = (matches as f64) / (total_cols as f64);
+    if fident < min_fident {
         return None;
     }
 
@@ -371,7 +371,7 @@ pub(crate) fn extract_alignment_obs(
 pub(crate) struct AlnExtractCfg {
     pub min_mapq: u8,
     pub min_baseq: u8,
-    pub min_pident: f64,
+    pub min_fident: f64,
     pub edge_trim: usize,
     pub default_qual: u8,
 }
@@ -520,7 +520,7 @@ impl<'a> AlnTargetBuckets<'a> {
         let cfg = AlnExtractCfg {
             min_mapq: aln.min_mapq,
             min_baseq: aln.min_baseq,
-            min_pident: aln.min_pident,
+            min_fident: aln.min_fident,
             edge_trim: aln.edge_trim,
             default_qual: aln.default_qual,
         };
@@ -652,7 +652,7 @@ impl<'a> AlnTargetBuckets<'a> {
                 self.comp_lut,
                 self.n_syms,
                 self.cfg.min_baseq,
-                self.cfg.min_pident,
+                self.cfg.min_fident,
                 self.cfg.edge_trim,
                 self.cfg.default_qual,
                 q_ori,

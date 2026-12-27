@@ -186,7 +186,7 @@ rule:
     - pattern: Native.take_clusters($$$)
     - pattern: Native.take_pairs($$$)
     - kind: identifier
-      regex: "^Bl([A-Z][A-Za-z0-9_]*(Result|View)|Buf)$"
+      regex: "^Bl([A-Z][A-Za-z0-9_]*(Result|View|Cfg)|Buf)$"
 ---
 id: require-final-on-native-namespace
 language: Python
@@ -228,3 +228,42 @@ rule:
     - pattern: from numba import $$$
     - pattern: import llvmlite
     - pattern: from llvmlite import $$$
+---
+id: no-ctypes-outside-native
+language: Python
+severity: error
+message: "`ctypes` is restricted to `src/baclib/_native/*.py` and `src/baclib/arrow.py`."
+files:
+  - src/baclib/**/*.py
+ignores:
+  - src/baclib/_native/*.py
+  - src/baclib/arrow.py
+rule:
+  any:
+    - kind: import_statement
+      has:
+        kind: dotted_name
+        regex: "^ctypes(\\..*|$)"
+        stopBy: end
+    - kind: import_from_statement
+      has:
+        field: module_name
+        regex: "^ctypes(\\..*|$)"
+---
+id: no-native-import-in-tests
+language: Python
+severity: error
+message: "Tests must exercise the public API and must not import `baclib._native` directly."
+files:
+  - tests/**/*.py
+rule:
+  any:
+    - kind: import_from_statement
+      has:
+        field: module_name
+        regex: "^baclib\\._native(\\..*|$)"
+    - kind: import_statement
+      has:
+        kind: dotted_name
+        regex: "^baclib\\._native(\\..*|$)"
+        stopBy: end

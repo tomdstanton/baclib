@@ -10,6 +10,7 @@ use crate::seq::kmers::seeds::{RingDeque, extract_closed_syncmers_seq, extract_m
 use crate::seq::kmers::tables::KmerTables;
 use crate::soa::buf::{BlSeqsView, slice_or_empty};
 use crate::soa::pool::parallel_map;
+use simd_minimizers::packed_seq::PackedSeqVec;
 
 const N_OCC_SHARDS: usize = 256;
 const OCC_SHARD_MASK: usize = N_OCC_SHARDS - 1;
@@ -118,6 +119,7 @@ fn flush_segment(
     k_tab: &KmerTables,
     deque: &mut RingDeque,
     s_ring: &mut Vec<u64>,
+    packed_buf: &mut PackedSeqVec,
     pos_buf: &mut Vec<u32>,
     sh_buf: &mut Vec<u64>,
     sp_buf: &mut Vec<u32>,
@@ -134,7 +136,7 @@ fn flush_segment(
     sst_buf.clear();
     let n_seeds = if cfg.seeder_kind == 1 {
         extract_closed_syncmers_seq(
-            hpc_seg, s_tab, k_tab, deque, s_ring, pos_buf, sh_buf, sp_buf, sst_buf,
+            hpc_seg, s_tab, k_tab, deque, s_ring, packed_buf, pos_buf, sh_buf, sp_buf, sst_buf,
         )
     } else {
         extract_minimizers_seq(
@@ -142,6 +144,7 @@ fn flush_segment(
             k_tab,
             cfg.seed_param.max(1),
             deque,
+            packed_buf,
             pos_buf,
             sh_buf,
             sp_buf,
@@ -210,6 +213,7 @@ fn extract_tile_mdbg(
     };
     let mut deque = RingDeque::with_window(win);
     let mut s_ring = Vec::<u64>::new();
+    let mut packed_buf = PackedSeqVec::default();
     let mut pos_buf = Vec::<u32>::new();
     let mut sh_buf = Vec::<u64>::new();
     let mut sp_buf = Vec::<u32>::new();
@@ -245,6 +249,7 @@ fn extract_tile_mdbg(
                             k_tab,
                             &mut deque,
                             &mut s_ring,
+                            &mut packed_buf,
                             &mut pos_buf,
                             &mut sh_buf,
                             &mut sp_buf,
@@ -276,6 +281,7 @@ fn extract_tile_mdbg(
                             k_tab,
                             &mut deque,
                             &mut s_ring,
+                            &mut packed_buf,
                             &mut pos_buf,
                             &mut sh_buf,
                             &mut sp_buf,
@@ -306,6 +312,7 @@ fn extract_tile_mdbg(
                             k_tab,
                             &mut deque,
                             &mut s_ring,
+                            &mut packed_buf,
                             &mut pos_buf,
                             &mut sh_buf,
                             &mut sp_buf,
@@ -331,6 +338,7 @@ fn extract_tile_mdbg(
                 k_tab,
                 &mut deque,
                 &mut s_ring,
+                &mut packed_buf,
                 &mut pos_buf,
                 &mut sh_buf,
                 &mut sp_buf,
@@ -396,11 +404,11 @@ fn build_mdbg(
         let h_base = hpc_arena.len() as u64;
         let s_base = seed_h.len() as u64;
         tile_bases.push((h_base, s_base));
-        hpc_arena.append(&mut t.hpc_arena);
-        run_arena.append(&mut t.run_arena);
-        seed_h.append(&mut t.seed_h);
-        seed_p.append(&mut t.seed_p);
-        seed_st.append(&mut t.seed_st);
+        hpc_arena.extend_from_slice(&core::mem::take(&mut t.hpc_arena));
+        run_arena.extend_from_slice(&core::mem::take(&mut t.run_arena));
+        seed_h.extend_from_slice(&core::mem::take(&mut t.seed_h));
+        seed_p.extend_from_slice(&core::mem::take(&mut t.seed_p));
+        seed_st.extend_from_slice(&core::mem::take(&mut t.seed_st));
     }
 
     // Stage 2: Parallel 256-shard solid tuple filtering and (k_m - 1)-overlap endpoint hashing

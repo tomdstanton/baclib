@@ -6,7 +6,7 @@ Provides two complementary NCBI clients:
   RefSeq and [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) prokaryotic assembly metadata
   ([`AssemblyReports`][baclib.client.ncbi.AssemblyReports]) and extracts ZIP archives in memory
   into [`Seqs`][baclib.seq.models.Seqs], [`Features`][baclib.seq.models.Features], and
-  [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs].
+  [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs].
 - [`NcbiNuccoreClient`][baclib.client.ncbi.NcbiNuccoreClient] queries NCBI Entrez E-utilities
   for INSDC nucleotide accessions with optional server-side 1-based coordinate slicing and
   strand selection parsed by [`NuccoreQuery`][baclib.client.ncbi.NuccoreQuery].
@@ -56,6 +56,7 @@ Examples:
     ```
 """
 
+import asyncio
 import io
 import os
 import re
@@ -75,7 +76,7 @@ from baclib.interval import Strand
 from baclib.io.fasta import FastaReader
 from baclib.io.genbank import GenBankReader
 from baclib.io.gff import GffReader
-from baclib.seq.genome import AnnotatedSeqs
+from baclib.seq.annotated import AnnotatedSeqs
 from baclib.seq.models import Features, Seqs
 from baclib.struct import Batch, Column, Struct, View
 from baclib.types import Types
@@ -257,7 +258,7 @@ class AssemblyReports(Batch[AssemblyReport], KeyedBase):
     @classmethod
     def _clean_bytes(cls, val: Any) -> bytes:
         """Normalize a JSON string field to UTF-8 `bytes`, filtering out placeholder values."""
-        if not (raw_b := Client._clean_bytes(val, collapse_whitespace=True)):
+        if not (raw_b := Client.clean_bytes(val, collapse_whitespace=True)):
             return b""
         low = raw_b.decode("utf-8", errors="ignore").lower()
         if low in cls.BAD_META_VALUES or low.startswith("not available"):
@@ -453,7 +454,7 @@ class NcbiDatasetsClient(Client):
         polite_delay: float | None = None,
         recorder: Any | None = None,
     ) -> None:
-        raw_key = self._to_str(api_key).strip() if api_key is not None else os.environ.get("NCBI_API_KEY", "").strip()
+        raw_key = self.to_str(api_key).strip() if api_key is not None else os.environ.get("NCBI_API_KEY", "").strip()
         eff_delay = (0.11 if raw_key else 0.22) if polite_delay is None else float(polite_delay)
         super().__init__(
             base_url=base_url,
@@ -561,7 +562,7 @@ class NcbiDatasetsClient(Client):
         """
         if limit is not None and limit <= 0:
             return AssemblyReports.empty()
-        if not (taxon_str := str(taxon) if isinstance(taxon, int) else self._to_str(taxon).strip()):
+        if not (taxon_str := str(taxon) if isinstance(taxon, int) else self.to_str(taxon).strip()):
             return AssemblyReports.empty()
 
         encoded_taxon = urllib.parse.quote(taxon_str)
@@ -790,7 +791,7 @@ class NcbiDatasetsClient(Client):
             batch_size: Maximum accessions combined per ZIP download request.
 
         Returns:
-            [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch pairing contig sequences,
+            [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch pairing contig sequences,
             circularity flags, and GenBank features.
 
         Raises:
@@ -847,6 +848,22 @@ class NuccoreQuery(Struct):
     seq_stop: int | None = None
     strand: Strand = Strand.FORWARD
 
+    def __post_init__(self) -> None:
+        acc = str(self.accession).strip()
+        if not acc:
+            raise ValueError("NuccoreQuery.accession must not be empty.")
+        object.__setattr__(self, "accession", acc)
+        if (self.seq_start is None) != (self.seq_stop is None):
+            raise ValueError("NuccoreQuery.seq_start and seq_stop must both be set or both be None.")
+        if self.seq_start is not None and self.seq_stop is not None:
+            if isinstance(self.seq_start, bool) or isinstance(self.seq_stop, bool):
+                raise ValueError("NuccoreQuery coordinate bounds must be integers, not bool.")
+            s, e = int(self.seq_start), int(self.seq_stop)
+            if s < 1 or e < s:
+                raise ValueError(f"NuccoreQuery requires 1 <= seq_start <= seq_stop, got ({s}, {e}).")
+            object.__setattr__(self, "seq_start", s)
+            object.__setattr__(self, "seq_stop", e)
+
     @property
     def is_sliced(self) -> bool:
         """Whether 1-based coordinate slicing (`seq_start` to `seq_stop`) is active."""
@@ -855,9 +872,9 @@ class NuccoreQuery(Struct):
     @property
     def canonical_spec(self) -> str:
         """Canonical accession or `accession:start-stop` string (with `(-)` suffix when reversed)."""
-        if not self.is_sliced:
-            return self.accession
         sfx = "(-)" if self.strand == Strand.REVERSE else ""
+        if not self.is_sliced:
+            return f"{self.accession}{sfx}"
         return f"{self.accession}:{self.seq_start}-{self.seq_stop}{sfx}"
 
     @classmethod
@@ -942,7 +959,7 @@ class NcbiNuccoreClient(Client):
 
     Retrieves [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) (`gbwithparts`) and
     [FASTA](https://en.wikipedia.org/wiki/FASTA_format) records via `efetch.fcgi` into
-    [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] and [`Seqs`][baclib.seq.models.Seqs].
+    [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] and [`Seqs`][baclib.seq.models.Seqs].
     Reads `NCBI_API_KEY` from the environment (or `api_key`) and lowers the default `polite_delay`
     from 0.35 s (anonymous) to 0.12 s (authenticated).
 
@@ -974,11 +991,11 @@ class NcbiNuccoreClient(Client):
         polite_delay: float | None = None,
         recorder: Any | None = None,
     ) -> None:
-        raw_key = self._to_str(api_key).strip() if api_key is not None else os.environ.get("NCBI_API_KEY", "").strip()
+        raw_key = self.to_str(api_key).strip() if api_key is not None else os.environ.get("NCBI_API_KEY", "").strip()
         eff_delay = (0.12 if raw_key else 0.35) if polite_delay is None else float(polite_delay)
-        self._ncbi_api_key = raw_key
         super().__init__(
             base_url=base_url,
+            api_key=raw_key or None,
             user_agent="baclib-ncbi-nuccore-client/0.1",
             timeout=timeout,
             max_concurrency=max_concurrency,
@@ -991,13 +1008,13 @@ class NcbiNuccoreClient(Client):
         if isinstance(queries, NuccoreQuery):
             return [queries]
         if isinstance(queries, (str, bytes, np.bytes_)):
-            return list(dict.fromkeys(NuccoreQuery.parse_many(queries))) if cls._to_str(queries).strip() else []
+            return list(dict.fromkeys(NuccoreQuery.parse_many(queries))) if cls.to_str(queries).strip() else []
         raw_iter = queries.tolist() if isinstance(queries, np.ndarray) else queries
         parsed: list[NuccoreQuery] = []
         for item in raw_iter:
             if isinstance(item, NuccoreQuery):
                 parsed.append(item)
-            elif tok := cls._to_str(item).strip():
+            elif tok := cls.to_str(item).strip():
                 parsed.extend(NuccoreQuery.parse_many(tok))
         return list(dict.fromkeys(parsed))
 
@@ -1027,7 +1044,7 @@ class NcbiNuccoreClient(Client):
             eff_stop = accession.seq_stop if seq_stop is None else seq_stop
             eff_strand = int(accession.strand) if strand is None else int(strand)
         else:
-            raw_s = self._to_str(accession).strip()
+            raw_s = self.to_str(accession).strip()
             if ":" in raw_s:
                 q = NuccoreQuery.parse(raw_s)
                 acc = q.accession
@@ -1047,8 +1064,8 @@ class NcbiNuccoreClient(Client):
             params["strand"] = "2" if eff_strand < 0 else "1"
         elif strand is not None and int(strand) < 0:
             params["strand"] = "2"
-        if self._ncbi_api_key:
-            params["api_key"] = self._ncbi_api_key
+        if self.api_key:
+            params["api_key"] = self.api_key
         return params
 
     def fetch_genbank_bytes(
@@ -1158,8 +1175,8 @@ class NcbiNuccoreClient(Client):
                     "rettype": "fasta",
                     "retmode": "text",
                 }
-                if self._ncbi_api_key:
-                    params["api_key"] = self._ncbi_api_key
+                if self.api_key:
+                    params["api_key"] = self.api_key
                 try:
                     raw = await self.aget_bytes("efetch.fcgi", params=params, allow_404=True)
                 except HTTPError as exc:
@@ -1181,7 +1198,7 @@ class NcbiNuccoreClient(Client):
                 parts: list[Seqs] = []
                 miss_list: list[str] = []
                 for q in chunk:
-                    one_seqs, one_miss = _fetch_one(q)
+                    one_seqs, one_miss = await asyncio.to_thread(_fetch_one, q)
                     if len(one_seqs) > 0:
                         parts.append(one_seqs)
                     if one_miss is not None:
@@ -1248,7 +1265,7 @@ class NcbiNuccoreClient(Client):
             allow_missing: If `True`, skip missing records instead of raising `KeyError`.
 
         Returns:
-            [`AnnotatedSeqs`][baclib.seq.genome.AnnotatedSeqs] batch.
+            [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch.
 
         Raises:
             ValueError: If any specification fails

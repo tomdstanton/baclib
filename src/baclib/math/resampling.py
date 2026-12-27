@@ -68,7 +68,7 @@ class Resampler[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out], ABC):
 
     Attributes:
         estimator: Optional unary `Tool` or `Pipeline` evaluated on every replicate.
-        axis: Resampling dimension (`"records"`, `"elements"`, `"columns"`, or `"seeds"`).
+        axis: Resampling dimension.
         n_replicates: Number of replicates to generate (`None` uses 1 standalone or 100 wrapped).
         seed: 64-bit deterministic master seed split across replicates via SplitMix64.
     """
@@ -95,6 +95,10 @@ class Resampler[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out], ABC):
                 )
         if self.axis not in self._AXES:
             raise ValueError(f"Unsupported resampling axis={self.axis!r}; expected one of {sorted(self._AXES)}.")
+        if self.axis == "seeds" and self.estimator is not None and not self._has_seed_field(self.estimator):
+            raise ValueError(
+                f"axis='seeds' requires a `seed` field on {type(self.estimator).__name__} or one of its stages."
+            )
         if self.n_replicates is not None:
             if isinstance(self.n_replicates, bool) or int(self.n_replicates) < 1:
                 raise ValueError(f"n_replicates must be an integer >= 1, got {self.n_replicates!r}.")
@@ -158,7 +162,7 @@ class Resampler[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out], ABC):
 
     def _rep_seed(self, rep: int) -> int:
         raw = (int(self.seed) + (rep + 1) * int(SplitMix64.GOLDEN_GAMMA)) & HasherBase.MASK64
-        mixed = int(SplitMix64._kernel(np.uint64(raw)))
+        mixed = SplitMix64.hash(raw)
         return mixed if mixed != 0 else int(SplitMix64.GOLDEN_GAMMA)
 
     @classmethod
@@ -183,7 +187,7 @@ class Resampler[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out], ABC):
             new_steps: list[Tool[Any, Any]] = []
             changed = False
             for idx, step in enumerate(tool.steps):
-                sub = int(SplitMix64._kernel(np.uint64((rep_seed + idx) & HasherBase.MASK64))) or 1
+                sub = SplitMix64.hash((rep_seed + idx) & HasherBase.MASK64) or 1
                 ns, hit = cls._reseed_tool(step, sub)
                 new_steps.append(ns)
                 changed = changed or hit
@@ -193,7 +197,7 @@ class Resampler[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out], ABC):
             for idx, fname in enumerate(tool._tool_fields):
                 child = getattr(tool, fname)
                 if isinstance(child, Tool):
-                    sub = int(SplitMix64._kernel(np.uint64((rep_seed + idx) & HasherBase.MASK64))) or 1
+                    sub = SplitMix64.hash((rep_seed + idx) & HasherBase.MASK64) or 1
                     nc, hit = cls._reseed_tool(child, sub)
                     if hit:
                         updates[fname] = nc
@@ -267,11 +271,16 @@ class Resampler[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out], ABC):
             if any(int(getattr(batch, f).shape[1]) != width for f in cols_2d[1:]):
                 raise ValueError(f"2D array fields on {type(batch).__name__} must share a common column width.")
             k = self._target_len(width)
-            col_idx = NativeMath.resample_indices(width, k, self._with_replacement, rep_seed)
             cols_set = frozenset(cols_2d)
-            kwargs: dict[str, Any] = {
-                f: getattr(batch, f)[:, col_idx] if f in cols_set else getattr(batch, f) for f in batch._all_fields
-            }
+            if k <= 0:
+                kwargs = {
+                    f: getattr(batch, f)[:, :0] if f in cols_set else getattr(batch, f) for f in batch._all_fields
+                }
+            else:
+                col_idx = NativeMath.resample_indices(width, k, self._with_replacement, rep_seed)
+                kwargs = {
+                    f: getattr(batch, f)[:, col_idx] if f in cols_set else getattr(batch, f) for f in batch._all_fields
+                }
             if isinstance(batch, Padded):
                 kwargs["lengths"] = np.sum(kwargs["mask"], axis=1, dtype=np.int32)
             return type(batch)(**kwargs)

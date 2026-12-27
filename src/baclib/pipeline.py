@@ -60,8 +60,8 @@ Examples:
     assert out.starts.tolist() == [100, 900] and out.ends.tolist() == [500, 1200]
 
     # Stream independent chunks directly into a seekable .bacz BatchStore
-    store = pipe.to_store([loci[:2], loci[2:]], "operons.bacz")
-    assert len(store) == 3
+    with pipe.to_store([loci[:2], loci[2:]], "operons.bacz") as store:
+        assert len(store) == 3
     ```
 """
 
@@ -72,7 +72,18 @@ from collections.abc import Iterable, Iterator
 from dataclasses import field, fields
 from pathlib import Path
 from types import GenericAlias, UnionType
-from typing import Any, ClassVar, TypeAliasType, TypeVar, Union, cast, dataclass_transform, get_args, get_origin
+from typing import (
+    Any,
+    ClassVar,
+    Literal,
+    TypeAliasType,
+    TypeVar,
+    Union,
+    cast,
+    dataclass_transform,
+    get_args,
+    get_origin,
+)
 
 from baclib.io.bacz import BaczWriter
 from baclib.io.base import BaseReader
@@ -498,14 +509,14 @@ class BoundTool[In: Batch[Any] = Batch[Any], Out: Batch[Any] = Batch[Any]](Tool[
     Attributes:
         tool: Wrapped binary `Tool` accepting `(queries, targets)`.
         bound_batch: Fixed `Batch` passed on `side` for every invocation.
-        side: Which operand of `tool` is fixed (`"queries"` or `"targets"`).
+        side: Which operand of `tool` is fixed.
     """
 
     _IS_DYNAMIC_WRAPPER: ClassVar[bool] = True
 
     tool: Tool[Any, Out]
     bound_batch: Batch[Any]
-    side: str = "queries"
+    side: Literal["queries", "targets"] = "queries"
 
     def __post_init__(self) -> None:
         if not isinstance(self.tool, Tool):
@@ -543,8 +554,8 @@ class BoundTool[In: Batch[Any] = Batch[Any], Out: Batch[Any] = Batch[Any]](Tool[
 
     @property
     def is_streamable(self) -> bool:
-        r"""Always `True`, since the unbound operand can be streamed chunk-by-chunk against `bound_batch`."""
-        return True
+        r"""Whether the wrapped binary `tool` supports chunked streaming against `bound_batch`."""
+        return bool(self.tool.streamable)
 
     def _run_chunk_with_offset(self, chunk: Batch[Any], rec_offset: int, state: Any) -> tuple[Out, int]:
         out = self(cast(In, chunk))

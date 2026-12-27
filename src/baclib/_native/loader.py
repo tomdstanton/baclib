@@ -456,9 +456,31 @@ class Native:
             lib.bl_free_buf(ctypes.byref(buf))
 
     @classmethod
+    def _free_struct_bufs(cls, res: ctypes.Structure) -> None:
+        lib = cls.lib()
+        for fname, _ftype in getattr(type(res), "_fields_", ()):
+            val = getattr(res, fname)
+            if isinstance(val, BlBuf) and val.ptr:
+                lib.bl_free_buf(ctypes.byref(val))
+            elif isinstance(val, ctypes.Structure):
+                cls._free_struct_bufs(val)
+
+    @classmethod
     def take_struct(cls, res: ctypes.Structure, out_cls: type[Any], **scalars: Any) -> Any:
         r"""Drain field-aligned `BlBuf` and nested `ctypes.Structure` blocks directly into `out_cls._from_native`."""
         slots: dict[str, Any] = dict(scalars)
+        for fname, _allowed, _ndim, _allow_none in out_cls._init_array_specs:
+            if fname not in slots and not hasattr(res, fname):
+                cls._free_struct_bufs(res)
+                raise RuntimeError(
+                    f"Native result {type(res).__name__} is missing expected field {fname!r} for {out_cls.__name__}."
+                )
+        for fname in getattr(out_cls, "_nested_fields", ()):
+            if fname not in slots and not hasattr(res, fname):
+                cls._free_struct_bufs(res)
+                raise RuntimeError(
+                    f"Native result {type(res).__name__} is missing nested field {fname!r} for {out_cls.__name__}."
+                )
         for fname, allowed, _ndim, _allow_none in out_cls._init_array_specs:
             if fname in slots:
                 if isinstance((unused := getattr(res, fname, None)), BlBuf) and unused.ptr:

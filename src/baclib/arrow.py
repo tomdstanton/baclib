@@ -324,6 +324,26 @@ class Arrow:
         mat = Native.arrow_pack_fixed_bytes(offsets, lengths, data, max_len)
         return mat.view(f"|S{max_len}").reshape(n)
 
+    @staticmethod
+    def unpack_fixed_bytes(
+        arr: Types.BytesArray,
+        *,
+        strip: bool = False,
+    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.UInt8Array]:
+        r"""Unpack a 1D fixed-width `BytesArray` into ragged `(offsets, lengths, data)` buffers.
+
+        Dispatches to a [Rust](https://www.rust-lang.org/) SIMD kernel that trims trailing NUL
+        padding (and surrounding ASCII whitespace when `strip=True`) in $O(N \cdot W)$ time.
+
+        Args:
+            arr: 1D fixed-width byte-string array (`|S{W}`).
+            strip: When `True`, also trim leading and trailing ASCII whitespace.
+
+        Returns:
+            Tuple `(offsets, lengths, data)` of read-only 1D arrays for the unpacked byte slices.
+        """
+        return Native.arrow_unpack_fixed_bytes(arr, strip=strip)
+
     # Import Helpers (Arrow C Stream -> Zero-Copy NumPy / `Arrow.Column`) -----------------------------------------------
     @staticmethod
     def _zero_copy_1d(

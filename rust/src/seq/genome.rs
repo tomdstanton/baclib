@@ -329,26 +329,17 @@ pub unsafe extern "C" fn bl_genomes_build_projected(
             en,
             sr,
             in_ids[oi],
-            in_partial[oi],
-            in_fs[oi],
-            in_split[oi],
-            in_pseudo[oi],
+            in_partial.get(oi).copied().unwrap_or(0),
+            in_fs.get(oi).copied().unwrap_or(0),
+            in_split.get(oi).copied().unwrap_or(0),
+            in_pseudo.get(oi).copied().unwrap_or(0),
         );
     }
 
     let mut genome_offsets = vec![0u32; n_assemblies + 1];
-    for b in 0..n_assemblies {
-        let cs = (asm_c_offs[b] as usize).min(n_contigs);
-        let ce = (asm_c_offs[b + 1] as usize).min(n_contigs);
-        genome_offsets[b] = contig_feat_offs[cs] as u32;
-        if b + 1 == n_assemblies {
-            genome_offsets[n_assemblies] = contig_feat_offs[ce] as u32;
-        }
-    }
-    // Ensure monotonic assembly-aligned offsets even when trailing assemblies have 0 contigs
-    for b in 0..n_assemblies {
-        let ce = (asm_c_offs[b + 1] as usize).min(n_contigs);
-        genome_offsets[b + 1] = contig_feat_offs[ce] as u32;
+    for b in 0..=n_assemblies {
+        let c = (asm_c_offs[b] as usize).min(n_contigs);
+        genome_offsets[b] = contig_feat_offs[c] as u32;
     }
 
     let twins = expand_twins != 0;
@@ -429,11 +420,12 @@ pub unsafe extern "C" fn bl_genomes_build_projected(
             // Step B: Build oriented contig adjacency (`2 * n_loc_c` states: `2*lc + rev`)
             let mut adj: Vec<Vec<ContigLink>> = vec![Vec::new(); 2 * n_loc_c];
             let mut has_self_loop = vec![false; n_loc_c];
-            if !c_indptr.is_empty() {
+            if c_indptr.len() > n_contigs && !c_targets.is_empty() && !c_etypes.is_empty() {
+                let edge_cap = c_targets.len().min(c_etypes.len());
                 for lc in 0..n_loc_c {
                     let gc = cs + lc;
-                    let es = c_indptr[gc] as usize;
-                    let ee = c_indptr[gc + 1] as usize;
+                    let es = (c_indptr[gc] as usize).min(edge_cap);
+                    let ee = (c_indptr[gc + 1] as usize).min(edge_cap);
                     for k in es..ee {
                         let gt = c_targets[k] as usize;
                         if gt < cs || gt >= ce {

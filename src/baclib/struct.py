@@ -195,6 +195,7 @@ class Struct(ABC, metaclass=_StructMeta):
     _init_array_specs: ClassVar[tuple[ArraySpec, ...]] = ()
     _derived_array_specs: ClassVar[tuple[ArraySpec, ...]] = ()
     _non_init_defaults: ClassVar[tuple[tuple[str, Any, bool], ...]] = ()
+    _preserve_on_replace: ClassVar[tuple[str, ...]] = ()
 
     @staticmethod
     def _normalize_array(
@@ -390,7 +391,10 @@ class Struct(ABC, metaclass=_StructMeta):
         Returns:
             New immutable instance of `type(self)` with updated field values and locked arrays.
         """
-        return replace(self, **changes)
+        out = replace(self, **changes)
+        for fname in type(self)._preserve_on_replace:
+            object.__setattr__(out, fname, getattr(self, fname))
+        return out
 
     def to_bytes(self, *, compress: bool = True, level: int = 3, frame_size: int = 65_536) -> bytes:
         r"""Serialize this `Struct` or `Batch` to an in-memory `.bacz` binary payload.
@@ -1193,7 +1197,7 @@ class Batch[T: View[Any] = View[Any]](Struct, ABC):
         active = {f: int(d) for f, d in shifts.items() if int(d) != 0 and f in self._field_dtypes}
         if not active:
             return self
-        return self.replace(**{f: getattr(self, f) + np.uint32(d) for f, d in active.items()})
+        return self.replace(**{f: getattr(self, f) + self._field_dtypes[f].type(d) for f, d in active.items()})
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
         r"""Export this batch as a zero-copy [Arrow C Stream Interface](https://arrow.apache.org/docs/format/CStreamInterface.html) PyCapsule.

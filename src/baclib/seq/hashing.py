@@ -276,7 +276,7 @@ class NtHash2(SeqHasherBase, eq=False):
         ```
     """
 
-    SEEDS: ClassVar[Types.UInt64Array] = Types._locked(
+    SEEDS: ClassVar[Types.UInt64Array] = Types.locked(
         np.array(
             [
                 0x3C8BFBB395C60474,  # A
@@ -352,7 +352,7 @@ class AAHash(SeqHasherBase, eq=False):
         ```
     """
 
-    BASE_SEEDS: ClassVar[Types.UInt64Array] = Types._locked(
+    BASE_SEEDS: ClassVar[Types.UInt64Array] = Types.locked(
         np.array(
             [
                 0x9E3779B97F4A7C15,  # A

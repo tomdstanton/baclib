@@ -62,6 +62,7 @@ Examples:
 """
 
 import mmap
+import os
 from collections.abc import Buffer, Iterable, Iterator, Sequence
 from dataclasses import field
 from pathlib import Path
@@ -314,6 +315,8 @@ class BatchStore[B: Batch[Any]](Struct):
                 if rdr is None:
                     raise ValueError(f"Zstandard file at {in_path} is missing a 0x8F92EAB1 seek table.")
                 return cls._build_from_sources(in_path, batch_cls, rdr, None, None)
+            if os.fstat(fh.fileno()).st_size < 24:
+                raise ValueError("Invalid BACZ archive header magic.")
             mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
         return cls._build_from_sources(in_path, batch_cls, None, mm, mm)
 

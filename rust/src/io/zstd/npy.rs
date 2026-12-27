@@ -85,17 +85,17 @@ fn parse_descr_elem_size(descr: &str) -> Option<usize> {
     if bytes.len() < 2 {
         return None;
     }
+    let kind = bytes[1];
     match bytes[0] {
         b'<' | b'|' | b'=' => {}
         b'>' => {
-            // Big-endian is valid only for 1-byte types on little-endian hosts
-            if &descr[2..] != "1" {
+            // Big-endian is valid only for 1-byte non-Unicode types on little-endian hosts
+            if kind == b'U' || &descr[2..] != "1" {
                 return None;
             }
         }
         _ => return None,
     }
-    let kind = bytes[1];
     if !matches!(
         kind,
         b'b' | b'i' | b'u' | b'f' | b'c' | b'S' | b'U' | b'V' | b'M' | b'm'
@@ -106,11 +106,15 @@ fn parse_descr_elem_size(descr: &str) -> Option<usize> {
     if width == 0 {
         return None;
     }
-    if kind == b'U' {
-        width.checked_mul(4)
+    let elem_size = if kind == b'U' {
+        width.checked_mul(4)?
     } else {
-        Some(width)
+        width
+    };
+    if bytes[0] == b'>' && elem_size != 1 {
+        return None;
     }
+    Some(elem_size)
 }
 
 fn parse_npy_header(prefix: &[u8]) -> Option<ParsedNpyHeader> {

@@ -28,7 +28,6 @@ class NativeSparse:
             ("bl_csr_from_coo", [sz, sz, vp, vp, vp, sz, u8, u8, p_csr], None),
             ("bl_csr_transpose", [BlCsrView, p_csr], None),
             ("bl_csr_row_sums", [BlCsrView, vp], None),
-            ("bl_csr_row_maxs", [BlCsrView, vp], None),
             ("bl_csr_diagonal", [BlCsrView, vp], None),
             ("bl_csr_with_diagonal", [BlCsrView, vp, sz, p_csr], None),
             ("bl_csr_normalize_rows", [BlCsrView, vp], None),
@@ -114,14 +113,6 @@ class NativeSparse:
             return Types.EMPTY_F64
         out = np.zeros(csr.n_rows, dtype=np.float64)
         cls._lib().bl_csr_row_sums(Native.csr_view(csr), Native.ptr(out))
-        return out
-
-    @classmethod
-    def csr_row_maxs(cls, csr: Any) -> Types.Float64Array:
-        if csr.n_rows <= 0:
-            return Types.EMPTY_F64
-        out = np.zeros(csr.n_rows, dtype=np.float64)
-        cls._lib().bl_csr_row_maxs(Native.csr_view(csr), Native.ptr(out))
         return out
 
     @classmethod

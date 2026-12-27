@@ -675,8 +675,7 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         return buf if isinstance(buf, bytes) else bytes(buf)
 
     def _format_scalar(self, item: T) -> bytes:
-        batch = item._batch[item._index : item._index + 1] if hasattr(item, "_batch") else item.to_batch()
-        return self._format_batch(batch)
+        return self._format_batch(item.to_batch())
 
     def _write_batch(self, batch: Any) -> int:
         written = 0
@@ -711,8 +710,7 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         if self._is_batch(data) or isinstance(data, Batch):
             return self._write_batch(data)
         if self._is_scalar(data) or isinstance(data, View):
-            batch = data._batch[data._index : data._index + 1] if hasattr(data, "_batch") else data.to_batch()
-            return self._write_batch(batch)
+            return self._write_batch(data.to_batch())
 
         it = iter(data)
         first = next(it, None)
@@ -730,6 +728,6 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
             return total
         if isinstance(first, View):
             items = [first, *(cast(Any, x) for x in it)]
-            batch_cls = type(first._batch)
+            batch_cls = type(first.to_batch())
             return self._write_batch(batch_cls.from_list(items))
         raise TypeError(f"Unsupported iterable element type for {type(self).__name__}: {type(first).__name__}.")

@@ -332,13 +332,16 @@ class NativeGraph:
         seed: int,
     ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
         no_c = np.ascontiguousarray(node_offsets, dtype=np.uint32)
+        n_graphs = max(len(no_c) - 1, 0)
+        if n_graphs == 0:
+            return Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32
         ip_c = np.ascontiguousarray(edge_indptr, dtype=np.uint32)
         tg_c = np.ascontiguousarray(edge_targets, dtype=np.uint32)
         et_c = np.ascontiguousarray(edge_types, dtype=np.uint32)
         res = BlGreedyClustersResult()
         cls._lib().bl_graphs_cluster_leiden(
             Native.ptr(no_c),
-            len(no_c) - 1,
+            n_graphs,
             Native.ptr(ip_c),
             len(ip_c),
             Native.ptr(tg_c),
@@ -374,13 +377,16 @@ class NativeGraph:
         tol: float,
     ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
         no_c = np.ascontiguousarray(node_offsets, dtype=np.uint32)
+        n_graphs = max(len(no_c) - 1, 0)
+        if n_graphs == 0:
+            return Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32
         ip_c = np.ascontiguousarray(edge_indptr, dtype=np.uint32)
         tg_c = np.ascontiguousarray(edge_targets, dtype=np.uint32)
         et_c = np.ascontiguousarray(edge_types, dtype=np.uint32)
         res = BlGreedyClustersResult()
         cls._lib().bl_graphs_cluster_mcl(
             Native.ptr(no_c),
-            len(no_c) - 1,
+            n_graphs,
             Native.ptr(ip_c),
             len(ip_c),
             Native.ptr(tg_c),
@@ -625,8 +631,6 @@ class NativeGraph:
     ) -> Any:
         pq_c = np.ascontiguousarray(pair_q, dtype=np.uint32)
         pt_c = np.ascontiguousarray(pair_t, dtype=np.uint32)
-        pq_c.flags.writeable = False
-        pt_c.flags.writeable = False
         has_ql = q_labels is not None and len(q_labels) > 0
         has_tl = t_labels is not None and len(t_labels) > 0
         ql_c = np.ascontiguousarray(q_labels, dtype=np.uint32) if has_ql else Types.EMPTY_U32

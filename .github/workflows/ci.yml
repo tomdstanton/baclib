@@ -162,7 +162,7 @@ jobs:
         run: |
           uv run --isolated --no-project --python 3.14 \
             --with dist/*.whl \
-            --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "pytest-cov>=7.1.0" --with "cassetter>=0.17.0" \
+            --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "pytest-cov>=7.1.0" \
             pytest -o addopts="-ra --tb=short -n auto --dist loadfile --cov=baclib --cov-report=term-missing --cov-report=xml --junitxml=pytest-report.xml"
 
       - name: Test packaged wheel on Python 3.14t (free-threaded)
@@ -171,7 +171,7 @@ jobs:
         run: |
           uv run --isolated --no-project --python 3.14t \
             --with dist/*.whl \
-            --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "cassetter>=0.17.0" \
+            --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" \
             pytest
 
       - name: Test packaged wheel with lowest-direct bounds (numpy==2.4.0)
@@ -181,7 +181,7 @@ jobs:
         run: |
           uv run --isolated --no-project --python 3.14 --resolution lowest-direct \
             --with dist/*.whl \
-            --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" --with "cassetter>=0.17.0" \
+            --with "pytest>=8.4.0" --with "pytest-xdist>=3.6.0" \
             pytest
 
       - name: Verify zero-copy Arrow C Stream interop (pyarrow & polars)

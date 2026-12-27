@@ -7,7 +7,6 @@ pub use matrix::*;
 use block_aligner::scores::AAMatrix;
 
 use crate::graph::cluster::BlGreedyClustersResult;
-use crate::math::sparse::BlCsrResult;
 use crate::seq::align::pairwise::{AlignScratch, align_one_pair, build_aa_matrix};
 use crate::soa::buf::{BlBuf, BlPairsResult, BlSeqsView, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, num_threads, parallel_for, parallel_map_chunks};
@@ -490,6 +489,30 @@ pub unsafe extern "C" fn bl_cluster_filter_alignments(
     merge_coo_chunks(chunks, out);
 }
 
+#[repr(C)]
+pub struct BlCandCsrResult {
+    pub n_nodes: usize,
+    pub nnz: usize,
+    pub indptr: BlBuf,
+    pub targets: BlBuf,
+    pub offsets: BlBuf,
+    pub strands: BlBuf,
+}
+
+impl BlCandCsrResult {
+    #[inline]
+    fn empty(n_nodes: usize) -> Self {
+        Self {
+            n_nodes,
+            nnz: 0,
+            indptr: BlBuf::from_vec(vec![0u32; n_nodes + 1]),
+            targets: BlBuf::empty::<u32>(),
+            offsets: BlBuf::empty::<i32>(),
+            strands: BlBuf::empty::<i8>(),
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_cluster_candidate_csr(
     n_nodes: usize,
@@ -497,27 +520,30 @@ pub unsafe extern "C" fn bl_cluster_candidate_csr(
     u_ptr: *const u32,
     v_ptr: *const u32,
     diag_ptr: *const i32,
-    out: *mut BlCsrResult,
+    strands_ptr: *const i8,
+    seq_lens_ptr: *const i32,
+    out: *mut BlCandCsrResult,
 ) {
     if out.is_null() {
         return;
     }
     if n_nodes == 0 || m == 0 || u_ptr.is_null() || v_ptr.is_null() || diag_ptr.is_null() {
-        unsafe {
-            *out = BlCsrResult {
-                n_rows: n_nodes,
-                n_cols: n_nodes,
-                nnz: 0,
-                indptr: BlBuf::from_vec(vec![0u32; n_nodes + 1]),
-                indices: BlBuf::empty::<u32>(),
-                values: BlBuf::empty::<i32>(),
-            };
-        }
+        unsafe { *out = BlCandCsrResult::empty(n_nodes) };
         return;
     }
     let u_idx = unsafe { slice_or_empty(u_ptr, m) };
     let v_idx = unsafe { slice_or_empty(v_ptr, m) };
     let diags = unsafe { slice_or_empty(diag_ptr, m) };
+    let in_strands = if strands_ptr.is_null() {
+        &[][..]
+    } else {
+        unsafe { slice_or_empty(strands_ptr, m) }
+    };
+    let seq_lens = if seq_lens_ptr.is_null() {
+        &[][..]
+    } else {
+        unsafe { slice_or_empty(seq_lens_ptr, n_nodes) }
+    };
 
     let mut deg = vec![0u32; n_nodes];
     for i in 0..m {
@@ -535,32 +561,47 @@ pub unsafe extern "C" fn bl_cluster_candidate_csr(
     let total = indptr[n_nodes] as usize;
     let mut targets = vec![0u32; total];
     let mut offsets = vec![0i32; total];
+    let mut strands = vec![1i8; total];
     let mut heads = indptr[..n_nodes].to_vec();
 
     for i in 0..m {
         let u = u_idx[i] as usize;
         let v = v_idx[i] as usize;
         if u < n_nodes && v < n_nodes && u != v {
-            let d = diags[i];
+            let d_uv = diags[i];
+            let st = if i < in_strands.len() && in_strands[i] < 0 {
+                -1i8
+            } else {
+                1i8
+            };
+            let d_vu = if st < 0 {
+                let l_u = seq_lens.get(u).copied().unwrap_or(0);
+                let l_v = seq_lens.get(v).copied().unwrap_or(0);
+                d_uv.wrapping_add(l_v).wrapping_sub(l_u)
+            } else {
+                d_uv.wrapping_neg()
+            };
             let pu = heads[u] as usize;
             let pv = heads[v] as usize;
             targets[pu] = v as u32;
-            offsets[pu] = d;
+            offsets[pu] = d_uv;
+            strands[pu] = st;
             heads[u] += 1;
             targets[pv] = u as u32;
-            offsets[pv] = -d;
+            offsets[pv] = d_vu;
+            strands[pv] = st;
             heads[v] += 1;
         }
     }
 
     unsafe {
-        *out = BlCsrResult {
-            n_rows: n_nodes,
-            n_cols: n_nodes,
+        *out = BlCandCsrResult {
+            n_nodes,
             nnz: total,
             indptr: BlBuf::from_vec(indptr),
-            indices: BlBuf::from_vec(targets),
-            values: BlBuf::from_vec(offsets),
+            targets: BlBuf::from_vec(targets),
+            offsets: BlBuf::from_vec(offsets),
+            strands: BlBuf::from_vec(strands),
         };
     }
 }
@@ -574,6 +615,7 @@ fn eval_greedy_candidate(
     self_u: i32,
     self_v: i32,
     diag_off: i32,
+    cand_strand: i8,
     is_seeded: bool,
     aa_mat: &AAMatrix,
     lut: &[i8; 65536],
@@ -595,8 +637,13 @@ fn eval_greedy_candidate(
     dummy_cigar: &mut Vec<u32>,
     sc: &mut AlignScratch,
 ) -> bool {
+    let q_primary = if is_seeded && cand_strand < 0 {
+        rc_u.unwrap_or(seq_u)
+    } else {
+        seq_u
+    };
     let mut res = align_one_pair(
-        seq_u,
+        q_primary,
         seq_v,
         aa_mat,
         lut,
@@ -674,6 +721,7 @@ pub unsafe extern "C" fn bl_align_greedy_cluster(
     cand_nnz: usize,
     cand_targets_ptr: *const u32,
     cand_offsets_ptr: *const i32,
+    cand_strands_ptr: *const i8,
     lut_ptr: *const i8,
     comp_lut_ptr: *const u8,
     gap_open: i32,
@@ -732,6 +780,11 @@ pub unsafe extern "C" fn bl_align_greedy_cluster(
         unsafe { slice_or_empty(cand_targets_ptr, if prefiltered { cand_nnz } else { 0 }) };
     let cand_offsets =
         unsafe { slice_or_empty(cand_offsets_ptr, if prefiltered { cand_nnz } else { 0 }) };
+    let cand_strands = if prefiltered && !cand_strands_ptr.is_null() {
+        unsafe { slice_or_empty(cand_strands_ptr, cand_nnz) }
+    } else {
+        &[]
+    };
 
     let mut order: Vec<u32> = (0..n as u32).collect();
     order.sort_unstable_by(|&a, &b| {
@@ -748,6 +801,7 @@ pub unsafe extern "C" fn bl_align_greedy_cluster(
 
     let mut cand_v: Vec<u32> = Vec::new();
     let mut cand_d: Vec<i32> = Vec::new();
+    let mut cand_st: Vec<i8> = Vec::new();
     let mut rc_u_buf: Vec<u8> = Vec::new();
     let mut main_sc = AlignScratch::new();
     let mut main_cigar: Vec<u32> = Vec::new();
@@ -765,6 +819,7 @@ pub unsafe extern "C" fn bl_align_greedy_cluster(
 
         cand_v.clear();
         cand_d.clear();
+        cand_st.clear();
         let lu = seq_lens[u];
 
         if prefiltered {
@@ -776,6 +831,7 @@ pub unsafe extern "C" fn bl_align_greedy_cluster(
                     cand_v.push(v as u32);
                     if is_seeded {
                         cand_d.push(cand_offsets[p]);
+                        cand_st.push(cand_strands.get(p).copied().unwrap_or(1));
                     }
                 }
             }
@@ -805,60 +861,59 @@ pub unsafe extern "C" fn bl_align_greedy_cluster(
         }
 
         let seq_u = unsafe { seqs.seq_slice(u) };
-        if check_both && !seq_u.is_empty() {
+        let need_rc =
+            !seq_u.is_empty() && (check_both || (is_seeded && cand_st.iter().any(|&s| s < 0)));
+        if need_rc {
             reverse_complement_into(seq_u, comp_lut, &mut rc_u_buf);
         }
-        let rc_opt: Option<&[u8]> = if check_both && !seq_u.is_empty() {
+        let rc_opt: Option<&[u8]> = if need_rc {
             Some(rc_u_buf.as_slice())
         } else {
             None
         };
 
         let m_cand = cand_v.len();
-        let su_val = if self_scores.is_empty() {
-            0
-        } else {
-            self_scores[u]
+        let ss_ref = self_scores.as_slice();
+        let su_val = ss_ref.get(u).copied().unwrap_or(0);
+        let eval_one = |v: usize, diag: i32, cst: i8, cig: &mut Vec<u32>, sc: &mut AlignScratch| {
+            let seq_v = unsafe { seqs.seq_slice(v) };
+            let sv_val = ss_ref.get(v).copied().unwrap_or(0);
+            eval_greedy_candidate(
+                seq_u,
+                rc_opt,
+                seq_v,
+                su_val,
+                sv_val,
+                diag,
+                cst,
+                is_seeded,
+                &aa_mat,
+                lut,
+                &em,
+                gap_open,
+                gap_extend,
+                k,
+                block_size,
+                z_drop,
+                mode_id,
+                lambda_,
+                ln_k,
+                metric_id,
+                min_identity,
+                min_coverage,
+                cov_mode,
+                min_score,
+                min_bitscore,
+                cig,
+                sc,
+            )
         };
         if m_cand < 16 || num_threads() <= 1 {
             for j in 0..m_cand {
                 let v = cand_v[j] as usize;
-                let seq_v = unsafe { seqs.seq_slice(v) };
-                let sv_val = if self_scores.is_empty() {
-                    0
-                } else {
-                    self_scores[v]
-                };
                 let diag = if is_seeded { cand_d[j] } else { 0 };
-                if eval_greedy_candidate(
-                    seq_u,
-                    rc_opt,
-                    seq_v,
-                    su_val,
-                    sv_val,
-                    diag,
-                    is_seeded,
-                    &aa_mat,
-                    lut,
-                    &em,
-                    gap_open,
-                    gap_extend,
-                    k,
-                    block_size,
-                    z_drop,
-                    mode_id,
-                    lambda_,
-                    ln_k,
-                    metric_id,
-                    min_identity,
-                    min_coverage,
-                    cov_mode,
-                    min_score,
-                    min_bitscore,
-                    &mut main_cigar,
-                    &mut main_sc,
-                ) && assigned[v] == 0
-                {
+                let cst = if is_seeded { cand_st[j] } else { 1 };
+                if eval_one(v, diag, cst, &mut main_cigar, &mut main_sc) && assigned[v] == 0 {
                     assigned[v] = 1;
                     members.push(v as i32);
                 }
@@ -868,44 +923,16 @@ pub unsafe extern "C" fn bl_align_greedy_cluster(
             let hits_ptr = SendMutPtr(hits.as_mut_ptr());
             let cv_ref = cand_v.as_slice();
             let cd_ref = cand_d.as_slice();
-            let ss_ref = self_scores.as_slice();
+            let cst_ref = cand_st.as_slice();
 
             parallel_for(m_cand, 8, |js, je| {
                 let mut sc = AlignScratch::new();
                 let mut dummy_cig: Vec<u32> = Vec::new();
                 for j in js..je {
                     let v = cv_ref[j] as usize;
-                    let seq_v = unsafe { seqs.seq_slice(v) };
-                    let sv_val = if ss_ref.is_empty() { 0 } else { ss_ref[v] };
                     let diag = if is_seeded { cd_ref[j] } else { 0 };
-                    if eval_greedy_candidate(
-                        seq_u,
-                        rc_opt,
-                        seq_v,
-                        su_val,
-                        sv_val,
-                        diag,
-                        is_seeded,
-                        &aa_mat,
-                        lut,
-                        &em,
-                        gap_open,
-                        gap_extend,
-                        k,
-                        block_size,
-                        z_drop,
-                        mode_id,
-                        lambda_,
-                        ln_k,
-                        metric_id,
-                        min_identity,
-                        min_coverage,
-                        cov_mode,
-                        min_score,
-                        min_bitscore,
-                        &mut dummy_cig,
-                        &mut sc,
-                    ) {
+                    let cst = if is_seeded { cst_ref[j] } else { 1 };
+                    if eval_one(v, diag, cst, &mut dummy_cig, &mut sc) {
                         unsafe { *hits_ptr.ptr().add(j) = 1 };
                     }
                 }

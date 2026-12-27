@@ -584,6 +584,7 @@ pub unsafe extern "C" fn bl_semiring_spgemm(
         || b_cols == 0
         || a.nnz == 0
         || b.nnz == 0
+        || (use_mask && (mask.n_rows < a_rows || mask.indptr.is_null()))
         || (use_mask && !comp_mask && mask.nnz == 0)
     {
         unsafe {
@@ -665,7 +666,7 @@ pub unsafe extern "C" fn bl_semiring_spgemm(
                 SrMaxPlus, a_rows, b_rows, b_cols, a_ip, a_ix, a_vl, b_ip, b_ix, b_vl, m_spec.ip,
                 m_spec.ix, prune,
             ),
-            4 => spgemm_masked_dot_par(
+            3 => spgemm_masked_dot_par(
                 SrMaxMin, a_rows, b_rows, b_cols, a_ip, a_ix, a_vl, b_ip, b_ix, b_vl, m_spec.ip,
                 m_spec.ix, prune,
             ),
@@ -689,7 +690,7 @@ pub unsafe extern "C" fn bl_semiring_spgemm(
                 SrMaxPlus, a_rows, b_cols, a_ip, a_ix, a_vl, b_rows, b_ip, b_ix, b_vl, m_spec,
                 prune,
             ),
-            4 => spgemm_gustavson_par(
+            3 => spgemm_gustavson_par(
                 SrMaxMin, a_rows, b_cols, a_ip, a_ix, a_vl, b_rows, b_ip, b_ix, b_vl, m_spec, prune,
             ),
             _ => CsrOut {

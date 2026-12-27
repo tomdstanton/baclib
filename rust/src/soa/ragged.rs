@@ -260,6 +260,7 @@ pub fn ragged_reduce_f64_core(
     if n_items == 0 || dim == 0 {
         return;
     }
+    let max_rows = values.len() / dim;
     let p_out = SendMutPtr(out.as_mut_ptr());
 
     parallel_for(n_items, 32, |is, ie| {
@@ -267,7 +268,7 @@ pub fn ragged_reduce_f64_core(
             let dst = unsafe { std::slice::from_raw_parts_mut(p_out.ptr().add(i * dim), dim) };
             let s = offsets[i].max(0) as usize;
             let ln = lengths[i].max(0) as usize;
-            let e = (s + ln).min(total_rows);
+            let e = s.saturating_add(ln).min(total_rows).min(max_rows);
             if e <= s {
                 dst.fill(0.0);
                 continue;
@@ -279,8 +280,9 @@ pub fn ragged_reduce_f64_core(
                     for r in (s + 1)..e {
                         let row = &values[r * dim..(r + 1) * dim];
                         for c in 0..dim {
-                            if row[c] > dst[c] {
-                                dst[c] = row[c];
+                            let v = row[c];
+                            if v.is_nan() || v > dst[c] {
+                                dst[c] = v;
                             }
                         }
                     }
@@ -290,8 +292,9 @@ pub fn ragged_reduce_f64_core(
                     for r in (s + 1)..e {
                         let row = &values[r * dim..(r + 1) * dim];
                         for c in 0..dim {
-                            if row[c] < dst[c] {
-                                dst[c] = row[c];
+                            let v = row[c];
+                            if v.is_nan() || v < dst[c] {
+                                dst[c] = v;
                             }
                         }
                     }
@@ -376,21 +379,23 @@ pub unsafe extern "C" fn bl_ragged_compress_bytes(
     let mut m_cur = 0usize;
     let mut kept_total = 0usize;
     let compact = mask_is_compact != 0;
+    let n_elems = src_bytes.len() / elem_bytes;
 
     for i in 0..n_items {
         new_offs[i] = kept_total as i32;
         let s = offsets[i].max(0) as usize;
         let ln = lengths[i].max(0) as usize;
+        let valid_ln = if s < n_elems { ln.min(n_elems - s) } else { 0 };
         let mut cnt = 0usize;
         if compact {
-            for k in 0..ln {
+            for k in 0..valid_ln {
                 if m_cur + k < mask.len() && mask[m_cur + k] != 0 {
                     cnt += 1;
                 }
             }
             m_cur += ln;
         } else {
-            for k in 0..ln {
+            for k in 0..valid_ln {
                 if s + k < mask.len() && mask[s + k] != 0 {
                     cnt += 1;
                 }
@@ -400,7 +405,7 @@ pub unsafe extern "C" fn bl_ragged_compress_bytes(
         kept_total += cnt;
     }
 
-    if kept_total == 0 || src_bytes.is_empty() {
+    if kept_total == 0 || n_elems == 0 {
         unsafe {
             *out_data = BlBuf::empty::<u8>();
             *out_offsets = BlBuf::from_vec(new_offs);
@@ -414,14 +419,15 @@ pub unsafe extern "C" fn bl_ragged_compress_bytes(
     for i in 0..n_items {
         let s = offsets[i].max(0) as usize;
         let ln = lengths[i].max(0) as usize;
+        let valid_ln = if s < n_elems { ln.min(n_elems - s) } else { 0 };
         let mut wp = new_offs[i] as usize;
-        for k in 0..ln {
+        for k in 0..valid_ln {
             let keep = if compact {
                 m_pos + k < mask.len() && mask[m_pos + k] != 0
             } else {
                 s + k < mask.len() && mask[s + k] != 0
             };
-            if keep && s + k < src_elems {
+            if keep {
                 let sb = (s + k) * elem_bytes;
                 let db = wp * elem_bytes;
                 dst_vec[db..db + elem_bytes].copy_from_slice(&src_bytes[sb..sb + elem_bytes]);
@@ -644,10 +650,14 @@ pub unsafe extern "C" fn bl_arrow_decode_binary_view(
                     if ln <= 12 {
                         ptr::copy_nonoverlapping(v.as_ptr().add(4), p_dst.ptr().add(dst_o), ln);
                     } else {
-                        let bi = i32::from_le_bytes([v[8], v[9], v[10], v[11]]).max(0) as usize;
-                        let bo = i32::from_le_bytes([v[12], v[13], v[14], v[15]]).max(0) as usize;
-                        if bi < buf_ptrs.len() && buf_ptrs[bi] != 0 {
-                            let src = (buf_ptrs[bi] as *const u8).add(bo);
+                        let bi_raw = i32::from_le_bytes([v[8], v[9], v[10], v[11]]);
+                        let bo_raw = i32::from_le_bytes([v[12], v[13], v[14], v[15]]);
+                        if bi_raw >= 0
+                            && bo_raw >= 0
+                            && (bi_raw as usize) < buf_ptrs.len()
+                            && buf_ptrs[bi_raw as usize] != 0
+                        {
+                            let src = (buf_ptrs[bi_raw as usize] as *const u8).add(bo_raw as usize);
                             ptr::copy_nonoverlapping(src, p_dst.ptr().add(dst_o), ln);
                         } else {
                             ptr::write_bytes(p_dst.ptr().add(dst_o), 0, ln);

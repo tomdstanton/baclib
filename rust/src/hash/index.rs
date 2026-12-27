@@ -150,23 +150,30 @@ fn lookup_fixed_one(
     let h = fnv1a64_span(q_span);
     let mask = slots.len() - 1;
     let mut slot = (h as usize) & mask;
-    loop {
+    for _ in 0..=mask {
         let cand = unsafe { *slots.get_unchecked(slot) };
         if cand < 0 {
             return -1;
         }
         let c_idx = cand as usize;
-        let row_c = if itemsize == 0 {
-            &[][..]
-        } else {
-            let base = c_idx * itemsize;
-            &raw[base..base + itemsize]
-        };
-        if trim_fixed_span(row_c, strip_ws) == q_span {
-            return cand;
+        if c_idx < n_rows {
+            let row_c = if itemsize == 0 {
+                Some(&[][..])
+            } else {
+                c_idx.checked_mul(itemsize).and_then(|base| {
+                    base.checked_add(itemsize)
+                        .and_then(|end| raw.get(base..end))
+                })
+            };
+            if let Some(row_c) = row_c
+                && trim_fixed_span(row_c, strip_ws) == q_span
+            {
+                return cand;
+            }
         }
         slot = (slot + 1) & mask;
     }
+    -1
 }
 
 #[unsafe(no_mangle)]
@@ -354,22 +361,27 @@ pub fn u64_index_lookup_core(
     query: u64,
     default_val: i64,
 ) -> i64 {
-    if keys.is_empty() || slots.is_empty() {
+    if keys.is_empty() || values.is_empty() || slots.is_empty() {
         return default_val;
     }
     let mask = slots.len() - 1;
     let mut slot = (splitmix64(query) as usize) & mask;
-    loop {
+    for _ in 0..=mask {
         let cand = unsafe { *slots.get_unchecked(slot) };
         if cand < 0 {
             return default_val;
         }
         let idx = cand as usize;
-        if unsafe { *keys.get_unchecked(idx) } == query {
-            return i64::from(unsafe { *values.get_unchecked(idx) });
+        if idx < keys.len() && unsafe { *keys.get_unchecked(idx) } == query {
+            return if idx < values.len() {
+                i64::from(unsafe { *values.get_unchecked(idx) })
+            } else {
+                default_val
+            };
         }
         slot = (slot + 1) & mask;
     }
+    default_val
 }
 
 #[unsafe(no_mangle)]

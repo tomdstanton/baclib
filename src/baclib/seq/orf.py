@@ -37,7 +37,7 @@ Examples:
     ```
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import field, replace
 from typing import Any, ClassVar, Self
 
@@ -45,6 +45,7 @@ import numpy as np
 
 from baclib._native.loader import Native
 from baclib._native.orf import NativeOrf
+from baclib.arrow import Arrow
 from baclib.interval import Interval, Intervals, LocusBase
 from baclib.pipeline import Tool
 from baclib.seq.alphabet import Alphabet, GeneticCode
@@ -131,6 +132,7 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
 
     _input_index_fields: ClassVar[tuple[str, ...]] = ("contig_indices",)
     _seq_index_field: ClassVar[str | None] = "contig_indices"
+    _preserve_on_replace: ClassVar[tuple[str, ...]] = ("_genetic_code",)
 
     intervals: Intervals = field(default_factory=Intervals.empty)
     seqs: Seqs = field(default_factory=Seqs.empty)
@@ -210,6 +212,85 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
         batches_list = [b for b in batches if len(b) > 0]
         out = super().concat(batches_list)
         return out.with_genetic_code(batches_list[0]._genetic_code) if batches_list else out
+
+    def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
+        cols: dict[str, Any] = {}
+        shared = getattr(self, "_shared_fields_set", frozenset())
+        for f in self._all_fields:
+            if f in shared:
+                continue
+            key = f"{prefix}{f}"
+            if f in self._field_dtypes:
+                cols[key] = getattr(self, f)
+            elif f in self._nested_fields:
+                cols.update(Arrow.to_columns(getattr(self, f), prefix=f"{key}."))
+        n_rec = len(self)
+        cols[f"{prefix}_code_codons"] = Arrow.wrap_shared_column(n_rec, self._genetic_code.codons)
+        cols[f"{prefix}_code_starts"] = Arrow.wrap_shared_column(n_rec, self._genetic_code.starts)
+        cols[f"{prefix}_code_table_id"] = Arrow.wrap_shared_column(
+            n_rec, np.array([self._genetic_code.table_id], dtype=np.int32)
+        )
+        return cols
+
+    @classmethod
+    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
+        kwargs: dict[str, Any] = {}
+        shared = getattr(cls, "_shared_fields_set", frozenset())
+        for f in cls._all_fields:
+            key = f"{prefix}{f}"
+            if f in cls._field_dtypes:
+                if key not in cols:
+                    if f in shared:
+                        kwargs[f] = np.empty((0,) * cls._field_ndims.get(f, 1), dtype=cls._field_dtypes[f])
+                        continue
+                    raise KeyError(f"Missing required Arrow column {key!r} for {cls.__name__}")
+                kwargs[f] = Arrow.coerce_column(cols[key], cls._field_dtypes[f])
+            elif f in cls._nested_fields:
+                child_cls = cls._nested_fields[f]
+                if f in shared and not any(ck.startswith(f"{key}.") for ck in cols):
+                    kwargs[f] = child_cls.empty()
+                else:
+                    kwargs[f] = Arrow.from_columns(child_cls, cols, prefix=f"{key}.")
+        out = cls(**kwargs)
+        tid_k = f"{prefix}_code_table_id"
+        cod_k = f"{prefix}_code_codons"
+        st_k = f"{prefix}_code_starts"
+        if tid_k not in cols:
+            return out
+        raw_tid = cols[tid_k]
+        tid_arr = Arrow.coerce_column(
+            raw_tid.values if isinstance(raw_tid, Arrow.Column) and not raw_tid.binary else raw_tid,
+            np.dtype(np.int32),
+        )
+        if len(tid_arr) == 0:
+            return out
+        tid = int(tid_arr[0])
+        cod_arr = (
+            Arrow.coerce_column(
+                cols[cod_k].values if isinstance(cols[cod_k], Arrow.Column) and not cols[cod_k].binary else cols[cod_k],
+                np.dtype(np.uint8),
+            )
+            if cod_k in cols
+            else None
+        )
+        st_arr = (
+            Arrow.coerce_column(
+                cols[st_k].values if isinstance(cols[st_k], Arrow.Column) and not cols[st_k].binary else cols[st_k],
+                np.dtype(np.uint8),
+            )
+            if st_k in cols
+            else None
+        )
+        if tid in (1, 4, 11):
+            canon = GeneticCode.from_table(tid)
+            if cod_arr is None or (
+                np.array_equal(cod_arr, canon.codons) and (st_arr is None or np.array_equal(st_arr, canon.starts))
+            ):
+                return out.with_genetic_code(canon)
+        if cod_arr is not None and len(cod_arr) > 0:
+            starts = st_arr if (st_arr is not None and len(st_arr) > 0) else GeneticCode.DEFAULT_START_CODONS
+            return out.with_genetic_code(GeneticCode(codons=cod_arr, starts=starts, table_id=tid))
+        return out
 
     def translate(
         self,
@@ -324,7 +405,7 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
             np.cumsum(counts, out=g_offs[1:])
         else:
             g_offs = np.array([0, n], dtype=np.uint32)
-        return Genomes._from_linear_inputs(
+        return Genomes.from_linear_inputs(
             self.intervals,
             None,
             seqs=self.seqs,
@@ -480,7 +561,8 @@ class OrfFinder(Tool[Seqs, Orfs]):
             raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {self.alphabet}.")
 
     @staticmethod
-    def _coerce_circular(circular: bool | Sequence[bool] | np.ndarray[Any, Any], n_seqs: int) -> Types.BoolArray | None:
+    def coerce_circular(circular: bool | Sequence[bool] | np.ndarray[Any, Any], n_seqs: int) -> Types.BoolArray | None:
+        r"""Coerce a scalar or per-sequence circularity flag into a contiguous boolean mask (or `None` if all linear)."""
         if isinstance(circular, (bool, np.bool_)):
             return np.ones(n_seqs, dtype=np.bool_) if bool(circular) else None
         arr = np.ascontiguousarray(circular, dtype=np.bool_).ravel()
@@ -513,7 +595,7 @@ class OrfFinder(Tool[Seqs, Orfs]):
         Raises:
             ValueError: If `circular` is a sequence whose length does not match `len(seqs)`.
         """
-        circ_arr = self._coerce_circular(circular, len(seqs))
+        circ_arr = self.coerce_circular(circular, len(seqs))
         if len(seqs) == 0:
             return Orfs.empty().with_genetic_code(self.genetic_code)
         start_mask, stop_mask = self.genetic_code.codon_masks_64(

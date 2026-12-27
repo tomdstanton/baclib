@@ -265,7 +265,7 @@ class BenchmarkSuite:
             name="BedWriter (Rayon TsvWriter)",
             short_name="BedWriter (Rayon TsvWriter)",
             category="Columnar & Bio I/O",
-            description="Rayon-parallel `BedWriter.intervals_to_bytes` formatting 25,000 genomic intervals to BED3.",
+            description="Rayon-parallel `BedWriter.to_bytes` formatting 25,000 genomic intervals to BED3.",
             work_units=25_000.0,
             unit_label="rows/s",
             max_median_ms=150.0,
@@ -712,7 +712,7 @@ class TestBaclibBenchmarks:
     def test_tsv_bed_writer(self, benchmark: Any) -> None:
         starts = np.arange(0, 25_000 * 100, 100, dtype=np.int32)
         ivs = Intervals(starts, starts + 80, np.ones(25_000, dtype=np.int8))
-        BenchmarkSuite.run_case(benchmark, "tsv_bed_writer", lambda: BedWriter.intervals_to_bytes(ivs))
+        BenchmarkSuite.run_case(benchmark, "tsv_bed_writer", lambda: BedWriter.to_bytes(ivs, bed6=False))
 
     def test_architecture_footprints(self) -> None:
         footprints = BenchmarkSuite.collect_architecture_footprints()

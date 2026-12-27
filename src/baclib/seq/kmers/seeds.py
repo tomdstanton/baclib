@@ -65,7 +65,7 @@ Examples:
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import field
 from typing import Any, ClassVar, Literal, Self
 
@@ -75,6 +75,7 @@ from baclib._native.align import NativeAlign
 from baclib._native.hash import NativeHash
 from baclib._native.loader import Native
 from baclib._native.seq import NativeSeq
+from baclib.arrow import Arrow
 from baclib.coloring import ColoredBase, ColorSets, EquivalenceClasses
 from baclib.hashing import BloomFilter, FNV1a64, HasherBase, SplitMix64, Wang64
 from baclib.pipeline import Tool
@@ -176,6 +177,7 @@ class Seeds[T: Seed[Any] = Seed[Any]](RaggedBatch[T]):
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("hashes", "positions", "strands")
     _view_type: ClassVar[type[Any] | None] = Seed
+    _preserve_on_replace: ClassVar[tuple[str, ...]] = ("_is_canonical", "_read_infos")
 
     hashes: Types.UInt64Array
     positions: Types.UInt32Array
@@ -220,9 +222,35 @@ class Seeds[T: Seed[Any] = Seed[Any]](RaggedBatch[T]):
         return out
 
     @property
+    def is_canonical(self) -> bool:
+        r"""Whether seed hashes encode canonical reverse-complement-invariant k-mers."""
+        return self._is_canonical
+
+    @property
     def is_sorted(self) -> bool:
         r"""Whether the hash-sorted target lookup table has already been materialized and cached."""
         return self._sorted_cache is not None
+
+    def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
+        cols = Arrow._ragged_to_columns(self, prefix=prefix)
+        cols[f"{prefix}_is_canonical"] = Arrow.wrap_shared_column(
+            len(self), np.array([int(self._is_canonical)], dtype=np.uint8)
+        )
+        return cols
+
+    @classmethod
+    def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
+        out: Self = Arrow._ragged_from_columns(cls, cols, prefix=prefix)
+        can_k = f"{prefix}_is_canonical"
+        if can_k in cols:
+            raw = cols[can_k]
+            arr = Arrow.coerce_column(
+                raw.values if isinstance(raw, Arrow.Column) and not raw.binary else raw,
+                np.dtype(np.uint8),
+            )
+            if len(arr) > 0:
+                object.__setattr__(out, "_is_canonical", bool(int(arr[0])))
+        return out
 
     @property
     def seq_indices(self) -> Types.UInt32Array:
@@ -370,7 +398,7 @@ class ColoredSeeds(Seeds[ColoredSeed], ColoredBase):
             `(unique_hashes, unique_color_ids)` lookup cache.
         """
         n_targets = len(seeds)
-        arr_names, eff_nc = ColorSets._coerce_names(names, n_targets)
+        arr_names, eff_nc = ColorSets.coerce_names(names, n_targets)
         if n_targets == 0:
             out = cls(
                 hashes=Types.EMPTY_U64,
@@ -381,7 +409,7 @@ class ColoredSeeds(Seeds[ColoredSeed], ColoredBase):
                 color_ids=Types.EMPTY_U32,
                 color_sets=ColorSets(meta=np.array([eff_nc], dtype=np.int32), names=arr_names),
             )
-            object.__setattr__(out, "_is_canonical", seeds._is_canonical)
+            object.__setattr__(out, "_is_canonical", seeds.is_canonical)
             return out
         s, e = seeds.active_bounds
         h_act = seeds.hashes[s:e]
@@ -407,7 +435,7 @@ class ColoredSeeds(Seeds[ColoredSeed], ColoredBase):
             color_ids=item_cids,
             color_sets=cs,
         )
-        object.__setattr__(out, "_is_canonical", seeds._is_canonical)
+        object.__setattr__(out, "_is_canonical", seeds.is_canonical)
         object.__setattr__(out, "_color_lookup_cache", (uniq_h, uniq_c))
         return out
 
@@ -449,6 +477,10 @@ class SeederBase(Tool[Seqs, Seeds], ABC):
     hasher: type[HasherBase] | SeqHasherBase = SplitMix64
     k: int = 10
     sort_by_hash: bool = False
+    _hasher_kind: int = field(default=NativeSeq.HASHER_SPLITMIX64, init=False, repr=False, compare=False, hash=False)
+    _seq_hasher: SeqHasherBase = field(
+        default_factory=lambda: NtHash2.DNA, init=False, repr=False, compare=False, hash=False
+    )
 
     @staticmethod
     def resolve_hasher_kind(use_seq_hasher: bool, int_hasher_cls: type[HasherBase]) -> int:
@@ -471,7 +503,7 @@ class SeederBase(Tool[Seqs, Seeds], ABC):
             return NativeSeq.HASHER_FNV1A64
         return NativeSeq.HASHER_SPLITMIX64
 
-    def _resolve_hasher(
+    def resolve_hasher(
         self,
         *,
         canonical: bool = False,
@@ -490,7 +522,8 @@ class SeederBase(Tool[Seqs, Seeds], ABC):
         )
 
     @property
-    def _is_canonical(self) -> bool:
+    def is_canonical(self) -> bool:
+        r"""Whether this seeder emits canonical strand-invariant seed hashes."""
         return False
 
     @abstractmethod
@@ -513,10 +546,10 @@ class SeederBase(Tool[Seqs, Seeds], ABC):
         """
         if len(seqs) == 0:
             out = Seeds.empty()
-            object.__setattr__(out, "_is_canonical", self._is_canonical)
+            object.__setattr__(out, "_is_canonical", self.is_canonical)
             return out
         inst = self._extract_seeds(seqs)
-        object.__setattr__(inst, "_is_canonical", self._is_canonical)
+        object.__setattr__(inst, "_is_canonical", self.is_canonical)
         if isinstance(seqs, Reads) and len(seqs.infos) == len(inst):
             object.__setattr__(inst, "_read_infos", seqs.infos)
         return inst.to_sorted() if self.sort_by_hash else inst
@@ -529,11 +562,12 @@ class MinimizerSeeder(SeederBase):
     $k + w - 1$ symbols) along each valid non-ambiguous run and emits the minimum-hash k-mer per
     window (deduplicating consecutive identical positions). On random sequences, $(w, k)$-minimizers
     achieve expected seed density $d \approx 2 / (w + 1)$ while guaranteeing at least one seed in
-    every window of $w$ k-mers. Runs in $O(L)$ time via a
-    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) vectorized kernel
-    (Groot Koerkamp & Pibiri 2024) for 4-letter DNA `NtHash2` with $k \le 32$, and a monotonic
-    ring-buffer deque for arbitrary alphabets (including `Alphabet.AMINO` with `AAHash`), integer
-    hashers, or $k > 32$.
+    every window of $w$ k-mers. Runs in $O(L)$ time via the `simd-minimizers`
+    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) fast path (Groot
+    Koerkamp & Pibiri 2024) for default unseeded 4-letter DNA `NtHash2` ($k \le 32$, with odd
+    $k + w - 1$ when `canonical=True`), while the scalar monotonic ring-buffer deque handles custom
+    seeds, RNA, protein (including `Alphabet.AMINO` with `AAHash`), even windows, integer hashers,
+    and $k > 32$.
 
     Attributes:
         alphabet: Sequence [`Alphabet`][baclib.seq.alphabet.Alphabet].
@@ -577,15 +611,19 @@ class MinimizerSeeder(SeederBase):
     def __post_init__(self) -> None:
         if self.w < 1:
             raise ValueError(f"w must be >= 1; got {self.w}.")
-        self._resolve_hasher(canonical=self.canonical)
+        hk, seq_hasher = self.resolve_hasher(canonical=self.canonical)
+        object.__setattr__(self, "_hasher_kind", hk)
+        object.__setattr__(self, "_seq_hasher", seq_hasher)
 
     @property
-    def _is_canonical(self) -> bool:
+    def is_canonical(self) -> bool:
+        r"""Whether this seeder emits canonical strand-invariant minimizer hashes."""
         return self.canonical
 
     def _extract_seeds(self, batch: Seqs[Any]) -> Seeds:
-        hk, seq_hasher = self._resolve_hasher(canonical=self.canonical)
-        return NativeSeq.extract_minimizers(batch, self.k, self.w, self.canonical, hk, self.alphabet, seq_hasher, Seeds)
+        return NativeSeq.extract_minimizers(
+            batch, self.k, self.w, self.canonical, self._hasher_kind, self.alphabet, self._seq_hasher, Seeds
+        )
 
 
 class SyncmerSeeder(SeederBase):
@@ -641,17 +679,21 @@ class SyncmerSeeder(SeederBase):
     canonical: bool = False
 
     def __post_init__(self) -> None:
-        self._resolve_hasher(canonical=self.canonical)
+        hk, seq_hasher = self.resolve_hasher(canonical=self.canonical)
         if self.s < 1 or self.s >= self.k:
             raise ValueError(f"Sub-k-mer size s ({self.s}) must satisfy 1 <= s < k ({self.k}).")
+        object.__setattr__(self, "_hasher_kind", hk)
+        object.__setattr__(self, "_seq_hasher", seq_hasher)
 
     @property
-    def _is_canonical(self) -> bool:
+    def is_canonical(self) -> bool:
+        r"""Whether this seeder emits canonical strand-invariant syncmer hashes."""
         return self.canonical
 
     def _extract_seeds(self, batch: Seqs[Any]) -> Seeds:
-        hk, seq_hasher = self._resolve_hasher(canonical=self.canonical)
-        return NativeSeq.extract_syncmers(batch, self.k, self.s, self.canonical, hk, self.alphabet, seq_hasher, Seeds)
+        return NativeSeq.extract_syncmers(
+            batch, self.k, self.s, self.canonical, self._hasher_kind, self.alphabet, self._seq_hasher, Seeds
+        )
 
 
 class RandstrobeSeeder(SeederBase):
@@ -706,16 +748,17 @@ class RandstrobeSeeder(SeederBase):
     w_max: int = 5
 
     def __post_init__(self) -> None:
-        self._resolve_hasher()
+        hk, seq_hasher = self.resolve_hasher()
         if self.s < 1 or self.s >= self.k:
             raise ValueError("Sub-k-mer size (s) must be strictly less than k-mer size (k).")
         if self.w_min < 1 or self.w_max < self.w_min:
             raise ValueError(f"Invalid strobe window [{self.w_min}, {self.w_max}].")
+        object.__setattr__(self, "_hasher_kind", hk)
+        object.__setattr__(self, "_seq_hasher", seq_hasher)
 
     def _extract_seeds(self, batch: Seqs[Any]) -> Seeds:
-        hk, seq_hasher = self._resolve_hasher()
         return NativeSeq.extract_randstrobes(
-            batch, self.k, self.s, self.w_min, self.w_max, hk, self.alphabet, seq_hasher, Seeds
+            batch, self.k, self.s, self.w_min, self.w_max, self._hasher_kind, self.alphabet, self._seq_hasher, Seeds
         )
 
 
@@ -794,6 +837,11 @@ class ProfileSeeder(Tool[Motifs, Seeds]):
         Returns:
             [`Seeds`][baclib.seq.kmers.seeds.Seeds] batch aligned 1-to-1 with `motifs`, optionally
             pre-sorted when `self.sort_by_hash` is `True`.
+
+        Raises:
+            ValueError: If the effective alphabet and `(hasher, k, canonical)` configuration fails
+                validation (for example `canonical=True` on a non-complementable alphabet or
+                `k * bits_per_char > 64` with an integer hasher).
         """
         if len(motifs) == 0:
             out = Seeds.empty()
@@ -827,9 +875,10 @@ class ProfileSeeder(Tool[Motifs, Seeds]):
             comp_sym_idx=comp_sym_idx,
             sym_seeds=sym_seeds,
             comp_sym_seeds=comp_sym_seeds,
-            sort_by_hash=self.sort_by_hash,
+            sort_by_hash=False,
             out_cls=Seeds,
         )
+        object.__setattr__(inst, "_is_canonical", is_canon)
         return inst.to_sorted() if self.sort_by_hash else inst
 
 

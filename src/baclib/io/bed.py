@@ -46,8 +46,9 @@ Examples:
     np.testing.assert_array_equal(parsed.intervals.starts, np.array([10, 200], dtype=np.int32))
     np.testing.assert_array_equal(parsed.intervals.strands, np.array([1, -1], dtype=np.int8))
 
-    bed3 = BedWriter.intervals_to_bytes(
-        Intervals(np.array([0], dtype=np.int32), np.array([42], dtype=np.int32), np.array([0], dtype=np.int8))
+    bed3 = BedWriter.to_bytes(
+        Intervals(np.array([0], dtype=np.int32), np.array([42], dtype=np.int32), np.array([0], dtype=np.int8)),
+        bed6=False,
     )
     ivs = BedReader.parse_intervals(bed3)
     assert (int(ivs.starts[0]), int(ivs.ends[0])) == (0, 42)
@@ -62,7 +63,7 @@ import numpy as np
 
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.base import BaseReader, BioFormat
-from baclib.io.tsv import TsvWriter
+from baclib.io.tsv import TsvColumn, TsvWriter
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers
 from baclib.types import Types
 
@@ -359,6 +360,7 @@ class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
 
     BED3_COLUMNS: ClassVar[tuple[str, ...]] = ("chrom", "start", "end")
     BED6_COLUMNS: ClassVar[tuple[str, ...]] = ("chrom", "start", "end", "name", "score", "strand")
+    _KEY_NAME_CACHE: ClassVar[tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array] | None] = None
 
     __slots__ = ("_seqid", "_bed6")
 
@@ -398,6 +400,57 @@ class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
         lut = np.array([b".", b"+", b"-"], dtype="|S1")
         return lut[np.clip(strands, -1, 1)]
 
+    @classmethod
+    def _key_name_lut(cls) -> tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
+        if cls._KEY_NAME_CACHE is not None:
+            return cls._KEY_NAME_CACHE
+        parts: list[bytes] = [b"."]
+        offs = np.zeros(256, dtype=np.int32)
+        lens = np.ones(256, dtype=np.int32)
+        cursor = 1
+        for key, label in Features.FEATURE_KEY_TYPES.items():
+            idx = int(key)
+            offs[idx] = cursor
+            lens[idx] = len(label)
+            parts.append(label)
+            cursor += len(label)
+        buf = Types.locked(np.frombuffer(b"".join(parts), dtype=np.uint8).copy())
+        cls._KEY_NAME_CACHE = (buf, Types.locked(offs), Types.locked(lens))
+        return cls._KEY_NAME_CACHE
+
+    @classmethod
+    def _extract_qual_column(
+        cls,
+        n: int,
+        owners: Types.UInt32Array,
+        mask: Types.BoolArray,
+        q_vals: Types.UInt8Array,
+        q_offs: Types.Int32Array,
+        q_lens: Types.Int32Array,
+        *,
+        first: bool,
+        fallback_buf: Types.UInt8Array,
+        fallback_offs: Types.Int32Array | int,
+        fallback_lens: Types.Int32Array | int,
+    ) -> TsvColumn:
+        hits = np.flatnonzero(mask & (q_lens > 0) if first else mask)
+        if len(hits) == 0:
+            if isinstance(fallback_offs, int) or isinstance(fallback_lens, int):
+                return cls.const_column(fallback_buf.tobytes(), n)
+            return cls.ragged_column(fallback_buf, fallback_offs, fallback_lens)
+        sel_q = np.full(n, -1, dtype=np.int32)
+        order = hits[::-1] if first else hits
+        sel_q[owners[order]] = order
+        has_hit = sel_q >= 0 if first else ((sel_q >= 0) & (q_lens[np.maximum(sel_q, 0)] > 0))
+        if bool(np.all(has_hit)):
+            return cls.ragged_column(q_vals, q_offs[sel_q], q_lens[sel_q])
+        base = len(q_vals)
+        buf = np.concatenate((q_vals, fallback_buf))
+        safe_q = np.where(has_hit, sel_q, 0)
+        col_offs = np.where(has_hit, q_offs[safe_q], base + fallback_offs).astype(np.int32, copy=False)
+        col_lens = np.where(has_hit, q_lens[safe_q], fallback_lens).astype(np.int32, copy=False)
+        return cls.ragged_column(buf, col_offs, col_lens)
+
     def _extract_columns(self, batch: Features | Intervals, names: tuple[str, ...]) -> dict[str, Any]:
         needed = set(names)
         out: dict[str, Any] = {}
@@ -433,79 +486,65 @@ class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
             return out
 
         quals = batch.qualifiers
-        if len(quals) == 0:
+        owners = (
+            batch.expand_offsets_u32(batch.offsets, batch.lengths) if (n > 0 and len(quals) > 0) else Types.EMPTY_U32
+        )
+        if len(owners) == 0:
             if need_chrom:
                 out["chrom"] = self.const_column(self._seqid, n)
             if need_score:
                 out["score"] = self.const_column(b"0", n)
             if need_name:
-                out["name"] = [Features.FEATURE_KEY_TYPES.get(FeatureKey(int(k)), b".") for k in batch.keys.tolist()]
+                k_buf, k_offs, k_lens = self._key_name_lut()
+                out["name"] = self.ragged_column(k_buf, k_offs[batch.keys], k_lens[batch.keys])
             return out
 
-        chroms: list[bytes] = []
-        names_col: list[bytes] = []
-        scores: list[bytes] = []
-        offs = batch.offsets.tolist()
-        lens = batch.lengths.tolist()
-        fkeys = batch.keys.tolist() if need_name else []
-        for i in range(n):
-            qs = offs[i]
-            qe = qs + lens[i]
-            chrom = self._seqid
-            name = b""
-            score = b"0"
-            for q_idx in range(qs, qe):
-                qk = bytes(quals.keys[q_idx])
-                if need_chrom and qk == self.CHROM_KEY:
-                    chrom = quals._value_at(q_idx) or self._seqid
-                elif need_name and not name and qk in (self.ID_KEY, b"Name", b"locus_tag", b"gene"):
-                    name = quals._value_at(q_idx)
-                elif need_score and qk == self.SCORE_KEY:
-                    score = quals._value_at(q_idx) or b"0"
-            if need_chrom:
-                chroms.append(chrom)
-            if need_name:
-                names_col.append(name or Features.FEATURE_KEY_TYPES.get(FeatureKey(int(fkeys[i])), b"."))
-            if need_score:
-                scores.append(score)
+        base_off = int(batch.offsets[0])
+        end_off = base_off + len(owners)
+        q_keys = quals.keys[base_off:end_off]
+        q_offs = quals.offsets[base_off:end_off]
+        q_lens = quals.lengths[base_off:end_off]
+        q_vals = quals.values
 
         if need_chrom:
-            out["chrom"] = chroms
+            out["chrom"] = self._extract_qual_column(
+                n,
+                owners,
+                q_keys == self.CHROM_KEY,
+                q_vals,
+                q_offs,
+                q_lens,
+                first=False,
+                fallback_buf=np.frombuffer(self._seqid, dtype=np.uint8),
+                fallback_offs=0,
+                fallback_lens=len(self._seqid),
+            )
         if need_name:
-            out["name"] = names_col
+            k_buf, k_offs, k_lens = self._key_name_lut()
+            name_mask = (q_keys == self.ID_KEY) | (q_keys == b"Name") | (q_keys == b"locus_tag") | (q_keys == b"gene")
+            out["name"] = self._extract_qual_column(
+                n,
+                owners,
+                name_mask,
+                q_vals,
+                q_offs,
+                q_lens,
+                first=True,
+                fallback_buf=k_buf,
+                fallback_offs=k_offs[batch.keys],
+                fallback_lens=k_lens[batch.keys],
+            )
         if need_score:
-            out["score"] = scores
+            out["score"] = self._extract_qual_column(
+                n,
+                owners,
+                q_keys == self.SCORE_KEY,
+                q_vals,
+                q_offs,
+                q_lens,
+                first=False,
+                fallback_buf=np.frombuffer(b"0", dtype=np.uint8),
+                fallback_offs=0,
+                fallback_lens=1,
+            )
         return out
-
-    @classmethod
-    def intervals_to_bytes(
-        cls,
-        data: Intervals | Interval,
-        *,
-        seqid: bytes | str = b"contig_1",
-        bed6: bool = False,
-    ) -> bytes:
-        r"""Format `Intervals` or a single `Interval` directly into [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) (BED3 or BED6) bytes.
-
-        Args:
-            data: [`Intervals`][baclib.interval.Intervals] batch or scalar
-                [`Interval`][baclib.interval.Interval] to serialize.
-            seqid: Column-1 chromosome/contig identifier written on every emitted row.
-            bed6: When `True`, emit 6 columns with placeholder `.` name, score 0, and `+`/`-`/`.`
-                strand; when `False`, emit 3-column BED3.
-
-        Returns:
-            Encoded BED payload.
-
-        Examples:
-            Serialize a reverse-strand `Interval` as BED6 bytes:
-
-            ```python
-            from baclib.interval import Interval, Strand
-            from baclib.io.bed import BedWriter
-
-            raw = BedWriter.intervals_to_bytes(Interval(10, 50, Strand.REVERSE), seqid=b"ctg1", bed6=True)
-            assert raw == b"ctg1\t10\t50\t.\t0\t-\n"
-            ```
-        """
-        return cls.to_bytes(data, seqid=seqid, bed6=bed6)
