@@ -15,7 +15,10 @@ nav = [
     { "Architecture" = "architecture.md" },
     { "Benchmarks" = "benchmarks.md" },
   ] },
-  { "Tutorials" = "tutorials" },
+  { "Tutorials" = [
+    { "The Sharp Bits" = "tutorials/sharp-bits.md" },
+    { "Machine Learning" = "tutorials/ml.md" },
+  ] },
   { "Python API" = "reference" },
   { "Rust API" = "https://tomdstanton.github.io/baclib/rust/baclib_core/index.html" },
   { "Community" = [
@@ -152,6 +155,7 @@ full_output = "llms-full.txt"
   { "benchmarks.md" = "Throughput, latency, and zero-copy Struct/View footprint benchmarks across baclib's Rust SIMD kernels" },
 ]
 "Tutorials" = [
+  { "tutorials/sharp-bits.md" = "Practical guide for Biopython users and new bioinformaticians on thinking in columns, ASCII byte arrays, immutable batches, ragged tapes, 0-based coordinates, and callable Tool pipelines" },
   { "tutorials/ml.md" = "Out-of-core sequence Tokenizers, DataLoaders, strobemer bags, synteny GNNs, and zero-copy tensor bridges for JAX, PyTorch, and Apple MLX" },
 ]
 "Python API" = [

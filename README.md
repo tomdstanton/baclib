@@ -289,6 +289,7 @@ df = pl.from_arrow(reports)
 
 ## Where to Go Next
 
+- **[baclib: The Sharp Bits](https://tomdstanton.github.io/baclib/tutorials/sharp-bits/):** coming from [Biopython](https://biopython.org/) or standard Python? Start here to learn how to think in columns, ASCII byte arrays, and batches.
 - **[Architecture](https://tomdstanton.github.io/baclib/architecture/):** how `Struct`, `Batch`, `View`, `.bacz`, and the Rust core fit together under the hood.
 - **[Performance Benchmarks](https://tomdstanton.github.io/baclib/benchmarks/):** interactive speed and memory benchmarks across baclib's core operations.
 - **[Machine Learning with baclib](https://tomdstanton.github.io/baclib/tutorials/ml/):** sequence tokenizers, batch data loaders, graph inputs, and zero-copy JAX, PyTorch, and Apple MLX tensor conversion.
