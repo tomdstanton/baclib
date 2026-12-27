@@ -1,6 +1,6 @@
 """[PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) 2025 REST API client, plasmid models, and feature/search parsers.
 
-Queries the PLSDB 2025 REST API for curated bacterial plasmid sequences (NZ_CP009273.1),
+Queries the PLSDB 2025 REST API for curated bacterial plasmid sequences (NZ_CP031107.1),
 replicon incompatibility (Inc) types, MOB-suite relaxase/MPF/oriT/mobility predictions, plasmid
 MLST (pMLST) profiles, coordinate-bearing [`Features`][baclib.seq.models.Features] (AMR, MOB,
 BGC), and server-side Mash and BLAST similarity jobs.
@@ -35,7 +35,7 @@ Examples:
             {
                 "Metadata_annotations": {
                     "NUCCORE": {
-                        "NUCCORE_ACC": "NZ_CP009273.1",
+                        "NUCCORE_ACC": "NZ_CP031107.1",
                         "Length": 93500,
                         "NUCCORE_GC": 0.51,
                         "NUCCORE_Topology": "circular",
@@ -60,14 +60,14 @@ Examples:
             "sketch_size": 1000,
             "result": [
                 {
-                    "NUCCORE_ACC": "NZ_CP009273.1",
+                    "NUCCORE_ACC": "NZ_CP031107.1",
                     "identity": 0.998,
                     "shared_hashes": 950,
                     "pvalue": 0.0,
                     "median_multiplicity": 1,
                 }
             ],
-            "table_result": [{"NUCCORE_ACC": "NZ_CP009273.1", "MOB__rep_type": "IncFII"}],
+            "table_result": [{"NUCCORE_ACC": "NZ_CP031107.1", "MOB__rep_type": "IncFII"}],
         }
     )
     assert hits[0].search_type == PlsdbSearchType.MASH_SCREEN
@@ -208,7 +208,7 @@ class PlsdbPlasmid(View["PlsdbPlasmids"]):
     """Row view for a [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) plasmid record in [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids].
 
     Attributes:
-        accession: INSDC or RefSeq nucleotide accession (for example NZ_CP009273.1).
+        accession: INSDC or RefSeq nucleotide accession (for example NZ_CP031107.1).
         description: Record description line.
         seq_length: Plasmid length in base pairs.
         gc: Fractional GC content (NaN when absent).
@@ -964,7 +964,7 @@ class PlsdbClient(Client):
         from baclib.client.plsdb import PlsdbClient
 
         with PlsdbClient() as client:
-            plasmids = client.fetch_plasmids(["NZ_CP009273.1"])
+            plasmids = client.fetch_plasmids(["NZ_CP031107.1"])
             assert len(plasmids) == 1
         ```
     """
