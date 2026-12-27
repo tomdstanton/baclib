@@ -53,7 +53,7 @@ enum ColData<'a> {
     F32(&'a [u8], usize),
     F64(&'a [u8], usize),
     FixedBytes(&'a [u8], usize),
-    RaggedBytes(&'a [u8], &'a [i32], &'a [i32]),
+    RaggedBytes(&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>),
     ConstBytes(Vec<u8>),
 }
 
@@ -157,7 +157,7 @@ fn format_cell(
             *emitted_any = true;
         }
         ColData::RaggedBytes(buf, offs, lens) => {
-            let len = lens.get(row).copied().unwrap_or(-1);
+            let len = lens.map_or(-1, |b| read_ne::<i32>(b, row));
             if len < 0 {
                 if col.omit_if_empty {
                     return;
@@ -169,7 +169,7 @@ fn format_cell(
                 *emitted_any = true;
                 return;
             }
-            let off = offs.get(row).copied().unwrap_or(0).max(0) as usize;
+            let off = offs.map_or(0, |b| read_ne::<i32>(b, row)).max(0) as usize;
             let end = off.saturating_add(len as usize).min(buf.len());
             let s = if off < end {
                 trim_trailing_nul(&buf[off..end])
@@ -419,20 +419,21 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 let avg = (col.data_len / n_rows).clamp(4, 64);
                 est_row_bytes += avg + 1;
                 let buf = unsafe { slice_or_empty(col.data_ptr, col.data_len) };
-                let offs = if !col.offs_ptr.is_null()
-                    && (col.offs_ptr as usize).is_multiple_of(core::mem::align_of::<i32>())
-                {
-                    unsafe { slice_or_empty(col.offs_ptr, n_rows) }
-                } else {
-                    &[]
-                };
-                let lens = if !col.lens_ptr.is_null()
-                    && (col.lens_ptr as usize).is_multiple_of(core::mem::align_of::<i32>())
-                {
-                    unsafe { slice_or_empty(col.lens_ptr, n_rows) }
-                } else {
-                    &[]
-                };
+                let need = n_rows.checked_mul(core::mem::size_of::<i32>());
+                let offs = (!col.offs_ptr.is_null())
+                    .then(|| {
+                        need.map(|nb| unsafe {
+                            std::slice::from_raw_parts(col.offs_ptr.cast::<u8>(), nb)
+                        })
+                    })
+                    .flatten();
+                let lens = (!col.lens_ptr.is_null())
+                    .then(|| {
+                        need.map(|nb| unsafe {
+                            std::slice::from_raw_parts(col.lens_ptr.cast::<u8>(), nb)
+                        })
+                    })
+                    .flatten();
                 ColData::RaggedBytes(buf, offs, lens)
             }
             TSV_KIND_CONST_BYTES => {

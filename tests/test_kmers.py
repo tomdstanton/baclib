@@ -12,7 +12,7 @@ from baclib.seq.kmers.seeds import MinimizerSeeder, ProfileSeeder, RandstrobeSee
 from baclib.seq.kmers.sketches import FracMinHashSketcher, MinHashSketcher, SketchDistancer
 from baclib.seq.models import Seqs
 from baclib.seq.motifs import Motifs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 
 
 def _make_quartet_cohort() -> tuple[Seqs, Reads]:
@@ -272,8 +272,10 @@ def test_seeded_and_rna_seeders_rc_edge_cases_sketch_distancer_and_profile_seede
     assert d_filt[0].nnz > 0
     for i in range(4):
         for j in range(4):
-            if i == j or d_unfilt[i, j] > cap:
+            if i == j:
                 assert d_filt_dense[i, j] == 0.0
+            elif d_unfilt[i, j] > cap:
+                assert np.isnan(d_filt_dense[i, j])
             else:
                 assert d_filt_dense[i, j] == pytest.approx(d_unfilt[i, j], abs=1e-6)
 

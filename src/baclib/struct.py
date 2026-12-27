@@ -705,7 +705,7 @@ class View[B: Batch[Any] = Any](ABC):
             if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
                 if not (isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and Struct._arrays_equal(a, b)):
                     return False
-            elif a != b:
+            elif a != b and not (isinstance(a, (float, np.floating)) and a != a and b != b):
                 return False
         return True
 

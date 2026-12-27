@@ -20,7 +20,7 @@ biosynthetic_gene_cluster):
   the same replicon become byte-identical.
 - **GC composition and reads**: Per-sequence fractional GC is (G + C) / (A + C + G + T + U)
   (0.5 when empty). [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality-scored
-  sequencing read containers live in [`baclib.seq.reads`][baclib.seq.reads.Reads].
+  sequencing read containers live in [`baclib.seq.reads.models`][baclib.seq.reads.models.Reads].
 
 Examples:
     Build bacterial contigs and quality-scored reads, compute GC content, SIMD reverse complements,
@@ -29,7 +29,8 @@ Examples:
     ```python
     import numpy as np
     from baclib.seq.models import Seqs
-    from baclib.seq.reads import Reads, ReadTrimmer
+    from baclib.seq.reads.models import Reads
+    from baclib.seq.reads.qc import ReadTrimmer
 
     contigs = Seqs.from_parts([b"NC_000913.3", b"plasmid_1"], [b"ATGCGCTAA", b"GGGGCCCC"])
     assert np.allclose(contigs.gc_contents(), [4 / 9, 1.0], atol=1e-6)

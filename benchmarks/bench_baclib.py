@@ -36,7 +36,7 @@ from baclib.seq.kmers.seeds import MinimizerSeeder
 from baclib.seq.kmers.sketches import FracMinHashSketcher
 from baclib.seq.models import Feature, FeatureKey, Features, Seqs
 from baclib.seq.motifs import Motifs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 from baclib.struct import Struct
 
 BENCHMARK_SUMMARY_PATH = Path(__file__).resolve().parents[1] / "docs" / "assets" / "benchmarks" / "summary.json"
@@ -345,7 +345,7 @@ class BenchmarkSuite:
             ),
             (
                 reads,
-                "baclib.seq.reads",
+                "baclib.seq.reads.models",
                 "SoA Batch / Matrix",
                 "Ragged SoA sequencing reads pairing base tape with Phred qualities",
             ),

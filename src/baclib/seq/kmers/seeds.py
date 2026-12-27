@@ -83,7 +83,7 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2, SeqHasherBase
 from baclib.seq.models import Seqs
 from baclib.seq.motifs import Motifs
-from baclib.seq.reads import ReadInfo, Reads
+from baclib.seq.reads.models import ReadInfo, Reads
 from baclib.struct import RaggedBatch, View
 from baclib.types import Types
 
@@ -948,7 +948,7 @@ class Pseudoaligner(Tool[tuple[Seeds, ColoredSeeds], EquivalenceClasses]):
         deduplicate_query_hashes: If `True`, deduplicate repeated hashes within each query before
             tallying votes.
         pair_mode: Paired-end template combination strategy when `queries` come from paired
-            [`Reads`][baclib.seq.reads.Reads] (intersects per-mate equivalence classes with
+            [`Reads`][baclib.seq.reads.models.Reads] (intersects per-mate equivalence classes with
             single-mate fallback, pools R1 and R2 hashes, or scores mates independently).
     """
 
@@ -984,8 +984,8 @@ class Pseudoaligner(Tool[tuple[Seeds, ColoredSeeds], EquivalenceClasses]):
     def __call__(self, queries: Seeds, targets: ColoredSeeds, /) -> EquivalenceClasses:
         r"""Pseudoalign query `Seeds` against a pre-indexed `ColoredSeeds` panel into `EquivalenceClasses`.
 
-        When `queries` carries paired [`ReadInfo`][baclib.seq.reads.ReadInfo] metadata propagated
-        from [`Reads`][baclib.seq.reads.Reads] and `pair_mode != "independent"`, each intact
+        When `queries` carries paired [`ReadInfo`][baclib.seq.reads.models.ReadInfo] metadata propagated
+        from [`Reads`][baclib.seq.reads.models.Reads] and `pair_mode != "independent"`, each intact
         (R1, R2) pair is scored as one DNA template (weight 1.0, `n_queries` equal to total
         templates).
 

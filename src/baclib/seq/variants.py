@@ -83,7 +83,8 @@ from baclib.seq.align.mapper import MapIndexer, ReadMapper
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.annotated import AnnotatedSeqs
 from baclib.seq.models import FeatureKey, Seq, Seqs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.error import ErrorModel
+from baclib.seq.reads.models import Reads
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
@@ -458,6 +459,7 @@ class Variants(Batch[Variant], LocusBase):
         min_af: float = 0.0,
         phasing: Phasing = "micro",
         phase_window: int = 300,
+        error_model: ErrorModel | Literal["auto"] | None = "auto",
     ) -> Self:
         r"""Call SNPs and [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf)-style left-normalized indels from [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) `alignments` with [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) likelihoods and phasing.
 
@@ -479,7 +481,7 @@ class Variants(Batch[Variant], LocusBase):
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] or quality-scored
-                [`Reads`][baclib.seq.reads.Reads] batch.
+                [`Reads`][baclib.seq.reads.models.Reads] batch.
             targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch aligned against `queries`.
             alignments: [`AlignedBase`][baclib.seq.align.base.AlignedBase] batch
                 (`PairwiseAlignments`, `ReadMappings`, or `HmmHits`) with populated `cigars`.
@@ -513,6 +515,10 @@ class Variants(Batch[Variant], LocusBase):
                 `"none"` emits unphased site-level calls (`haplotype_id = -1`).
             phase_window: Maximum base-pair gap between adjacent surviving alleles clustered into
                 one local micro-haplotype window when `phasing="micro"`.
+            error_model: Platform [`ErrorModel`][baclib.seq.reads.error.ErrorModel] modulating
+                per-read substitution, indel, and homopolymer likelihoods (`"auto"` resolves each
+                read's `ReadInfo.CHEMISTRY` automatically, falling back to neutral
+                `ErrorModel.PHRED` on `UNKNOWN` or plain `Seqs`; `None` disables modulation).
 
         Returns:
             Extracted [`Variants`][baclib.seq.variants.Variants] batch sorted by target sequence and
@@ -547,6 +553,12 @@ class Variants(Batch[Variant], LocusBase):
         min_q = float(min_qual)
         if min_q < 0.0 or not np.isfinite(min_q):
             raise ValueError(f"min_qual must be finite and >= 0.0, got {min_q}.")
+        if error_model is not None and error_model != "auto" and not isinstance(error_model, ErrorModel):
+            raise TypeError(f"error_model must be an ErrorModel, 'auto', or None, got {type(error_model).__name__}.")
+        if isinstance(error_model, ErrorModel) and error_model.alphabet != alphabet:
+            raise ValueError(
+                f"error_model.alphabet ({error_model.alphabet}) must match variant-calling alphabet ({alphabet})."
+            )
 
         n_aln = len(alignments)
         if len(targets) == 0 or n_aln == 0 or not alignments.has_cigars:
@@ -555,7 +567,15 @@ class Variants(Batch[Variant], LocusBase):
         eff_pair_ids = getattr(alignments, "pair_ids", None) if pair_ids is None else pair_ids
         eff_mapq = getattr(alignments, "mapq", None)
         eff_weights = getattr(alignments, "weights", None) if weights is None else weights
-        quals = queries.quals if isinstance(queries, Reads) else None
+        is_reads = isinstance(queries, Reads)
+        quals = queries.quals if is_reads else None
+        q_infos: Types.UInt32Array | None = None
+        resolved_models: tuple[ErrorModel, ...] | None = None
+        if isinstance(error_model, ErrorModel):
+            resolved_models = (error_model,)
+        elif error_model == "auto" and is_reads and len(alphabet) == len(Alphabet.DNA):
+            q_infos = queries.infos
+            resolved_models = ErrorModel._BY_CHEMISTRY
         return NativeVariants.variants_from_alignments(
             queries,
             quals,
@@ -578,6 +598,8 @@ class Variants(Batch[Variant], LocusBase):
             phasing_code,
             win_i,
             cls,
+            q_infos=q_infos,
+            error_models=resolved_models,
         )
 
     def _eval_csq(
@@ -638,6 +660,8 @@ class Variants(Batch[Variant], LocusBase):
                 [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) or
                 [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)).
             alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
+        error_model: Platform [`ErrorModel`][baclib.seq.reads.error.ErrorModel], `"auto"` (resolve
+            per-read `ReadInfo.CHEMISTRY` across single or hybrid batches), or `None` (neutral Phred).
             code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode]
                 ([NCBI genetic code table](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/))
                 used for bacterial CDS translation and start-codon recognition (`START_RETAINED`
@@ -657,7 +681,7 @@ class Variants(Batch[Variant], LocusBase):
 
             ```python
             from baclib.interval import Interval, Strand
-            from baclib.seq.genome import AnnotatedSeqs
+            from baclib.seq.annotated import AnnotatedSeqs
             from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
             from baclib.seq.variants import ConsequenceKind, Variant, Variants
 
@@ -700,6 +724,8 @@ class Variants(Batch[Variant], LocusBase):
             annotated_seqs: [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] carrying reference
                 sequences and annotated CDS features.
             alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
+        error_model: Platform [`ErrorModel`][baclib.seq.reads.error.ErrorModel], `"auto"` (resolve
+            per-read `ReadInfo.CHEMISTRY` across single or hybrid batches), or `None` (neutral Phred).
             code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] used for translation.
             readthrough_bp: Maximum downstream base pairs translated past a `STOP_LOST` codon.
 
@@ -862,7 +888,7 @@ class Polisher(Pipeline[tuple[Seqs[Any], Seqs], Seqs]):
     Bind reads via `.bind_queries(reads)` to pipe after
     [`WalkSpeller`][baclib.seq.assembly.WalkSpeller]
     (`Assembler() | WalkSpeller() | Polisher().bind_queries(reads)`), or bind draft targets via
-    `.bind_targets(contigs)` to pipe after [`ReadTrimmer`][baclib.seq.reads.ReadTrimmer].
+    `.bind_targets(contigs)` to pipe after [`ReadTrimmer`][baclib.seq.reads.qc.ReadTrimmer].
 
     Attributes:
         indexer: [`MapIndexer`][baclib.seq.align.mapper.MapIndexer] re-indexing target contigs at
@@ -881,6 +907,8 @@ class Polisher(Pipeline[tuple[Seqs[Any], Seqs], Seqs]):
             deconvolution (`ReadMappings.deconvolve`) before calling variants on mixed-strain
             targets.
         alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
+        error_model: Platform [`ErrorModel`][baclib.seq.reads.error.ErrorModel], `"auto"` (resolve
+            per-read `ReadInfo.CHEMISTRY` across single or hybrid batches), or `None` (neutral Phred).
 
     Examples:
         Polish a draft locus containing a point error and a 1-bp deletion back to the true sequence:
@@ -888,7 +916,7 @@ class Polisher(Pipeline[tuple[Seqs[Any], Seqs], Seqs]):
         ```python
         import numpy as np
         from baclib.seq.models import Seqs
-        from baclib.seq.reads import Reads
+        from baclib.seq.reads.models import Reads
         from baclib.seq.variants import Polisher
 
         rng = np.random.default_rng(12)
@@ -914,6 +942,7 @@ class Polisher(Pipeline[tuple[Seqs[Any], Seqs], Seqs]):
     min_af: float = 0.5
     deconvolve: bool = False
     alphabet: Alphabet = Alphabet.DNA
+    error_model: ErrorModel | Literal["auto"] | None = "auto"
 
     def __post_init__(self) -> None:
         if int(self.rounds) < 1:
@@ -930,13 +959,17 @@ class Polisher(Pipeline[tuple[Seqs[Any], Seqs], Seqs]):
             raise ValueError(f"Polisher min_af must be in [0.0, 1.0], got {self.min_af}.")
         if self.mapper.aligner is None or not self.mapper.aligner.emit_cigar:
             raise ValueError("Polisher requires mapper.aligner with emit_cigar=True.")
+        if self.error_model is not None and self.error_model != "auto" and not isinstance(self.error_model, ErrorModel):
+            raise TypeError(
+                f"Polisher error_model must be an ErrorModel, 'auto', or None, got {type(self.error_model).__name__}."
+            )
         super().__post_init__()
 
     def __call__(self, queries: Seqs[Any], targets: Seqs[Any]) -> Seqs[Any]:
         r"""Iteratively map `queries` onto `targets`, call haploid variants, and patch `targets`.
 
         Args:
-            queries: Read [`Reads`][baclib.seq.reads.Reads] or [`Seqs`][baclib.seq.models.Seqs]
+            queries: Read [`Reads`][baclib.seq.reads.models.Reads] or [`Seqs`][baclib.seq.models.Seqs]
                 batch providing polishing evidence.
             targets: Draft contig or locus [`Seqs`][baclib.seq.models.Seqs] batch to polish.
 
@@ -971,6 +1004,7 @@ class Polisher(Pipeline[tuple[Seqs[Any], Seqs], Seqs]):
                 min_alt_count=float(self.min_alt_count),
                 min_af=float(self.min_af),
                 phasing="none",
+                error_model=self.error_model,
             )
             if len(variants) == 0:
                 break

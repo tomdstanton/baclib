@@ -359,7 +359,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         ```
     """
 
-    streamable: ClassVar[bool] = False
+    streamable: ClassVar[bool] = True
     MODAL_DIAG_TOL: ClassVar[int] = 16
 
     k: int = 10
@@ -383,6 +383,11 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         if not isinstance(mode, str) or (mode_id := cls._MODE_OPCODES.get(mode)) is None:
             raise ValueError(f"Unsupported AnchorFinder mode: {mode!r}. Expected one of {tuple(cls._MODE_OPCODES)}.")
         return mode_id
+
+    @property
+    def is_streamable(self) -> bool:
+        r"""Always `False` for unary all-vs-all self-search; bind targets or queries for streaming."""
+        return False
 
     def __post_init__(self) -> None:
         if self.k < 1:

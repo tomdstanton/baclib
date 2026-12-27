@@ -181,7 +181,7 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
         q = Seqs.from_parts([b"recA_a"], [b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQS"])
         t = Seqs.from_parts([b"recA_b"], [b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPDLRQQTEWQS"])
         alns = PairwiseAligner(matrix=SubstitutionMatrix.BLOSUM62, emit_cigar=True)(q, t)
-        assert float(alns.fidents[0]) == 0.975
+        assert abs(float(alns.fidents[0]) - 0.975) < 1e-6
         assert float(alns.bitscores(SubstitutionMatrix.BLOSUM62)[0]) > 75.0
         ```
     """
@@ -366,8 +366,6 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
 
     type Mode = Literal["block", "banded", "wfa"]
     _MODE_OPCODES: ClassVar[dict[str, int]] = {"banded": 0, "block": 1, "wfa": 2}
-
-    streamable: ClassVar[bool] = False
 
     matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62
     gap_open: int = 11

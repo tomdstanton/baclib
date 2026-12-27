@@ -320,7 +320,7 @@ class AlignedBase(PairMatchBase):
         [`Pileups.from_alignments`][baclib.seq.align.pileup.Pileups.from_alignments].
 
         Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads]
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads]
                 batch.
             targets: Reference target [`Seqs`][baclib.seq.models.Seqs] batch.
             pair_ids: Fragment identifiers for paired-end overlap deduplication; inherits

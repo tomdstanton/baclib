@@ -17,7 +17,7 @@ from baclib.seq.annotated import AnnotatedSeq, AnnotatedSeqs
 from baclib.seq.assembly import Assemblies
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
 from baclib.seq.motifs import Motifs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 from baclib.seq.variants import Variants
 
 
@@ -108,7 +108,7 @@ class TestBioIOReadHelpersAndKwargs:
         nwk = b"((Z2491:0.1,B5055:0.2):0.3,K12:0.4);\n"
         trees = BioIO.read_trees(nwk, taxa=[b"K12", b"B5055", b"Z2491"])
         leaf_ids = sorted(int(t) for t in trees.taxon_ids[trees.is_leaf].tolist())
-        assert len(trees) == 1 and leaf_ids == [0, 1, 2]
+        assert len(trees) == 1 and leaf_ids == [1, 2, 3]
 
 
 class TestSlashTerminatorsGenBankMetaAndPafStreaming:

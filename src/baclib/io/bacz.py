@@ -163,6 +163,7 @@ class BaczReader(BaseReader[View[Any], Batch[Any]]):
 
             rg_base = self._cur_off
             sim_off = rg_base
+            lead_pad = rg_base & 7
             rg_s2 = np.zeros((n_streams, 2), dtype=np.uint64)
             for sid, (_, dt, inner) in enumerate(self._schema):
                 cnt = int(n_items[sid])
@@ -170,14 +171,15 @@ class BaczReader(BaseReader[View[Any], Batch[Any]]):
                 if nbytes > 0:
                     pad = (-sim_off) & 7
                     sim_off += pad
-                    rg_s2[sid, 0] = sim_off - rg_base
+                    rg_s2[sid, 0] = (sim_off - rg_base) + lead_pad
                     rg_s2[sid, 1] = cnt
                     sim_off += nbytes
                 else:
                     rg_s2[sid, 0] = 0
                     rg_s2[sid, 1] = cnt
 
-            rg_buf = self._read_exact(sim_off - rg_base)
+            rg_raw = self._read_exact(sim_off - rg_base)
+            rg_buf = (b"\x00" * lead_pad + rg_raw) if lead_pad else rg_raw
             self._cur_off = sim_off
             if rg_rows > 0:
                 rg_batch = BaczCodec.decode_full_rg(

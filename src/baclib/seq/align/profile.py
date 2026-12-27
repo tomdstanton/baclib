@@ -127,8 +127,6 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
     type Mode = Literal["block", "banded"]
     _MODE_OPCODES: ClassVar[dict[str, int]] = {"banded": 0, "block": 1}
 
-    streamable: ClassVar[bool] = False
-
     matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62
     gap_open: int = 11
     gap_extend: int = 1

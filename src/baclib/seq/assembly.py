@@ -93,7 +93,7 @@ from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder, SeederBase, SyncmerSeeder
 from baclib.seq.models import FeatureKey, Features, Seqs
 from baclib.seq.orf import Orfs
-from baclib.seq.reads import ReadInfo, Reads
+from baclib.seq.reads.models import ReadInfo, Reads
 from baclib.struct import Column, RaggedBatch
 from baclib.types import Types
 
@@ -1069,7 +1069,10 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
                 eff_part = is_partial
             auto_cidx = features.locus_seq_indices
             if contig_indices is not None:
-                eff_cidx = np.ascontiguousarray(contig_indices, dtype=np.uint32).ravel()
+                cidx_i64 = np.asarray(contig_indices, dtype=np.int64).ravel()
+                if len(cidx_i64) > 0 and (int(cidx_i64.min()) < 0 or int(cidx_i64.max()) >= n_contigs):
+                    raise IndexError(f"contig_indices out of bounds for {n_contigs} contigs.")
+                eff_cidx = np.ascontiguousarray(cidx_i64, dtype=np.uint32)
             elif auto_cidx is not None:
                 eff_cidx = auto_cidx
             elif n_contigs == 1:
@@ -1254,7 +1257,7 @@ class Assembler(Tool[Seqs[Any], Assemblies]):
 
     Extracts 2-bit DNA [k-mers](https://en.wikipedia.org/wiki/K-mer) ($1 \le k \le 128$,
     packed into 64-, 128-, or 256-bit words in [Rust](https://www.rust-lang.org/)) from
-    [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads], filters low-quality
+    [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads], filters low-quality
     bases (`min_base_qual`) and rare $k$-mer errors (`min_count`), compacts maximal 1-to-1
     non-branching chains (splitting at color-set boundaries when colored), optionally clips short
     low-coverage dead-end error tips (`max_tip_len`) and low-depth unitigs (`min_depth`) with
@@ -1446,7 +1449,7 @@ class Assembler(Tool[Seqs[Any], Assemblies]):
 
         Args:
             seqs: Input nucleotide [`Seqs`][baclib.seq.models.Seqs] or
-                [`Reads`][baclib.seq.reads.Reads] batch.
+                [`Reads`][baclib.seq.reads.models.Reads] batch.
             colors: Per-sequence 0-based integer color IDs of length `len(seqs)`, overriding
                 `self.color_by` when supplied.
             color_names: Color labels matching the number of colors.
@@ -1590,7 +1593,7 @@ class SeederAssembler(Pipeline[Seqs[Any], Assemblies]):
         r"""Assemble long reads or sequences into a compacted [`Assemblies`][baclib.seq.assembly.Assemblies] graph in seed space.
 
         Args:
-            seqs: Input DNA [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads] batch.
+            seqs: Input DNA [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads] batch.
             colors: Optional per-sequence 0-based integer color IDs overriding `self.color_by`.
             color_names: Optional color labels matching the number of colors.
 

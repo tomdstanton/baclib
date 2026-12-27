@@ -19,7 +19,8 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers import seeds as ks
 from baclib.seq.models import Features, Seqs
-from baclib.seq.reads import PairOrientation, Read, ReadChemistry, ReadInfo, ReadMate, Reads, ReadTrimmer
+from baclib.seq.reads.models import PairOrientation, Read, ReadChemistry, ReadInfo, ReadMate, Reads
+from baclib.seq.reads.qc import ReadTrimmer
 
 _DNA = Alphabet.DNA
 

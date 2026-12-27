@@ -1,11 +1,13 @@
 r"""Typed zero-copy Rust `SIMD` wrappers (`NativeVariants`) for `Pileups`, CIGAR `Variants`, and `bcftools csq`."""
 
 import ctypes
+from collections.abc import Sequence
 from typing import Any, ClassVar, Never, final
 
 import numpy as np
 
 from baclib._native.loader import BlAllelesResult, BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView, Native
+from baclib._native.reads import BlErrorModelView, NativeReads
 from baclib.types import Types
 
 
@@ -16,6 +18,8 @@ class BlAlnInputView(ctypes.Structure):
         ("queries", BlSeqsView),
         ("quals_ptr", ctypes.c_void_p),
         ("quals_len", ctypes.c_size_t),
+        ("q_infos_ptr", ctypes.c_void_p),
+        ("q_infos_len", ctypes.c_size_t),
         ("targets", BlSeqsView),
         ("cigars", BlRaggedView),
         ("q_idx_ptr", ctypes.c_void_p),
@@ -72,6 +76,8 @@ class BlVariantCallCfg(ctypes.Structure):
         ("min_qual", ctypes.c_double),
         ("min_alt_count", ctypes.c_double),
         ("min_af", ctypes.c_double),
+        ("models_ptr", ctypes.c_void_p),
+        ("n_models", ctypes.c_size_t),
         ("phase_window", ctypes.c_int32),
         ("mode", ctypes.c_uint8),
         ("phasing", ctypes.c_uint8),
@@ -176,6 +182,11 @@ class NativeVariants:
                 None,
             ),
             (
+                "bl_error_model_fit",
+                [ctypes.POINTER(BlAlnInputView), ctypes.c_double, ctypes.c_uint32, u8, vp, sz],
+                None,
+            ),
+            (
                 "bl_variants_csq",
                 [
                     BlSeqsView,
@@ -249,6 +260,7 @@ class NativeVariants:
         edge_trim: int,
         default_qual: int,
         *,
+        q_infos: Types.UInt32Array | None = None,
         op_name: str,
         len_label: str,
     ) -> tuple[BlAlnInputView, tuple[Any, ...]]:
@@ -258,6 +270,8 @@ class NativeVariants:
 
         has_q = quals is not None and len(quals) > 0
         q_arr = np.ascontiguousarray(quals, dtype=np.uint8) if has_q else Types.EMPTY_U8
+        has_qi = q_infos is not None and len(q_infos) > 0
+        qi_arr = np.ascontiguousarray(q_infos, dtype=np.uint32) if has_qi else Types.EMPTY_U32
 
         p_arr = Types.EMPTY_I32
         has_p = False
@@ -290,6 +304,8 @@ class NativeVariants:
             queries=Native.seqs_view(queries),
             quals_ptr=Native.ptr(q_arr) if has_q else 0,
             quals_len=len(q_arr),
+            q_infos_ptr=Native.ptr(qi_arr) if has_qi else 0,
+            q_infos_len=len(qi_arr),
             targets=Native.seqs_view(targets),
             cigars=Native.ragged_view(cigars),
             q_idx_ptr=Native.ptr(q_idx),
@@ -317,6 +333,7 @@ class NativeVariants:
             q_intervals,
             t_intervals,
             q_arr,
+            qi_arr,
             p_arr,
             m_arr,
             w_arr,
@@ -530,6 +547,9 @@ class NativeVariants:
         phasing_code: int,
         phase_window: int,
         out_cls: type[Any],
+        *,
+        q_infos: Types.UInt32Array | None = None,
+        error_models: Sequence[Any] | None = None,
     ) -> Any:
         aln_view, _keep = cls._prepare_aln_input(
             queries,
@@ -549,14 +569,30 @@ class NativeVariants:
             min_fident,
             edge_trim,
             default_qual,
+            q_infos=q_infos,
             op_name="variant extraction",
             len_label="len(alignments)",
         )
+        m_keep: list[Any] = []
+        if error_models:
+            c_models = (BlErrorModelView * len(error_models))()
+            for idx, em in enumerate(error_models):
+                mv, em_keep = NativeReads._pack_error_model(em)
+                c_models[idx] = mv
+                m_keep.append(em_keep)
+            m_keep.append(c_models)
+            models_ptr = ctypes.addressof(c_models)
+            n_models = len(error_models)
+        else:
+            models_ptr = 0
+            n_models = 0
         cfg = BlVariantCallCfg(
             prior=float(prior),
             min_qual=float(min_qual),
             min_alt_count=float(min_alt_count),
             min_af=float(min_af),
+            models_ptr=models_ptr,
+            n_models=n_models,
             phase_window=max(1, int(phase_window)),
             mode=int(mode_code),
             phasing=int(phasing_code),
@@ -564,6 +600,98 @@ class NativeVariants:
         res = BlVariantsResult()
         cls._lib().bl_variants_from_alignments(ctypes.byref(aln_view), ctypes.byref(cfg), ctypes.byref(res))
         return Native.take_struct(res, out_cls)
+
+    @classmethod
+    def error_model_fit(
+        cls,
+        queries: Any,
+        quals: Types.UInt8Array | None,
+        targets: Any,
+        alignments: Any,
+        pair_ids: Any,
+        mapq: Any,
+        weights: Any,
+        alphabet: Any,
+        *,
+        min_mapq: int,
+        min_baseq: int,
+        min_fident: float,
+        edge_trim: int,
+        default_qual: int,
+        mask_variants: bool,
+        max_site_af: float,
+        min_site_depth: int,
+    ) -> tuple[
+        int,
+        int,
+        int,
+        int,
+        int,
+        Types.Float64Array[int, int],
+        Types.Float64Array,
+        Types.Float64Array,
+        Types.Float64Array,
+        Types.Float64Array,
+        Types.Float64Array,
+        Types.Float64Array,
+        Types.Float64Array,
+    ]:
+        aln_view, _keep = cls._prepare_aln_input(
+            queries,
+            quals,
+            targets,
+            alignments.cigars,
+            alignments.query_indices,
+            alignments.target_indices,
+            alignments.query_intervals,
+            alignments.target_intervals,
+            pair_ids,
+            mapq,
+            weights,
+            alphabet,
+            min_mapq,
+            min_baseq,
+            min_fident,
+            edge_trim,
+            default_qual,
+            op_name="error model fitting",
+            len_label="len(alignments)",
+        )
+        k = len(alphabet.symbols)
+        k2 = k * k
+        buf = np.zeros(5 + k2 + 348, dtype=np.float64)
+        cls._lib().bl_error_model_fit(
+            ctypes.byref(aln_view),
+            float(max_site_af),
+            max(1, int(min_site_depth)),
+            int(bool(mask_variants)),
+            Native.ptr(buf),
+            len(buf),
+        )
+        o_hpe = 5 + k2
+        o_hpi, o_pc, o_ps, o_ps2, o_po, o_pe = (
+            o_hpe + 32,
+            o_hpe + 64,
+            o_hpe + 96,
+            o_hpe + 128,
+            o_hpe + 160,
+            o_hpe + 254,
+        )
+        return (
+            int(buf[0]),
+            int(buf[1]),
+            int(buf[2]),
+            int(buf[3]),
+            int(buf[4]),
+            buf[5:o_hpe].reshape(k, k),
+            buf[o_hpe:o_hpi],
+            buf[o_hpi:o_pc],
+            buf[o_pc:o_ps],
+            buf[o_ps:o_ps2],
+            buf[o_ps2:o_po],
+            buf[o_po:o_pe],
+            buf[o_pe : o_pe + 94],
+        )
 
     @classmethod
     def variants_csq(

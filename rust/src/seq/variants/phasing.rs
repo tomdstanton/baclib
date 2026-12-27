@@ -1,9 +1,21 @@
 //! Prokaryotic Phred error-likelihood scoring (`breseq` / Li 2011) and read-backed micro-haplotype phasing.
 
 use crate::seq::variants::{
-    BlVariantCallCfg, TargetVarMeta, TargetVarsBatch, VAR_MODE_CONTINUOUS, VAR_PHASE_ALIGNMENT,
-    VAR_PHASE_NONE,
+    TargetVarMeta, TargetVarsBatch, VAR_MODE_CONTINUOUS, VAR_PHASE_ALIGNMENT, VAR_PHASE_NONE,
 };
+
+#[derive(Copy, Clone)]
+pub(crate) struct VariantCallParams {
+    pub prior: f64,
+    pub min_qual: f64,
+    pub min_alt_count: f64,
+    pub min_af: f64,
+    pub phase_window: i32,
+    pub mode: u8,
+    pub phasing: u8,
+}
+
+pub(crate) const PHRED_BINS: usize = 94;
 
 #[derive(Copy, Clone)]
 pub(crate) struct TplVarObs {
@@ -67,7 +79,7 @@ pub(crate) struct CandAllele {
 
 #[inline]
 fn phred_eps(q: usize) -> f64 {
-    let q_eff = q.clamp(1, 60) as f64;
+    let q_eff = q.clamp(1, PHRED_BINS - 1) as f64;
     10.0_f64.powf(-q_eff / 10.0)
 }
 
@@ -75,7 +87,7 @@ fn phred_eps(q: usize) -> f64 {
 /// (`mode == 0`: clonal haploid `f in {0, 1}`; `mode == 1`: continuous polymorphism `f in [0, 1]`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_prokaryotic_qual(
-    w_by_q: &[f64; 61],
+    w_by_q: &[f64; PHRED_BINS],
     w_tot: f64,
     wq_tot: f64,
     is_sub: bool,
@@ -83,14 +95,15 @@ pub(crate) fn score_prokaryotic_qual(
     prior: f64,
     default_qual: u8,
 ) -> f32 {
+    let max_q = (PHRED_BINS - 1) as f64;
     let mut w_alt = 0.0f64;
     let mut wq_alt = 0.0f64;
-    let mut active_bins: [(f64, f64, f64); 61] = [(0.0, 0.0, 0.0); 61];
+    let mut active_bins: [(f64, f64, f64); PHRED_BINS] = [(0.0, 0.0, 0.0); PHRED_BINS];
     let mut n_bins = 0usize;
     for (q, &w) in w_by_q.iter().enumerate() {
         if w > 0.0 {
             w_alt += w;
-            wq_alt += w * (q.clamp(1, 60) as f64);
+            wq_alt += w * (q.clamp(1, PHRED_BINS - 1) as f64);
             let eps = phred_eps(q);
             let eps_alt = if is_sub { eps / 3.0 } else { eps };
             let a_q = (1.0 - eps - eps_alt).max(1e-15);
@@ -105,9 +118,9 @@ pub(crate) fn score_prokaryotic_qual(
     let w_tot_eff = w_tot.max(w_alt).max(1e-12);
     let w_ref = (w_tot_eff - w_alt).max(0.0);
     let q_ref = if w_ref > 1e-9 {
-        ((wq_tot - wq_alt) / w_ref).clamp(1.0, 60.0)
+        ((wq_tot - wq_alt) / w_ref).clamp(1.0, max_q)
     } else {
-        f64::from(default_qual.clamp(1, 60))
+        f64::from(default_qual.clamp(1, (PHRED_BINS - 1) as u8))
     };
     let eps_ref = 10.0_f64.powf(-q_ref / 10.0);
     let eps_back = if is_sub { eps_ref / 3.0 } else { eps_ref };
@@ -247,14 +260,14 @@ struct HapProfile {
     obs: u64,
     cov: u64,
     weight: f64,
-    w_by_q: Vec<[f64; 61]>,
+    w_by_q: Vec<[f64; PHRED_BINS]>,
 }
 
 struct PatAgg {
     obs: u64,
     cov: u64,
     weight: f64,
-    w_by_q: Vec<[f64; 61]>,
+    w_by_q: Vec<[f64; PHRED_BINS]>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -264,7 +277,7 @@ fn resolve_micro_window(
     templates: &[TemplateSpan],
     t_seq: &[u8],
     allele_tape: &[u8],
-    cfg: &BlVariantCallCfg,
+    cfg: &VariantCallParams,
     default_qual: u8,
     next_hap_id: &mut i32,
     batch: &mut TargetVarsBatch,
@@ -321,12 +334,12 @@ fn resolve_micro_window(
                 obs: obs_mask,
                 cov: cov_mask,
                 weight: tpl_w,
-                w_by_q: vec![[0.0; 61]; k],
+                w_by_q: vec![[0.0; PHRED_BINS]; k],
             });
             patterns.last_mut().unwrap()
         };
         for &(_, m, q, w) in &events[ei..ej] {
-            pat.w_by_q[m as usize][usize::from(q.min(60))] += f64::from(w);
+            pat.w_by_q[m as usize][usize::from(q.min((PHRED_BINS - 1) as u8))] += f64::from(w);
         }
         ei = ej;
     }
@@ -356,7 +369,7 @@ fn resolve_micro_window(
                 profiles[pi].weight += pat.weight * frac;
                 for m in 0..k {
                     if (pat.obs & (1u64 << m)) != 0 {
-                        for q in 0..61 {
+                        for q in 0..PHRED_BINS {
                             profiles[pi].w_by_q[m][q] += pat.w_by_q[m][q] * frac;
                         }
                     }
@@ -381,7 +394,7 @@ fn resolve_micro_window(
             profiles[pi].weight += pat.weight;
             for m in 0..k {
                 if (pat.obs & (1u64 << m)) != 0 {
-                    for q in 0..61 {
+                    for q in 0..PHRED_BINS {
                         profiles[pi].w_by_q[m][q] += pat.w_by_q[m][q];
                     }
                 }
@@ -480,7 +493,7 @@ pub(crate) fn emit_phased_target_variants(
     templates: &[TemplateSpan],
     t_seq: &[u8],
     allele_tape: &[u8],
-    cfg: &BlVariantCallCfg,
+    cfg: &VariantCallParams,
     default_qual: u8,
 ) -> TargetVarsBatch {
     let mut batch = TargetVarsBatch::default();

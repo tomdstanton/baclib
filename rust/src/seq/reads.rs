@@ -1,5 +1,8 @@
 //! Parallel `Reads` quality extraction, SIMD Phred QC statistics, and window/tail quality trimming.
 
+pub mod error;
+pub mod simulate;
+
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
@@ -18,6 +21,11 @@ pub(crate) const READ_ORIENT_MASK: u32 = 0x3;
 pub(crate) const READ_ORIENT_FR: u32 = 1;
 pub(crate) const READ_ORIENT_RF: u32 = 2;
 pub(crate) const READ_ORIENT_FF: u32 = 3;
+pub(crate) const READ_CHEM_SHIFT: u32 = 4;
+pub(crate) const READ_CHEM_MASK: u32 = 0xF;
+pub(crate) const READ_IS_LONG_SHIFT: u32 = 8;
+pub(crate) const READ_RUN_ID_SHIFT: u32 = 9;
+pub(crate) const READ_RUN_ID_MASK: u32 = 0x7F;
 pub(crate) const READ_PAIR_TAG_SHIFT: u32 = 16;
 
 /// If `(infos[idx], infos[idx + 1])` is an intact `(R1, R2)` mate pair sharing a non-zero

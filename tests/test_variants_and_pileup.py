@@ -13,7 +13,7 @@ from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.annotated import AnnotatedSeqs
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 from baclib.seq.variants import ConsequenceKind, Variant, Variants
 
 

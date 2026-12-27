@@ -298,8 +298,6 @@ class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
         ```
     """
 
-    streamable: ClassVar[bool] = False
-
     pvalue: float | None = 1e-4
     min_score: float | None = None
     both_strands: bool = True

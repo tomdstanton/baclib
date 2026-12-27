@@ -13,7 +13,7 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import ColoredSeeds, MinimizerSeeder, RandstrobeSeeder, SeederBase, SyncmerSeeder
 from baclib.seq.models import Seqs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 
 
 def test_map_index_randstrobe_dna_and_seeded_nthash2_roundtrip(tmp_path: Path) -> None:

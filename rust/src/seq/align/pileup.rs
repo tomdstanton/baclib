@@ -182,7 +182,7 @@ pub(crate) fn reconcile_pair_bases<F>(
                 let merged = BaseObs {
                     t_pos: o1.t_pos,
                     sym: o1.sym,
-                    qual: o1.qual.saturating_add(o2.qual).min(60),
+                    qual: o1.qual.saturating_add(o2.qual).min(93),
                     raw_base: if o1.qual >= o2.qual {
                         o1.raw_base
                     } else {

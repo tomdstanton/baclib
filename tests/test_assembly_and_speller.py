@@ -12,7 +12,7 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.assembly import Assembler, Assemblies, WalkSpeller
 from baclib.seq.models import Seqs
 from baclib.seq.orf import OrfFinder, Orfs, Translator
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 
 
 def _kmer_counts(seqs: list[bytes], k: int, *, canonical: bool = True, circular: bool = False) -> Counter[bytes]:

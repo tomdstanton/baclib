@@ -10,7 +10,8 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.assembly import Assembler, WalkSpeller
 from baclib.seq.models import Seqs
 from baclib.seq.orf import OrfFinder, Translator
-from baclib.seq.reads import PairOrientation, ReadChemistry, Reads, ReadTrimmer
+from baclib.seq.reads.models import PairOrientation, ReadChemistry, Reads
+from baclib.seq.reads.qc import ReadTrimmer
 from baclib.seq.variants import Polisher, Variant, Variants
 
 

@@ -93,7 +93,7 @@ from baclib.seq.kmers.seeds import (
     SyncmerSeeder,
 )
 from baclib.seq.models import Seq, Seqs
-from baclib.seq.reads import ReadMate, Reads
+from baclib.seq.reads.models import ReadMate, Reads
 from baclib.struct import Batch, Column, View
 from baclib.types import Types
 
@@ -113,7 +113,7 @@ class MappingInfo(BitPacked, total_bits=16):
             [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) mate
             rescue.
         IS_MATE_MAPPED: Bit 4; partner mate also produced at least one mapping.
-        MATE: Bits 5 to 6; [`ReadMate`][baclib.seq.reads.ReadMate] role (`UNPAIRED`, `R1`, or `R2`).
+        MATE: Bits 5 to 6; [`ReadMate`][baclib.seq.reads.models.ReadMate] role (`UNPAIRED`, `R1`, or `R2`).
     """
 
     __slots__ = ()
@@ -173,7 +173,7 @@ class MappingInfo(BitPacked, total_bits=16):
 
     @property
     def mate(self) -> ReadMate:
-        r"""[`ReadMate`][baclib.seq.reads.ReadMate] role encoded on this mapping."""
+        r"""[`ReadMate`][baclib.seq.reads.models.ReadMate] role encoded on this mapping."""
         return ReadMate(int(MappingInfo.MATE.extract(self)))
 
 
@@ -380,7 +380,7 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
         evaluated identically to forward placements.
 
         Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads] batch.
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads] batch.
             both_strands: Whether to also seed reverse-complement queries when `not self.is_canonical`.
 
         Returns:
@@ -1133,7 +1133,7 @@ class ReadMapper(Pipeline[tuple[Seqs, MapIndex], ReadMappings]):
     seeding incoming queries with `index.seeder` so queries match the pre-built
     [`MapIndex`][baclib.seq.align.mapper.MapIndex]. All stages run inside one fused
     [Rayon](https://github.com/rayon-rs/rayon)-parallel [Rust](https://www.rust-lang.org/) kernel
-    covering single-end reads, paired-end [`Reads`][baclib.seq.reads.Reads] (insert-size
+    covering single-end reads, paired-end [`Reads`][baclib.seq.reads.models.Reads] (insert-size
     calibration, concordant pair scoring, signed `template_lengths`, and
     [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
     [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) mate rescue),
@@ -1205,7 +1205,7 @@ class ReadMapper(Pipeline[tuple[Seqs, MapIndex], ReadMappings]):
         r"""Map query `Seqs` or paired/long `Reads` against a pre-built `MapIndex`.
 
         Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads]
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads]
                 batch (paired `Reads` enable insert-size calibration, concordant pair scoring,
                 signed `template_lengths`, and
                 [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)

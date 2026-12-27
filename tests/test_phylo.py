@@ -18,7 +18,7 @@ from baclib.pipeline import Pipeline
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.kmers.sketches import ColoredSketches, MinHashSketcher, SketchDistancer
 from baclib.seq.models import Seqs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 
 _U_DIST = np.array(
     [[0.0, 0.2, 1.0, 1.0], [0.2, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.4], [1.0, 1.0, 0.4, 0.0]], dtype=np.float64

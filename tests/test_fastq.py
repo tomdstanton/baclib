@@ -20,7 +20,7 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers import seeds as ks
 from baclib.seq.models import Seqs
-from baclib.seq.reads import ReadChemistry, ReadInfo, Reads
+from baclib.seq.reads.models import ReadChemistry, ReadInfo, Reads
 
 _DNA = Alphabet.DNA
 

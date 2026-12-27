@@ -74,7 +74,7 @@ from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
@@ -635,13 +635,13 @@ class Pileups(RaggedBatch[Pileup]):
         `min_fident`, masking `edge_trim` bases at both query termini, filtering bases below
         `min_baseq`, reconciling overlapping mates sharing a `pair_id` (keeping the higher-quality
         base call), and left-aligning insertions and deletions (Tan et al., 2015). When `queries` is
-        a [`Reads`][baclib.seq.reads.Reads] batch, per-base
+        a [`Reads`][baclib.seq.reads.models.Reads] batch, per-base
         [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) qualities are used; otherwise
         `default_qual` is applied uniformly.
 
         Args:
             queries: Aligned query [`Seqs`][baclib.seq.models.Seqs] or
-                [`Reads`][baclib.seq.reads.Reads] batch.
+                [`Reads`][baclib.seq.reads.models.Reads] batch.
             targets: Reference target [`Seqs`][baclib.seq.models.Seqs] batch.
             cigars: [`Cigars`][baclib.seq.align.cigar.Cigars] batch describing each alignment.
             query_intervals: Stranded aligned query [`Intervals`][baclib.interval.Intervals].

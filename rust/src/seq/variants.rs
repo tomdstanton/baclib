@@ -6,6 +6,9 @@ use crate::seq::align::pileup::extract::{
     AlnTargetBuckets, BaseObs, BlAlnInputView, TemplateExtractScratch,
 };
 use crate::seq::align::pileup::reconcile_pair_bases;
+use crate::seq::reads::error::{
+    BlErrorModelView, ErrorModelRef, compute_homopolymer_lengths, indel_homopolymer_len,
+};
 use crate::soa::buf::{
     BlAllelesResult, BlBuf, BlRaggedView, BlSeqsView, alloc_vec_with, slice_or_empty,
 };
@@ -17,7 +20,8 @@ mod phasing;
 pub use crate::seq::csq::*;
 
 use phasing::{
-    CandAllele, TemplateSpan, TplVarObs, emit_phased_target_variants, score_prokaryotic_qual,
+    CandAllele, PHRED_BINS, TemplateSpan, TplVarObs, VariantCallParams,
+    emit_phased_target_variants, score_prokaryotic_qual,
 };
 
 pub const VAR_MODE_HAPLOID: u8 = 0;
@@ -34,6 +38,8 @@ pub struct BlVariantCallCfg {
     pub min_qual: f64,
     pub min_alt_count: f64,
     pub min_af: f64,
+    pub models_ptr: *const BlErrorModelView,
+    pub n_models: usize,
     pub phase_window: i32,
     pub mode: u8,
     pub phasing: u8,
@@ -95,6 +101,7 @@ pub(crate) struct TargetVarsBatch {
 #[derive(Default)]
 struct VarWorkerScratch {
     extract: TemplateExtractScratch,
+    hp_lens: Vec<u8>,
     diff_w: Vec<f64>,
     diff_wq: Vec<f64>,
     cov_w: Vec<f64>,
@@ -123,7 +130,9 @@ fn emit_snp_if_mismatch(
     tpl_id: u32,
     t_seq: &[u8],
     kmer_lut: &[u8; 256],
+    comp_kmer: &[u8; 256],
     n_syms: usize,
+    model: Option<&ErrorModelRef<'_>>,
     raw: &mut Vec<TplVarObs>,
     allele_tape: &mut Vec<u8>,
 ) {
@@ -136,6 +145,24 @@ fn emit_snp_if_mismatch(
     }
     let ts_s = kmer_lut[t_seq[tp] as usize];
     if (ts_s as usize) < n_syms && obs.sym != ts_s {
+        let qual = if let Some(em) = model
+            && !em.is_neutral
+        {
+            let (seq_ref, seq_alt) = if obs.is_rev {
+                let cr = comp_kmer[t_seq[tp] as usize];
+                let ca = comp_kmer[obs.raw_base as usize];
+                if (cr as usize) < n_syms && (ca as usize) < n_syms {
+                    (cr as usize, ca as usize)
+                } else {
+                    (ts_s as usize, obs.sym as usize)
+                }
+            } else {
+                (ts_s as usize, obs.sym as usize)
+            };
+            em.calibrate_snp_qual(obs.qual, seq_ref, seq_alt, n_syms)
+        } else {
+            obs.qual
+        };
         let alt_off = allele_tape.len() as u32;
         allele_tape.push(obs.raw_base);
         raw.push(TplVarObs {
@@ -143,7 +170,7 @@ fn emit_snp_if_mismatch(
             ref_len: 1,
             alt_off,
             alt_len: 1,
-            qual: obs.qual,
+            qual,
             weight: w as f32,
             tpl_id,
         });
@@ -179,10 +206,44 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
     }
 
     let cfg = unsafe { *cfg_ptr };
+    let params = VariantCallParams {
+        prior: cfg.prior,
+        min_qual: cfg.min_qual,
+        min_alt_count: cfg.min_alt_count,
+        min_af: cfg.min_af,
+        phase_window: cfg.phase_window,
+        mode: cfg.mode,
+        phasing: cfg.phasing,
+    };
     let min_baseq = aln.min_baseq;
     let default_qual = aln.default_qual;
     let buckets = unsafe { AlnTargetBuckets::prepare(aln) };
     let kmer_lut = buckets.kmer_lut;
+    let comp_lut = buckets.comp_lut;
+    let mut comp_kmer = [n_syms as u8; 256];
+    for b in 0..256usize {
+        comp_kmer[b] = kmer_lut[comp_lut[b] as usize];
+    }
+    let raw_models = if !cfg.models_ptr.is_null() && cfg.n_models > 0 {
+        unsafe { slice_or_empty(cfg.models_ptr, cfg.n_models) }
+    } else {
+        &[]
+    };
+    let models: Vec<ErrorModelRef<'_>> = raw_models
+        .iter()
+        .map(|m| unsafe { ErrorModelRef::from_raw(m) })
+        .collect();
+    let any_active_model = models.iter().any(|m| !m.is_neutral);
+    let resolve_model = |aln_id: usize| -> Option<&ErrorModelRef<'_>> {
+        if models.is_empty() {
+            None
+        } else if models.len() == 1 {
+            Some(&models[0])
+        } else {
+            let chem = buckets.query_chemistry(aln_id);
+            Some(&models[chem.min(models.len() - 1)])
+        }
+    };
 
     let all_vars = parallel_map_init(n_targets, VarWorkerScratch::default, |sc, ti| {
         let t_seq = unsafe { targets.seq_slice_checked(ti) }.unwrap_or(&[]);
@@ -191,6 +252,11 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
             return TargetVarsBatch::default();
         }
 
+        if any_active_model {
+            compute_homopolymer_lengths(t_seq, kmer_lut, n_syms, &mut sc.hp_lens);
+        } else {
+            sc.hp_lens.clear();
+        }
         sc.diff_w.clear();
         sc.diff_w.resize(t_len + 1, 0.0);
         sc.diff_wq.clear();
@@ -199,6 +265,7 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
         sc.raw.clear();
         sc.allele_tape.clear();
 
+        let hp_lens = &sc.hp_lens;
         let diff_w = &mut sc.diff_w;
         let diff_wq = &mut sc.diff_wq;
         let templates = &mut sc.templates;
@@ -206,16 +273,28 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
         let allele_tape = &mut sc.allele_tape;
 
         buckets.for_each_template(ti, t_seq, &mut sc.extract, |tpl| {
+            let em = resolve_model(tpl.a1);
             let tpl_id = if let Some((a2, w2, meta2, bases2, _)) = tpl.mate {
                 if tpl.meta1.is_none() && meta2.is_none() {
                     return;
                 }
+                let em2 = resolve_model(a2);
                 let id = templates.len() as u32;
                 let (s1, e1, q1) = tpl.meta1.map_or((0, 0, 0.0), |m| {
-                    (m.cov_ts, m.cov_te, f64::from(m.mean_qual))
+                    let qm = f64::from(m.mean_qual);
+                    (
+                        m.cov_ts,
+                        m.cov_te,
+                        em.map_or(qm, |e| e.calibrate_mean_qual(qm)),
+                    )
                 });
                 let (s2, e2, q2) = meta2.map_or((0, 0, 0.0), |m| {
-                    (m.cov_ts, m.cov_te, f64::from(m.mean_qual))
+                    let qm = f64::from(m.mean_qual);
+                    (
+                        m.cov_ts,
+                        m.cov_te,
+                        em2.map_or(qm, |e| e.calibrate_mean_qual(qm)),
+                    )
                 });
                 templates.push(TemplateSpan {
                     primary_aln_id: tpl.a1.min(a2) as i32,
@@ -234,7 +313,18 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                     |s, e, w, q| add_cov_interval(diff_w, diff_wq, s, e, w, q),
                 );
                 reconcile_pair_bases(tpl.bases1, tpl.w1, bases2, w2, min_baseq, |obs, w| {
-                    emit_snp_if_mismatch(obs, w, id, t_seq, kmer_lut, n_syms, raw, allele_tape);
+                    emit_snp_if_mismatch(
+                        obs,
+                        w,
+                        id,
+                        t_seq,
+                        kmer_lut,
+                        &comp_kmer,
+                        n_syms,
+                        em,
+                        raw,
+                        allele_tape,
+                    );
                 });
                 id
             } else {
@@ -249,13 +339,14 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                     s2: 0,
                     e2: 0,
                 });
+                let q1 = f64::from(m1.mean_qual);
                 add_cov_interval(
                     diff_w,
                     diff_wq,
                     m1.cov_ts,
                     m1.cov_te,
                     tpl.w1,
-                    f64::from(m1.mean_qual),
+                    em.map_or(q1, |e| e.calibrate_mean_qual(q1)),
                 );
                 for &obs in tpl.bases1 {
                     emit_snp_if_mismatch(
@@ -264,7 +355,9 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                         id,
                         t_seq,
                         kmer_lut,
+                        &comp_kmer,
                         n_syms,
+                        em,
                         raw,
                         allele_tape,
                     );
@@ -272,6 +365,28 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                 id
             };
             tpl.for_each_indel(|ind| {
+                let qual = if let Some(m) = em
+                    && !m.is_neutral
+                {
+                    let is_del = ind.ref_len > 0;
+                    let ind_len = if is_del {
+                        ind.ref_len as usize
+                    } else {
+                        ind.alt.len()
+                    };
+                    let h = indel_homopolymer_len(
+                        t_seq,
+                        hp_lens,
+                        kmer_lut,
+                        n_syms,
+                        ind.pos as usize,
+                        ind.ref_len as usize,
+                        ind.alt,
+                    );
+                    m.calibrate_indel_qual(ind.qual, is_del, ind_len, h)
+                } else {
+                    ind.qual
+                };
                 let alt_off = allele_tape.len() as u32;
                 allele_tape.extend_from_slice(ind.alt);
                 raw.push(TplVarObs {
@@ -279,7 +394,7 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                     ref_len: ind.ref_len as i32,
                     alt_off,
                     alt_len: ind.alt.len() as u32,
-                    qual: ind.qual,
+                    qual,
                     weight: ind.weight,
                     tpl_id,
                 });
@@ -317,9 +432,9 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
             let first = sc.raw[i];
             let first_alt = first.alt_slice(tape);
             let mut j = i + 1;
-            let mut w_by_q = [0.0f64; 61];
+            let mut w_by_q = [0.0f64; PHRED_BINS];
             let mut w_alt = f64::from(first.weight);
-            w_by_q[usize::from(first.qual.min(60))] += f64::from(first.weight);
+            w_by_q[usize::from(first.qual.min((PHRED_BINS - 1) as u8))] += f64::from(first.weight);
             while j < sc.raw.len()
                 && sc.raw[j].pos == first.pos
                 && sc.raw[j].ref_len == first.ref_len
@@ -327,7 +442,7 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
             {
                 let w = f64::from(sc.raw[j].weight);
                 w_alt += w;
-                w_by_q[usize::from(sc.raw[j].qual.min(60))] += w;
+                w_by_q[usize::from(sc.raw[j].qual.min((PHRED_BINS - 1) as u8))] += w;
                 j += 1;
             }
             let pos_u = (first.pos.max(0) as usize).min(t_len.saturating_sub(1));
@@ -340,13 +455,13 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
                 w_tot,
                 wq_tot,
                 is_sub,
-                cfg.mode,
-                cfg.prior,
+                params.mode,
+                params.prior,
                 default_qual,
             );
-            if w_alt + 1e-9 >= cfg.min_alt_count
-                && af + 1e-12 >= cfg.min_af
-                && f64::from(qual) + 1e-9 >= cfg.min_qual
+            if w_alt + 1e-9 >= params.min_alt_count
+                && af + 1e-12 >= params.min_af
+                && f64::from(qual) + 1e-9 >= params.min_qual
             {
                 cands.push(CandAllele {
                     pos: first.pos,
@@ -371,7 +486,7 @@ pub unsafe extern "C" fn bl_variants_from_alignments(
             &sc.templates,
             t_seq,
             tape,
-            &cfg,
+            &params,
             default_qual,
         )
     });

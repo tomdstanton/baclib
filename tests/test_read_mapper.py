@@ -19,7 +19,7 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder, Pseudoaligner, RandstrobeSeeder, SyncmerSeeder
 from baclib.seq.models import Seqs
-from baclib.seq.reads import PairOrientation, ReadChemistry, ReadMate, Reads
+from baclib.seq.reads.models import PairOrientation, ReadChemistry, ReadMate, Reads
 from baclib.seq.variants import Variants
 
 

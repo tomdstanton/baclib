@@ -19,7 +19,7 @@ from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import ColoredSeeds, MinimizerSeeder, Pseudoaligner, SeedColorer, Seeds
 from baclib.seq.kmers.sketches import ColoredSketches, FracMinHashSketcher, SketchColorer, Sketches
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
-from baclib.seq.reads import ReadChemistry, Reads
+from baclib.seq.reads.models import ReadChemistry, Reads
 
 
 def _mutate_dna(seq: bytes, rng: np.random.Generator, rate: float = 0.01) -> bytes:

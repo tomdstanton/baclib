@@ -26,7 +26,7 @@ from baclib.seq.annotated import AnnotatedSeq, AnnotatedSeqs
 from baclib.seq.assembly import Assemblies
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
 from baclib.seq.motifs import Motifs
-from baclib.seq.reads import Reads
+from baclib.seq.reads.models import Reads
 from baclib.seq.variants import Variant, Variants
 
 

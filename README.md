@@ -186,7 +186,7 @@ from baclib.io.auto import BioIO
 from baclib.seq.align.mapper import MapIndexer, ReadMapper
 from baclib.seq.assembly import Assembler, WalkSpeller
 from baclib.seq.models import Seqs
-from baclib.seq.reads import ReadTrimmer
+from baclib.seq.reads.qc import ReadTrimmer
 from baclib.seq.variants import Variants
 
 reads = BioIO.read_reads("sample_R1.fq.gz", r2="sample_R2.fq.gz")

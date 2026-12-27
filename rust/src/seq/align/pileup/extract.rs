@@ -42,6 +42,8 @@ pub struct BlAlnInputView {
     pub queries: BlSeqsView,
     pub quals_ptr: *const u8,
     pub quals_len: usize,
+    pub q_infos_ptr: *const u32,
+    pub q_infos_len: usize,
     pub targets: BlSeqsView,
     pub cigars: BlRaggedView,
     pub q_idx_ptr: *const u32,
@@ -148,7 +150,7 @@ pub(crate) fn extract_alignment_obs(
         q_ori_buf[..q_span].copy_from_slice(&q_seq[qs..qe]);
     }
 
-    let def_q = default_qual.clamp(1, 60);
+    let def_q = default_qual.clamp(1, 93);
     if let Some(qq) = q_quals
         && qe <= qq.len()
     {
@@ -448,7 +450,7 @@ impl<'a> ExtractedTemplate<'a> {
                     } else {
                         used_vec[j] = true;
                     }
-                    qual = o1.qual.saturating_add(o2.qual).min(60);
+                    qual = o1.qual.saturating_add(o2.qual).min(93);
                     weight = w1.max(w2);
                     is_rev = if o1.qual >= o2.qual {
                         o1.is_rev
@@ -488,12 +490,13 @@ impl<'a> ExtractedTemplate<'a> {
 }
 
 pub(crate) struct AlnTargetBuckets<'a> {
-    queries: BlSeqsView,
-    quals_all: Option<&'a [u8]>,
+    pub(crate) queries: BlSeqsView,
+    pub(crate) quals_all: Option<&'a [u8]>,
+    q_infos: Option<&'a [u32]>,
     ops: &'a [u32],
     c_offs: &'a [i32],
     c_lens: &'a [i32],
-    q_idx: &'a [u32],
+    pub(crate) q_idx: &'a [u32],
     q_starts: &'a [i32],
     q_ends: &'a [i32],
     q_strands: &'a [i8],
@@ -504,7 +507,7 @@ pub(crate) struct AlnTargetBuckets<'a> {
     weights: Option<&'a [f32]>,
     has_weights: bool,
     pub kmer_lut: &'a [u8; 256],
-    comp_lut: &'a [u8; 256],
+    pub(crate) comp_lut: &'a [u8; 256],
     n_syms: usize,
     cfg: AlnExtractCfg,
     tgt_ptr: Vec<usize>,
@@ -529,6 +532,10 @@ impl<'a> AlnTargetBuckets<'a> {
         let quals_all =
             (!aln.quals_ptr.is_null() && aln.quals_len == queries.seqs_len && aln.quals_len > 0)
                 .then(|| unsafe { slice_or_empty(aln.quals_ptr, aln.quals_len) });
+        let q_infos = (!aln.q_infos_ptr.is_null()
+            && aln.q_infos_len == queries.n_seqs
+            && aln.q_infos_len > 0)
+            .then(|| unsafe { slice_or_empty(aln.q_infos_ptr, aln.q_infos_len) });
         let ops = unsafe { cigars.data_slice::<u32>() };
         let c_offs = unsafe { cigars.offsets_slice() };
         let c_lens = unsafe { cigars.lengths_slice() };
@@ -582,6 +589,7 @@ impl<'a> AlnTargetBuckets<'a> {
         Self {
             queries,
             quals_all,
+            q_infos,
             ops,
             c_offs,
             c_lens,
@@ -607,6 +615,19 @@ impl<'a> AlnTargetBuckets<'a> {
     #[inline]
     pub(crate) fn target_has_alns(&self, ti: usize) -> bool {
         self.tgt_ptr[ti] < self.tgt_ptr[ti + 1]
+    }
+
+    #[inline]
+    pub(crate) fn query_chemistry(&self, aln_id: usize) -> usize {
+        let Some(infos) = self.q_infos else {
+            return 0;
+        };
+        let qi = self.q_idx[aln_id] as usize;
+        if qi < infos.len() {
+            ((infos[qi] >> 4) & 0xF) as usize
+        } else {
+            0
+        }
     }
 
     #[inline]

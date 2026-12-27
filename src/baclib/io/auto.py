@@ -92,7 +92,7 @@ from baclib.seq.annotated import AnnotatedSeq, AnnotatedSeqs
 from baclib.seq.assembly import Assemblies, Assembly
 from baclib.seq.models import Feature, Features, Seq, Seqs
 from baclib.seq.motifs import Motif, Motifs
-from baclib.seq.reads import Read, Reads
+from baclib.seq.reads.models import Read, Reads
 from baclib.seq.variants import Variant, Variants
 from baclib.struct import Batch, Struct, View
 from baclib.types import Types
@@ -1049,7 +1049,7 @@ class BioIO:
         limit: int | None = None,
         **kwargs: Any,
     ) -> Reads:
-        """Load sequencing reads into a [`Reads`][baclib.seq.reads.Reads] batch.
+        """Load sequencing reads into a [`Reads`][baclib.seq.reads.models.Reads] batch.
 
         Supports single-end and interleaved [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format),
         lockstep paired R1 + R2 FASTQ via `r2`, columnar `.bacz` (`BioFormat.BACZ`), and
@@ -1057,7 +1057,7 @@ class BioIO:
         [GenBank](https://www.ncbi.nlm.nih.gov/genbank/),
         [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md), or
         [GFA](https://gfa-spec.github.io/GFA-spec/) via
-        [`Reads.from_seqs`][baclib.seq.reads.Reads.from_seqs]. On FASTQ sources, all
+        [`Reads.from_seqs`][baclib.seq.reads.models.Reads.from_seqs]. On FASTQ sources, all
         `FastqReader` options (including `bloom`, `seeder`, `hasher`, `k`, `canonical`,
         `min_hits`, `pair_mode`, `chemistry`, `orientation`, `run_name`, `phred_offset`, and
         `interleaved`) are forwarded directly.
@@ -1073,7 +1073,7 @@ class BioIO:
                 formats) when promoting non-FASTQ inputs.
 
         Returns:
-            Contiguous [`Reads`][baclib.seq.reads.Reads] batch.
+            Contiguous [`Reads`][baclib.seq.reads.models.Reads] batch.
 
         Raises:
             ValueError: If `source` resolves to an unsupported format or `r2` is paired with a
@@ -1134,7 +1134,7 @@ class BioIO:
                 (for example `truncate_id`, `interleaved`, `phred_offset`, or `chunk_size`).
 
         Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] (or [`Reads`][baclib.seq.reads.Reads]
+            Contiguous [`Seqs`][baclib.seq.models.Seqs] (or [`Reads`][baclib.seq.reads.models.Reads]
             when reading FASTQ) batch.
 
         Raises:

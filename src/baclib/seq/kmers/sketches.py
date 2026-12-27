@@ -81,7 +81,7 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2, SeqHasherBase
 from baclib.seq.kmers.seeds import SeederBase
 from baclib.seq.models import Seqs
-from baclib.seq.reads import ReadInfo, Reads
+from baclib.seq.reads.models import ReadInfo, Reads
 from baclib.struct import RaggedBatch, View
 from baclib.types import Types
 
@@ -462,7 +462,7 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
     def __call__(self, *seqs: Seqs[Any], as_samples: bool = False) -> Sketches: ...
 
     def __call__(self, *seqs: Seqs[Any], as_samples: bool = False) -> Sketches:
-        r"""Sketch one [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads] batch or pool batches into sample sketches.
+        r"""Sketch one [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads] batch or pool batches into sample sketches.
 
         When called with a single batch and `as_samples=False`, respects `self.group_by`:
         `"record"` yields one sketch per sequence record, `"run"` yields one pooled sketch per
@@ -472,7 +472,7 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
 
         Args:
             *seqs: Zero, one, or more [`Seqs`][baclib.seq.models.Seqs] or
-                [`Reads`][baclib.seq.reads.Reads] batches to sketch.
+                [`Reads`][baclib.seq.reads.models.Reads] batches to sketch.
             as_samples: If `True`, pool all sequences inside a single passed batch into a 1-record
                 sample sketch regardless of `group_by`.
 

@@ -1193,8 +1193,6 @@ class HmmAligner(Tool[tuple[HmmProfiles, Seqs], HmmHits]):
         ```
     """
 
-    streamable: ClassVar[bool] = False
-
     max_evalue: float = 1e-3
     dom_evalue: float | None = None
     min_bit_score: float = 0.0

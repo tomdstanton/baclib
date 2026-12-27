@@ -622,10 +622,10 @@ class LocusBase:
         Delegates to `seqs.extract(...)`, handling reverse complementation on `Strand.REVERSE`,
         circular origin wrap-around when `end > len(parent)`, and
         [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) quality extraction when `seqs` is
-        a [`Reads`][baclib.seq.reads.Reads] batch.
+        a [`Reads`][baclib.seq.reads.models.Reads] batch.
 
         Args:
-            seqs: Parent [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads] batch.
+            seqs: Parent [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads] batch.
             new_ids: Optional byte identifiers for the extracted sub-sequences.
             alphabet: Optional complement-capable [`Alphabet`][baclib.seq.alphabet.Alphabet] override
                 (uses `Alphabet.DNA` when `None`).
@@ -633,7 +633,7 @@ class LocusBase:
                 0 when `len(seqs) <= 1`).
 
         Returns:
-            Extracted [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.Reads] batch
+            Extracted [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads] batch
             aligned 1-to-1 with `self`.
 
         Raises:

@@ -7,13 +7,13 @@ in a 4-line record layout (`@header`, sequence, `+`, ASCII quality).
 Encoding & streaming architecture:
     - **Phred quality encoding**: ASCII quality characters $c$ are decoded as
       $Q = \operatorname{ord}(c) - \text{offset}$ into Phred scores ($Q \in [0, 93]$)
-      stored in [`Reads`][baclib.seq.reads.Reads] (`phred_offset=33`; legacy offset 64 also
+      stored in [`Reads`][baclib.seq.reads.models.Reads] (`phred_offset=33`; legacy offset 64 also
       supported). On write, scores are re-encoded as $\min(Q + \text{offset}, 126)$.
     - **Unified single-end, interleaved, and paired-end (R1 + R2) loading**:
       [`FastqReader`][baclib.io.fastq.FastqReader] reads single-end files (`from_file`), interleaved
       paired-end files (`interleaved="auto"` by default via a non-destructive 64 KiB header peek, or
       explicit `interleaved=True`/`False`), and lockstep dual-file pairs (`from_paired(r1, r2)`),
-      stamping [`ReadInfo`][baclib.seq.reads.ReadInfo] metadata (`ReadMate`, `PairOrientation`,
+      stamping [`ReadInfo`][baclib.seq.reads.models.ReadInfo] metadata (`ReadMate`, `PairOrientation`,
       `ReadChemistry`, `IS_LONG`, `RUN_ID`, and adjacent `PAIR_TAG`), validating mate synchronization
       in [Rust](https://www.rust-lang.org/), and stripping trailing `/1` and `/2` suffixes when
       `truncate_id=True`.
@@ -38,7 +38,7 @@ Examples:
 
     ```python
     from baclib.io.fastq import FastqReader, FastqWriter
-    from baclib.seq.reads import Reads
+    from baclib.seq.reads.models import Reads
 
     reads = Reads.from_parts(
         [b"NC_000913_r1", b"NC_000913_r2"],
@@ -71,7 +71,7 @@ from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2, SeqHasherBase
 from baclib.seq.kmers.seeds import MinimizerSeeder, RandstrobeSeeder, SeederBase, SyncmerSeeder
 from baclib.seq.models import Seq, Seqs
-from baclib.seq.reads import PairOrientation, Read, ReadChemistry, ReadInfo, Reads
+from baclib.seq.reads.models import PairOrientation, Read, ReadChemistry, ReadInfo, Reads
 from baclib.types import Types
 
 
@@ -85,8 +85,8 @@ class _BaseFastqIO:
 class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
     r"""Streaming single-end, interleaved, and paired-end [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) reader with [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieving.
 
-    Parses standard 4-line FASTQ records into contiguous [`Reads`][baclib.seq.reads.Reads]
-    batches (or scalar [`Read`][baclib.seq.reads.Read] cursors) via Rust SIMD kernels,
+    Parses standard 4-line FASTQ records into contiguous [`Reads`][baclib.seq.reads.models.Reads]
+    batches (or scalar [`Read`][baclib.seq.reads.models.Read] cursors) via Rust SIMD kernels,
     falling back to a line-buffered parser for wrapped multi-line records.
 
     Use [`from_file`][baclib.io.fastq.FastqReader.from_file],
@@ -883,7 +883,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
     # One-Shot Byte Parsing & Chunked Streaming ------------------------------------------------------------------------
     @classmethod
     def parse_bytes(cls, raw: Buffer, *, limit: int | None = None, **kwargs: Any) -> Reads:
-        r"""Parse an in-memory [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) byte buffer into a contiguous [`Reads`][baclib.seq.reads.Reads] batch."""
+        r"""Parse an in-memory [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) byte buffer into a contiguous [`Reads`][baclib.seq.reads.models.Reads] batch."""
         with cls.from_bytes(raw, **kwargs) as reader:
             return reader.load(limit=limit)
 
@@ -1014,7 +1014,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         self._rem = rem
 
     def iter_batches(self, batch_size: int = 4096) -> Iterator[Reads]:
-        r"""Stream contiguous [`Reads`][baclib.seq.reads.Reads] batches of up to `batch_size` records (pair-aligned in paired mode)."""
+        r"""Stream contiguous [`Reads`][baclib.seq.reads.models.Reads] batches of up to `batch_size` records (pair-aligned in paired mode)."""
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
         target = ((int(batch_size) + 1) & ~1) if self.is_paired else int(batch_size)
@@ -1028,7 +1028,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                 yield batch[i]
 
     def load(self, limit: int | None = None, *, max_bases: int | None = None) -> Reads:
-        r"""Load reads from the stream into a contiguous [`Reads`][baclib.seq.reads.Reads] batch with optional `limit` and `max_bases` caps."""
+        r"""Load reads from the stream into a contiguous [`Reads`][baclib.seq.reads.models.Reads] batch with optional `limit` and `max_bases` caps."""
         if (limit is not None and limit <= 0) or (max_bases is not None and max_bases <= 0):
             return Reads.empty().replace(run_names=self._run_names)
         if max_bases is not None and int(max_bases) > self._MAX_BATCH_BASES:
@@ -1123,7 +1123,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
 class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
     r"""Parallel [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) 4-line stream writer and single/paired-file batch serializer.
 
-    Serializes both [`Reads`][baclib.seq.reads.Reads] (encoding per-base
+    Serializes both [`Reads`][baclib.seq.reads.models.Reads] (encoding per-base
     [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) scores as ASCII
     $\min(Q + \text{offset}, 126)$) and plain [`Seqs`][baclib.seq.models.Seqs] (synthesizing
     uniform quality lines using `default_qual`). Use
@@ -1224,7 +1224,7 @@ class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
         r"""Write intact paired mates of `reads` into synchronized R1 and R2 [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) outputs.
 
         Args:
-            reads: Input [`Reads`][baclib.seq.reads.Reads] batch containing paired (and optionally
+            reads: Input [`Reads`][baclib.seq.reads.models.Reads] batch containing paired (and optionally
                 unpaired or orphaned) records.
             r1_dest: Output destination for R1 mates.
             r2_dest: Output destination for R2 mates.

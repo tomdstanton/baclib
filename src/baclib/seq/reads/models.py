@@ -5,19 +5,20 @@ Microbial isolate and metagenomic samples frequently combine multiple
 (R1 and R2 across sequencing lanes), unpaired singleton survivors after quality filtering,
 mate-pair libraries (RF), and long-read runs (ONT Simplex/Duplex or PacBio HiFi). Rather than
 splitting pipelines across separate single-end and paired-end container types,
-[`Reads`][baclib.seq.reads.Reads] subclasses [`Seqs`][baclib.seq.models.Seqs] and packs per-read
-structural, platform, and run metadata into a 32-bit unsigned
-[`ReadInfo`][baclib.seq.reads.ReadInfo] word (`infos`, 4 bytes per read):
+[`Reads`][baclib.seq.reads.models.Reads] subclasses [`Seqs`][baclib.seq.models.Seqs] and packs
+per-read structural, platform, and run metadata into a 32-bit unsigned
+[`ReadInfo`][baclib.seq.reads.models.ReadInfo] word (`infos`, 4 bytes per read):
 
-- `ReadInfo.MATE` (bits 0-1): [`ReadMate`][baclib.seq.reads.ReadMate] template segment role.
-- `ReadInfo.ORIENTATION` (bits 2-3): [`PairOrientation`][baclib.seq.reads.PairOrientation]
+- `ReadInfo.MATE` (bits 0-1): [`ReadMate`][baclib.seq.reads.models.ReadMate] template segment role.
+- `ReadInfo.ORIENTATION` (bits 2-3): [`PairOrientation`][baclib.seq.reads.models.PairOrientation]
   library orientation (FR, RF, FF, or none).
-- `ReadInfo.CHEMISTRY` (bits 4-7): [`ReadChemistry`][baclib.seq.reads.ReadChemistry] platform
+- `ReadInfo.CHEMISTRY` (bits 4-7): [`ReadChemistry`][baclib.seq.reads.models.ReadChemistry] platform
   and chemistry class.
 - `ReadInfo.IS_LONG` (bit 8): explicit long-read flag (derived from `chemistry.is_long_default`
   when unspecified).
 - `ReadInfo.RUN_ID` (bits 9-15): 7-bit index (0 to 127) into the shared `run_names` table,
-  merged and remapped across multi-file runs by [`Reads.concat`][baclib.seq.reads.Reads.concat].
+  merged and remapped across multi-file runs by
+  [`Reads.concat`][baclib.seq.reads.models.Reads.concat].
 - `ReadInfo.PAIR_TAG` (bits 16-31): 0 for unpaired or orphaned reads, or a cycling non-zero
   16-bit tag (1 to 65535) shared by adjacent lockstep (R1, R2) mates. Contiguous slices preserve
   `PAIR_TAG` zero-copy for lossless `.bacz` row-group reunification, while non-contiguous slices
@@ -29,7 +30,8 @@ Examples:
     filter low-quality mates without breaking pairing integrity, and inspect template counts:
 
     ```python
-    from baclib.seq.reads import PairOrientation, ReadChemistry, ReadMate, Reads, ReadTrimmer
+    from baclib.seq.reads.models import PairOrientation, ReadChemistry, ReadMate, Reads
+    from baclib.seq.reads.qc import ReadTrimmer
 
     r1 = Reads.from_parts([b"frag0/1", b"frag1/1"], [b"ATGCGCTA", b"GCTAGCTA"], [b"IIIIIIII", b"IIIIIIII"], phred_offset=33)
     r2 = Reads.from_parts([b"frag0/2", b"frag1/2"], [b"TAGCGCAT", b"TAGCTAGC"], [b"IIIIIIII", b"########"], phred_offset=33)
@@ -49,7 +51,7 @@ Examples:
 from collections.abc import Iterable, Sequence
 from dataclasses import field
 from enum import IntEnum
-from typing import Any, ClassVar, Literal, Self
+from typing import Any, ClassVar, Self
 
 import numpy as np
 
@@ -57,7 +59,6 @@ from baclib._native.loader import Native
 from baclib._native.reads import NativeReads
 from baclib.bitfield import BitField, BitPacked
 from baclib.interval import Strand
-from baclib.pipeline import Tool
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seq, Seqs
 from baclib.struct import Column
@@ -66,7 +67,7 @@ from baclib.types import Types
 
 # Read Metadata Enums & Bit-Packed Word --------------------------------------------------------------------------------
 class ReadMate(IntEnum):
-    r"""Template segment role of a sequencing read inside [`ReadInfo`][baclib.seq.reads.ReadInfo].
+    r"""Template segment role of a sequencing read inside [`ReadInfo`][baclib.seq.reads.models.ReadInfo].
 
     Attributes:
         UNPAIRED: Single-end short read, long read, or unlinked single-molecule record.
@@ -80,7 +81,7 @@ class ReadMate(IntEnum):
 
 
 class PairOrientation(IntEnum):
-    r"""Expected library mate-pair strand orientation encoded in [`ReadInfo`][baclib.seq.reads.ReadInfo].
+    r"""Expected library mate-pair strand orientation encoded in [`ReadInfo`][baclib.seq.reads.models.ReadInfo].
 
     Attributes:
         NONE: Unpaired or single-molecule library without mate orientation constraints.
@@ -96,10 +97,11 @@ class PairOrientation(IntEnum):
 
 
 class ReadChemistry(IntEnum):
-    r"""Sequencing platform and chemistry class encoded in [`ReadInfo`][baclib.seq.reads.ReadInfo].
+    r"""Sequencing platform and chemistry class encoded in [`ReadInfo`][baclib.seq.reads.models.ReadInfo].
 
     Captures both read-length regime (short vs. long) and error-profile family (substitution-dominated
-    vs. homopolymer/indel-prone) for downstream seeders, pseudoaligners, and mappers.
+    vs. homopolymer/indel-prone) for downstream seeders, pseudoaligners, mappers, and
+    [`ErrorModel.for_chemistry`][baclib.seq.reads.error.ErrorModel.for_chemistry].
     """
 
     UNKNOWN = 0
@@ -125,14 +127,14 @@ class ReadChemistry(IntEnum):
 
 
 class ReadInfo(BitPacked, total_bits=32):
-    r"""32-bit bit-packed metadata word stored per read in [`Reads.infos`][baclib.seq.reads.Reads].
+    r"""32-bit bit-packed metadata word stored per read in [`Reads.infos`][baclib.seq.reads.models.Reads].
 
-    Synchronized with `rust/src/hash/colors/pseudoalign.rs` (4 bytes per read).
+    Synchronized with `rust/src/seq/reads.rs` and `rust/src/hash/colors/pseudoalign.rs` (4 bytes per read).
 
     Attributes:
-        MATE: 2-bit template mate role (bits 0-1, [`ReadMate`][baclib.seq.reads.ReadMate]).
-        ORIENTATION: 2-bit pair orientation (bits 2-3, [`PairOrientation`][baclib.seq.reads.PairOrientation]).
-        CHEMISTRY: 4-bit platform/chemistry code (bits 4-7, [`ReadChemistry`][baclib.seq.reads.ReadChemistry]).
+        MATE: 2-bit template mate role (bits 0-1, [`ReadMate`][baclib.seq.reads.models.ReadMate]).
+        ORIENTATION: 2-bit pair orientation (bits 2-3, [`PairOrientation`][baclib.seq.reads.models.PairOrientation]).
+        CHEMISTRY: 4-bit platform/chemistry code (bits 4-7, [`ReadChemistry`][baclib.seq.reads.models.ReadChemistry]).
         IS_LONG: 1-bit long-read regime flag (bit 8).
         RUN_ID: 7-bit source run index (bits 9-15, 0 to 127) into `Reads.run_names`.
         PAIR_TAG: 16-bit cycling non-zero template tag (bits 16-31, 1 to 65535) linking adjacent
@@ -149,17 +151,17 @@ class ReadInfo(BitPacked, total_bits=32):
 
     @property
     def mate(self) -> ReadMate:
-        r"""Template mate role as a [`ReadMate`][baclib.seq.reads.ReadMate]."""
+        r"""Template mate role as a [`ReadMate`][baclib.seq.reads.models.ReadMate]."""
         return ReadMate(ReadInfo.MATE.extract(self))
 
     @property
     def orientation(self) -> PairOrientation:
-        r"""Expected pair orientation as a [`PairOrientation`][baclib.seq.reads.PairOrientation]."""
+        r"""Expected pair orientation as a [`PairOrientation`][baclib.seq.reads.models.PairOrientation]."""
         return PairOrientation(ReadInfo.ORIENTATION.extract(self))
 
     @property
     def chemistry(self) -> ReadChemistry:
-        r"""Sequencing chemistry and platform as a [`ReadChemistry`][baclib.seq.reads.ReadChemistry]."""
+        r"""Sequencing chemistry and platform as a [`ReadChemistry`][baclib.seq.reads.models.ReadChemistry]."""
         return ReadChemistry(ReadInfo.CHEMISTRY.extract(self))
 
     @property
@@ -275,10 +277,10 @@ class ReadInfo(BitPacked, total_bits=32):
 
 # Read Cursor & Unified Reads Batch ------------------------------------------------------------------------------------
 class Read(Seq["Reads"]):
-    r"""Immutable zero-copy cursor over a single quality-scored read in a [`Reads`][baclib.seq.reads.Reads] batch.
+    r"""Immutable zero-copy cursor over a single quality-scored read in a [`Reads`][baclib.seq.reads.models.Reads] batch.
 
     Extends [`Seq`][baclib.seq.models.Seq] with a base-aligned `qual` property, the bit-packed
-    [`ReadInfo`][baclib.seq.reads.ReadInfo] word (`info`, exposing `mate`, `orientation`,
+    [`ReadInfo`][baclib.seq.reads.models.ReadInfo] word (`info`, exposing `mate`, `orientation`,
     `chemistry`, `is_long`, `run_id`, and `pair_tag`), `run_name`, and `is_paired`.
     """
 
@@ -361,9 +363,9 @@ class Reads(Seqs[Read]):
     Subclasses [`Seqs`][baclib.seq.models.Seqs] with a base-aligned flat `quals` tape storing
     numeric [Phred quality scores](https://en.wikipedia.org/wiki/Phred_quality_score)
     $Q_j \in [0, 93]$ ($Q_j = -10 \log_{10} P_{\mathrm{err}, j}$), a per-read 32-bit
-    [`ReadInfo`][baclib.seq.reads.ReadInfo] column (`infos`) encoding mate role, pair orientation,
-    sequencing chemistry, long/short regime, run ID, and adjacent mate linkage, and a shared
-    `run_names` table for multi-file provenance.
+    [`ReadInfo`][baclib.seq.reads.models.ReadInfo] column (`infos`) encoding mate role, pair
+    orientation, sequencing chemistry, long/short regime, run ID, and adjacent mate linkage, and a
+    shared `run_names` table for multi-file provenance.
 
     Because `Reads` subclasses `Seqs`, single-end, lockstep paired-end (R1, R2), orphan-filtered,
     and hybrid short/long sample batches pass through every `Tool[Seqs, ...]` in baclib (seeders,
@@ -374,7 +376,7 @@ class Reads(Seqs[Read]):
     Attributes:
         quals: Flat contiguous numeric Phred quality scores (0 to 93) aligned byte-for-byte with
             inherited `seqs` (`len(quals) == len(seqs)`).
-        infos: Per-read bit-packed [`ReadInfo`][baclib.seq.reads.ReadInfo] words
+        infos: Per-read bit-packed [`ReadInfo`][baclib.seq.reads.models.ReadInfo] words
             (`len(infos) == len(offsets)`).
         run_names: Shared table naming source runs 0 to $K - 1$ referenced by `ReadInfo.RUN_ID`.
         PHRED_ERR_LUT: Read-only 256-entry lookup table mapping numeric Phred scores to error
@@ -393,7 +395,8 @@ class Reads(Seqs[Read]):
 
         ```python
         import numpy as np
-        from baclib.seq.reads import Reads, ReadTrimmer
+        from baclib.seq.reads.models import Reads
+        from baclib.seq.reads.qc import ReadTrimmer
 
         reads = Reads.from_parts(
             [b"read_hq", b"read_lq"],
@@ -636,7 +639,6 @@ class Reads(Seqs[Read]):
         if n == 0:
             return cls.empty().replace(run_names=rn)
 
-        # Vectorized 2D uint8 mate ID validation and suffix stripping
         w1 = max(b1.ids.dtype.itemsize, 1)
         w2 = max(b2.ids.dtype.itemsize, 1)
         w = max(w1, w2)
@@ -700,7 +702,6 @@ class Reads(Seqs[Read]):
             out_mat = np.ascontiguousarray(out_mat[:, :out_w])
         id_arr = out_mat.view(f"|S{out_w}").reshape(2 * n)
 
-        # Single-allocation interleaved seqs and quals assembly
         out_lens = np.empty(2 * n, dtype=np.int32)
         out_lens[0::2] = b1.lengths
         out_lens[1::2] = b2.lengths
@@ -781,17 +782,17 @@ class Reads(Seqs[Read]):
     # Bit-Packed Metadata Properties & Selectors -----------------------------------------------------------------------
     @property
     def mates(self) -> Types.UInt8Array:
-        r"""Per-read [`ReadMate`][baclib.seq.reads.ReadMate] codes."""
+        r"""Per-read [`ReadMate`][baclib.seq.reads.models.ReadMate] codes."""
         return ReadInfo.MATE.extract_array(self.infos).astype(np.uint8)
 
     @property
     def orientations(self) -> Types.UInt8Array:
-        r"""Per-read [`PairOrientation`][baclib.seq.reads.PairOrientation] codes."""
+        r"""Per-read [`PairOrientation`][baclib.seq.reads.models.PairOrientation] codes."""
         return ReadInfo.ORIENTATION.extract_array(self.infos).astype(np.uint8)
 
     @property
     def chemistries(self) -> Types.UInt8Array:
-        r"""Per-read [`ReadChemistry`][baclib.seq.reads.ReadChemistry] codes."""
+        r"""Per-read [`ReadChemistry`][baclib.seq.reads.models.ReadChemistry] codes."""
         return ReadInfo.CHEMISTRY.extract_array(self.infos).astype(np.uint8)
 
     @property
@@ -1060,172 +1061,3 @@ class Reads(Seqs[Read]):
         return NativeReads.reads_qc_stats(
             self.quals, self.offsets, self.lengths, self.PHRED_ERR_LUT, want_means=False, want_ees=True
         )[1]
-
-
-# Streamable Read Quality Trimming & Filtering Tool --------------------------------------------------------------------
-class ReadTrimmer(Tool[Reads, Reads]):
-    r"""Fused [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) read quality trimmer and QC filter.
-
-    Performs per-read coordinate trimming and post-trim quality filtering in a single parallel
-    [Rayon](https://github.com/rayon-rs/rayon)/SIMD pass while preserving paired-end
-    [`ReadInfo`][baclib.seq.reads.ReadInfo] provenance (clearing `PAIR_TAG` on surviving orphans
-    when `keep_orphans=True`, or dropping both mates of incomplete pairs when
-    `keep_orphans=False`). When every read passes unchanged, returns the original
-    [`Reads`][baclib.seq.reads.Reads] batch zero-copy without allocating new buffers.
-
-    Per-read trimming stages execute in deterministic order:
-        1. Fixed hard crops (`crop_front`, `crop_tail`, `max_crop_length`).
-        2. 2-color dark-cycle 3' poly-G tail stripping (`poly_g_min_len > 0`).
-        3. Leading and trailing ambiguous N stripping (`trim_n=True`).
-        4. Quality coordinate trimming (`mode` using `"mott"`, `"window"`, `"tails"`, or `"none"`).
-        5. Post-trim length (`min_length`, `max_length`), mean
-           [Phred quality](https://en.wikipedia.org/wiki/Phred_quality_score) (`min_mean_qual`),
-           expected error (`max_expected_errors`), and internal N count (`max_n_count`) filtering.
-
-    Pipes via `|` into downstream read engines (`ReadTrimmer() | Assembler()` or
-    `ReadTrimmer() | mapper.bind_targets(index)`) and streams chunked
-    [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) inputs out-of-core via `.stream()` and
-    `.to_store()`.
-
-    Attributes:
-        mode: Quality trimming algorithm: `"mott"`
-            ([Kadane's maximum-subarray](https://en.wikipedia.org/wiki/Maximum_subarray_problem)
-            error-limit trimming), `"window"` (sliding-window 5'/3' cutting), `"tails"` (per-base
-            end stripping), or `"none"` (skip quality coordinate trimming).
-        trim_qual: Phred quality cutoff for quality trimming (0.0 disables quality coordinate
-            trimming).
-        window_size: Sliding window width in base pairs for `mode="window"`.
-        cut_front: Whether to trim the 5' end in `"window"` and `"tails"` modes.
-        cut_tail: Whether to trim the 3' end in `"window"` and `"tails"` modes.
-        crop_front: Fixed number of 5' bases removed before quality trimming.
-        crop_tail: Fixed number of 3' bases removed before quality trimming.
-        max_crop_length: Hard cap on read length after front/tail cropping (`None` disables).
-        trim_n: If `True`, strip leading and trailing N bases prior to quality trimming.
-        poly_g_min_len: Minimum 3' poly-G tail length (0 disables; e.g., 10 for 2-color
-            Illumina/Element dark-cycle tails).
-        min_length: Minimum surviving trimmed length in base pairs ($\ge 1$).
-        max_length: Maximum surviving trimmed length (`None` disables).
-        min_mean_qual: Minimum post-trim arithmetic mean Phred quality.
-        max_expected_errors: Maximum post-trim expected error sum (`None` disables).
-        max_n_count: Maximum internal N base count after trimming (`None` disables).
-        keep_orphans: If `True`, a passing mate whose partner fails QC survives as an unpaired
-            singleton with `PAIR_TAG` cleared; if `False`, both mates are dropped.
-
-    Examples:
-        Trim low-quality 3' tails and 2-color poly-G artifacts while filtering short fragments:
-
-        ```python
-        from baclib.seq.reads import Reads, ReadTrimmer
-
-        reads = Reads.from_parts(
-            [b"r_clean", b"r_poly_g", b"r_poor"],
-            [b"ACGTACGTACGT", b"ACGTACGTACGTGGGGGGGGGG", b"ACGTACGTACGT"],
-            [b"IIIIIIIIIIII", b"IIIIIIIIIIIIIIIIIIIIII", b"############"],
-            phred_offset=33,
-        )
-        trimmer = ReadTrimmer(mode="mott", trim_qual=20.0, poly_g_min_len=10, min_length=8)
-        out = trimmer(reads)
-        assert len(out) == 2
-        assert bytes(out[0].seq) == b"ACGTACGTACGT"
-        assert bytes(out[1].seq) == b"ACGTACGTACGT"
-        ```
-    """
-
-    type Mode = Literal["mott", "window", "tails", "none"]
-    _MODE_CODES: ClassVar[dict[str, int]] = {"none": 0, "mott": 1, "window": 2, "tails": 3}
-    streamable: ClassVar[bool] = True
-
-    mode: ReadTrimmer.Mode = "mott"
-    trim_qual: float = 20.0
-    window_size: int = 4
-    cut_front: bool = True
-    cut_tail: bool = True
-    crop_front: int = 0
-    crop_tail: int = 0
-    max_crop_length: int | None = None
-    trim_n: bool = True
-    poly_g_min_len: int = 0
-    min_length: int = 1
-    max_length: int | None = None
-    min_mean_qual: float = 0.0
-    max_expected_errors: float | None = None
-    max_n_count: int | None = None
-    keep_orphans: bool = True
-
-    def __post_init__(self) -> None:
-        if self.mode not in self._MODE_CODES:
-            raise ValueError(f"Unsupported ReadTrimmer mode={self.mode!r}; expected one of {tuple(self._MODE_CODES)}.")
-        if float(self.trim_qual) < 0.0 or not np.isfinite(float(self.trim_qual)):
-            raise ValueError(f"ReadTrimmer trim_qual must be finite and >= 0.0, got {self.trim_qual}.")
-        if int(self.window_size) < 1:
-            raise ValueError(f"ReadTrimmer window_size must be >= 1, got {self.window_size}.")
-        if int(self.crop_front) < 0 or int(self.crop_tail) < 0:
-            raise ValueError("ReadTrimmer crop_front and crop_tail must be >= 0.")
-        if self.max_crop_length is not None and int(self.max_crop_length) < 1:
-            raise ValueError(f"ReadTrimmer max_crop_length must be >= 1, got {self.max_crop_length}.")
-        if int(self.poly_g_min_len) < 0:
-            raise ValueError(f"ReadTrimmer poly_g_min_len must be >= 0, got {self.poly_g_min_len}.")
-        if int(self.min_length) < 1:
-            raise ValueError(f"ReadTrimmer min_length must be >= 1, got {self.min_length}.")
-        if self.max_length is not None and int(self.max_length) < int(self.min_length):
-            raise ValueError(f"ReadTrimmer max_length ({self.max_length}) must be >= min_length ({self.min_length}).")
-        if float(self.min_mean_qual) < 0.0 or not np.isfinite(float(self.min_mean_qual)):
-            raise ValueError(f"ReadTrimmer min_mean_qual must be finite and >= 0.0, got {self.min_mean_qual}.")
-        if self.max_expected_errors is not None and (
-            float(self.max_expected_errors) < 0.0 or not np.isfinite(float(self.max_expected_errors))
-        ):
-            raise ValueError(
-                f"ReadTrimmer max_expected_errors must be finite and >= 0.0, got {self.max_expected_errors}."
-            )
-        if self.max_n_count is not None and int(self.max_n_count) < 0:
-            raise ValueError(f"ReadTrimmer max_n_count must be >= 0, got {self.max_n_count}.")
-        super().__post_init__()
-
-    def __call__(self, reads: Reads, /) -> Reads:
-        r"""Trim and filter `reads` in a single parallel [Rust](https://www.rust-lang.org/) pass.
-
-        Args:
-            reads: Input quality-scored [`Reads`][baclib.seq.reads.Reads] batch.
-
-        Returns:
-            Trimmed and QC-filtered [`Reads`][baclib.seq.reads.Reads] batch preserving `run_names`
-            and synchronized `ReadInfo` pairing metadata (returning `reads` zero-copy when every
-            read passes unmodified).
-        """
-        if len(reads) == 0:
-            return reads
-        status, n_kept, kept_idx, out_seqs, out_quals, out_offs, out_lens = NativeReads.reads_trim(
-            reads,
-            Reads.PHRED_ERR_LUT,
-            mode_code=self._MODE_CODES[self.mode],
-            trim_qual=float(self.trim_qual),
-            window_size=int(self.window_size),
-            cut_front=bool(self.cut_front),
-            cut_tail=bool(self.cut_tail),
-            crop_front=int(self.crop_front),
-            crop_tail=int(self.crop_tail),
-            max_crop_length=0 if self.max_crop_length is None else int(self.max_crop_length),
-            trim_n=bool(self.trim_n),
-            poly_g_min_len=int(self.poly_g_min_len),
-            min_length=int(self.min_length),
-            max_length=0 if self.max_length is None else int(self.max_length),
-            min_mean_qual=float(self.min_mean_qual),
-            max_ee=-1.0 if self.max_expected_errors is None else float(self.max_expected_errors),
-            max_n_count=-1 if self.max_n_count is None else int(self.max_n_count),
-            keep_orphans=bool(self.keep_orphans),
-        )
-        if status == 1:
-            return reads
-        if n_kept == 0:
-            return reads._empty_preserving_shared()
-        out_ids = reads.ids[kept_idx]
-        out_infos = ReadInfo.clear_orphaned_pair_tags(reads.infos, kept_idx)
-        return Reads(
-            ids=out_ids,
-            seqs=out_seqs,
-            offsets=out_offs,
-            lengths=out_lens,
-            quals=out_quals,
-            infos=out_infos,
-            run_names=reads.run_names,
-        )
