@@ -6,7 +6,7 @@ author: Tom Stanton
 icon: lucide/scissors
 ---
 
-# baclib: The Sharp Bits
+# 🔪 baclib: The Sharp Bits 🔪
 
 If you have read [JAX: The Sharp Bits](https://docs.jax.dev/en/latest/notebooks/Common_Gotchas_in_JAX.html), you already know the spirit of this page. baclib is designed to feel like plain Python at the surface, yet a few familiar habits from [Biopython](https://biopython.org/) or everyday Python will bite you if you expect sequences to behave like mutable strings inside Python lists.
 
@@ -35,7 +35,7 @@ first.translate()
 
 Run computations on the whole [`Batch`][baclib.struct.Batch] (or filter it with a boolean mask first), and only index into a `View` when you want to inspect one row. If you genuinely need to transform a single record, take a 1-element zero-copy slice `seqs[0:1]` so you stay in batch land:
 
-=== "Biopython / Python Loop"
+=== ":lucide-worm: Biopython / Python Loop"
 
     ```python
     from Bio import SeqIO
@@ -47,7 +47,7 @@ Run computations on the whole [`Batch`][baclib.struct.Batch] (or filter it with 
             proteins.append(rec.seq.translate(table=11))
     ```
 
-=== "baclib"
+=== ":lucide-germ: baclib"
 
     ```python exec="on" source="material-block" session="sharp-bits"
     from baclib.seq.models import Seqs
@@ -104,7 +104,7 @@ Why does `seqs["dnaA"]` refuse to coerce `"dnaA"` automatically? Because in Pyth
 
 Keep keys as `bytes` (`b"dnaA"`), keep sequence math in `uint8` (or compact alphabet codes via [`Alphabet.DNA.kmer_lut`][baclib.seq.alphabet.Alphabet]), and decode to `str` only at the edge when printing or formatting human-readable output:
 
-=== "Biopython / str"
+=== ":lucide-worm: Biopython / str"
 
     ```python
     by_id = {rec.id: rec for rec in records}
@@ -113,7 +113,7 @@ Keep keys as `bytes` (`b"dnaA"`), keep sequence math in `uint8` (or compact alph
     print(dna_a.id, str(dna_a.seq))
     ```
 
-=== "baclib"
+=== ":lucide-germ: baclib"
 
     ```python exec="on" source="material-block" session="sharp-bits"
     import numpy as np
@@ -314,7 +314,7 @@ Two traps show up here:
 
 Join child columns back to parents with NumPy fancy indexing or `np.bincount`, and always stream multi-chunk inputs through [`Tool.stream`][baclib.pipeline.Tool.stream] (or `Tool.to_store`) so baclib shifts parent index columns by the cumulative record offset automatically:
 
-=== "Biopython Nested Loop"
+=== ":lucide-worm: Biopython Nested Loop"
 
     ```python
     gene_counts = []
@@ -325,7 +325,7 @@ Join child columns back to parents with NumPy fancy indexing or `np.bincount`, a
             nt = g.extract(contig.seq)
     ```
 
-=== "baclib Column Join"
+=== ":lucide-germ: baclib Column Join"
 
     ```python exec="on" source="material-block" session="sharp-bits"
     import numpy as np
