@@ -76,6 +76,9 @@ def test_singletons_bacz_roundtrip_rna_and_validation(tmp_path: Path) -> None:
         assert em.sub_spectrum.shape == (4, 4) and em.homopolymer_scale.shape == (32,)
         assert em.pos_qual_mean.shape == (32,) and em.phred_err_lut.shape == (256,)
     assert ErrorModel.PHRED.is_neutral and not ErrorModel.ILLUMINA.is_neutral
+    assert ErrorModel.ONT.n_regimes == 3 and ErrorModel.PACBIO_CLR.n_regimes == 3
+    assert ErrorModel.ONT_DUPLEX.n_regimes == 2 and ErrorModel.PACBIO_HIFI.n_regimes == 2
+    assert ErrorModel.ILLUMINA.n_regimes == 1 and ErrorModel.PHRED.n_regimes == 1
     assert ErrorModel.ONT.homopolymer_scale[8] > ErrorModel.ILLUMINA.homopolymer_scale[8]
     assert ErrorModel.ELEMENT.total_error_rate < ErrorModel.ILLUMINA.total_error_rate < ErrorModel.ONT.total_error_rate
 
@@ -96,6 +99,13 @@ def test_singletons_bacz_roundtrip_rna_and_validation(tmp_path: Path) -> None:
         ErrorModel(sub_spectrum=np.ones((4, 4), dtype=np.float32) * 0.25)
     with pytest.raises(ValueError, match="homopolymer_scale"):
         ErrorModel(homopolymer_scale=np.ones(16, dtype=np.float32))
+    with pytest.raises(ValueError, match="regime_transitions"):
+        ErrorModel(regime_transitions=np.array([[0.5, 0.1], [0.2, 0.8]], dtype=np.float32))
+    with pytest.raises(ValueError, match="regime_params"):
+        ErrorModel(
+            regime_transitions=np.eye(2, dtype=np.float32),
+            regime_params=np.array([[0.0, 1.0, 1.0, 1.0], [-5.0, 0.0, 1.0, 1.0]], dtype=np.float32),
+        )
 
 
 def test_analytical_scoring_seed_survival_and_trimmer_lut() -> None:
@@ -253,3 +263,54 @@ def test_homopolymer_and_hybrid_chemistry_variant_calling_and_polisher() -> None
     polished = Polisher(rounds=2, error_model="auto")(sim_reads, draft)
     assert bytes(polished[0].seq) == truth
     assert isinstance(Interval(0, 10, Strand.FORWARD), Interval)
+
+
+def test_markov_regime_empirical_fitting_and_autocorrelation() -> None:
+    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, rng=111)
+    tr = np.array([[0.99, 0.01], [0.04, 0.96]], dtype=np.float32)
+    pa = np.array([[2.0, 1.0, 1.0, 1.0], [-10.0, 1.0, 1.5, 1.5]], dtype=np.float32)
+    two_reg = ErrorModel.from_rates(
+        chemistry=ReadChemistry.ONT,
+        sub_rate=0.005,
+        ins_rate=0.003,
+        del_rate=0.003,
+        qual_5p=26.0,
+        qual_mid=26.0,
+        qual_3p=26.0,
+        qual_std=1.5,
+        regime_transitions=tr,
+        regime_params=pa,
+    )
+    reads, truth = ReadSimulator(
+        error_model=two_reg,
+        n_fragments=80,
+        read_length=1500,
+        length_std=0.0,
+        seed=73,
+    ).with_truth(ref)
+    assert len(reads) == 80 and len(truth) == 80
+
+    # Within-read demeaned lag-1 Phred autocorrelation is high under sticky 2-state regimes.
+    ac_vals = []
+    for r in reads:
+        qf = r.qual.astype(np.float64)
+        qf = qf - qf.mean()
+        denom = float(np.dot(qf, qf))
+        if denom > 1e-6:
+            ac_vals.append(float(np.dot(qf[:-1], qf[1:]) / denom))
+    assert float(np.mean(ac_vals)) > 0.5
+
+    fitted = ErrorModel.from_alignments(
+        reads,
+        ref,
+        truth,
+        base_model=ErrorModel.PHRED,
+        n_regimes=2,
+        min_mapq=0,
+        min_fident=0.5,
+        prior_weight=5.0,
+    )
+    assert fitted.n_regimes == 2
+    assert float(fitted.regime_transitions[0, 0]) > 0.90
+    assert float(fitted.regime_transitions[1, 1]) > 0.75
+    assert float(fitted.regime_params[0, 0]) > float(fitted.regime_params[1, 0]) + 5.0

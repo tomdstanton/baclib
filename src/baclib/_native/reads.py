@@ -24,6 +24,9 @@ class BlErrorModelView(ctypes.Structure):
         ("phred_err_lut_ptr", ctypes.c_void_p),
         ("n_syms", ctypes.c_size_t),
         ("is_neutral", ctypes.c_uint8),
+        ("regime_trans_ptr", ctypes.c_void_p),
+        ("regime_params_ptr", ctypes.c_void_p),
+        ("n_regimes", ctypes.c_size_t),
     )
 
 
@@ -42,6 +45,15 @@ class BlReadSimCfg(ctypes.Structure):
         ("orientation", ctypes.c_uint8),
         ("is_long", ctypes.c_uint8),
         ("run_id", ctypes.c_uint8),
+        ("chimera_rate", ctypes.c_double),
+        ("junk_rate", ctypes.c_double),
+        ("adapter_5p_ptr", ctypes.c_void_p),
+        ("adapter_5p_len", ctypes.c_size_t),
+        ("adapter_3p_ptr", ctypes.c_void_p),
+        ("adapter_3p_len", ctypes.c_size_t),
+        ("tpl_cdf_ptr", ctypes.c_void_p),
+        ("length_dist", ctypes.c_uint8),
+        ("want_truth", ctypes.c_uint8),
     )
 
 
@@ -57,6 +69,10 @@ class BlReadSimResult(ctypes.Structure):
         ("offsets", BlBuf),
         ("lengths", BlBuf),
         ("infos", BlBuf),
+        ("n_alns", ctypes.c_size_t),
+        ("truth_rows", BlBuf),
+        ("cigar_ops", BlBuf),
+        ("cigar_lengths", BlBuf),
     )
 
 
@@ -289,6 +305,8 @@ class NativeReads:
         qm_c = np.ascontiguousarray(model.pos_qual_mean, dtype=np.float32)
         qs_c = np.ascontiguousarray(model.pos_qual_std, dtype=np.float32)
         lut_c = np.ascontiguousarray(model.phred_err_lut, dtype=np.float64)
+        rt_c = np.ascontiguousarray(model.regime_transitions, dtype=np.float32)
+        rp_c = np.ascontiguousarray(model.regime_params, dtype=np.float32)
         view = BlErrorModelView(
             sub_rate=float(model.sub_rate),
             ins_rate=float(model.ins_rate),
@@ -301,8 +319,11 @@ class NativeReads:
             phred_err_lut_ptr=Native.ptr(lut_c) if lut_c.size > 0 else 0,
             n_syms=len(model.alphabet.symbols),
             is_neutral=int(bool(model.is_neutral)),
+            regime_trans_ptr=Native.ptr(rt_c) if rt_c.size > 0 else 0,
+            regime_params_ptr=Native.ptr(rp_c) if rp_c.size > 0 else 0,
+            n_regimes=int(rt_c.shape[0]) if rt_c.ndim == 2 else 1,
         )
-        return view, (sub_c, hp_c, qm_c, qs_c, lut_c)
+        return view, (sub_c, hp_c, qm_c, qs_c, lut_c, rt_c, rp_c)
 
     @classmethod
     def reads_simulate(
@@ -323,6 +344,13 @@ class NativeReads:
         orientation: int,
         is_long: bool,
         run_id: int = 0,
+        chimera_rate: float = 0.0,
+        junk_rate: float = 0.0,
+        adapter_5p: bytes = b"",
+        adapter_3p: bytes = b"",
+        tpl_cdf: Types.Float64Array | None = None,
+        length_dist: int = 0,
+        want_truth: bool = False,
     ) -> tuple[
         Types.BytesArray,
         Types.UInt8Array,
@@ -330,6 +358,7 @@ class NativeReads:
         Types.Int32Array,
         Types.Int32Array,
         Types.UInt32Array,
+        tuple[Types.Int32Array[int, int], Types.UInt32Array, Types.Int32Array] | None,
     ]:
         em_view, _em_keep = cls._pack_error_model(model)
         alph = model.alphabet
@@ -340,6 +369,9 @@ class NativeReads:
         ids_u8 = ids_c.view(np.uint8) if id_stride > 0 else Types.EMPTY_U8
         has_comp = alph.supports_canonical and len(alph.complement_lut) >= 256
         comp_lut = alph.complement_lut if has_comp else Types.EMPTY_U8
+        ad5_c = np.frombuffer(adapter_5p, dtype=np.uint8) if adapter_5p else Types.EMPTY_U8
+        ad3_c = np.frombuffer(adapter_3p, dtype=np.uint8) if adapter_3p else Types.EMPTY_U8
+        cdf_c = np.ascontiguousarray(tpl_cdf, dtype=np.float64) if tpl_cdf is not None else Types.EMPTY_F64
 
         cfg = BlReadSimCfg(
             seed=int(seed) & 0xFFFFFFFFFFFFFFFF,
@@ -353,6 +385,15 @@ class NativeReads:
             orientation=int(orientation) & 0x3,
             is_long=int(bool(is_long)),
             run_id=int(run_id) & 0x7F,
+            chimera_rate=float(chimera_rate),
+            junk_rate=float(junk_rate),
+            adapter_5p_ptr=Native.ptr(ad5_c) if len(ad5_c) > 0 else 0,
+            adapter_5p_len=len(ad5_c),
+            adapter_3p_ptr=Native.ptr(ad3_c) if len(ad3_c) > 0 else 0,
+            adapter_3p_len=len(ad3_c),
+            tpl_cdf_ptr=Native.ptr(cdf_c) if len(cdf_c) > 0 else 0,
+            length_dist=int(length_dist) & 0xFF,
+            want_truth=int(bool(want_truth)),
         )
         res = BlReadSimResult()
         cls._lib().bl_reads_simulate(
@@ -378,6 +419,15 @@ class NativeReads:
             out_ids.flags.writeable = False
         else:
             out_ids = Types.EMPTY_BYTES
+        truth = (
+            (
+                t(res.truth_rows, np.int32).reshape(-1, 10),
+                t(res.cigar_ops, np.uint32),
+                t(res.cigar_lengths, np.int32),
+            )
+            if want_truth
+            else None
+        )
         return (
             out_ids,
             t(res.seqs, np.uint8),
@@ -385,4 +435,5 @@ class NativeReads:
             t(res.offsets, np.int32),
             t(res.lengths, np.int32),
             t(res.infos, np.uint32),
+            truth,
         )

@@ -1,11 +1,18 @@
 """Tests for ReadSimulator across short, paired, long, circular, weighted, and RNA regimes."""
 
+from typing import Any, cast
+
 import numpy as np
 import pytest
 
+from baclib.interval import Strand
+from baclib.io.auto import BioIO
+from baclib.io.paf import PafReader
 from baclib.seq.align.mapper import MapIndexer, ReadMapper
+from baclib.seq.align.pileup import Pileups
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.annotated import AnnotatedSeqs
+from baclib.seq.assembly import Assemblies
 from baclib.seq.kmers.seeds import MinimizerSeeder
 from baclib.seq.models import Seqs
 from baclib.seq.reads.error import ErrorModel
@@ -138,3 +145,122 @@ def test_simulator_validation_and_empty_inputs() -> None:
         ReadSimulator(coverage=10.0)(ref, weights=[1.0])
     with pytest.raises(ValueError, match="circular"):
         ReadSimulator(coverage=10.0)(ref, circular=[True])
+    with pytest.raises(ValueError, match="length_dist"):
+        ReadSimulator(length_dist=cast(Any, "pareto"))
+    with pytest.raises(ValueError, match="chimera_rate"):
+        ReadSimulator(chimera_rate=1.0)
+    with pytest.raises(ValueError, match="junk_rate"):
+        ReadSimulator(junk_rate=-0.1)
+
+
+def test_assemblies_gfa_topology_and_copy_number_weights() -> None:
+    chr_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, rng=501)[0].seq.tobytes()
+    pls_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=502)[0].seq.tobytes()
+    junction_20 = pls_seq[-10:] + pls_seq[:10]
+    junction_rc = Seqs.from_parts([b"j"], [junction_20]).reverse_complement()[0].seq.tobytes()
+
+    asm = Assemblies.from_parts(
+        Seqs.from_parts([b"chr1", b"pls1"], [chr_seq, pls_seq]),
+        depths=np.array([1.0, 10.0], dtype=np.float32),
+        sources=np.array([1], dtype=np.int32),
+        targets=np.array([1], dtype=np.int32),
+    )
+    gfa_bytes = BioIO.to_bytes(asm, fmt="gfa")
+    loaded_asm = BioIO.read(gfa_bytes, Assemblies)
+    loaded_ann = BioIO.read_annotated(gfa_bytes)
+    assert loaded_asm.is_circular_nodes.tolist() == [False, True]
+    assert np.allclose(loaded_asm.depths, [1.0, 10.0])
+    assert loaded_ann.circular.tolist() == [False, True]
+
+    perfect = ErrorModel.from_rates(sub_rate=0.0, ins_rate=0.0, del_rate=0.0, qual_std=0.0)
+    reads = ReadSimulator(
+        error_model=perfect,
+        n_fragments=300,
+        read_length=120,
+        orientation=PairOrientation.NONE,
+        seed=31,
+    )(loaded_asm)
+    n_chr = sum(1 for rid in reads.ids.tolist() if rid.startswith(b"chr1:"))
+    n_pls = sum(1 for rid in reads.ids.tolist() if rid.startswith(b"pls1:"))
+    n_junc = sum(1 for r in reads if (junction_20 in bytes(r.seq) or junction_rc in bytes(r.seq)))
+    assert n_chr + n_pls == 300 and n_pls > n_chr and n_junc >= 10
+
+
+def test_gamma_vs_lognormal_artifacts_adapters_and_with_truth() -> None:
+    long_ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=20_000, rng=601)
+    for dist in ("gamma", "lognormal"):
+        r = ReadSimulator(
+            error_model=ErrorModel.ONT,
+            n_fragments=40,
+            read_length=3000,
+            length_std=1200.0,
+            length_dist=dist,
+            seed=19,
+        )(long_ref)
+        assert len(r) == 40 and float(r.lengths.std()) > 300.0
+
+    # Short-read paired 3' adapter read-through when insert < read_length.
+    ad5, ad3 = b"ACGTACGTACGTACGTACGTACGTACGTAC", b"TGCATGCATGCATGCATGCATGCATGCATG"
+    ad5_rc = Seqs.from_parts([b"a"], [ad5]).reverse_complement()[0].seq.tobytes()
+    perfect = ErrorModel.from_rates(sub_rate=0.0, ins_rate=0.0, del_rate=0.0, qual_std=0.0)
+    pe_reads, pe_truth = ReadSimulator(
+        error_model=perfect,
+        n_fragments=10,
+        read_length=100,
+        insert_mean=70.0,
+        insert_std=0.0,
+        adapters=(ad5, ad3),
+        seed=22,
+    ).with_truth(long_ref)
+    assert len(pe_reads) == 20 and len(pe_truth) == 20
+    assert all(len(r) == 100 for r in pe_reads)
+    assert all(
+        int(qs) == 0 and int(qe) == 70
+        for qs, qe in zip(pe_truth.query_intervals.starts, pe_truth.query_intervals.ends, strict=True)
+    )
+    assert all(bytes(r.seq).endswith(ad3) or bytes(r.seq).endswith(ad5_rc) for r in pe_reads)
+
+    # End-to-end with_truth across circular plasmid wraps, chimeras, junk reads, and 5'/3' adapters.
+    chr_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, rng=602)[0].seq.tobytes()
+    pls_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=603)[0].seq.tobytes()
+    ann = AnnotatedSeqs.from_parts(Seqs.from_parts([b"chr1", b"pls1"], [chr_seq, pls_seq]), circular=[False, True])
+    sim = ReadSimulator(
+        error_model=ErrorModel.ONT,
+        n_fragments=80,
+        read_length=900,
+        length_std=0.0,
+        chimera_rate=0.25,
+        junk_rate=0.15,
+        adapters=(b"ACACACACAC", b"TGTGTGTGTG"),
+        seed=88,
+    )
+    reads_only = sim(ann)
+    reads, truth = sim.with_truth(ann)
+    assert reads == reads_only and len(reads) == 80 and len(truth) > 0
+
+    counts = np.bincount(truth.query_indices, minlength=len(reads))
+    assert int(np.sum(counts == 0)) >= 3  # junk reads emit 0 alignments
+    assert int(np.sum(counts >= 2)) >= 8  # circular plasmid wraps & chimeras emit >= 2 rows
+    assert set(int(s) for s in truth.query_intervals.strands.tolist()) == {int(Strand.FORWARD), int(Strand.REVERSE)}
+
+    q_lens = reads.lengths[truth.query_indices]
+    t_lens = ann.seqs.lengths[truth.target_indices]
+    assert bool(np.all((truth.query_intervals.starts >= 0) & (truth.query_intervals.ends <= q_lens)))
+    assert bool(np.all((truth.target_intervals.starts >= 0) & (truth.target_intervals.ends <= t_lens)))
+    assert np.array_equal(truth.cigars.query_lengths, truth.query_intervals.ends - truth.query_intervals.starts)
+    assert np.array_equal(truth.cigars.target_lengths, truth.target_intervals.ends - truth.target_intervals.starts)
+
+    paf_roundtrip = PafReader.parse_bytes(BioIO.to_bytes(truth, fmt="paf"))
+    assert len(paf_roundtrip) == len(truth)
+    pileups = Pileups.from_alignments(
+        reads,
+        ann.seqs,
+        truth.cigars,
+        truth.query_intervals,
+        truth.target_intervals,
+        query_indices=truth.query_indices,
+        target_indices=truth.target_indices,
+    )
+    assert float(pileups.depths.mean()) > 1.0
+    fitted = ErrorModel.from_alignments(reads, ann.seqs, truth, min_mapq=0, min_fident=0.5)
+    assert fitted.n_regimes == 3

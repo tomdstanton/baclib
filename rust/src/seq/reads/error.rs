@@ -6,10 +6,12 @@ use crate::seq::align::pileup::extract::{
 };
 use crate::soa::buf::slice_or_empty;
 use crate::soa::pool::parallel_map_init;
+use wide::f64x4;
 
 pub(crate) const HP_LUT_LEN: usize = 32;
 pub(crate) const POS_BINS: usize = 32;
 pub(crate) const PHRED_FIT_BINS: usize = 94;
+pub(crate) const MAX_REGIMES: usize = 4;
 
 /// Borrowed C-ABI view of an `ErrorModel` passed into simulation and variant-calling kernels.
 #[repr(C)]
@@ -26,6 +28,9 @@ pub struct BlErrorModelView {
     pub phred_err_lut_ptr: *const f64,
     pub n_syms: usize,
     pub is_neutral: u8,
+    pub regime_trans_ptr: *const f32,
+    pub regime_params_ptr: *const f32,
+    pub n_regimes: usize,
 }
 
 /// Safe Rust borrowed slice representation of [`BlErrorModelView`] (Sync across Rayon workers).
@@ -42,15 +47,22 @@ pub(crate) struct ErrorModelRef<'a> {
     pub phred_err_lut: &'a [f64],
     pub n_syms: usize,
     pub is_neutral: bool,
+    pub regime_trans: &'a [f32],
+    pub regime_params: &'a [f32],
+    pub n_regimes: usize,
 }
 
 impl<'a> ErrorModelRef<'a> {
     /// Convert a raw [`BlErrorModelView`] into a borrowed slice-backed view.
     ///
     /// # Safety
-    /// Non-null pointers inside `v` must stay valid for `'a` with lengths `n_syms^2`, 32, 32, 32, 256.
+    /// Non-null pointers inside `v` must stay valid for `'a` with lengths `n_syms^2`, 32, 32, 32, 256, `S^2`, `4S`.
     pub(crate) unsafe fn from_raw(v: &BlErrorModelView) -> Self {
         let sub_len = v.n_syms.saturating_mul(v.n_syms);
+        let s_raw = v.n_regimes.clamp(1, MAX_REGIMES);
+        let has_reg =
+            !v.regime_trans_ptr.is_null() && !v.regime_params_ptr.is_null() && v.n_regimes >= 1;
+        let n_regimes = if has_reg { s_raw } else { 1 };
         Self {
             sub_rate: v.sub_rate.max(0.0),
             ins_rate: v.ins_rate.max(0.0),
@@ -67,6 +79,60 @@ impl<'a> ErrorModelRef<'a> {
             phred_err_lut: unsafe { slice_or_empty(v.phred_err_lut_ptr, 256) },
             n_syms: v.n_syms,
             is_neutral: v.is_neutral != 0,
+            regime_trans: if has_reg {
+                unsafe { slice_or_empty(v.regime_trans_ptr, n_regimes * n_regimes) }
+            } else {
+                &[]
+            },
+            regime_params: if has_reg {
+                unsafe { slice_or_empty(v.regime_params_ptr, n_regimes * 4) }
+            } else {
+                &[]
+            },
+            n_regimes,
+        }
+    }
+
+    /// Stationary regime occupancy probabilities via power iteration (`[1, 0, 0, 0]` when `S == 1`).
+    pub(crate) fn stationary_regimes(&self) -> [f64; MAX_REGIMES] {
+        let mut pi = [0.0f64; MAX_REGIMES];
+        let s = self.n_regimes.clamp(1, MAX_REGIMES);
+        if s <= 1 || self.regime_trans.len() < s * s {
+            pi[0] = 1.0;
+            return pi;
+        }
+        for p in pi.iter_mut().take(s) {
+            *p = 1.0 / (s as f64);
+        }
+        for _ in 0..32 {
+            let mut next = [0.0f64; MAX_REGIMES];
+            for a in 0..s {
+                let row = &self.regime_trans[a * s..(a + 1) * s];
+                for b in 0..s {
+                    next[b] += pi[a] * f64::from(row[b]).max(0.0);
+                }
+            }
+            let sum: f64 = next[..s].iter().sum();
+            if sum > 0.0 {
+                for b in 0..s {
+                    pi[b] = next[b] / sum;
+                }
+            }
+        }
+        pi
+    }
+
+    #[inline(always)]
+    pub(crate) fn regime_param(&self, s: usize) -> (f64, f64, f64, f64) {
+        let base = s.saturating_mul(4);
+        if base + 3 < self.regime_params.len() {
+            let qs = f64::from(self.regime_params[base]);
+            let ss = f64::from(self.regime_params[base + 1]).max(1e-6);
+            let is = f64::from(self.regime_params[base + 2]).max(1e-6);
+            let ds = f64::from(self.regime_params[base + 3]).max(1e-6);
+            (if qs.is_finite() { qs } else { 0.0 }, ss, is, ds)
+        } else {
+            (0.0, 1.0, 1.0, 1.0)
         }
     }
 
@@ -254,17 +320,262 @@ struct TargetFitAccum {
     hp_indel_events: [f64; HP_LUT_LEN],
     phred_obs: [f64; PHRED_FIT_BINS],
     phred_err: [f64; PHRED_FIT_BINS],
+    phred_indel: [f64; PHRED_FIT_BINS],
     used_queries: Vec<u32>,
 }
 
-/// Fit empirical substitution, indel, homopolymer, positional quality, and Phred-calibration
-/// tallies into one caller-allocated `f64` summary buffer (`5 + K^2 + 348` elements).
+#[allow(clippy::too_many_arguments)]
+fn fit_markov_regimes(
+    quals_all: &[u8],
+    q_offs: &[i32],
+    q_lens: &[i32],
+    seen_q: &[bool],
+    bin_mean: &[f64; POS_BINS],
+    global_mean_q: f64,
+    phred_err: &[f64; PHRED_FIT_BINS],
+    phred_indel: &[f64; PHRED_FIT_BINS],
+    base_ind_frac: f64,
+    s_req: usize,
+    out_tr: &mut [f64],
+    out_pa: &mut [f64],
+) -> bool {
+    let s = s_req.clamp(2, MAX_REGIMES);
+    let mut slices: Vec<(usize, usize)> = Vec::new();
+    let mut total_bp = 0usize;
+    for (qi, &used) in seen_q.iter().enumerate() {
+        if !used {
+            continue;
+        }
+        let off = q_offs[qi].max(0) as usize;
+        let end = off
+            .saturating_add(q_lens[qi].max(0) as usize)
+            .min(quals_all.len());
+        if end >= off + 4 {
+            slices.push((off, end - off));
+            total_bp += end - off;
+        }
+    }
+    if slices.is_empty() || total_bp < 32 {
+        return false;
+    }
+    let stride = (total_bp / 250_000).max(1);
+    let mut dq_sq = 0.0f64;
+    let mut dq_cnt = 0.0f64;
+    for &(off, ln) in slices.iter().step_by(stride) {
+        for (j, &qb) in quals_all[off..off + ln].iter().enumerate() {
+            let b = ((j * POS_BINS) / ln).min(POS_BINS - 1);
+            let dq = f64::from(qb.min(93)) - bin_mean[b];
+            dq_sq += dq * dq;
+            dq_cnt += 1.0;
+        }
+    }
+    let sd = (dq_sq / dq_cnt.max(1.0)).sqrt().max(1.5);
+    let seed_mult = [0.5, -1.6, -3.2, -4.6];
+    let mut mu = [0.0f64; MAX_REGIMES];
+    let mut var = [1.0f64; MAX_REGIMES];
+    let mut pi = [0.0f64; MAX_REGIMES];
+    let mut trans = [[0.0f64; MAX_REGIMES]; MAX_REGIMES];
+    for a in 0..s {
+        mu[a] = seed_mult[a] * sd;
+        var[a] = (sd * 0.6).max(1.5).powi(2);
+        pi[a] = 1.0 / (s as f64);
+        for b in 0..s {
+            trans[a][b] = if a == b {
+                0.96
+            } else {
+                0.04 / ((s - 1) as f64)
+            };
+        }
+    }
+
+    let mut active = [0.0f64; MAX_REGIMES];
+    for slot in active.iter_mut().take(s) {
+        *slot = 1.0;
+    }
+    let active_v = f64x4::from(active);
+    let mut emit_buf: Vec<f64x4> = Vec::new();
+    let mut alpha_buf: Vec<f64x4> = Vec::new();
+    let mut scale_buf: Vec<f64> = Vec::new();
+
+    for _ in 0..6 {
+        let mut g_sum = [0.0f64; MAX_REGIMES];
+        let mut g_dq = [0.0f64; MAX_REGIMES];
+        let mut g_dq2 = [0.0f64; MAX_REGIMES];
+        let mut pi_sum = [0.0f64; MAX_REGIMES];
+        let mut xi_sum = [[0.0f64; MAX_REGIMES]; MAX_REGIMES];
+        let mut t_cols = [f64x4::ZERO; MAX_REGIMES];
+        let mut t_rows = [f64x4::ZERO; MAX_REGIMES];
+        for a in 0..s {
+            t_rows[a] = f64x4::from(trans[a]);
+            t_cols[a] = f64x4::from([trans[0][a], trans[1][a], trans[2][a], trans[3][a]]);
+        }
+        let pi_v = f64x4::from(pi);
+
+        for &(off, ln) in slices.iter().step_by(stride) {
+            let qs = &quals_all[off..off + ln];
+            emit_buf.resize(ln, f64x4::ZERO);
+            alpha_buf.resize(ln, f64x4::ZERO);
+            scale_buf.resize(ln, 1.0);
+            for (j, &qb) in qs.iter().enumerate() {
+                let b = ((j * POS_BINS) / ln).min(POS_BINS - 1);
+                let dq = f64::from(qb.min(93)) - bin_mean[b];
+                let mut lp = [f64::NEG_INFINITY; MAX_REGIMES];
+                let mut mx = f64::NEG_INFINITY;
+                for k in 0..s {
+                    let d = dq - mu[k];
+                    lp[k] = -0.5 * (var[k].ln() + (d * d) / var[k]);
+                    mx = mx.max(lp[k]);
+                }
+                let mut em = [0.0f64; MAX_REGIMES];
+                for k in 0..s {
+                    em[k] = (lp[k] - mx).exp().max(1e-12);
+                }
+                emit_buf[j] = f64x4::from(em);
+            }
+
+            let a0 = pi_v * emit_buf[0];
+            let c0 = 1.0 / a0.reduce_add().max(1e-300);
+            alpha_buf[0] = a0 * f64x4::splat(c0);
+            scale_buf[0] = c0;
+            for t in 1..ln {
+                let prev = alpha_buf[t - 1];
+                let pred = f64x4::from([
+                    (prev * t_cols[0]).reduce_add(),
+                    (prev * t_cols[1]).reduce_add(),
+                    (prev * t_cols[2]).reduce_add(),
+                    (prev * t_cols[3]).reduce_add(),
+                ]);
+                let at = pred * emit_buf[t];
+                let ct = 1.0 / at.reduce_add().max(1e-300);
+                alpha_buf[t] = at * f64x4::splat(ct);
+                scale_buf[t] = ct;
+            }
+
+            let mut beta = active_v;
+            let last_b = ((ln - 1) * POS_BINS / ln).min(POS_BINS - 1);
+            let last_dq = f64::from(qs[ln - 1].min(93)) - bin_mean[last_b];
+            let g_last = alpha_buf[ln - 1].to_array();
+            for k in 0..s {
+                g_sum[k] += g_last[k];
+                g_dq[k] += g_last[k] * last_dq;
+                g_dq2[k] += g_last[k] * last_dq * last_dq;
+            }
+            for t in (0..ln - 1).rev() {
+                let eb = emit_buf[t + 1] * beta;
+                let eb_a = eb.to_array();
+                let at_a = alpha_buf[t].to_array();
+                let ct1 = scale_buf[t + 1];
+                for a in 0..s {
+                    let wa = at_a[a] * ct1;
+                    for b in 0..s {
+                        xi_sum[a][b] += wa * trans[a][b] * eb_a[b];
+                    }
+                }
+                beta = f64x4::from([
+                    (t_rows[0] * eb).reduce_add(),
+                    (t_rows[1] * eb).reduce_add(),
+                    (t_rows[2] * eb).reduce_add(),
+                    (t_rows[3] * eb).reduce_add(),
+                ]) * f64x4::splat(ct1);
+                let g_raw = alpha_buf[t] * beta;
+                let g_norm = g_raw.reduce_add().max(1e-300);
+                let ga = (g_raw * f64x4::splat(1.0 / g_norm)).to_array();
+                let b_idx = ((t * POS_BINS) / ln).min(POS_BINS - 1);
+                let dq = f64::from(qs[t].min(93)) - bin_mean[b_idx];
+                for k in 0..s {
+                    g_sum[k] += ga[k];
+                    g_dq[k] += ga[k] * dq;
+                    g_dq2[k] += ga[k] * dq * dq;
+                    if t == 0 {
+                        pi_sum[k] += ga[k];
+                    }
+                }
+            }
+        }
+
+        let pi_tot: f64 = pi_sum[..s].iter().sum::<f64>() + 1e-3 * (s as f64);
+        for a in 0..s {
+            pi[a] = (pi_sum[a] + 1e-3) / pi_tot;
+            let row_tot: f64 = xi_sum[a][..s].iter().sum::<f64>() + 1e-3 * (s as f64);
+            for b in 0..s {
+                trans[a][b] = (xi_sum[a][b] + 1e-3) / row_tot;
+            }
+            if g_sum[a] > 1e-3 {
+                let m = g_dq[a] / g_sum[a];
+                mu[a] = m;
+                var[a] = (g_dq2[a] / g_sum[a] - m * m).max(1.0);
+            }
+        }
+    }
+
+    let mut order: [usize; MAX_REGIMES] = [0, 1, 2, 3];
+    order[..s].sort_by(|&a, &b| mu[b].total_cmp(&mu[a]));
+    let mut s_tr = [[0.0f64; MAX_REGIMES]; MAX_REGIMES];
+    let mut s_mu = [0.0f64; MAX_REGIMES];
+    for a in 0..s {
+        s_mu[a] = mu[order[a]];
+        for b in 0..s {
+            s_tr[a][b] = trans[order[a]][order[b]];
+        }
+    }
+    let mut stat = [0.0f64; MAX_REGIMES];
+    for st in stat.iter_mut().take(s) {
+        *st = 1.0 / (s as f64);
+    }
+    for _ in 0..32 {
+        let mut next = [0.0f64; MAX_REGIMES];
+        for a in 0..s {
+            for b in 0..s {
+                next[b] += stat[a] * s_tr[a][b];
+            }
+        }
+        let sm: f64 = next[..s].iter().sum();
+        if sm > 0.0 {
+            for b in 0..s {
+                stat[b] = next[b] / sm;
+            }
+        }
+    }
+    let mean_shift: f64 = (0..s).map(|k| stat[k] * s_mu[k]).sum();
+    for k in 0..s {
+        s_mu[k] -= mean_shift;
+    }
+
+    for a in 0..s {
+        for b in 0..s {
+            out_tr[a * MAX_REGIMES + b] = s_tr[a][b];
+        }
+        let q_eff = (global_mean_q + s_mu[a]).round().clamp(2.0, 93.0) as usize;
+        let lo = q_eff.saturating_sub(2);
+        let hi = (q_eff + 2).min(PHRED_FIT_BINS - 1);
+        let win_err: f64 = phred_err[lo..=hi].iter().sum();
+        let win_ind: f64 = phred_indel[lo..=hi].iter().sum();
+        let (sub_sc, ind_sc) = if win_err >= 5.0 && base_ind_frac > 1e-4 && base_ind_frac < 0.9999 {
+            let f_ind = (win_ind / win_err).clamp(0.01, 0.99);
+            (
+                ((1.0 - f_ind) / (1.0 - base_ind_frac)).clamp(0.25, 12.0),
+                (f_ind / base_ind_frac).clamp(0.25, 12.0),
+            )
+        } else {
+            (1.0, 1.0)
+        };
+        out_pa[a * 4] = s_mu[a];
+        out_pa[a * 4 + 1] = sub_sc;
+        out_pa[a * 4 + 2] = ind_sc;
+        out_pa[a * 4 + 3] = ind_sc;
+    }
+    true
+}
+
+/// Fit empirical substitution, indel, homopolymer, positional quality, Phred-calibration, and
+/// Markov regime tallies into one caller-allocated `f64` summary buffer (`5 + K^2 + 381` elements).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_error_model_fit(
     aln_ptr: *const BlAlnInputView,
     max_site_af: f64,
     min_site_depth: u32,
     mask_variants: u8,
+    n_regimes: usize,
     out_ptr: *mut f64,
     out_len: usize,
 ) {
@@ -274,7 +585,13 @@ pub unsafe extern "C" fn bl_error_model_fit(
     let aln = unsafe { &*aln_ptr };
     let k = aln.n_syms;
     let k2 = k.saturating_mul(k);
-    let need = 5 + k2 + HP_LUT_LEN * 2 + POS_BINS * 3 + PHRED_FIT_BINS * 2;
+    let need = 5
+        + k2
+        + HP_LUT_LEN * 2
+        + POS_BINS * 3
+        + PHRED_FIT_BINS * 2
+        + 1
+        + MAX_REGIMES * (MAX_REGIMES + 4);
     if out_len < need {
         return;
     }
@@ -311,6 +628,7 @@ pub unsafe extern "C" fn bl_error_model_fit(
             hp_indel_events: [0.0; HP_LUT_LEN],
             phred_obs: [0.0; PHRED_FIT_BINS],
             phred_err: [0.0; PHRED_FIT_BINS],
+            phred_indel: [0.0; PHRED_FIT_BINS],
             used_queries: Vec::new(),
         };
         let t_seq = unsafe { targets.seq_slice_checked(ti) }.unwrap_or(&[]);
@@ -460,6 +778,7 @@ pub unsafe extern "C" fn bl_error_model_fit(
             acc.hp_indel_events[usize::from(h)] += w;
             acc.phred_obs[usize::from(q)] += w;
             acc.phred_err[usize::from(q)] += w;
+            acc.phred_indel[usize::from(q)] += w;
         }
         acc
     });
@@ -472,7 +791,12 @@ pub unsafe extern "C" fn bl_error_model_fit(
     let o_ps2 = o_ps + POS_BINS;
     let o_po = o_ps2 + POS_BINS;
     let o_pe = o_po + PHRED_FIT_BINS;
+    let o_rok = o_pe + PHRED_FIT_BINS;
+    let o_rtr = o_rok + 1;
+    let o_rpa = o_rtr + MAX_REGIMES * MAX_REGIMES;
     let mut seen_q = vec![false; aln.queries.n_seqs];
+    let mut phred_err_tot = [0.0f64; PHRED_FIT_BINS];
+    let mut phred_ind_tot = [0.0f64; PHRED_FIT_BINS];
 
     for acc in per_target {
         for i in 0..5 {
@@ -488,6 +812,8 @@ pub unsafe extern "C" fn bl_error_model_fit(
         for q in 0..PHRED_FIT_BINS {
             out[o_po + q] += acc.phred_obs[q];
             out[o_pe + q] += acc.phred_err[q];
+            phred_err_tot[q] += acc.phred_err[q];
+            phred_ind_tot[q] += acc.phred_indel[q];
         }
         for qi in acc.used_queries {
             if let Some(slot) = seen_q.get_mut(qi as usize) {
@@ -518,6 +844,48 @@ pub unsafe extern "C" fn bl_error_model_fit(
                 out[o_pc + bin] += 1.0;
                 out[o_ps + bin] += qf;
                 out[o_ps2 + bin] += qf * qf;
+            }
+        }
+        if n_regimes.clamp(1, MAX_REGIMES) > 1 {
+            let tot_q_cnt: f64 = out[o_pc..o_ps].iter().sum();
+            let tot_q_sum: f64 = out[o_ps..o_ps2].iter().sum();
+            let g_mean_q = if tot_q_cnt > 0.0 {
+                tot_q_sum / tot_q_cnt
+            } else {
+                20.0
+            };
+            let mut bin_mean = [g_mean_q; POS_BINS];
+            for b in 0..POS_BINS {
+                if out[o_pc + b] > 0.0 {
+                    bin_mean[b] = out[o_ps + b] / out[o_pc + b];
+                }
+            }
+            let err_sum: f64 = phred_err_tot.iter().sum();
+            let ind_sum: f64 = phred_ind_tot.iter().sum();
+            let base_ind_frac = if err_sum > 0.0 {
+                ind_sum / err_sum
+            } else {
+                0.5
+            };
+            let mut rtr = [0.0f64; MAX_REGIMES * MAX_REGIMES];
+            let mut rpa = [0.0f64; MAX_REGIMES * 4];
+            if fit_markov_regimes(
+                quals_all,
+                q_offs,
+                q_lens,
+                &seen_q,
+                &bin_mean,
+                g_mean_q,
+                &phred_err_tot,
+                &phred_ind_tot,
+                base_ind_frac,
+                n_regimes,
+                &mut rtr,
+                &mut rpa,
+            ) {
+                out[o_rok] = 1.0;
+                out[o_rtr..o_rpa].copy_from_slice(&rtr);
+                out[o_rpa..o_rpa + MAX_REGIMES * 4].copy_from_slice(&rpa);
             }
         }
     }

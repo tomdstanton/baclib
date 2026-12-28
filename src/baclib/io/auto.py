@@ -833,9 +833,7 @@ class BioIO:
                     case BioFormat.GFA:
                         with cls._reader_scope(src, fmt=BioFormat.GFA, expand_twins=False, **kwargs) as rdr:
                             for graphs in rdr.iter_batches(batch_size=step):
-                                if len(ctgs := cls._assemblies_contigs(graphs)) > 0:
-                                    for pos in range(0, len(ctgs), step):
-                                        yield ctgs[pos : pos + step]
+                                yield from cls._yield_sliced(cls._assemblies_contigs(graphs), step)
                     case _:
                         raise ValueError(f"BioIO.iter_batches(..., Seqs) does not support format {resolved_fmt.name}.")
                 return
@@ -849,6 +847,12 @@ class BioIO:
                         with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
                             for loaded_seqs in rdr.iter_batches(batch_size=step):
                                 yield cls._seqs_to_annotated(loaded_seqs)
+                    case BioFormat.GFA:
+                        with cls._reader_scope(src, fmt=BioFormat.GFA, **kwargs) as rdr:
+                            for asm in rdr.iter_batches(batch_size=step):
+                                yield from cls._yield_sliced(
+                                    cls._seqs_to_annotated(asm.active_contigs, circular=asm.is_circular_nodes), step
+                                )
                     case _:
                         raise ValueError(
                             f"BioIO.iter_batches(..., AnnotatedSeqs) does not support format {resolved_fmt.name}."
@@ -866,9 +870,7 @@ class BioIO:
                     case BioFormat.GENBANK:
                         with cls._reader_scope(src, fmt=BioFormat.GENBANK, **kwargs) as rdr:
                             for ann in rdr.iter_batches(batch_size=step):
-                                feats = ann.features
-                                for pos in range(0, len(feats), step):
-                                    yield feats[pos : pos + step]
+                                yield from cls._yield_sliced(ann.features, step)
                     case _:
                         raise ValueError(
                             f"BioIO.iter_batches(..., Features) does not support format {resolved_fmt.name}."
@@ -917,30 +919,29 @@ class BioIO:
             )
 
     @staticmethod
+    def _yield_sliced(batch: Any, step: int) -> Iterator[Any]:
+        if len(batch) <= step:
+            if len(batch) > 0:
+                yield batch
+            return
+        for pos in range(0, len(batch), step):
+            yield batch[pos : pos + step]
+
+    @staticmethod
     def _assemblies_contigs(graphs: Assemblies) -> Seqs:
         if len(graphs) == 0:
             return Seqs.empty()
         return graphs[0].contigs if len(graphs) == 1 else Seqs.concat(g.contigs for g in graphs)
 
     @staticmethod
-    def _seqs_to_annotated(loaded_seqs: Seqs[Any]) -> AnnotatedSeqs:
+    def _seqs_to_annotated(loaded_seqs: Seqs[Any], circular: Types.BoolArray | None = None) -> AnnotatedSeqs:
         n = len(loaded_seqs)
         if n == 0:
             return AnnotatedSeqs.empty()
-        plain_seqs = Seqs(
-            ids=loaded_seqs.ids,
-            seqs=loaded_seqs.seqs,
-            offsets=loaded_seqs.offsets,
-            lengths=loaded_seqs.lengths,
-        )
-        zeros = np.zeros(n, dtype=np.int32)
-        return AnnotatedSeqs(
-            seqs=plain_seqs,
-            circular=np.zeros(n, dtype=np.bool_),
-            features=Features.empty(),
-            offsets=zeros,
-            lengths=zeros.copy(),
-        )
+        plain = Seqs(loaded_seqs.ids, loaded_seqs.seqs, loaded_seqs.offsets, loaded_seqs.lengths)
+        z = np.zeros(n, dtype=np.int32)
+        circ = np.zeros(n, dtype=np.bool_) if circular is None else np.ascontiguousarray(circular, dtype=np.bool_)
+        return AnnotatedSeqs(plain, circ, Features.empty(), z, z.copy())
 
     @staticmethod
     def _pop_reads_promo_kwargs(kwargs: dict[str, Any], resolved_fmt: BioFormat, caller: str) -> dict[str, Any]:
@@ -976,8 +977,12 @@ class BioIO:
             return chunk
         if as_type is Seqs and isinstance(chunk, (AnnotatedSeqs, Assemblies)):
             return chunk.seqs if isinstance(chunk, AnnotatedSeqs) else cls._assemblies_contigs(chunk)
-        if as_type is AnnotatedSeqs and isinstance(chunk, Seqs):
-            return cls._seqs_to_annotated(chunk)
+        if as_type is AnnotatedSeqs and isinstance(chunk, (Seqs, Assemblies)):
+            return (
+                cls._seqs_to_annotated(chunk)
+                if isinstance(chunk, Seqs)
+                else cls._seqs_to_annotated(chunk.active_contigs, circular=chunk.is_circular_nodes)
+            )
         if as_type is Features and isinstance(chunk, AnnotatedSeqs):
             return chunk.features
         if as_type is Assemblies and isinstance(chunk, AnnotatedSeqs):
@@ -1005,7 +1010,7 @@ class BioIO:
         with cls._reader_scope(src, fmt=BioFormat.BACZ, **kwargs) as rdr:
             b_type = cast(BaczReader, rdr).batch_type
             expanding = (as_type is Features and issubclass(b_type, AnnotatedSeqs)) or (
-                as_type is Seqs and issubclass(b_type, Assemblies)
+                as_type in (Seqs, AnnotatedSeqs) and issubclass(b_type, Assemblies)
             )
             if expanding and limit is not None:
                 parts: list[Any] = []
@@ -1038,16 +1043,12 @@ class BioIO:
         expand_twins = bool(kwargs.pop("expand_twins", True)) if as_type is Assemblies else True
         with cls._reader_scope(src, fmt=BioFormat.BACZ, **kwargs) as rdr:
             for chunk in rdr.iter_batches(batch_size=step):
-                out = cls._coerce_bacz_batch(
-                    chunk, as_type, promo_kw=promo_kw, per_record=per_record, expand_twins=expand_twins
+                yield from cls._yield_sliced(
+                    cls._coerce_bacz_batch(
+                        chunk, as_type, promo_kw=promo_kw, per_record=per_record, expand_twins=expand_twins
+                    ),
+                    step,
                 )
-                if len(out) == 0:
-                    continue
-                if len(out) <= step:
-                    yield out
-                else:
-                    for pos in range(0, len(out), step):
-                        yield out[pos : pos + step]
 
     @classmethod
     def read_reads(
@@ -1208,15 +1209,17 @@ class BioIO:
             return AnnotatedSeqs.empty()
         with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
             match resolved_fmt:
-                case BioFormat.GENBANK:
-                    with cls._reader_scope(src, fmt=BioFormat.GENBANK, uppercase=uppercase) as rdr:
-                        return rdr.load(limit=limit)
-                case BioFormat.GFF:
-                    with cls._reader_scope(src, fmt=BioFormat.GFF, seqs=seqs, uppercase=uppercase) as rdr:
+                case BioFormat.GENBANK | BioFormat.GFF:
+                    extra = {"seqs": seqs} if resolved_fmt is BioFormat.GFF else {}
+                    with cls._reader_scope(src, fmt=resolved_fmt, uppercase=uppercase, **extra) as rdr:
                         return rdr.load(limit=limit)
                 case BioFormat.FASTA | BioFormat.FASTQ:
                     loaded_seqs = cls.read_seqs(src, fmt=resolved_fmt, limit=limit, uppercase=uppercase)
                     return cls._seqs_to_annotated(loaded_seqs)
+                case BioFormat.GFA:
+                    asm = cls.read_assemblies(src, fmt=BioFormat.GFA, uppercase=uppercase)
+                    ann = cls._seqs_to_annotated(asm.active_contigs, circular=asm.is_circular_nodes)
+                    return ann if limit is None else ann[:limit]
                 case BioFormat.BACZ:
                     return cast(AnnotatedSeqs, cls._read_bacz_as(src, AnnotatedSeqs, limit=limit))
                 case _:

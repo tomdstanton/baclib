@@ -183,7 +183,7 @@ class NativeVariants:
             ),
             (
                 "bl_error_model_fit",
-                [ctypes.POINTER(BlAlnInputView), ctypes.c_double, ctypes.c_uint32, u8, vp, sz],
+                [ctypes.POINTER(BlAlnInputView), ctypes.c_double, ctypes.c_uint32, u8, sz, vp, sz],
                 None,
             ),
             (
@@ -621,6 +621,7 @@ class NativeVariants:
         mask_variants: bool,
         max_site_af: float,
         min_site_depth: int,
+        n_regimes: int = 1,
     ) -> tuple[
         int,
         int,
@@ -635,6 +636,9 @@ class NativeVariants:
         Types.Float64Array,
         Types.Float64Array,
         Types.Float64Array,
+        bool,
+        Types.Float64Array[int, int],
+        Types.Float64Array[int, int],
     ]:
         aln_view, _keep = cls._prepare_aln_input(
             queries,
@@ -659,12 +663,13 @@ class NativeVariants:
         )
         k = len(alphabet.symbols)
         k2 = k * k
-        buf = np.zeros(5 + k2 + 348, dtype=np.float64)
+        buf = np.zeros(5 + k2 + 381, dtype=np.float64)
         cls._lib().bl_error_model_fit(
             ctypes.byref(aln_view),
             float(max_site_af),
             max(1, int(min_site_depth)),
             int(bool(mask_variants)),
+            max(1, int(n_regimes)),
             Native.ptr(buf),
             len(buf),
         )
@@ -677,6 +682,8 @@ class NativeVariants:
             o_hpe + 160,
             o_hpe + 254,
         )
+        o_rok = o_pe + 94
+        o_rtr, o_rpa = o_rok + 1, o_rok + 17
         return (
             int(buf[0]),
             int(buf[1]),
@@ -690,7 +697,10 @@ class NativeVariants:
             buf[o_ps:o_ps2],
             buf[o_ps2:o_po],
             buf[o_po:o_pe],
-            buf[o_pe : o_pe + 94],
+            buf[o_pe:o_rok],
+            bool(buf[o_rok] > 0.5),
+            buf[o_rtr:o_rpa].reshape(4, 4),
+            buf[o_rpa : o_rpa + 16].reshape(4, 4),
         )
 
     @classmethod

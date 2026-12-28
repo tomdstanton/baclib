@@ -87,6 +87,7 @@ class ErrorModel(Struct):
 
     HP_BINS: ClassVar[int] = 32
     POS_BINS: ClassVar[int] = 32
+    MAX_REGIMES: ClassVar[int] = 4
 
     PHRED: ClassVar[ErrorModel]
     ILLUMINA: ClassVar[ErrorModel]
@@ -189,6 +190,15 @@ class ErrorModel(Struct):
     pos_qual_std: Types.Float32Array = field(default_factory=lambda: np.zeros(32, dtype=np.float32))
     phred_err_lut: Types.Float64Array = field(default_factory=lambda: Reads.PHRED_ERR_LUT)
     is_neutral: bool = False
+    regime_transitions: Types.Float32Array[int, int] = field(default_factory=lambda: np.ones((1, 1), dtype=np.float32))
+    regime_params: Types.Float32Array[int, int] = field(
+        default_factory=lambda: np.array([[0.0, 1.0, 1.0, 1.0]], dtype=np.float32)
+    )
+
+    @property
+    def n_regimes(self) -> int:
+        r"""Number of discrete Markov channel regimes $S \in [1, 4]$."""
+        return int(self.regime_transitions.shape[0])
 
     @staticmethod
     def _uniform_spectrum(n_syms: int, *, ti_tv: float = 1.0, is_nuc4: bool = False) -> Types.Float32Array[int, int]:
@@ -252,6 +262,23 @@ class ErrorModel(Struct):
             and np.all(self.phred_err_lut <= 1.0)
         ):
             raise ValueError("ErrorModel.phred_err_lut must have shape (256,) with finite entries in (0.0, 1.0].")
+        s = int(self.regime_transitions.shape[0]) if self.regime_transitions.ndim == 2 else 0
+        if (
+            not (1 <= s <= self.MAX_REGIMES)
+            or self.regime_transitions.shape != (s, s)
+            or not bool(np.all(np.isfinite(self.regime_transitions)))
+            or bool(np.any(self.regime_transitions < 0.0))
+            or not bool(np.allclose(self.regime_transitions.sum(axis=1), 1.0, atol=1e-3))
+        ):
+            raise ValueError(
+                f"ErrorModel.regime_transitions must be row-stochastic shape (S, S) with 1 <= S <= {self.MAX_REGIMES}."
+            )
+        if (
+            self.regime_params.shape != (s, 4)
+            or not bool(np.all(np.isfinite(self.regime_params)))
+            or bool(np.any(self.regime_params[:, 1:] <= 0.0))
+        ):
+            raise ValueError(f"ErrorModel.regime_params must have finite shape ({s}, 4) with positive error scales.")
 
     @classmethod
     def from_rates(
@@ -273,6 +300,8 @@ class ErrorModel(Struct):
         qual_std: float = 2.5,
         phred_err_lut: Types.Float64Array | None = None,
         is_neutral: bool = False,
+        regime_transitions: Types.Float32Array[int, int] | None = None,
+        regime_params: Types.Float32Array[int, int] | None = None,
     ) -> Self:
         r"""Construct a parametric `ErrorModel` from scalar rates, homopolymer power-law, and 5'-to-3' Phred endpoints."""
         if not (math.isfinite(ti_tv) and ti_tv > 0.0):
@@ -314,12 +343,54 @@ class ErrorModel(Struct):
             pos_qual_std=np.full(cls.POS_BINS, np.float32(qual_std), dtype=np.float32),
             phred_err_lut=Reads.PHRED_ERR_LUT if phred_err_lut is None else phred_err_lut,
             is_neutral=bool(is_neutral),
+            regime_transitions=np.ones((1, 1), dtype=np.float32) if regime_transitions is None else regime_transitions,
+            regime_params=(
+                np.array([[0.0, 1.0, 1.0, 1.0]], dtype=np.float32) if regime_params is None else regime_params
+            ),
         )
+
+    @staticmethod
+    def _default_regimes(s: int) -> tuple[Types.Float32Array[int, int], Types.Float32Array[int, int]]:
+        if s == 2:
+            tr = np.array([[0.9988, 0.0012], [0.04, 0.96]], dtype=np.float32)
+            pa = np.array([[0.25, 1.0, 1.0, 1.0], [-8.5, 1.0, 1.2, 1.2]], dtype=np.float32)
+            return tr, pa
+        if s == 3:
+            tr = np.array(
+                [[0.9980, 0.0018, 0.0002], [0.04, 0.959, 0.001], [0.08, 0.0, 0.92]],
+                dtype=np.float32,
+            )
+            pa = np.array(
+                [[0.35, 1.0, 1.0, 1.0], [-7.0, 1.0, 1.3, 1.3], [-13.0, 1.2, 6.0, 6.0]],
+                dtype=np.float32,
+            )
+            return tr, pa
+        if s == 4:
+            tr = np.full((4, 4), 0.01, dtype=np.float32)
+            np.fill_diagonal(tr, 0.97)
+            pa = np.array(
+                [
+                    [0.5, 1.0, 1.0, 1.0],
+                    [-5.0, 1.0, 1.2, 1.2],
+                    [-10.0, 1.1, 2.5, 2.5],
+                    [-15.0, 1.2, 6.0, 6.0],
+                ],
+                dtype=np.float32,
+            )
+            return tr, pa
+        return np.ones((1, 1), dtype=np.float32), np.array([[0.0, 1.0, 1.0, 1.0]], dtype=np.float32)
 
     @classmethod
     def _init_singletons(cls) -> None:
         ordered: list[ErrorModel] = []
+        long_regimes = {
+            ReadChemistry.ONT: 3,
+            ReadChemistry.PACBIO_CLR: 3,
+            ReadChemistry.ONT_DUPLEX: 2,
+            ReadChemistry.PACBIO_HIFI: 2,
+        }
         for attr, chem, sub, ins, dele, ext, titv, hpo, hpa, hpp, q5, qm, q3, qs, neut in cls._CHEM_SPECS:
+            tr, pa = cls._default_regimes(long_regimes.get(chem, 1))
             em = cls.from_rates(
                 chemistry=chem,
                 sub_rate=sub,
@@ -335,6 +406,8 @@ class ErrorModel(Struct):
                 qual_3p=q3,
                 qual_std=qs,
                 is_neutral=neut,
+                regime_transitions=tr,
+                regime_params=pa,
             )
             setattr(cls, attr, em)
             ordered.append(em)
@@ -445,6 +518,7 @@ class ErrorModel(Struct):
         max_site_af: float = 0.25,
         min_site_depth: int = 5,
         prior_weight: float = 100.0,
+        n_regimes: int | Literal["auto"] = "auto",
     ) -> Self:
         r"""Fit an empirical `ErrorModel` from CIGAR alignments with polymorphic-site masking and Bayesian prior smoothing."""
         pw = float(prior_weight)
@@ -475,10 +549,20 @@ class ErrorModel(Struct):
                     ins_rate=base_single.ins_rate,
                     del_rate=base_single.del_rate,
                     indel_extend=base_single.indel_extend,
+                    regime_transitions=base_single.regime_transitions,
+                    regime_params=base_single.regime_params,
                 )
             )
         else:
             raise TypeError(f"base_model must be an ErrorModel or 'auto', got {type(base_model).__name__}.")
+
+        s_req = prior_m.n_regimes if n_regimes == "auto" else int(n_regimes)
+        if not (1 <= s_req <= cls.MAX_REGIMES):
+            raise ValueError(f"n_regimes must be 'auto' or in [1, {cls.MAX_REGIMES}], got {n_regimes!r}.")
+        if prior_m.n_regimes == s_req:
+            prior_tr, prior_pa = prior_m.regime_transitions, prior_m.regime_params
+        else:
+            prior_tr, prior_pa = cls._default_regimes(s_req)
 
         if len(targets) == 0 or len(alignments) == 0 or not alignments.has_cigars:
             return cls(
@@ -494,6 +578,8 @@ class ErrorModel(Struct):
                 pos_qual_std=prior_m.pos_qual_std,
                 phred_err_lut=prior_m.phred_err_lut,
                 is_neutral=False,
+                regime_transitions=prior_tr,
+                regime_params=prior_pa,
             )
 
         (
@@ -510,6 +596,9 @@ class ErrorModel(Struct):
             pos_sq,
             phred_obs,
             phred_err,
+            reg_ok,
+            reg_tr_raw,
+            reg_pa_raw,
         ) = NativeVariants.error_model_fit(
             queries,
             queries.quals if isinstance(queries, Reads) else None,
@@ -527,6 +616,7 @@ class ErrorModel(Struct):
             mask_variants=bool(mask_variants),
             max_site_af=float(max_site_af),
             min_site_depth=int(min_site_depth),
+            n_regimes=s_req,
         )
 
         denom = max(float(n_aligned) + pw, 1e-12)
@@ -568,6 +658,18 @@ class ErrorModel(Struct):
         fit_lut[:n_q] = np.clip((phred_err + pw * p0) / np.maximum(phred_obs + pw, 1e-12), 1e-12, 1.0)
         fit_lut[n_q:] = fit_lut[n_q - 1]
 
+        if s_req > 1 and reg_ok:
+            n_q_obs = float(pos_cnt.sum())
+            w_obs = n_q_obs / max(n_q_obs + min(pw, 50.0) * 50.0, 1e-12)
+            fit_tr = w_obs * reg_tr_raw[:s_req, :s_req] + (1.0 - w_obs) * prior_tr.astype(np.float64)
+            fit_tr = np.maximum(fit_tr, 0.0)
+            fit_tr /= np.maximum(fit_tr.sum(axis=1, keepdims=True), 1e-12)
+            fit_pa = w_obs * reg_pa_raw[:s_req, :4] + (1.0 - w_obs) * prior_pa.astype(np.float64)
+            fit_pa[:, 1:] = np.clip(fit_pa[:, 1:], 0.1, 20.0)
+            out_tr, out_pa = fit_tr.astype(np.float32), fit_pa.astype(np.float32)
+        else:
+            out_tr, out_pa = prior_tr, prior_pa
+
         return cls(
             alphabet=eff_alph,
             chemistry=prior_m.chemistry,
@@ -581,6 +683,8 @@ class ErrorModel(Struct):
             pos_qual_std=fit_q_std,
             phred_err_lut=fit_lut,
             is_neutral=False,
+            regime_transitions=out_tr,
+            regime_params=out_pa,
         )
 
 
