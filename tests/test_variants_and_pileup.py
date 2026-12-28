@@ -54,7 +54,7 @@ def test_pileup_depths_consensus_and_variant_extraction() -> None:
     )
     alns = aligner(reads, targets, query_indices=[0, 1, 2, 3], target_indices=[0, 0, 0, 0])
 
-    pileups = alns.pileup(reads, targets)
+    pileups = Pileups.from_alignments(reads, targets, alns)
     assert len(pileups) == 1 and len(pileups.indels) == 1 and pileups.indels[0].pos == 20
     assert bool(pileups.indels.is_deletion[0]) and int(pileups.indels.counts[0]) == 4
 
@@ -86,17 +86,7 @@ def test_weighted_pileup_and_mapq_zero_shared_gene() -> None:
     alns = _exact_alns(reads, [0] * 40, [len(ref)] * 40)
     weights = np.array([0.15] * 20 + [0.85] * 20, dtype=np.float32)
 
-    pile = Pileups.from_alignments(
-        reads,
-        targets,
-        alns.cigars,
-        alns.query_intervals,
-        alns.target_intervals,
-        query_indices=alns.query_indices,
-        target_indices=alns.target_indices,
-        mapq=np.zeros(40, dtype=np.uint8),
-        weights=weights,
-    )
+    pile = Pileups.from_alignments(reads, targets, alns.replace(mapq=np.zeros(40, dtype=np.uint8)), weights=weights)
     a_col, t_col = int(Alphabet.DNA.kmer_lut[ord("A")]), int(Alphabet.DNA.kmer_lut[ord("T")])
     assert int(pile[0].counts_fwd[8, t_col]) == 3 and int(pile[0].counts_fwd[8, a_col]) == 17
     assert int(pile[0].qual_sums[8, t_col]) == 105 and int(pile[0].qual_sums[8, a_col]) == 595
@@ -242,7 +232,7 @@ def test_paired_weighted_indels_and_circular_iupac_csq() -> None:
         reads, targets, query_indices=list(range(8)), target_indices=[0] * 8
     )
     pids, wts = [0, 0, 1, 1, 2, 2, 3, 3], np.full(8, 0.5, dtype=np.float32)
-    pile = alns.pileup(reads, targets, pair_ids=pids, weights=wts)
+    pile = Pileups.from_alignments(reads, targets, alns, pair_ids=pids, weights=wts)
     vs = Variants.from_alignments(reads, targets, alns, pair_ids=pids, weights=wts, min_alt_count=1.5)
     assert len(pile.indels) == 1 and int(pile.indels.counts[0]) == 2
     assert len(vs) == 1 and int(vs.alt_depths[0]) == 2 and bool(vs.is_indel[0])
@@ -278,8 +268,8 @@ def test_min_fident_filtering_validation_and_partial_cds_start_lost_guard() -> N
     assert float(alns.fidents[0]) == pytest.approx(39.0 / 40.0, abs=1e-4)
     assert float(alns.fidents[3]) == pytest.approx(34.0 / 40.0, abs=1e-4)
 
-    assert int(alns.pileup(reads, targets, min_fident=0.0).depths[10]) == 6
-    assert int(alns.pileup(reads, targets, min_fident=0.92).depths[10]) == 3
+    assert int(Pileups.from_alignments(reads, targets, alns, min_fident=0.0).depths[10]) == 6
+    assert int(Pileups.from_alignments(reads, targets, alns, min_fident=0.92).depths[10]) == 3
 
     v_all = Variants.from_alignments(
         reads, targets, alns, min_fident=0.0, min_alt_count=2, mode="continuous", phasing="none"
@@ -291,7 +281,7 @@ def test_min_fident_filtering_validation_and_partial_cds_start_lost_guard() -> N
 
     for bad_f in (-0.1, 1.01, 50.0):
         with pytest.raises(ValueError, match="min_fident"):
-            alns.pileup(reads, targets, min_fident=bad_f)
+            Pileups.from_alignments(reads, targets, alns, min_fident=bad_f)
         with pytest.raises(ValueError, match="min_fident"):
             Variants.from_alignments(reads, targets, alns, min_fident=bad_f)
 

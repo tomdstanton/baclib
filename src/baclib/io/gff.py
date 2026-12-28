@@ -49,9 +49,9 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer, Iterable, Iterator
+from collections.abc import Buffer, Iterator
 from io import BufferedIOBase, RawIOBase
-from typing import IO, ClassVar, cast
+from typing import IO, ClassVar, TypeIs
 
 import numpy as np
 
@@ -61,20 +61,13 @@ from baclib.seq.annotated import AnnotatedSeq, AnnotatedSeqs
 from baclib.seq.models import Feature, Features, Seqs
 
 
-class _BaseGff:
-    r"""Shared [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) format tag for `GffReader` and `GffWriter`."""
-
-    _FORMAT: ClassVar[BioFormat | None] = BioFormat.GFF
-    __slots__ = ()
-
-
-class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
+class GffReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
     r"""[Rust](https://www.rust-lang.org/)-accelerated [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) reader producing multi-contig `AnnotatedSeqs` or flat `Features`.
 
     Supports two complementary access patterns:
 
     - **Contig-grouped genome loading** ([`parse_bytes`][baclib.io.gff.GffReader.parse_bytes],
-      [`load`][baclib.io.gff.GffReader.load], and record iteration): Groups annotations by
+      [`load`][baclib.io.base.BaseReader.load], and record iteration): Groups annotations by
       `seqid`, resolves circularity (`Is_circular=true`) and contig spans (`##sequence-region`),
       and joins sequences from an embedded `##FASTA` section or an externally supplied `seqs`
       batch into [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs].
@@ -106,6 +99,7 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
         ```
     """
 
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.GFF
     __slots__ = ("_seqs", "_uppercase", "_feat_buf", "_feat_eof", "_feat_stopped", "_feat_rem")
 
     def __init__(
@@ -292,21 +286,21 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
     def _set_feat_rem(self, rem: Features | None) -> None:
         self._feat_rem = rem
 
-    def iter_feature_batches(self, batch_size: int = 4096) -> Iterator[Features]:
+    def iter_feature_batches(self, batch_size: int | None = 4096) -> Iterator[Features]:
         r"""Stream flat contig-agnostic [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) `Features` batches of up to `batch_size` rows.
 
         Reads the stream incrementally without materializing an entire multi-contig genome in
         memory, halting cleanly at any `##FASTA` section boundary.
 
         Args:
-            batch_size: Maximum number of feature rows yielded per batch (must be at least 1).
+            batch_size: Maximum number of feature rows yielded per batch (at least 1), or `None`
+                to yield parsed chunk batches directly.
 
         Yields:
-            Contiguous [`Features`][baclib.seq.models.Features] batches of up to `batch_size`
-            records each.
+            Contiguous [`Features`][baclib.seq.models.Features] batches.
 
         Raises:
-            ValueError: If `batch_size < 1`.
+            ValueError: If `batch_size` is provided and less than 1.
 
         Examples:
             Stream feature rows in batches of 1 from a GFF3 buffer:
@@ -324,6 +318,10 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
             assert [len(c) for c in chunks] == [1, 1]
             ```
         """
+        if batch_size is None:
+            while (batch := self._pull_feature_chunk()) is not None:
+                yield batch
+            return
         yield from self._iter_rechunked(self._pull_feature_chunk, batch_size, Features.concat, self._set_feat_rem)
 
     def load_features(self, limit: int | None = None) -> Features:
@@ -351,32 +349,16 @@ class GffReader(_BaseGff, BaseReader[AnnotatedSeq, AnnotatedSeqs]):
             return self.parse_features(self._read_all_bytes())
         if limit is not None:
             return next(self.iter_feature_batches(int(limit)), Features.empty())
-        parts = list(self.iter_feature_batches())
+        parts = list(self.iter_feature_batches(batch_size=None))
         if not parts:
             return Features.empty()
         return parts[0] if len(parts) == 1 else Features.concat(parts)
 
-    def _iter_records(self) -> Iterator[AnnotatedSeq]:
-        r"""Yield per-contig `AnnotatedSeq` records parsed from the [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream."""
-        yield from self.parse_bytes(self._read_all_bytes(), seqs=self._seqs, uppercase=self._uppercase)
-
-    def load(self, limit: int | None = None) -> AnnotatedSeqs:
-        r"""Load the [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream into a multi-contig `AnnotatedSeqs` batch.
-
-        Args:
-            limit: Maximum number of annotated contigs to load (`None` loads all contigs).
-
-        Returns:
-            Contiguous [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch.
-        """
-        if limit is not None and limit <= 0:
-            return AnnotatedSeqs.empty()
-        if limit is None and not self._stream_started:
-            return self.parse_bytes(self._read_all_bytes(), seqs=self._seqs, uppercase=self._uppercase)
-        return super().load(limit=limit)
+    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> AnnotatedSeqs:
+        return self.parse_bytes(raw, seqs=self._seqs, uppercase=self._uppercase, limit=limit)
 
 
-class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
+class GffWriter(BaseWriter[AnnotatedSeq | Feature, AnnotatedSeqs | Features]):
     r"""[Rust](https://www.rust-lang.org/)-accelerated binary [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream writer for `AnnotatedSeqs` and `Features`.
 
     Converts baclib 0-based half-open intervals [start, end) back into standard GFF3
@@ -385,7 +367,8 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
 
     Accepts both multi-contig [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] (optionally
     emitting `##gff-version 3`, `##sequence-region`, circular `region` landmarks, and a
-    `##FASTA` trailer) and flat [`Features`][baclib.seq.models.Features] batches.
+    single deferred `##FASTA` trailer on [`close`][baclib.io.gff.GffWriter.close]) and flat
+    [`Features`][baclib.seq.models.Features] batches.
 
     Examples:
         Serialize a flat `Features` batch with explicit `seqid` and `source`:
@@ -405,18 +388,17 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
         ```
     """
 
-    type Writable = (
-        AnnotatedSeq | AnnotatedSeqs | Feature | Features | Iterable[AnnotatedSeq | AnnotatedSeqs | Feature | Features]
-    )
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.GFF
 
     __slots__ = (
         "_seqid",
         "_source",
-        "_include_header",
+        "_with_header",
         "_include_fasta",
         "_emit_region_features",
         "_score",
         "_phase",
+        "_deferred_fasta",
     )
 
     def __init__(
@@ -425,7 +407,7 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
         seqid: bytes | str = b"contig_1",
         source: bytes | str = b".",
         *,
-        include_header: bool = True,
+        header: bool = True,
         include_fasta: bool = True,
         emit_region_features: bool = False,
         score: bytes | str | float | None = None,
@@ -439,9 +421,9 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
                 [`Features`][baclib.seq.models.Features] (ignored for
                 [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs], which carry per-contig IDs).
             source: Column-2 annotation source token (for example, `b"baclib"` or `b"."`).
-            include_header: Emit `b"##gff-version 3\n"` once before the first record.
-            include_fasta: Append a `##FASTA` block containing contig sequences when writing
-                `AnnotatedSeq` or `AnnotatedSeqs`.
+            header: Emit `b"##gff-version 3\n"` once before the first record.
+            include_fasta: Defer contig sequences and append a single `##FASTA` trailer on
+                `close()` when writing `AnnotatedSeq` or `AnnotatedSeqs`.
             emit_region_features: Emit explicit `region` feature rows for every contig
                 (circular contigs always emit `Is_circular=true` metadata).
             score: Column-6 score override for flat `Features` writes (floats are formatted to
@@ -451,14 +433,26 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
         super().__init__(handle)
         self._seqid = self._norm_bytes(seqid) or b"contig_1"
         self._source = self._norm_bytes(source) or b"."
-        self._include_header = bool(include_header)
+        self._with_header = bool(header)
         self._include_fasta = bool(include_fasta)
         self._emit_region_features = bool(emit_region_features)
         self._score = score
         self._phase = phase
+        self._deferred_fasta: list[Buffer] = []
+
+    @property
+    def header(self) -> bool:
+        r"""Whether `b"##gff-version 3\n"` is emitted once before the first record."""
+        return self._with_header
 
     def _header(self) -> bytes:
-        return b"##gff-version 3\n" if self._include_header else b""
+        return b"##gff-version 3\n" if self._with_header else b""
+
+    def _is_batch(self, data: object) -> TypeIs[AnnotatedSeqs | Features]:
+        return isinstance(data, (AnnotatedSeqs, Features))
+
+    def _is_scalar(self, data: object) -> TypeIs[AnnotatedSeq | Feature]:
+        return isinstance(data, (AnnotatedSeq, Feature))
 
     def _resolve_overrides(self) -> tuple[bytes | None, bytes | None]:
         match self._score:
@@ -484,39 +478,41 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
         sc_b, ph_b = self._resolve_overrides()
         return NativeIO.gff_format_features(self._seqid, self._source, sc_b, ph_b, batch, as_buffer=True)
 
-    def _format_batch_buffer(self, batch: AnnotatedSeqs) -> Buffer:
+    def _format_batch_buffer(self, batch: AnnotatedSeqs | Features) -> Buffer:
+        if isinstance(batch, Features):
+            return self._format_features_buffer(batch)
         return NativeIO.gff_format_annotated(
             batch,
             self._source,
             False,
-            self._include_fasta,
+            False,
             self._emit_region_features,
             as_buffer=True,
         )
 
-    def _format_batch(self, batch: AnnotatedSeqs) -> bytes:
-        out = NativeIO.gff_format_annotated(
-            batch,
-            self._source,
+    def _defer_fasta(self, seqs: Seqs) -> None:
+        n_s = len(seqs)
+        if n_s == 0 or seqs.total_elements == 0:
+            return
+        stride = max(int(seqs.ids.dtype.itemsize), 1)
+        ids_u8 = np.ascontiguousarray(seqs.ids).view(np.uint8).reshape(n_s, stride)
+        fa_buf = NativeIO.fasta_format_batch(
+            ids_u8,
+            n_s,
+            stride,
+            seqs.seqs,
+            seqs.offsets,
+            seqs.lengths,
             False,
-            self._include_fasta,
-            self._emit_region_features,
-            as_buffer=False,
+            0,
+            as_buffer=True,
         )
-        return out if isinstance(out, bytes) else bytes(out)
-
-    def _format_scalar(self, item: AnnotatedSeq) -> bytes:
-        return self._format_batch(item.to_batch())
+        if memoryview(fa_buf).nbytes > 0:
+            self._deferred_fasta.append(fa_buf)
 
     def _write_features_batch(self, batch: Features) -> int:
-        written = 0
-        if not self._wrote_header:
-            self._wrote_header = True
-            if hdr := self._header():
-                written += self._handle.write(hdr)
-        payload = self._format_features_buffer(batch)
-        if memoryview(payload).nbytes > 0:
-            written += self._handle.write(payload)
+        written = self._emit_header()
+        written += self._write_raw_buf(self._format_features_buffer(batch))
         return written
 
     def write_annotated(
@@ -528,16 +524,20 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
     ) -> int:
         r"""Write an `AnnotatedSeq` or `AnnotatedSeqs` batch to the underlying [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream.
 
+        Feature rows are written immediately without emitting `##FASTA` mid-file; when
+        `include_fasta` is enabled, contig sequences are deferred and appended once under a
+        single `##FASTA` header on [`close`][baclib.io.gff.GffWriter.close].
+
         Args:
             data: Single [`AnnotatedSeq`][baclib.seq.annotated.AnnotatedSeq] or multi-contig
                 [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch to serialize.
-            include_fasta: Per-call override for appending the `##FASTA` sequence section
-                (`None` inherits the writer setting).
+            include_fasta: Per-call override for deferring contig sequences into the final
+                `##FASTA` section (`None` inherits the writer setting).
             emit_region_features: Per-call override for emitting per-contig `region` rows
                 (`None` inherits the writer setting).
 
         Returns:
-            Number of bytes written to the underlying binary stream.
+            Number of feature/header bytes written to the underlying binary stream in this call.
 
         Examples:
             Write an `AnnotatedSeqs` batch into an in-memory buffer without `##FASTA`:
@@ -557,7 +557,7 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
             ```
         """
         ann = data.to_batch() if isinstance(data, AnnotatedSeq) else data
-        inc_hdr = self._include_header and not self._wrote_header
+        inc_hdr = self._with_header and not self._wrote_header
         self._wrote_header = True
         inc_fa = self._include_fasta if include_fasta is None else bool(include_fasta)
         emit_reg = self._emit_region_features if emit_region_features is None else bool(emit_region_features)
@@ -565,49 +565,29 @@ class GffWriter(_BaseGff, BaseWriter[AnnotatedSeq, AnnotatedSeqs]):
             ann,
             self._source,
             inc_hdr,
-            inc_fa,
+            False,
             emit_reg,
             as_buffer=True,
         )
-        return self._handle.write(payload) if memoryview(payload).nbytes > 0 else 0
+        written = self._write_raw_buf(payload)
+        if inc_fa:
+            self._defer_fasta(ann.seqs)
+        return written
 
-    def write(self, data: Writable) -> int:
-        r"""Write annotated contigs or flat features to the [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md) stream.
+    def _write_batch(self, batch: AnnotatedSeqs | Features) -> int:
+        if isinstance(batch, Features):
+            return self._write_features_batch(batch)
+        return self.write_annotated(batch)
 
-        Args:
-            data: Annotated contigs, flat features, or an iterable of them.
+    def _write_scalar(self, item: AnnotatedSeq | Feature) -> int:
+        return self._write_batch(item.to_batch())
 
-        Returns:
-            Number of bytes written to the underlying binary stream.
-        """
-        if isinstance(data, (AnnotatedSeq, AnnotatedSeqs)):
-            return self.write_annotated(data)
-        if isinstance(data, Features):
-            return self._write_features_batch(data)
-        if isinstance(data, Feature):
-            return self._write_features_batch(data.to_batch())
-        it = iter(data)
-        first = next(it, None)
-        if first is None:
-            if not self._wrote_header:
-                self._wrote_header = True
-                if hdr := self._header():
-                    return self._handle.write(hdr)
-            return 0
-        if isinstance(first, Features):
-            total = self._write_features_batch(first)
-            for chunk in it:
-                total += self.write(chunk)
-            return total
-        if isinstance(first, AnnotatedSeqs):
-            if not self._include_fasta:
-                total = self.write_annotated(first)
-                for chunk in it:
-                    total += self.write(chunk)
-                return total
-            batches = [first, *(cast(AnnotatedSeqs, c) for c in it)]
-            return self.write_annotated(AnnotatedSeqs.concat(batches))
-        items = [first, *it]
-        if isinstance(first, AnnotatedSeq):
-            return self.write_annotated(AnnotatedSeqs.from_list(cast(list[AnnotatedSeq], items)))
-        return self._write_features_batch(Features.from_list(cast(list[Feature], items)))
+    def close(self) -> None:
+        r"""Emit any deferred `##FASTA` sequences once, then flush or close the underlying stream."""
+        if not self.closed and self._deferred_fasta:
+            blocks = self._deferred_fasta
+            self._deferred_fasta = []
+            self._write_raw_buf(b"##FASTA\n")
+            for blk in blocks:
+                self._write_raw_buf(blk)
+        super().close()

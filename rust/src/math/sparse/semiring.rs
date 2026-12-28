@@ -6,8 +6,6 @@ use crate::soa::pool::{SendMutPtr, parallel_for};
 
 pub mod spgemm;
 
-pub use spgemm::*;
-
 pub trait SemiringOps: Copy {
     fn zero(self) -> f64;
     fn add(self, a: f64, b: f64) -> f64;

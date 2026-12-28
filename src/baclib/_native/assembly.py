@@ -1,11 +1,11 @@
 r"""Typed zero-copy Rust wrappers (`NativeAssembly`) for compacted de Bruijn graph construction and walk spelling."""
 
 import ctypes
-from typing import Any, ClassVar, Never, final
+from typing import Any, final
 
 import numpy as np
 
-from baclib._native.loader import BlAllelesResult, BlBuf, BlRaggedView, BlSeqsView, Native
+from baclib._native.loader import BlAllelesResult, BlBuf, BlRaggedView, BlSeqsView, Native, _NativeNamespace
 from baclib.types import Types
 
 
@@ -90,16 +90,11 @@ class BlSpellWalksView(ctypes.Structure):
 
 
 @final
-class NativeAssembly:
+class NativeAssembly(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` compacted de Bruijn assembly and walk-spelling kernels."""
 
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeAssembly is a static namespace class and cannot be instantiated.")
-
-    @staticmethod
-    def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
+    @classmethod
+    def _specs(cls) -> tuple[tuple[str, list[Any], Any], ...]:
         vp, sz = ctypes.c_void_p, ctypes.c_size_t
         return (
             (
@@ -127,11 +122,6 @@ class NativeAssembly:
                 None,
             ),
         )
-
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     @staticmethod
     def _unpack_result(

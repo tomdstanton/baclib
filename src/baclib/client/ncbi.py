@@ -58,7 +58,6 @@ Examples:
 
 import asyncio
 import io
-import os
 import re
 import urllib.parse
 import zipfile
@@ -70,7 +69,6 @@ from urllib.error import HTTPError
 import numpy as np
 
 from baclib.client.base import Client
-from baclib.client.progress import ProgressReporter
 from baclib.hashing import KeyedBase
 from baclib.interval import Strand
 from baclib.io.fasta import FastaReader
@@ -256,16 +254,6 @@ class AssemblyReports(Batch[AssemblyReport], KeyedBase):
     total_lengths: Types.Int64Array
 
     @classmethod
-    def _clean_bytes(cls, val: Any) -> bytes:
-        """Normalize a JSON string field to UTF-8 `bytes`, filtering out placeholder values."""
-        if not (raw_b := Client.clean_bytes(val, collapse_whitespace=True)):
-            return b""
-        low = raw_b.decode("utf-8", errors="ignore").lower()
-        if low in cls.BAD_META_VALUES or low.startswith("not available"):
-            return b""
-        return raw_b
-
-    @classmethod
     def from_raw_dicts(cls, items: Iterable[Mapping[str, Any]]) -> Self:
         """Pack [NCBI Datasets](https://www.ncbi.nlm.nih.gov/datasets/) v2 report JSON mappings into `AssemblyReports`.
 
@@ -310,16 +298,24 @@ class AssemblyReports(Batch[AssemblyReport], KeyedBase):
         contig_list: list[int] = []
         length_list: list[int] = []
 
+        def _clean(val: Any) -> bytes:
+            return Client.clean_bytes(
+                val,
+                collapse_whitespace=True,
+                ignore_values=cls.BAD_META_VALUES,
+                ignore_prefixes=("not available",),
+            )
+
         for rep in items:
             if not isinstance(rep, Mapping) or not (
-                acc_b := cls._clean_bytes(rep.get("accession") or rep.get("current_accession"))
+                acc_b := _clean(rep.get("accession") or rep.get("current_accession"))
             ):
                 continue
-            paired_b = cls._clean_bytes(rep.get("paired_accession"))
+            paired_b = _clean(rep.get("paired_accession"))
 
             org_map = org if isinstance(org := rep.get("organism"), Mapping) else {}
-            tax_name_b = cls._clean_bytes(org_map.get("organism_name"))
-            taxid = int(raw_tid_str) if (raw_tid_str := str(org_map.get("tax_id") or "")).isdigit() else 0
+            tax_name_b = _clean(org_map.get("organism_name"))
+            taxid = max(0, Client.clean_int(org_map.get("tax_id"), 0))
 
             infra_map = infraspec if isinstance(infraspec := org_map.get("infraspecific_names"), Mapping) else {}
             asm_map = asm_info if isinstance(asm_info := rep.get("assembly_info"), Mapping) else {}
@@ -330,48 +326,36 @@ class AssemblyReports(Batch[AssemblyReport], KeyedBase):
                 if (
                     isinstance(attr, Mapping)
                     and (k := str(attr.get("name") or "").strip().lower())
-                    and (v := cls._clean_bytes(attr.get("value")))
+                    and (v := _clean(attr.get("value")))
                 ):
                     bs_attrs.setdefault(k, v)
 
             strain_b = (
-                cls._clean_bytes(infra_map.get("strain"))
-                or cls._clean_bytes(bs_map.get("strain"))
+                _clean(infra_map.get("strain"))
+                or _clean(bs_map.get("strain"))
                 or bs_attrs.get("strain", b"")
                 or bs_attrs.get("culture_collection", b"")
             )
             serovar_b = (
-                cls._clean_bytes(infra_map.get("serovar"))
-                or cls._clean_bytes(bs_map.get("serovar"))
+                _clean(infra_map.get("serovar"))
+                or _clean(bs_map.get("serovar"))
                 or bs_attrs.get("serovar", b"")
                 or bs_attrs.get("serotype", b"")
             )
             isolate_b = (
-                cls._clean_bytes(infra_map.get("isolate"))
-                or cls._clean_bytes(bs_map.get("isolate"))
-                or bs_attrs.get("isolate", b"")
+                _clean(infra_map.get("isolate")) or _clean(bs_map.get("isolate")) or bs_attrs.get("isolate", b"")
             )
-            biosample_b = cls._clean_bytes(bs_map.get("accession"))
+            biosample_b = _clean(bs_map.get("accession"))
             level = int(AssemblyLevel.from_str(asm_map.get("assembly_level")))
 
             stats_map = stats if isinstance(stats := rep.get("assembly_stats"), Mapping) else {}
-            contig_cnt = (
-                int(raw_contigs_str)
-                if (
-                    raw_contigs_str := str(
-                        stats_map.get("number_of_contigs") or stats_map.get("number_of_scaffolds") or ""
-                    )
-                ).isdigit()
-                else 0
+            contig_cnt = max(
+                0,
+                Client.clean_int(stats_map.get("number_of_contigs") or stats_map.get("number_of_scaffolds"), 0),
             )
-            total_len = (
-                int(raw_len_str)
-                if (
-                    raw_len_str := str(
-                        stats_map.get("total_sequence_length") or stats_map.get("total_ungapped_length") or ""
-                    )
-                ).isdigit()
-                else 0
+            total_len = max(
+                0,
+                Client.clean_int(stats_map.get("total_sequence_length") or stats_map.get("total_ungapped_length"), 0),
             )
 
             acc_list.append(acc_b)
@@ -437,6 +421,13 @@ class NcbiDatasetsClient(Client):
     type SeqType = Literal["genome", "protein", "cds", "rna"]
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.ncbi.nlm.nih.gov/datasets/v2"
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-ncbi-datasets-client/0.1"
+    DEFAULT_TIMEOUT: ClassVar[float] = 60.0
+    DEFAULT_MAX_CONCURRENCY: ClassVar[int] = 4
+    DEFAULT_POLITE_DELAY: ClassVar[float] = 0.22
+    DEFAULT_HEADERS: ClassVar[dict[str, str]] = {"Accept": "application/json"}
+    API_KEY_HEADER: ClassVar[str | None] = "api-key"
+    API_KEY_ENV_VARS: ClassVar[tuple[str, ...]] = ("NCBI_API_KEY",)
     _SEQ_ARCHIVE_SPEC: ClassVar[dict[str, tuple[str, tuple[str, ...]]]] = {
         "genome": ("GENOME_FASTA", (".fna", ".fa", ".fasta")),
         "protein": ("PROT_FASTA", (".faa", ".fa", ".fasta")),
@@ -448,25 +439,13 @@ class NcbiDatasetsClient(Client):
         self,
         api_key: str | bytes | None = None,
         *,
-        base_url: str | bytes = DEFAULT_BASE_URL,
-        timeout: float = 60.0,
-        max_concurrency: int = 4,
+        base_url: str | bytes | None = None,
         polite_delay: float | None = None,
-        recorder: Any | None = None,
+        **kwargs: Any,
     ) -> None:
-        raw_key = self.to_str(api_key).strip() if api_key is not None else os.environ.get("NCBI_API_KEY", "").strip()
-        eff_delay = (0.11 if raw_key else 0.22) if polite_delay is None else float(polite_delay)
-        super().__init__(
-            base_url=base_url,
-            api_key_header="api-key" if raw_key else None,
-            api_key=raw_key or None,
-            user_agent="baclib-ncbi-datasets-client/0.1",
-            timeout=timeout,
-            max_concurrency=max_concurrency,
-            polite_delay=eff_delay,
-            recorder=recorder,
-            headers={"Accept": "application/json"},
-        )
+        resolved_key = self._resolve_api_key(api_key)
+        eff_delay = (0.11 if resolved_key else self.DEFAULT_POLITE_DELAY) if polite_delay is None else polite_delay
+        super().__init__(base_url=base_url, api_key=api_key, polite_delay=eff_delay, **kwargs)
 
     # 1. Assembly Report Queries ---------------------------------------------------------------------------------------
     def fetch_reports(
@@ -516,23 +495,18 @@ class NcbiDatasetsClient(Client):
                 return [r for r in reps if isinstance(r, Mapping)]
             return []
 
-        batches = self.map_batches(
-            unique_accs, batch_size, _fetch_chunk, label="NCBI Datasets reports", report_single=True
-        )
+        batches = self.map_batches(unique_accs, batch_size, _fetch_chunk)
         all_raw = [r for batch_res in batches for r in batch_res]
         if not allow_missing:
-            found_tokens: set[str] = set()
-            for rep in all_raw:
-                for key in ("accession", "current_accession", "paired_accession"):
-                    if tok := str(rep.get(key) or "").strip().lower():
-                        found_tokens.add(tok)
-                        found_tokens.add(tok.partition(".")[0])
-            missing = [
-                acc
-                for acc in unique_accs
-                if acc.lower() not in found_tokens and acc.lower().partition(".")[0] not in found_tokens
-            ]
-            self._check_missing(missing, label="NCBI Datasets assembly", allow_missing=False)
+            returned = (
+                val
+                for rep in all_raw
+                for key in ("accession", "current_accession", "paired_accession")
+                if (val := rep.get(key))
+            )
+            self._verify_fetched_keys(
+                unique_accs, returned, label="NCBI Datasets assembly", allow_missing=False, strip_version=True
+            )
         return AssemblyReports.from_raw_dicts(all_raw)
 
     def search_by_taxon(
@@ -546,8 +520,7 @@ class NcbiDatasetsClient(Client):
     ) -> AssemblyReports:
         """Query [NCBI Datasets](https://www.ncbi.nlm.nih.gov/datasets/) assembly reports for a taxon name or NCBI TaxID.
 
-        Follows `next_page_token` cursors until exhaustion or `limit` is reached, reporting
-        progress to the active [`ProgressReporter`][baclib.client.progress.ProgressReporter].
+        Follows `next_page_token` cursors until exhaustion or `limit` is reached.
 
         Args:
             taxon: Scientific taxon name or NCBI TaxID (for example 511145).
@@ -577,7 +550,6 @@ class NcbiDatasetsClient(Client):
 
         raw_reports: list[Mapping[str, Any]] = []
         page_token: str | None = None
-        prog = ProgressReporter.current()
 
         while isinstance(
             payload := self.get_json(
@@ -593,11 +565,6 @@ class NcbiDatasetsClient(Client):
                         raw_reports.append(r)
                         if limit is not None and len(raw_reports) >= limit:
                             return AssemblyReports.from_raw_dicts(raw_reports[:limit])
-            if prog.is_active and (total_count := int(payload.get("total_count") or 0)) > 0:
-                prog.report(
-                    min(1.0, len(raw_reports) / total_count),
-                    detail=f"NCBI Datasets taxon '{taxon_str}': {len(raw_reports):,}/{total_count:,} assemblies",
-                )
             if not (next_tok := payload.get("next_page_token")) or not isinstance(reps, list) or not reps:
                 break
             page_token = str(next_tok)
@@ -628,24 +595,18 @@ class NcbiDatasetsClient(Client):
         payloads = [p for _, p in extracted]
         if len(requested) == 1:
             return payloads, []
-        found_tokens: set[str] = set()
+        found_tokens: list[str] = []
         for fname, _ in extracted:
             for seg in fname.replace("\\", "/").split("/"):
                 low = seg.lower()
-                found_tokens.add(low)
-                base = low.partition(".")[0]
-                if base.startswith(("gcf_", "gca_")):
-                    found_tokens.add(base)
+                found_tokens.append(low)
+                if low.partition(".")[0].startswith(("gcf_", "gca_")):
                     parts = low.split("_")
                     if len(parts) >= 2:
-                        acc_tok = f"{parts[0]}_{parts[1]}"
-                        found_tokens.add(acc_tok)
-                        found_tokens.add(acc_tok.partition(".")[0])
-        missing = [
-            acc
-            for acc in requested
-            if acc.lower() not in found_tokens and acc.lower().partition(".")[0] not in found_tokens
-        ]
+                        found_tokens.append(f"{parts[0]}_{parts[1]}")
+        missing = Client._verify_fetched_keys(
+            requested, found_tokens, label="NCBI Datasets assembly", allow_missing=True, strip_version=True
+        )
         return payloads, missing
 
     def _download_archive_members(
@@ -689,13 +650,7 @@ class NcbiDatasetsClient(Client):
                     missing.extend(one_missing)
             return chunks, missing
 
-        results = self.map_batches(
-            unique_accs,
-            max(1, int(batch_size)),
-            _fetch_chunk,
-            label=f"NCBI Datasets {annotation_type}",
-            report_single=True,
-        )
+        results = self.map_batches(unique_accs, max(1, int(batch_size)), _fetch_chunk)
         all_chunks: list[bytes] = []
         all_missing: list[str] = []
         for chunks, missing in results:
@@ -980,28 +935,23 @@ class NcbiNuccoreClient(Client):
     type QueryInput = Client.IdLike | NuccoreQuery | Sequence[Client.IdLike | NuccoreQuery]
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-ncbi-nuccore-client/0.1"
+    DEFAULT_TIMEOUT: ClassVar[float] = 60.0
+    DEFAULT_MAX_CONCURRENCY: ClassVar[int] = 2
+    DEFAULT_POLITE_DELAY: ClassVar[float] = 0.35
+    API_KEY_ENV_VARS: ClassVar[tuple[str, ...]] = ("NCBI_API_KEY",)
 
     def __init__(
         self,
         api_key: str | bytes | None = None,
         *,
-        base_url: str | bytes = DEFAULT_BASE_URL,
-        timeout: float = 60.0,
-        max_concurrency: int = 2,
+        base_url: str | bytes | None = None,
         polite_delay: float | None = None,
-        recorder: Any | None = None,
+        **kwargs: Any,
     ) -> None:
-        raw_key = self.to_str(api_key).strip() if api_key is not None else os.environ.get("NCBI_API_KEY", "").strip()
-        eff_delay = (0.12 if raw_key else 0.35) if polite_delay is None else float(polite_delay)
-        super().__init__(
-            base_url=base_url,
-            api_key=raw_key or None,
-            user_agent="baclib-ncbi-nuccore-client/0.1",
-            timeout=timeout,
-            max_concurrency=max_concurrency,
-            polite_delay=eff_delay,
-            recorder=recorder,
-        )
+        resolved_key = self._resolve_api_key(api_key)
+        eff_delay = (0.12 if resolved_key else self.DEFAULT_POLITE_DELAY) if polite_delay is None else polite_delay
+        super().__init__(base_url=base_url, api_key=api_key, polite_delay=eff_delay, **kwargs)
 
     @classmethod
     def _normalize_queries(cls, queries: QueryInput | Types.BytesArray) -> list[NuccoreQuery]:
@@ -1017,17 +967,6 @@ class NcbiNuccoreClient(Client):
             elif tok := cls.to_str(item).strip():
                 parsed.extend(NuccoreQuery.parse_many(tok))
         return list(dict.fromkeys(parsed))
-
-    @staticmethod
-    def _fasta_id_tokens(seqs: Seqs) -> set[str]:
-        tokens: set[str] = set()
-        for raw_id in seqs.ids.tolist():
-            sid = raw_id.decode("utf-8", errors="ignore").strip().lower()
-            for part in sid.split("|"):
-                if part:
-                    tokens.add(part)
-                    tokens.add(part.partition(".")[0])
-        return tokens
 
     def _efetch_params(
         self,
@@ -1154,17 +1093,17 @@ class NcbiNuccoreClient(Client):
         if not (qs := self._normalize_queries(queries)):
             return Seqs.empty()
 
-        def _fetch_one(q: NuccoreQuery) -> tuple[Seqs, str | None]:
+        def _fetch_one(q: NuccoreQuery) -> Seqs | None:
             raw_fa = self.fetch_fasta_bytes(q)
             if not raw_fa:
-                return Seqs.empty(), q.canonical_spec
+                return None
             fa_seqs = FastaReader.parse_bytes(raw_fa, truncate_id=truncate_id, uppercase=uppercase)
             if len(fa_seqs) == 0:
-                return Seqs.empty(), q.canonical_spec
+                return None
             if truncate_id and (q.is_sliced or q.strand == Strand.REVERSE) and len(fa_seqs) == 1:
                 spec_b = q.canonical_spec.encode("ascii")
                 fa_seqs = fa_seqs.replace(ids=np.array([spec_b], dtype=f"|S{len(spec_b)}"))
-            return fa_seqs, None
+            return fa_seqs
 
         if all(not q.is_sliced and q.strand == Strand.FORWARD for q in qs):
 
@@ -1186,29 +1125,29 @@ class NcbiNuccoreClient(Client):
                         raise
                 if raw and raw.lstrip().startswith(b">"):
                     parsed = FastaReader.parse_bytes(raw, truncate_id=truncate_id, uppercase=uppercase)
-                    found = self._fasta_id_tokens(parsed)
-                    missing = [
-                        q.canonical_spec
-                        for q in chunk
-                        if q.accession.lower() not in found and q.accession.lower().partition(".")[0] not in found
-                    ]
+                    missing = self._verify_fetched_keys(
+                        [q.accession for q in chunk],
+                        parsed.ids.tolist(),
+                        label="NCBI nuccore",
+                        allow_missing=True,
+                        split_pipe=True,
+                        strip_version=True,
+                    )
                     return parsed, missing
                 if len(chunk) == 1:
                     return Seqs.empty(), [chunk[0].canonical_spec]
                 parts: list[Seqs] = []
                 miss_list: list[str] = []
                 for q in chunk:
-                    one_seqs, one_miss = await asyncio.to_thread(_fetch_one, q)
-                    if len(one_seqs) > 0:
+                    one_seqs = await asyncio.to_thread(_fetch_one, q)
+                    if one_seqs is not None:
                         parts.append(one_seqs)
-                    if one_miss is not None:
-                        miss_list.append(one_miss)
+                    else:
+                        miss_list.append(q.canonical_spec)
                 combined = parts[0] if len(parts) == 1 else (Seqs.concat(parts) if parts else Seqs.empty())
                 return combined, miss_list
 
-            batch_res = self.map_batches(
-                qs, max(1, int(batch_size)), _fetch_chunk, label="NCBI nuccore FASTA", report_single=True
-            )
+            batch_res = self.map_batches(qs, max(1, int(batch_size)), _fetch_chunk)
             batches = [s for s, _ in batch_res if len(s) > 0]
             all_missing = [m for _, ms in batch_res for m in ms]
             self._check_missing(all_missing, label="NCBI nuccore", allow_missing=allow_missing)
@@ -1216,10 +1155,14 @@ class NcbiNuccoreClient(Client):
                 return Seqs.empty()
             return batches[0] if len(batches) == 1 else Seqs.concat(batches)
 
-        per_query = [_fetch_one(qs[0])] if len(qs) == 1 else self.map_concurrent(_fetch_one, qs)
-        batches = [s for s, _ in per_query if len(s) > 0]
-        all_missing = [m for _, m in per_query if m is not None]
-        self._check_missing(all_missing, label="NCBI nuccore", allow_missing=allow_missing)
+        valid = self._fetch_optional_items(
+            qs,
+            _fetch_one,
+            label="NCBI nuccore",
+            allow_missing=allow_missing,
+            format_key=lambda q: q.canonical_spec,
+        )
+        batches = [s for _, s in valid]
         if not batches:
             return Seqs.empty()
         return batches[0] if len(batches) == 1 else Seqs.concat(batches)
@@ -1274,14 +1217,14 @@ class NcbiNuccoreClient(Client):
         """
         if not (qs := self._normalize_queries(queries)):
             return AnnotatedSeqs.empty()
-        fetched = (
-            [self._fetch_single_annotated(qs[0])]
-            if len(qs) == 1
-            else self.map_concurrent(self._fetch_single_annotated, qs)
+        valid = self._fetch_optional_items(
+            qs,
+            lambda q: ann if len(ann := self._fetch_single_annotated(q)) > 0 else None,
+            label="NCBI nuccore",
+            allow_missing=allow_missing,
+            format_key=lambda q: q.canonical_spec,
         )
-        missing = [q.canonical_spec for q, ann in zip(qs, fetched, strict=True) if len(ann) == 0]
-        self._check_missing(missing, label="NCBI nuccore", allow_missing=allow_missing)
-        non_empty = [ann for ann in fetched if len(ann) > 0]
+        non_empty = [ann for _, ann in valid]
         if not non_empty:
             return AnnotatedSeqs.empty()
         return non_empty[0] if len(non_empty) == 1 else AnnotatedSeqs.concat(non_empty)

@@ -9,7 +9,7 @@ use crate::seq::align::pairwise::{
     BlAlignmentsResult, LOCAL_X_DROP, MAX_BLOCK_SIZE, MODE_BANDED, PairOutcome, clamp_pow2_block,
     pack_alignments_tiled, sanitize_ascii_into,
 };
-use crate::soa::buf::{BlSeqsView, slice_or_empty};
+use crate::soa::buf::{BlRaggedView, BlSeqsView, slice_or_empty};
 use crate::soa::pool::parallel_map;
 use crate::soa::simd::reverse_complement_into;
 
@@ -278,15 +278,11 @@ fn align_seq_to_built_profile(
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_profile_align_batched(
-    n_queries: usize,
-    q_log_odds_ptr: *const f32,
+    q_log_odds: BlRaggedView,
     q_gd_ptr: *const i8,
     q_gd_len: usize,
     q_gi_ptr: *const i8,
     q_gi_len: usize,
-    q_total_len: usize,
-    q_offsets_ptr: *const i32,
-    q_lengths_ptr: *const i32,
     targets: BlSeqsView,
     n_syms: usize,
     symbols_ptr: *const u8,
@@ -314,13 +310,15 @@ pub unsafe extern "C" fn bl_profile_align_batched(
     if out.is_null() {
         return;
     }
+    let n_queries = q_log_odds.n_records;
+    let q_total_len = q_log_odds.data_len;
     if n_pairs == 0
         || n_queries == 0
         || targets.n_seqs == 0
         || n_syms == 0
-        || q_log_odds_ptr.is_null()
-        || q_offsets_ptr.is_null()
-        || q_lengths_ptr.is_null()
+        || q_log_odds.data.is_null()
+        || q_log_odds.offsets.is_null()
+        || q_log_odds.lengths.is_null()
         || symbols_ptr.is_null()
     {
         unsafe { *out = BlAlignmentsResult::empty() };
@@ -342,9 +340,9 @@ pub unsafe extern "C" fn bl_profile_align_batched(
         unsafe { *out = BlAlignmentsResult::empty() };
         return;
     };
-    let q_lo = unsafe { slice_or_empty(q_log_odds_ptr, total_lo_elems) };
-    let q_offs = unsafe { slice_or_empty(q_offsets_ptr, n_queries) };
-    let q_lens = unsafe { slice_or_empty(q_lengths_ptr, n_queries) };
+    let q_lo = unsafe { slice_or_empty(q_log_odds.data as *const f32, total_lo_elems) };
+    let q_offs = unsafe { q_log_odds.offsets_slice() };
+    let q_lens = unsafe { q_log_odds.lengths_slice() };
     let q_gd = if !q_gd_ptr.is_null() && q_gd_len >= q_total_len {
         Some(unsafe { slice_or_empty(q_gd_ptr, q_gd_len) })
     } else {

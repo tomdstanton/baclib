@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from baclib.coloring import EquivalenceClasses
 from baclib.graph.clustering import GreedyCoverClusterer, LeidenClusterer, MarkovClusterer
 from baclib.graph.matching import GraphMatchings, SparseFAQ
 from baclib.graph.models import Graphs
@@ -20,21 +21,38 @@ from baclib.seq.align.anchors import AnchorFinder, Anchors
 from baclib.seq.align.chaining import Chainer, Chains
 from baclib.seq.align.hmm import HmmAligner, HmmHits, HmmProfiles
 from baclib.seq.align.motif import MotifHits, MotifScanner
-from baclib.seq.align.pairwise import PairwiseAligner, PairwiseAlignments
-from baclib.seq.align.profile import ProfileAligner
+from baclib.seq.align.pairwise import PairwiseAligner, PairwiseAlignments, PairwiseSearcher
+from baclib.seq.align.profile import ProfileAligner, ProfileSearcher
+from baclib.seq.annotated import AnnotatedSeqs
+from baclib.seq.assembly import Assemblies
 from baclib.seq.clustering import AlignerClusterer, SeederClusterer, SeqClusterer, SketcherClusterer
 from baclib.seq.gene import GeneFinder, Genes
-from baclib.seq.kmers.seeds import MinimizerSeeder, ProfileSeeder, RandstrobeSeeder, Seeds, SyncmerSeeder
-from baclib.seq.kmers.sketches import FracMinHashSketcher, MinHashSketcher, SketchDistancer, Sketches
+from baclib.seq.genome import Genomes
+from baclib.seq.kmers.seeds import (
+    ColoredSeeds,
+    MinimizerSeeder,
+    ProfileSeeder,
+    Pseudoaligner,
+    RandstrobeSeeder,
+    Seeds,
+    SyncmerSeeder,
+)
+from baclib.seq.kmers.sketches import (
+    ColoredSketches,
+    FracMinHashSketcher,
+    MinHashSketcher,
+    SketchDistancer,
+    Sketches,
+)
 from baclib.seq.models import Seqs
 from baclib.seq.motifs import Motifs
 from baclib.seq.orf import OrfFinder, Orfs, Translator
 from baclib.struct import Batch, RaggedBatch
 
 _ALL_TOOLS: tuple[tuple[type[Tool[Any, Any]], Any, type[Batch[Any]]], ...] = (
-    (OrfFinder, Seqs, Orfs),
-    (Translator, Seqs | Orfs, Seqs),
-    (GeneFinder, Seqs, Genes),
+    (OrfFinder, Seqs | AnnotatedSeqs | Assemblies, Orfs),
+    (Translator, Seqs | Orfs | AnnotatedSeqs | Genomes, Seqs),
+    (GeneFinder, Seqs | AnnotatedSeqs | Assemblies, Genes),
     (MinimizerSeeder, Seqs, Seeds),
     (SyncmerSeeder, Seqs, Seeds),
     (RandstrobeSeeder, Seqs, Seeds),
@@ -42,6 +60,7 @@ _ALL_TOOLS: tuple[tuple[type[Tool[Any, Any]], Any, type[Batch[Any]]], ...] = (
     (FracMinHashSketcher, Seqs, Sketches),
     (MinHashSketcher, Seqs, Sketches),
     (SketchDistancer, Sketches, DistanceMatrices),
+    (Pseudoaligner, tuple[Seeds | Sketches, ColoredSeeds | ColoredSketches], EquivalenceClasses),
     (SeederClusterer, Seqs, Clusters),
     (SketcherClusterer, Seqs, Clusters),
     (AlignerClusterer, Seqs, Clusters),
@@ -51,9 +70,11 @@ _ALL_TOOLS: tuple[tuple[type[Tool[Any, Any]], Any, type[Batch[Any]]], ...] = (
     (AnchorFinder, Seeds | tuple[Seeds, Seeds], Anchors),
     (Chainer, Anchors, Chains),
     (PairwiseAligner, tuple[Seqs, Seqs], PairwiseAlignments),
+    (PairwiseSearcher, tuple[Seqs, Seqs], PairwiseAlignments),
     (ProfileAligner, tuple[Motifs, Seqs], PairwiseAlignments),
-    (HmmAligner, tuple[HmmProfiles, Seqs], HmmHits),
-    (MotifScanner, tuple[Seqs, Motifs], MotifHits),
+    (ProfileSearcher, tuple[Seqs | Motifs, Seqs], PairwiseAlignments),
+    (HmmAligner, tuple[HmmProfiles | Seqs | Motifs, Seqs], HmmHits),
+    (MotifScanner, tuple[Motifs, Seqs], MotifHits),
     (SparseFAQ, Graphs | tuple[Graphs, Graphs], GraphMatchings),
     (UPGMA, DistanceMatrices, PhyloTrees),
     (NeighborJoining, DistanceMatrices, PhyloTrees),
@@ -103,11 +124,11 @@ class TestToolContract:
     def test_builtin_tools_inherit_tool_and_bind_io_types(
         self, tool_cls: type[Tool[Any, Any]], expected_in: Any, expected_out: type[Batch[Any]]
     ) -> None:
-        assert issubclass(tool_cls, Tool)
+        assert issubclass(tool_cls, Tool) and not hasattr(Tool, "_call_bound")
         assert tool_cls.input_type == expected_in and tool_cls.output_type is expected_out
         inst = tool_cls()
-        assert inst.in_type == expected_in and inst.out_type is expected_out
-        assert isinstance(inst.out_type.empty(), expected_out)
+        assert inst.input_type == expected_in and inst.output_type is expected_out
+        assert isinstance(inst.output_type.empty(), expected_out)
 
     def test_kw_only_subclassing_replace_and_type_guards(self) -> None:
         with pytest.raises(TypeError):
@@ -179,7 +200,7 @@ class TestPipelineArchitecture:
         pipe = (s | f) | c
         assert isinstance(pipe, ChainPipeline) and isinstance(pipe, Pipeline) and isinstance(pipe, Tool)
         assert len(pipe.steps) == 3 and pipe.tools == (s, f, c)
-        assert pipe.in_type is Seqs and pipe.out_type is Chains and Pipeline.chain(s, f, c) == pipe
+        assert pipe.input_type is Seqs and pipe.output_type is Chains and Pipeline.chain(s, f, c) == pipe
 
         seqs = _make_orf_contigs()
         chains = pipe(seqs)
@@ -193,7 +214,7 @@ class TestPipelineArchitecture:
     def test_sketch_to_phylo_and_orf_to_hmm_pipelines(self, tmp_path: Path) -> None:
         dna = _make_divergent_dna(n=4, length=600)
         phylo_pipe = FracMinHashSketcher(k=11, scaled=1) | SketchDistancer(k=11) | NeighborJoining()
-        assert phylo_pipe.in_type is Seqs and phylo_pipe.out_type is PhyloTrees
+        assert phylo_pipe.input_type is Seqs and phylo_pipe.output_type is PhyloTrees
         trees = phylo_pipe(dna)
         assert isinstance(trees, PhyloTrees) and len(trees) == 1
 
@@ -206,7 +227,7 @@ class TestPipelineArchitecture:
         assert ttg_pipe(Seqs.from_parts([b"c1"], [b"TTGGCTGAAGGCTAA"]))[0].seq.tobytes() == b"MAEG"
         prots = Translator()(OrfFinder(min_length=30)(contigs))
         bound_hmm = HmmAligner(max_evalue=10.0).bind_queries(HmmProfiles.from_seqs(prots[:2]))
-        assert isinstance(bound_hmm, BoundTool) and bound_hmm.in_type is Seqs and bound_hmm.out_type is HmmHits
+        assert isinstance(bound_hmm, BoundTool) and bound_hmm.input_type is Seqs and bound_hmm.output_type is HmmHits
 
         hmm_pipe = OrfFinder(min_length=30) | Translator() | bound_hmm
         hits = hmm_pipe(contigs)
@@ -234,10 +255,10 @@ class TestPipelineArchitecture:
         assert AlignerClusterer.from_bytes(al.to_bytes()) == al
 
         bound_pa = PairwiseAligner().bind_queries(seqs[:2])
-        assert bound_pa.in_type is Seqs and bound_pa.out_type is PairwiseAligner.output_type
+        assert bound_pa.input_type is Seqs and bound_pa.output_type is PairwiseAligner.output_type
         assert BoundTool.from_bytes(bound_pa.to_bytes()) == bound_pa
         motifs = Motifs.from_seqs(Seqs.from_parts([b"m0"], [b"ATGAAAGCT"]))
-        assert len(MotifScanner(pvalue=0.1).bind_targets(motifs)(seqs)) > 0
+        assert len(MotifScanner(max_pvalue=0.1).bind_queries(motifs)(seqs)) > 0
 
         with pytest.raises(TypeError, match="Cannot pipe"):
             _ = OrfFinder() | Chainer()
@@ -248,7 +269,7 @@ class TestPipelineArchitecture:
         with pytest.raises(TypeError, match="cannot be bound"):
             OrfFinder().bind_queries(seqs)
         with pytest.raises(TypeError, match="expects Motifs"):
-            MotifScanner().bind_targets(seqs)
+            MotifScanner().bind_queries(seqs)
         with pytest.raises(TypeError, match="Incompatible sequential Pipeline"):
 
             class _BadSeqPipe(Pipeline):

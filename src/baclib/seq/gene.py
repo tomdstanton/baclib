@@ -69,6 +69,8 @@ from baclib._native.orf import NativeOrf
 from baclib.interval import Interval, Intervals
 from baclib.pipeline import Tool
 from baclib.seq.alphabet import Alphabet, GeneticCode
+from baclib.seq.annotated import AnnotatedSeqs
+from baclib.seq.assembly import Assemblies
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
 from baclib.seq.orf import Orf, OrfFinder, Orfs
 from baclib.struct import Column, Struct
@@ -156,7 +158,7 @@ class Genes(Orfs[Gene]):
             if len(self.scores) == 0:
                 object.__setattr__(self, "scores", np.zeros(n, dtype=np.float32))
             if len(self.translation_tables) == 0:
-                object.__setattr__(self, "translation_tables", np.full(n, self._genetic_code.table_id, dtype=np.uint8))
+                object.__setattr__(self, "translation_tables", np.full(n, self.genetic_code.table_id, dtype=np.uint8))
         super().__post_init__()
 
     def translate(
@@ -184,43 +186,17 @@ class Genes(Orfs[Gene]):
         Returns:
             Translated protein [`Seqs`][baclib.seq.models.Seqs] aligned 1-to-1 with `self`.
         """
-        if code is not None or len(self) == 0:
-            return super().translate(code=code, to_stop=to_stop, init_met=init_met)
-        uniq_tables = np.unique(self.translation_tables)
-        if len(uniq_tables) == 1:
-            tbl = int(uniq_tables[0])
-            eff_code = GeneticCode.from_table(tbl) if tbl in (1, 4, 11) else self._genetic_code
-            return super().translate(code=eff_code, to_stop=to_stop, init_met=init_met)
-
-        idx_parts: list[Types.Int32Array] = []
-        seq_parts: list[Types.UInt8Array] = []
-        len_parts: list[Types.Int32Array] = []
-        for tbl_u8 in uniq_tables:
-            idx = np.flatnonzero(self.translation_tables == tbl_u8).astype(np.int32)
-            tbl = int(tbl_u8)
-            t_code = GeneticCode.from_table(tbl) if tbl in (1, 4, 11) else self._genetic_code
-            sub_orfs = Orfs(
-                intervals=self.intervals[idx],
-                seqs=self.seqs[idx],
-                contig_indices=self.contig_indices[idx],
-                is_partial=self.is_partial[idx],
-                partial_5p=self.partial_5p[idx],
-                partial_3p=self.partial_3p[idx],
-            ).with_genetic_code(t_code)
-            sub_prots = sub_orfs.translate(code=t_code, to_stop=to_stop, init_met=init_met)
-            idx_parts.append(idx)
-            seq_parts.append(sub_prots.seqs)
-            len_parts.append(sub_prots.lengths)
-
-        inv_perm = np.argsort(np.concatenate(idx_parts)).astype(np.int32)
-        cat_seqs = np.concatenate(seq_parts)
-        cat_lens = np.concatenate(len_parts)
-        cat_offs = Seqs.lengths_to_offsets(cat_lens)
-        new_lens = cat_lens[inv_perm]
-        new_offs = Seqs.lengths_to_offsets(new_lens)
-        total = int(new_offs[-1] + new_lens[-1])
-        out_buf = Native.ragged_gather(cat_seqs, cat_offs, new_offs, new_lens, inv_perm, total)
-        return Seqs(ids=self.seqs.ids, seqs=out_buf, offsets=new_offs, lengths=new_lens)
+        if len(self) == 0:
+            return Seqs.empty()
+        return GeneticCode.translate_by_tables(
+            self.seqs,
+            self.translation_tables,
+            code=code,
+            fallback=self.genetic_code,
+            to_stop=to_stop,
+            init_met=init_met,
+            partial_5p=self.partial_5p,
+        )
 
     def to_features(self, *, prefix: bytes = b"cds") -> Features:
         r"""Convert `Genes` into a [`Features`][baclib.seq.models.Features] batch of CDS annotations.
@@ -301,8 +277,9 @@ class TrainingInfo(Struct):
     produces consistent gene calls without repeated training passes.
 
     Attributes:
-        translation_table: [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
-            translation table identifier.
+        genetic_code: [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+            used during training (`GeneticCode.STANDARD` or `GeneticCode.BACTERIAL`; accepts table
+            ID 1 or 11 and normalizes to `GeneticCode`).
         gc: Fractional GC content in [0.0, 1.0] measured across the training batch.
         uses_sd: Whether the learned initiation model uses Shine-Dalgarno RBS motifs.
         start_weight: Initiation-score weight applied during training.
@@ -310,7 +287,7 @@ class TrainingInfo(Struct):
         weights: Read-only binary snapshot of Prodigal's serialized training parameters.
     """
 
-    translation_table: int
+    genetic_code: GeneticCode | int
     gc: float
     uses_sd: bool
     start_weight: float
@@ -318,26 +295,30 @@ class TrainingInfo(Struct):
     weights: Types.UInt8Array
 
     def __post_init__(self) -> None:
-        r"""Validate `translation_table` and ensure `weights` is non-empty.
+        r"""Normalize and validate `genetic_code` (table 1 or 11) and ensure `weights` is non-empty.
 
         Raises:
-            ValueError: If `translation_table` is unsupported or `weights` is empty.
+            ValueError: If `genetic_code` table is unsupported or `weights` is empty.
         """
-        if self.translation_table not in (1, 11):
-            raise ValueError(f"translation_table must be 1 or 11, got {self.translation_table}.")
+        code = GeneticCode.resolve(self.genetic_code)
+        if code.table_id not in (1, 11):
+            raise ValueError(f"genetic_code table must be 1 or 11, got {code.table_id}.")
+        object.__setattr__(self, "genetic_code", code)
         if len(self.weights) == 0:
             raise ValueError("TrainingInfo.weights cannot be empty.")
 
 
-class GeneFinder(Tool[Seqs, Genes]):
+class GeneFinder(Tool[Seqs | AnnotatedSeqs | Assemblies, Genes]):
     r"""Parallel [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) prokaryotic gene caller implementing [Prodigal](https://github.com/hyattpd/Prodigal) v2.6.3.
 
     Predicts protein-coding genes across bacterial and archaeal chromosomes, plasmids, draft
     assemblies, and metagenomic contigs using unsupervised dicodon hexamer log-likelihood scoring,
     [Shine-Dalgarno](https://en.wikipedia.org/wiki/Shine%E2%80%93Dalgarno_sequence) (or non-SD) RBS
     motif recognition, start-codon usage priors (ATG, GTG, TTG), and $O(L)$ global dynamic
-    programming parallelized across [Rayon](https://github.com/rayon-rs/rayon) threads. Composes
-    with [`Translator`][baclib.seq.orf.Translator] via `GeneFinder(meta=True) | Translator()`.
+    programming parallelized across [Rayon](https://github.com/rayon-rs/rayon) threads. Accepts
+    plain [`Seqs`][baclib.seq.models.Seqs], [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs],
+    or [`Assemblies`][baclib.seq.assembly.Assemblies], and composes with
+    [`Translator`][baclib.seq.orf.Translator] via `GeneFinder(meta=True) | Translator()`.
 
     Attributes:
         meta: If `True`, evaluate 50 pre-trained metagenomic profiles (covering Table 11 and
@@ -352,12 +333,16 @@ class GeneFinder(Tool[Seqs, Genes]):
             genes (non-negative).
         min_train_length: Minimum total input bases required for single-genome training before
             falling back to `meta=True` (0 disables auto-fallback).
-        translation_table: [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
-            table used in single-genome mode.
+        genetic_code: [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
+            used in single-genome mode (`GeneticCode.BACTERIAL` or `GeneticCode.STANDARD`; accepts
+            table ID 1 or 11).
         force_nonsd: If `True`, bypass the Shine-Dalgarno heuristic and force generic upstream
             motif discovery during single-genome training.
         start_weight: Positive weight scaling translation initiation scores relative to dicodon
             coding scores.
+        training_info: Optional pre-trained [`TrainingInfo`][baclib.seq.gene.TrainingInfo] profile
+            (incompatible with `meta=True`; enables streaming).
+        prefix: Byte prefix for generated gene identifiers.
 
     References:
         - Hyatt, D., Chen, G.-L., LoCascio, P. F., Land, M. L., Larimer, F. W., & Hauser, L. J.
@@ -390,19 +375,25 @@ class GeneFinder(Tool[Seqs, Genes]):
     min_edge_gene: int = 60
     max_overlap: int = 60
     min_train_length: int = 0
-    translation_table: int = 11
+    genetic_code: GeneticCode | int = GeneticCode.BACTERIAL
     force_nonsd: bool = False
     start_weight: float = 4.35
+    training_info: TrainingInfo | None = None
+    prefix: bytes = b"cds"
 
     def __post_init__(self) -> None:
-        r"""Validate gene-calling configuration bounds.
+        r"""Normalize `genetic_code` and validate gene-calling configuration bounds.
 
         Raises:
-            ValueError: If `translation_table` is unsupported, lengths or overlaps are out of
-                bounds, or `start_weight <= 0`.
+            ValueError: If `genetic_code` table is unsupported, `training_info` is paired with
+                `meta=True`, lengths or overlaps are out of bounds, or `start_weight <= 0`.
         """
-        if self.translation_table not in (1, 11):
-            raise ValueError(f"translation_table must be 1 or 11, got {self.translation_table}.")
+        code = GeneticCode.resolve(self.genetic_code)
+        if code.table_id not in (1, 11):
+            raise ValueError(f"genetic_code table must be 1 or 11, got {code.table_id}.")
+        object.__setattr__(self, "genetic_code", code)
+        if self.training_info is not None and self.meta:
+            raise ValueError("Cannot provide training_info when running in metagenomic (meta=True) mode.")
         if self.min_gene < 3:
             raise ValueError(f"min_gene must be >= 3 bp, got {self.min_gene}.")
         if self.min_edge_gene < 3:
@@ -418,14 +409,14 @@ class GeneFinder(Tool[Seqs, Genes]):
 
     @property
     def is_streamable(self) -> bool:
-        r"""Whether the finder can stream chunks (`True` when `meta=True`; single-genome training requires the full batch)."""
-        return bool(self.meta)
+        r"""Whether the finder can stream chunks (`True` when `meta=True` or `training_info` is provided)."""
+        return bool(self.meta or self.training_info is not None)
 
     def train(
         self,
-        seqs: Seqs[Any],
+        seqs: Seqs[Any] | AnnotatedSeqs | Assemblies,
         *,
-        circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
+        circular: bool | Sequence[bool] | np.ndarray[Any, Any] | None = None,
     ) -> TrainingInfo:
         r"""Train an immutable single-genome [Prodigal](https://github.com/hyattpd/Prodigal) `TrainingInfo` model on `seqs`.
 
@@ -435,12 +426,15 @@ class GeneFinder(Tool[Seqs, Genes]):
         of input sequence (at least 20 kb is recommended for stable hexamer statistics).
 
         Args:
-            seqs: Reference genome [`Seqs`][baclib.seq.models.Seqs] batch for unsupervised training.
-            circular: Whether contigs are circular replicons (scalar or per-contig mask).
+            seqs: Reference genome [`Seqs`][baclib.seq.models.Seqs],
+                [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs], or
+                [`Assemblies`][baclib.seq.assembly.Assemblies] batch for unsupervised training.
+            circular: Optional replicon circularity override (`None` inherits from
+                `AnnotatedSeqs`/`Assemblies` or defaults to `False`).
 
         Returns:
             Trained [`TrainingInfo`][baclib.seq.gene.TrainingInfo] snapshot ready for
-            [`__call__`][baclib.seq.gene.GeneFinder.__call__] or `.save()`.
+            `GeneFinder(training_info=...)` or `.save()`.
 
         Raises:
             RuntimeError: If called when `meta=True`.
@@ -449,19 +443,20 @@ class GeneFinder(Tool[Seqs, Genes]):
         """
         if self.meta:
             raise RuntimeError("Cannot call GeneFinder.train() when meta=True.")
-        circ_arr = OrfFinder.coerce_circular(circular, len(seqs))
-        total_bp = int(np.sum(seqs.lengths)) if len(seqs) > 0 else 0
+        raw_seqs, circ_arr = OrfFinder.resolve_input(seqs, circular)
+        total_bp = int(np.sum(raw_seqs.lengths)) if len(raw_seqs) > 0 else 0
         min_req = max(self._MIN_TRAIN_FLOOR_BP, self.min_train_length)
         if total_bp < min_req:
             raise ValueError(
                 f"Training sequence batch is too short ({total_bp} bp < {min_req} bp minimum); use meta=True instead."
             )
+        code = GeneticCode.resolve(self.genetic_code)
         ok, uses_sd, gc, weights = NativeOrf.prodigal_train(
-            seqs,
+            raw_seqs,
             self.closed,
             self.mask,
             self.min_mask,
-            self.translation_table,
+            code.table_id,
             self.min_gene,
             self.min_edge_gene,
             self.max_overlap,
@@ -472,7 +467,7 @@ class GeneFinder(Tool[Seqs, Genes]):
         if not ok or len(weights) == 0:
             raise ValueError("Prodigal single-genome training failed to converge on the provided sequences.")
         return TrainingInfo(
-            translation_table=self.translation_table,
+            genetic_code=code,
             gc=gc,
             uses_sd=uses_sd,
             start_weight=self.start_weight,
@@ -482,12 +477,10 @@ class GeneFinder(Tool[Seqs, Genes]):
 
     def __call__(
         self,
-        seqs: Seqs[Any],
+        seqs: Seqs[Any] | AnnotatedSeqs | Assemblies,
+        /,
         *,
-        circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
-        meta: bool | None = None,
-        training_info: TrainingInfo | None = None,
-        prefix: bytes = b"cds",
+        circular: bool | Sequence[bool] | np.ndarray[Any, Any] | None = None,
     ) -> Genes:
         r"""Predict prokaryotic coding genes across `seqs` in parallel via [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Prodigal](https://github.com/hyattpd/Prodigal) dynamic programming.
 
@@ -499,32 +492,29 @@ class GeneFinder(Tool[Seqs, Genes]):
         returned with $0 \le \mathrm{start} < L < \mathrm{end}$ and contiguous unwrapped CDS bytes.
 
         Args:
-            seqs: Input [`Seqs`][baclib.seq.models.Seqs] batch of bacterial or archaeal contigs.
-            circular: Whether contigs are circular replicons (scalar or per-contig mask).
-            meta: Per-call override for metagenomic mode (`None` uses `self.meta`).
-            training_info: Pre-trained [`TrainingInfo`][baclib.seq.gene.TrainingInfo] profile
-                (incompatible with `meta=True`).
-            prefix: Byte prefix for generated gene IDs.
+            seqs: Positional [`Seqs`][baclib.seq.models.Seqs],
+                [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs], or
+                [`Assemblies`][baclib.seq.assembly.Assemblies] input.
+            circular: Optional override for replicon circularity (`None` inherits `seqs.circular` /
+                `seqs.is_circular_nodes` on `AnnotatedSeqs` / `Assemblies`, or `False` on `Seqs`).
 
         Returns:
             Predicted [`Genes`][baclib.seq.gene.Genes] batch bound to the effective
             [`GeneticCode`][baclib.seq.alphabet.GeneticCode].
 
         Raises:
-            ValueError: If `training_info` is passed while `meta=True`, if `circular` length
-                mismatches `len(seqs)`, or if single-genome training fails to converge.
+            ValueError: If `circular` length mismatches the input sequence count or single-genome
+                training fails to converge.
         """
-        eff_meta = self.meta if meta is None else bool(meta)
-        if training_info is not None and eff_meta:
-            raise ValueError("Cannot provide training_info when running in metagenomic (meta=True) mode.")
-        circ_arr = OrfFinder.coerce_circular(circular, len(seqs))
-        eff_table = training_info.translation_table if training_info is not None else self.translation_table
-        code = GeneticCode.from_table(eff_table)
-        if len(seqs) == 0:
-            return Genes.empty().with_genetic_code(code)
+        raw_seqs, circ_arr = OrfFinder.resolve_input(seqs, circular)
+        t_info = self.training_info
+        eff_code = GeneticCode.resolve(t_info.genetic_code if t_info is not None else self.genetic_code)
+        if len(raw_seqs) == 0:
+            return Genes.empty().with_genetic_code(eff_code)
 
-        if not eff_meta and training_info is None and self.min_train_length > 0:
-            if int(np.sum(seqs.lengths)) < self.min_train_length:
+        eff_meta = self.meta
+        if not eff_meta and t_info is None and self.min_train_length > 0:
+            if int(np.sum(raw_seqs.lengths)) < self.min_train_length:
                 eff_meta = True
 
         (
@@ -541,19 +531,19 @@ class GeneFinder(Tool[Seqs, Genes]):
             cds_offs,
             cds_lens,
         ) = NativeOrf.find_prodigal(
-            seqs,
+            raw_seqs,
             Alphabet.DNA.complement_lut,
             eff_meta,
             self.closed,
             self.mask,
             self.min_mask,
-            eff_table,
+            eff_code.table_id,
             self.min_gene,
             self.min_edge_gene,
             self.max_overlap,
             self.force_nonsd,
             self.start_weight,
-            None if training_info is None else training_info.weights,
+            None if t_info is None else t_info.weights,
             circular=circ_arr,
         )
         if not ok:
@@ -562,8 +552,8 @@ class GeneFinder(Tool[Seqs, Genes]):
             )
         n = len(starts)
         if n == 0:
-            return Genes.empty().with_genetic_code(code)
-        ids = Native.format_prefixed_ids(prefix + b"_", n, pad_width=5, start=1)
+            return Genes.empty().with_genetic_code(eff_code)
+        ids = Native.format_prefixed_ids(self.prefix + b"_", n, pad_width=5, start=1)
         return Genes(
             intervals=Intervals(starts, ends, strands),
             seqs=Seqs(ids=ids, seqs=cds_buf, offsets=cds_offs, lengths=cds_lens),
@@ -573,4 +563,5 @@ class GeneFinder(Tool[Seqs, Genes]):
             partial_3p=part_3p,
             scores=scores,
             translation_tables=tt_arr,
-        ).with_genetic_code(code)
+            genetic_code=eff_code,
+        )

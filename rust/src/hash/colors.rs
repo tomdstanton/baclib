@@ -3,8 +3,6 @@
 
 pub mod pseudoalign;
 
-pub use pseudoalign::*;
-
 use crate::math::prng::splitmix64;
 use crate::soa::buf::{BlBuf, BlRaggedView, slice_or_empty};
 use crate::soa::sort::radix_sort_u64_into;
@@ -302,54 +300,6 @@ pub unsafe extern "C" fn bl_color_sets_from_pairs(
             out_cids[u] = interner.intern_sorted(&sl[..w]);
         }
     }
-    let n_classes = interner.len();
-    let (colors, offsets, lengths) = interner.into_parts();
-    unsafe {
-        *out = BlColorInternResult {
-            num_colors,
-            n_classes,
-            item_color_ids: BlBuf::from_vec(out_cids),
-            colors: BlBuf::from_vec(colors),
-            offsets: BlBuf::from_vec(offsets),
-            lengths: BlBuf::from_vec(lengths),
-        };
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_color_sets_from_ragged(
-    ragged: BlRaggedView,
-    min_num_colors: usize,
-    out: *mut BlColorInternResult,
-) {
-    if out.is_null() {
-        return;
-    }
-    let n = ragged.n_records;
-    if n == 0 {
-        unsafe {
-            *out = BlColorInternResult {
-                num_colors: min_num_colors,
-                ..BlColorInternResult::empty()
-            };
-        }
-        return;
-    }
-    let mut interner = ColorSetInterner::with_capacity(n.clamp(16, 1024));
-    let mut out_cids = vec![0u32; n];
-    let mut scratch: Vec<i32> = Vec::new();
-    let mut max_col: i32 = -1;
-    for (i, cid_slot) in out_cids.iter_mut().enumerate() {
-        let raw = unsafe { ragged.record_slice::<i32>(i) };
-        *cid_slot = interner
-            .intern_raw_row(raw, &mut scratch, &mut max_col, false)
-            .unwrap_or(0);
-    }
-    let num_colors = if max_col >= 0 {
-        min_num_colors.max((max_col as usize) + 1)
-    } else {
-        min_num_colors
-    };
     let n_classes = interner.len();
     let (colors, offsets, lengths) = interner.into_parts();
     unsafe {

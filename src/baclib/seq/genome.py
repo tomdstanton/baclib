@@ -70,7 +70,7 @@ from baclib.coloring import ColoredBase, ColorSets
 from baclib.graph.models import Edge, Graph, Graphs, Node
 from baclib.hashing import KeyedBase
 from baclib.interval import Intervals, Strand
-from baclib.seq.alphabet import Alphabet, GeneticCode
+from baclib.seq.alphabet import GeneticCode
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seqs
 from baclib.struct import Column, RaggedBatch
 from baclib.types import Types
@@ -512,47 +512,6 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
         r"""Active [`Features`][baclib.seq.models.Features] slice aligned with nodes spanned by `node_offsets`."""
         return self._active_node_batch(self.features)
 
-    def _infer_partial_5p(
-        self,
-        nt_seqs: Seqs,
-        start_mask_64: Types.UInt8Array,
-        stop_mask_64: Types.UInt8Array,
-    ) -> Types.BoolArray:
-        is_part = GeneNode.IS_PARTIAL.extract_array(self.active_node_types) != np.uint32(0)
-        if not bool(np.any(is_part)) or len(ivs := self.active_intervals) != len(nt_seqs):
-            return is_part
-        part_5p = is_part.copy()
-        p_idx = np.flatnonzero(is_part)
-        lens = nt_seqs.lengths[p_idx]
-        offs = nt_seqs.offsets[p_idx]
-        lut = Alphabet.DNA.kmer_lut
-        has_stop = np.zeros(len(p_idx), dtype=np.bool_)
-        full3 = (lens >= 3) & ((lens % 3) == 0)
-        if bool(np.any(full3)):
-            f_pos = np.flatnonzero(full3)
-            last_off = offs[f_pos] + lens[f_pos] - 3
-            b0 = lut[nt_seqs.seqs[last_off]].astype(np.int32)
-            b1 = lut[nt_seqs.seqs[last_off + 1]].astype(np.int32)
-            b2 = lut[nt_seqs.seqs[last_off + 2]].astype(np.int32)
-            ok3 = (b0 < 4) & (b1 < 4) & (b2 < 4)
-            if bool(np.any(ok3)):
-                has_stop[f_pos[ok3]] = stop_mask_64[(b0[ok3] << 4) | (b1[ok3] << 2) | b2[ok3]] != 0
-        has_start = np.zeros(len(p_idx), dtype=np.bool_)
-        has3 = lens >= 3
-        if bool(np.any(has3)):
-            s_pos = np.flatnonzero(has3)
-            first_off = offs[s_pos]
-            sb0 = lut[nt_seqs.seqs[first_off]].astype(np.int32)
-            sb1 = lut[nt_seqs.seqs[first_off + 1]].astype(np.int32)
-            sb2 = lut[nt_seqs.seqs[first_off + 2]].astype(np.int32)
-            ok_s = (sb0 < 4) & (sb1 < 4) & (sb2 < 4)
-            if bool(np.any(ok_s)):
-                has_start[s_pos[ok_s]] = start_mask_64[(sb0[ok_s] << 4) | (sb1[ok_s] << 2) | sb2[ok_s]] != 0
-        fwd_3p = (ivs.strands[p_idx] >= 0) & (ivs.starts[p_idx] > 0)
-        rev_3p = (ivs.strands[p_idx] < 0) & has_start
-        part_5p[p_idx[(~has_stop) & (fwd_3p | rev_3p)]] = False
-        return part_5p
-
     def translate(self, code: GeneticCode | None = None, *, to_stop: bool = True, init_met: bool = True) -> Seqs:
         r"""Translate active node coding DNA [`Seqs`][baclib.seq.models.Seqs] into protein sequences.
 
@@ -592,36 +551,26 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
         """
         if (m := len(nt_seqs := self.active_seqs)) == 0:
             return Seqs.empty()
-        tbl_ids: Types.Int32Array | None = None
-        if code is None and len(af := self.active_features) == m:
-            tt_q = af.first_qualifier_indices((b"transl_table",))
-            if bool(np.any(tt_q >= 0)):
-                tbl_ids = np.full(m, 11, dtype=np.int32)
-                tt_locs = np.flatnonzero(tt_q >= 0)
-                parsed = af.qualifiers.parse_uint(tt_q[tt_locs])
-                ok = (parsed == 1) | (parsed == 4) | (parsed == 11)
-                tbl_ids[tt_locs[ok]] = parsed[ok]
-        uniq = np.unique(tbl_ids) if tbl_ids is not None else np.empty(0, dtype=np.int32)
-        if len(uniq) <= 1:
-            eff = GeneticCode.from_table(int(uniq[0])) if len(uniq) == 1 else (code or GeneticCode.BACTERIAL)
-            prots = nt_seqs.translate(code=eff, to_stop=to_stop)
-            if not init_met:
-                return prots
-            part_5p = self._infer_partial_5p(nt_seqs, eff.start_mask_64, eff.stop_mask_64)
-            return eff.patch_initiator_met(nt_seqs, prots, part_5p)
-        assert tbl_ids is not None
-        parts: list[tuple[Types.Int32Array, Seqs]] = []
-        for tbl in uniq:
-            t_code = GeneticCode.from_table(int(tbl))
-            idx = np.flatnonzero(tbl_ids == tbl).astype(np.int32)
-            sub_nt = nt_seqs[idx]
-            sub_aa = sub_nt.translate(code=t_code, to_stop=to_stop)
-            if init_met:
-                part_5p = self._infer_partial_5p(nt_seqs, t_code.start_mask_64, t_code.stop_mask_64)[idx]
-                sub_aa = t_code.patch_initiator_met(sub_nt, sub_aa, part_5p)
-            parts.append((idx, sub_aa))
-        merged = Seqs.concat([p[1] for p in parts])[np.argsort(np.concatenate([p[0] for p in parts])).astype(np.int32)]
-        return Seqs(ids=nt_seqs.ids, seqs=merged.seqs, offsets=merged.offsets, lengths=merged.lengths)
+        tbl_ids = (
+            GeneticCode.parse_transl_tables(af, default_table=11)
+            if (code is None and len(af := self.active_features) == m)
+            else None
+        )
+        is_part = GeneNode.IS_PARTIAL.extract_array(self.active_node_types) != np.uint32(0)
+        ivs = self.active_intervals
+        return GeneticCode.translate_by_tables(
+            nt_seqs,
+            tbl_ids,
+            code=code,
+            fallback=GeneticCode.BACTERIAL,
+            to_stop=to_stop,
+            init_met=init_met,
+            partial_5p=(
+                (lambda tc: tc.infer_partial_5p(nt_seqs, is_part, ivs.starts, ivs.ends, ivs.strands))
+                if len(ivs) == m
+                else is_part
+            ),
+        )
 
     @property
     def ids(self) -> Types.UInt32Array:
@@ -743,36 +692,6 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
         if n_e <= n_s:
             return self
         new_nt = (self.node_types[n_s:n_e] & np.uint32(~GeneNode.ID.mask & 0xFFFFFFFF)) | GeneNode.ID.pack_array(id_arr)
-        return self._with_active_node_types(new_nt)
-
-    def with_split_nodes(self, nodes: Types.BoolArray | Sequence[bool] | Sequence[int] | np.ndarray[Any, Any]) -> Self:
-        r"""Return a copy marking specified active vertices with `GeneNode.IS_SPLIT` set.
-
-        Args:
-            nodes: Boolean mask of length `self.total_nodes` or 0-based active vertex indices to
-                flag as split.
-
-        Returns:
-            A new [`Genomes`][baclib.seq.genome.Genomes] batch with `IS_SPLIT` set on the
-            selected vertices.
-
-        Raises:
-            ValueError: If a boolean mask's length differs from `self.total_nodes`.
-            IndexError: If any integer vertex index is out of bounds for `self.total_nodes`.
-        """
-        n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
-        if (nv := n_e - n_s) <= 0:
-            return self
-        arr = np.asarray(nodes)
-        new_nt = self.node_types[n_s:n_e].copy()
-        if arr.dtype == np.bool_:
-            new_nt[self._norm_flag(arr, nv)] |= np.uint32(GeneNode.IS_SPLIT.mask)
-        else:
-            idx = np.asarray(arr, dtype=np.int64).ravel()
-            if len(idx) > 0:
-                if int(np.min(idx)) < 0 or int(np.max(idx)) >= nv:
-                    raise IndexError(f"Node index out of bounds for batch with total_nodes={nv}.")
-                new_nt[idx] |= np.uint32(GeneNode.IS_SPLIT.mask)
         return self._with_active_node_types(new_nt)
 
     def sense_edges(self) -> Self:

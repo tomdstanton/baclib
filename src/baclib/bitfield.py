@@ -235,15 +235,12 @@ class BitPacked(int, metaclass=_BitPackedMeta):
         u = OrientedUnitig(OrientedUnitig.pack(unitig_id=42, strand=1))
         assert u.unitig_id == 42 and u.strand == 1
         assert OrientedUnitig.get_field("UNITIG_ID").width == 31
-        assert u.type_id == int(u)
         ```
     """
 
     __slots__ = ()
     _fields: ClassVar[dict[str, BitField]] = {}
     _total_bits: ClassVar[int] = 32
-    _type_bits: ClassVar[int] = 32
-    _type_mask: ClassVar[int] = 0xFFFFFFFF
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(f"{type(self).__name__} is immutable; cannot assign to {name!r}")
@@ -255,7 +252,6 @@ class BitPacked(int, metaclass=_BitPackedMeta):
         super().__init_subclass__(**kwargs)
         resolved_bits = total_bits if total_bits is not None else getattr(cls, "_total_bits", 32)
         cls._total_bits = resolved_bits
-        cls._type_mask = (1 << cls._type_bits) - 1
         fields: dict[str, BitField] = {}
         occupied_mask = 0
 
@@ -291,11 +287,6 @@ class BitPacked(int, metaclass=_BitPackedMeta):
                         occupied_mask |= bf.mask
 
         cls._fields = fields
-
-    @property
-    def type_id(self) -> int:
-        r"""Unsigned lower-bit attribute payload (`int(self) & self._type_mask`)."""
-        return int(self) & self._type_mask
 
     @classmethod
     def get_field(cls, field_name: str) -> BitField:

@@ -1,68 +1,47 @@
 r"""Typed zero-copy Rust `SIMD` wrappers (`NativeSparse`) for `CSRMatrix` and GraphBLAS `Semiring` algebra."""
 
 import ctypes
-from typing import Any, ClassVar, Never, final
+from typing import Any, final
 
 import numpy as np
 
-from baclib._native.loader import BlBuf, BlCsrResult, BlCsrView, Native
+from baclib._native.loader import BlCsrResult, BlCsrView, Native, _NativeNamespace
 from baclib.types import Types
 
 
 @final
-class NativeSparse:
+class NativeSparse(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` CSR structural transforms and monomorphized `Semiring` kernels."""
 
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeSparse is a static namespace class and cannot be instantiated.")
-
-    @staticmethod
-    def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
+    @classmethod
+    def _specs(cls) -> tuple[tuple[str, list[Any], Any], ...]:
         vp, sz, u8, i32, f64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_int32, ctypes.c_double
         p_csr = ctypes.POINTER(BlCsrResult)
-        p_buf = ctypes.POINTER(BlBuf)
         return (
-            ("bl_csr_has_entry", [BlCsrView, sz, i32], u8),
             ("bl_csr_from_coo", [sz, sz, vp, vp, vp, sz, u8, u8, p_csr], None),
             ("bl_csr_transpose", [BlCsrView, p_csr], None),
             ("bl_csr_row_sums", [BlCsrView, vp], None),
             ("bl_csr_diagonal", [BlCsrView, vp], None),
             ("bl_csr_with_diagonal", [BlCsrView, vp, sz, p_csr], None),
-            ("bl_csr_normalize_rows", [BlCsrView, vp], None),
             ("bl_csr_scale", [BlCsrView, u8, vp, u8, vp, p_csr], None),
             ("bl_csr_normalize_similarity", [BlCsrView, vp, vp, i32, f64, sz, u8, p_csr], None),
-            ("bl_csr_row_pair_overlaps", [BlCsrView, vp, vp, sz, u8, vp], None),
             ("bl_csr_ewise_add", [BlCsrView, BlCsrView, f64, f64, p_csr], None),
             ("bl_csr_ewise_mul", [BlCsrView, BlCsrView, p_csr], None),
             ("bl_csr_prune", [BlCsrView, f64, sz, u8, p_csr], None),
-            ("bl_csr_coarsen_f64", [BlCsrView, sz, vp, p_csr], None),
             ("bl_csr_connected_components", [BlCsrView, f64, vp], sz),
             ("bl_csr_strongly_connected_components", [BlCsrView, f64, vp], sz),
             ("bl_csr_shortest_paths", [BlCsrView, vp, sz, f64, u8, sz, u8, vp, vp, vp], i32),
-            ("bl_maxplus_dag_longest_path", [BlCsrView, vp, sz, i32, i32, p_buf, vp], None),
             ("bl_semiring_spmv", [i32, BlCsrView, vp, vp, u8, u8, vp], None),
             ("bl_semiring_spmm", [i32, BlCsrView, sz, vp, vp], None),
             ("bl_semiring_spgemm", [i32, BlCsrView, BlCsrView, u8, BlCsrView, u8, f64, sz, u8, p_csr], None),
-            ("bl_csr_max_weight_matching", [BlCsrView, u8, p_buf, p_buf], f64),
             ("bl_csr_bmat", [sz, sz, vp, p_csr], None),
         )
-
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     @staticmethod
     def _take_csr_struct(res: BlCsrResult, out_cls: type[Any]) -> Any:
         return Native.take_struct(res, out_cls, n_rows=int(res.n_rows), n_cols=int(res.n_cols))
 
     # CSRMatrix Operations ---------------------------------------------------------------------------------------------
-    @classmethod
-    def csr_has_entry(cls, csr: Any, row: int, col: int) -> bool:
-        return bool(cls._lib().bl_csr_has_entry(Native.csr_view(csr), int(row), int(col)))
-
     @classmethod
     def csr_from_coo(
         cls,
@@ -96,18 +75,6 @@ class NativeSparse:
         return cls._take_csr_struct(res, type(csr))
 
     @classmethod
-    def csr_coarsen_f64(cls, csr: Any, n_groups: int, row_labels: Types.Int32Array) -> Any:
-        labels_c = np.ascontiguousarray(row_labels, dtype=np.int32)
-        res = BlCsrResult()
-        cls._lib().bl_csr_coarsen_f64(
-            Native.csr_view(csr),
-            int(n_groups),
-            Native.ptr(labels_c),
-            ctypes.byref(res),
-        )
-        return cls._take_csr_struct(res, type(csr))
-
-    @classmethod
     def csr_row_sums(cls, csr: Any) -> Types.Float64Array:
         if csr.n_rows <= 0:
             return Types.EMPTY_F64
@@ -130,23 +97,6 @@ class NativeSparse:
         res = BlCsrResult()
         cls._lib().bl_csr_with_diagonal(Native.csr_view(csr), Native.ptr(dc), len(dc), ctypes.byref(res))
         return cls._take_csr_struct(res, type(csr))
-
-    @classmethod
-    def csr_normalize_rows(cls, csr: Any) -> Any:
-        if len(csr.values) == 0:
-            vals = Types.EMPTY_F64
-        else:
-            vals = np.zeros(len(csr.values), dtype=np.float64)
-            if csr.n_rows > 0:
-                cls._lib().bl_csr_normalize_rows(Native.csr_view(csr), Native.ptr(vals))
-            vals.flags.writeable = False
-        return type(csr)._from_native(
-            n_rows=csr.n_rows,
-            n_cols=csr.n_cols,
-            indptr=csr.indptr,
-            indices=csr.indices,
-            values=vals,
-        )
 
     @classmethod
     def csr_scale(
@@ -195,30 +145,6 @@ class NativeSparse:
             ctypes.byref(res),
         )
         return cls._take_csr_struct(res, type(csr))
-
-    @classmethod
-    def csr_row_pair_overlaps(
-        cls,
-        csr: Any,
-        rows_a: Types.Int32Array,
-        rows_b: Types.Int32Array,
-        weighted: bool,
-    ) -> Types.Float64Array:
-        n = len(rows_a)
-        if n == 0:
-            return Types.EMPTY_F64
-        ra_c = np.ascontiguousarray(rows_a, dtype=np.int32)
-        rb_c = np.ascontiguousarray(rows_b, dtype=np.int32)
-        out = np.zeros(n, dtype=np.float64)
-        cls._lib().bl_csr_row_pair_overlaps(
-            Native.csr_view(csr),
-            Native.ptr(ra_c),
-            Native.ptr(rb_c),
-            n,
-            int(weighted),
-            Native.ptr(out),
-        )
-        return out
 
     @classmethod
     def csr_ewise_add(cls, a: Any, b: Any, alpha: float, beta: float) -> Any:
@@ -302,28 +228,6 @@ class NativeSparse:
             raise ValueError("CSRMatrix.shortest_paths requires non-negative finite edge weights for Dijkstra.")
         return dist, pred, roots
 
-    @classmethod
-    def maxplus_dag_longest_path(
-        cls,
-        dag: Any,
-        node_weights: Types.Float64Array,
-        source: int,
-        sink: int,
-    ) -> tuple[Types.Int32Array, float]:
-        nw = np.ascontiguousarray(node_weights, dtype=np.float64)
-        path_buf = BlBuf()
-        best = ctypes.c_double(-np.inf)
-        cls._lib().bl_maxplus_dag_longest_path(
-            Native.csr_view(dag),
-            Native.ptr(nw),
-            len(nw),
-            int(source),
-            int(sink),
-            ctypes.byref(path_buf),
-            ctypes.byref(best),
-        )
-        return Native.take_array(path_buf, np.int32), float(best.value)
-
     # Semiring Operations ----------------------------------------------------------------------------------------------
     @classmethod
     def semiring_spmv(
@@ -389,25 +293,6 @@ class NativeSparse:
             ctypes.byref(res),
         )
         return cls._take_csr_struct(res, type(a))
-
-    @classmethod
-    def csr_max_weight_matching(
-        cls,
-        csr: Any,
-        max_cardinality: bool,
-    ) -> tuple[Types.Int32Array, Types.Int32Array, float]:
-        if csr.n_rows <= 0 or csr.n_cols <= 0 or len(csr.values) == 0:
-            return Types.EMPTY_I32, Types.EMPTY_I32, 0.0
-        out_r, out_c = BlBuf(), BlBuf()
-        total_w = float(
-            cls._lib().bl_csr_max_weight_matching(
-                Native.csr_view(csr),
-                int(max_cardinality),
-                ctypes.byref(out_r),
-                ctypes.byref(out_c),
-            )
-        )
-        return Native.take_array(out_r, np.int32), Native.take_array(out_c, np.int32), total_w
 
     @classmethod
     def csr_bmat(

@@ -750,7 +750,6 @@ pub unsafe extern "C" fn bl_zstd_reader_open_path(
     path_len: usize,
     out_n_frames: *mut u32,
     out_decomp_len: *mut u64,
-    out_comp_len: *mut u64,
 ) -> *mut ZstdReaderHandle {
     let path_b = unsafe { slice_or_empty(path_ptr, path_len) };
     let Ok(path_str) = core::str::from_utf8(path_b) else {
@@ -765,9 +764,6 @@ pub unsafe extern "C" fn bl_zstd_reader_open_path(
     if !out_decomp_len.is_null() {
         unsafe { *out_decomp_len = rdr.idx.total_decomp() };
     }
-    if !out_comp_len.is_null() {
-        unsafe { *out_comp_len = rdr.src.len() };
-    }
     Box::into_raw(Box::new(rdr))
 }
 
@@ -777,7 +773,6 @@ pub unsafe extern "C" fn bl_zstd_reader_open_bytes(
     data_len: usize,
     out_n_frames: *mut u32,
     out_decomp_len: *mut u64,
-    out_comp_len: *mut u64,
 ) -> *mut ZstdReaderHandle {
     let data = unsafe { slice_or_empty(data_ptr, data_len) };
     let Some(rdr) = ZstdReaderHandle::open_bytes(data) else {
@@ -788,9 +783,6 @@ pub unsafe extern "C" fn bl_zstd_reader_open_bytes(
     }
     if !out_decomp_len.is_null() {
         unsafe { *out_decomp_len = rdr.idx.total_decomp() };
-    }
-    if !out_comp_len.is_null() {
-        unsafe { *out_comp_len = rdr.src.len() };
     }
     Box::into_raw(Box::new(rdr))
 }

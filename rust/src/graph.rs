@@ -6,4 +6,4 @@ pub mod ops;
 pub mod pathway;
 pub mod walks;
 
-pub use {cluster::*, matching::*, ops::*, pathway::*, walks::*};
+pub use ops::*;

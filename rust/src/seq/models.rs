@@ -3,7 +3,6 @@
 //! and circular canonicalization).
 
 pub mod dedup;
-pub use dedup::*;
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
@@ -964,47 +963,38 @@ pub unsafe extern "C" fn bl_seqs_canonicalize_circular(
     k: usize,
     out_offsets_ptr: *const i32,
     out_seqs_ptr: *mut u8,
-    out_rot_ptr: *mut i32,
-    out_rev_ptr: *mut u8,
 ) {
-    if view.n_seqs == 0 || comp_lut_ptr.is_null() || kmer_lut_ptr.is_null() {
+    if view.n_seqs == 0
+        || comp_lut_ptr.is_null()
+        || kmer_lut_ptr.is_null()
+        || out_offsets_ptr.is_null()
+        || out_seqs_ptr.is_null()
+    {
         return;
     }
     let comp_lut: &[u8; 256] = unsafe { &*(comp_lut_ptr as *const [u8; 256]) };
     let kmer_lut: &[u8; 256] = unsafe { &*(kmer_lut_ptr as *const [u8; 256]) };
     let out_offsets = unsafe { slice_or_empty(out_offsets_ptr, view.n_seqs) };
     let p_seqs = SendMutPtr(out_seqs_ptr);
-    let p_rot = SendMutPtr(out_rot_ptr);
-    let p_rev = SendMutPtr(out_rev_ptr);
 
     parallel_for(view.n_seqs, 16, |is, ie| {
         let mut rc_buf: Vec<u8> = Vec::new();
         for i in is..ie {
             let fwd = unsafe { view.seq_slice(i) };
             let n = fwd.len();
-            let (best_pos, use_rev) = if n == 0 {
-                (0usize, false)
-            } else {
-                reverse_complement_into(fwd, comp_lut, &mut rc_buf);
-                canonical_circle_rotation(fwd, &rc_buf, kmer_lut, k)
-            };
-
-            if !p_rot.ptr().is_null() {
-                unsafe { *p_rot.ptr().add(i) = best_pos as i32 };
+            if n == 0 {
+                continue;
             }
-            if !p_rev.ptr().is_null() {
-                unsafe { *p_rev.ptr().add(i) = u8::from(use_rev) };
-            }
-            if !p_seqs.ptr().is_null() && !out_offsets.is_empty() && n > 0 {
-                let dst_off = unsafe { *out_offsets.get_unchecked(i) }.max(0) as usize;
-                let src = if use_rev { &rc_buf[..n] } else { fwd };
-                let tail_len = n - best_pos;
-                unsafe {
-                    let dst = p_seqs.ptr().add(dst_off);
-                    ptr::copy_nonoverlapping(src.as_ptr().add(best_pos), dst, tail_len);
-                    if best_pos > 0 {
-                        ptr::copy_nonoverlapping(src.as_ptr(), dst.add(tail_len), best_pos);
-                    }
+            reverse_complement_into(fwd, comp_lut, &mut rc_buf);
+            let (best_pos, use_rev) = canonical_circle_rotation(fwd, &rc_buf, kmer_lut, k);
+            let dst_off = unsafe { *out_offsets.get_unchecked(i) }.max(0) as usize;
+            let src = if use_rev { &rc_buf[..n] } else { fwd };
+            let tail_len = n - best_pos;
+            unsafe {
+                let dst = p_seqs.ptr().add(dst_off);
+                ptr::copy_nonoverlapping(src.as_ptr().add(best_pos), dst, tail_len);
+                if best_pos > 0 {
+                    ptr::copy_nonoverlapping(src.as_ptr(), dst.add(tail_len), best_pos);
                 }
             }
         }

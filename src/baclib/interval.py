@@ -109,6 +109,29 @@ class Strand(IntEnum):
             case other:
                 raise ValueError(f"Invalid strand byte string: {other!r}")
 
+    @classmethod
+    def parse(cls, raw: Any) -> Strand:
+        r"""Parse loose scalar strand tokens (`+`, `-`, `1`, `-1`, `forward`, `reverse`, `plus`, `minus`) into `Strand`."""
+        if isinstance(raw, cls):
+            return raw
+        if isinstance(raw, (int, np.integer)):
+            val = int(raw)
+            return cls.FORWARD if val > 0 else (cls.REVERSE if val < 0 else cls.UNSTRANDED)
+        if isinstance(raw, (bytes, bytearray, np.bytes_)):
+            tok = bytes(raw).strip().lower()
+            if tok in (b"+", b"1", b"+1", b"f", b"fwd", b"forward", b"plus", b"sense"):
+                return cls.FORWARD
+            if tok in (b"-", b"-1", b"r", b"rev", b"reverse", b"minus", b"antisense"):
+                return cls.REVERSE
+            return cls.UNSTRANDED
+        if isinstance(raw, str):
+            tok_s = raw.strip().lower()
+            if tok_s in ("+", "1", "+1", "f", "fwd", "forward", "plus", "sense"):
+                return cls.FORWARD
+            if tok_s in ("-", "-1", "r", "rev", "reverse", "minus", "antisense"):
+                return cls.REVERSE
+        return cls.UNSTRANDED
+
     def __bytes__(self) -> bytes:
         r"""Return the single-byte ASCII strand symbol (`b'+'`, `b'-'`, or `b'.'`)."""
         return (b".", b"+", b"-")[self]

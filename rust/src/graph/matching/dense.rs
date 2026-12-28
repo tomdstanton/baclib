@@ -3,12 +3,12 @@
 use crate::math::prng::splitmix64;
 use crate::math::sparse::matching::SparseHungarianWorkspace;
 
-use super::{AttrAdj, EdgeKernel, FaqOutcome, FaqParams};
+use super::{AttrAdj, FaqOutcome, FaqParams, GraphEdgeKernel};
 
-fn dense_spmm_grad<K: EdgeKernel>(
+fn dense_spmm_grad(
     adj1: &AttrAdj,
     adj2: &AttrAdj,
-    kernel: K,
+    kernel: GraphEdgeKernel,
     p: &[f64],
     n1: usize,
     n2: usize,
@@ -130,10 +130,10 @@ fn dense_spmm_grad<K: EdgeKernel>(
     }
 }
 
-fn dense_discrete_grad<K: EdgeKernel>(
+fn dense_discrete_grad(
     adj1: &AttrAdj,
     adj2: &AttrAdj,
-    kernel: K,
+    kernel: GraphEdgeKernel,
     pairs: &[(i32, i32)],
     n2: usize,
     grad: &mut [f64],
@@ -166,12 +166,12 @@ fn dense_discrete_grad<K: EdgeKernel>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn faq_solve_dense<K: EdgeKernel>(
+pub(super) fn faq_solve_dense(
     n1: usize,
     n2: usize,
     adj1: &AttrAdj,
     adj2: &AttrAdj,
-    kernel: K,
+    kernel: GraphEdgeKernel,
     seeds: &[(usize, usize)],
     params: FaqParams,
     hungarian: &mut SparseHungarianWorkspace,

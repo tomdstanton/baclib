@@ -4,7 +4,7 @@ import copy
 import gzip
 from collections import deque
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -210,6 +210,12 @@ class TestPlsdbClient:
     def test_filter_accessions_cross_endpoint_intersection_and_validation(self, stub_client: _StubFn) -> None:
         prefix = "/plsdb2025/api"
         client = PlsdbClient(polite_delay=0.0, max_concurrency=4, max_retries=1)
+        with pytest.raises(TypeError):
+            cast(Any, PlsdbClient)("https://plsdb.example/api")
+        p_cfg = PlsdbClient(
+            base_url="https://plsdb.example/api", user_agent="plsdb-ua/1", headers={"X-Team": "bio"}, polite_delay=0.0
+        )
+        assert p_cfg.base_url == "https://plsdb.example/api" and p_cfg.headers["X-Team"] == "bio"
         q_nuc = "AMR_genes=iucA,iroN&NUCCORE_Source=RefSeq&NUCCORE_Topology=circular"
         q_bio = "DISEASE_ontid=DOID:13250&ECOSYSTEM_tags=fecal&ECOSYSTEM_taxid=9606"
         stub_client(

@@ -5,7 +5,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from baclib.graph.models import Edge, Graphs
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.auto import BioIO
 from baclib.io.gfa import GfaReader, GfaWriter
@@ -43,7 +42,7 @@ def test_assemblies_gfa_bioio_filter_edges_gc_and_arrow_roundtrip() -> None:
         b"S\tc2\t" + b"C" * 100 + b"\tdp:f:19.0\n"
         b"L\tc1\t+\tc2\t-\t25M\nP\tscaf_1\tc1+,c2-\t*\n"
     )
-    assemblies = BioIO.read_assemblies(gfa_raw)
+    assemblies = BioIO.read(gfa_raw, Assemblies)
     assert len(assemblies) == 1
     asm: Assembly = assemblies[0]
     assert len(asm.contigs) == 2 and asm.contigs.ids.tolist() == [b"c1", b"c2"]
@@ -57,9 +56,9 @@ def test_assemblies_gfa_bioio_filter_edges_gc_and_arrow_roundtrip() -> None:
     assert Assemblies.from_arrow(assemblies).contigs == assemblies.contigs
 
     fna_raw = b">u1\nACGTACGTACGT\n>u2\nTTTTGGGGCCCC\n"
-    fna_asm = BioIO.read_assemblies(fna_raw)
+    fna_asm = BioIO.read(fna_raw, Assemblies)
     assert len(fna_asm) == 1 and len(fna_asm[0].contigs) == 2
-    fna_split = BioIO.read_assemblies(fna_raw, per_record=True)
+    fna_split = BioIO.read(fna_raw, Assemblies, per_record=True)
     assert len(fna_split) == 2 and len(fna_split[1].contigs) == 1
 
     circ_asm = Assemblies.from_seqs(Seqs.from_parts([b"plasmid"], [b"ATG" + b"GCT" * 30 + b"TAA"]), circular=True)
@@ -74,12 +73,12 @@ def test_assemblies_gfa_bioio_filter_edges_gc_and_arrow_roundtrip() -> None:
         b"L\tc0\t+\tc1\t+\t20M\nL\tc0\t+\tc2\t+\t15M\n"
     )
     asm_gc = GfaReader.parse_bytes(gfa_gc)
-    np.testing.assert_allclose(asm_gc.gc_contents, np.array([1.0, 0.5, 0.0], dtype=np.float32))
-    assert ContigNode(int(asm_gc.active_node_types[0])).is_branch is True and len(asm_gc.edge_cigars) == 4
+    np.testing.assert_allclose(asm_gc.gc_contents(), np.array([1.0, 0.5, 0.0], dtype=np.float32))
+    assert bool(ContigNode.IS_BRANCH.extract(int(asm_gc.active_node_types[0]))) is True and len(asm_gc.edge_cigars) == 4
     pruned = asm_gc.filter_edges((asm_gc.edge_sources != 2) & (asm_gc.active_edge_targets != 2))
     assert pruned.total_nnz == 2 and len(pruned.edge_cigars) == 2
     assert pruned.edge_cigars.query_lengths.tolist() == [20, 20]
-    assert ContigNode(int(pruned.active_node_types[0])).is_branch is False
+    assert bool(ContigNode.IS_BRANCH.extract(int(pruned.active_node_types[0]))) is False
 
 
 def test_direct_overlap_and_negative_gap_projection() -> None:
@@ -88,7 +87,7 @@ def test_direct_overlap_and_negative_gap_projection() -> None:
     asm = GfaReader.parse_bytes(gfa)
     genomes = asm.to_genomes(Features.from_list([_feat(20, 180, b"iucA"), _feat(45, 190, b"iucB")]), [0, 1])
     g = genomes[0]
-    assert g.num_nodes == 2 and int(genomes.edge_lengths[0]) == 1 and g.nnz == 2 and g.contig_indices.tolist() == [0, 1]
+    assert g.n_nodes == 2 and int(genomes.edge_lengths[0]) == 1 and g.nnz == 2 and g.contig_indices.tolist() == [0, 1]
 
     sense_batch = genomes.sense_edges()
     assert sense_batch[0].nnz == 1 and sense_batch[0].edge_targets.tolist() == [1]
@@ -145,7 +144,7 @@ def test_zero_feature_repeat_bridge_contraction_and_nested_envelope() -> None:
         [_feat(20, 280, b"g0"), _feat(100, 119, b"m_in", Strand.REVERSE, FeatureKey.REGULATORY), _feat(30, 250, b"g1")]
     )
     genomes = asm.to_genomes(feats, [0, 0, 2], max_bridge_bp=500)
-    assert genomes[0].num_nodes == 3
+    assert genomes[0].n_nodes == 3
 
     sense_batch = genomes.sense_edges()
     s0, e0 = int(sense_batch[0].edge_indptr[0]), int(sense_batch[0].edge_indptr[1])
@@ -159,39 +158,22 @@ def test_zero_feature_repeat_bridge_contraction_and_nested_envelope() -> None:
     assert len(q) == 1 and q.total_nodes == 3
 
 
-def test_graphs_add_edges_and_genomes_split_bridging() -> None:
-    g = Graphs.from_coo(3, [0], [1], [Edge.WEIGHT.encode(2) | Edge.DIRECTED.encode(1)])
-    g2 = g.add_edges([1], [2], [Edge.WEIGHT.encode(5)], expand_undirected=True)
-    pairs = list(zip(g2.edge_sources.tolist(), g2.active_edge_targets.tolist(), strict=True))
-    assert g2.total_nnz == 3 and (1, 2) in pairs and (2, 1) in pairs
-
-    # Unlinked 2-contig split ORF bridged via Genomes.add_edges + Genomes.with_split_nodes
-    feats = Features.from_list([_feat(50, 200, b"pvd_a"), _feat(0, 180, b"pvd_b")])
-    gen = Genomes.from_features(feats, key=None, contig_indices=[0, 1], contig_lengths=[200, 200])
-    assert gen.total_nnz == 0
-    e_fwd = GeneEdge(0, 1, orientation=IntergenicOrientation.CODIRECTIONAL, gap=0, is_cross_contig=True).edge_type
-    e_rev = GeneEdge(1, 0, src_3p=False, tgt_3p=True, gap=0, is_cross_contig=True).edge_type
-    bridged = gen.add_edges([0, 1], [1, 0], [e_fwd, e_rev]).with_split_nodes([0, 1])
-    assert bridged.is_split.tolist() == [True, True] and bridged.is_cross_contig_edges.tolist() == [True, True]
-    assert bridged.connected_components()[0].tolist() == [1]
-
-
 def test_orfs_to_genomes_schema_zero_orf_translate_and_roundtrips(tmp_path: Path) -> None:
     p1, p2, p3 = _mini_plasmid(2, seed=3), b"ACGTACGTACGT", _mini_plasmid(2, seed=5)
     contigs = Seqs.from_parts([b"plasmid_1", b"plasmid_empty", b"plasmid_3"], [p1, p2, p3])
     circ = [True, True, False]
     genes = GeneFinder(meta=True)(contigs, circular=circ)
-    g = genes.to_genomes(contigs, circular=circ, per_contig=True)
+    g = genes.to_genomes(contigs, circular=circ, per_record=True)
 
     assert len(g) == 3 and len(g.features) == 0 and g.total_nodes == len(genes)
     assert len(g.intervals) == g.total_nodes and len(g.seqs) == g.total_nodes
     assert list(g.names) == [b"plasmid_1", b"plasmid_empty", b"plasmid_3"]
     assert list(g.lengths_bp) == [len(p1), len(p2), len(p3)] and list(g.circular) == circ
     assert g[0].name == b"plasmid_1" and g[0].length_bp == len(p1) and g[0].is_circular is True
-    assert g[1].num_nodes == 0 and g[1].name == b"plasmid_empty" and g[1].length_bp == len(p2) and g[1].is_circular
-    assert not g[2].is_circular and len(g[2].intervals) == g[2].num_nodes and len(g[2].seqs) == g[2].num_nodes
+    assert g[1].n_nodes == 0 and g[1].name == b"plasmid_empty" and g[1].length_bp == len(p2) and g[1].is_circular
+    assert not g[2].is_circular and len(g[2].intervals) == g[2].n_nodes and len(g[2].seqs) == g[2].n_nodes
 
-    g_zero = Genes.empty().to_genomes(contigs, circular=circ, per_contig=True)
+    g_zero = Genes.empty().to_genomes(contigs, circular=circ, per_record=True)
     assert len(g_zero) == 3 and g_zero.total_nodes == 0 and list(g_zero.names) == list(g.names)
     assert list(g_zero.lengths_bp) == list(g.lengths_bp) and list(g_zero.circular) == circ
 

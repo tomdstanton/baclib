@@ -14,11 +14,11 @@ batches:
   while optionally folding lowercase ASCII letters to uppercase directly into one contiguous
   sequence byte tape paired with offset/length arrays and fixed-width byte IDs.
 - **Zero-copy bulk load vs. bounded streaming**: On an unread regular file,
-  [`FastaReader.load`][baclib.io.fasta.FastaReader.load] memory-maps uncompressed files with
+  [`FastaReader.load`][baclib.io.base.BaseReader.load] memory-maps uncompressed files with
   `mmap` (or decompresses seekable `.zst` files in parallel via
   [`SeekableZstd.decompress_file`][baclib.io.zstd.SeekableZstd.decompress_file]) and parses in
   a single parallel SIMD pass. For multi-gigabyte cohorts exceeding RAM,
-  [`FastaReader.iter_batches`][baclib.io.fasta.FastaReader.iter_batches] splits records safely
+  [`FastaReader.iter_batches`][baclib.io.base.BaseReader.iter_batches] splits records safely
   at `b"\n>"` boundaries in $O(\text{chunk\_size} + \text{batch\_size})$ memory.
 - **Parallel batch formatting**: [`FastaWriter`][baclib.io.fasta.FastaWriter] formats entire
   `Seqs` batches directly from their contiguous sequence buffer in Rust into a zero-copy output
@@ -52,7 +52,7 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer, Iterator
+from collections.abc import Buffer
 from io import BufferedIOBase, RawIOBase
 from typing import IO, ClassVar
 
@@ -63,12 +63,7 @@ from baclib.io.base import BaseReader, BaseWriter, BioFormat
 from baclib.seq.models import Seq, Seqs
 
 
-class _BaseFastaIO:
-    _FORMAT: ClassVar[BioFormat | None] = BioFormat.FASTA
-    __slots__ = ()
-
-
-class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
+class FastaReader(BaseReader[Seq, Seqs]):
     r"""Stateful multi-[FASTA](https://en.wikipedia.org/wiki/FASTA_format) stream iterator and parallel [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) `Seqs` batch loader.
 
     Strips an optional UTF-8 BOM and leading whitespace, handles LF and CRLF wrapped sequence
@@ -76,16 +71,18 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
     [`Seqs`][baclib.seq.models.Seqs] batches in Rust.
 
     Supports scalar iteration (`for seq in reader`), bounded-memory batch streaming
-    ([`iter_batches`][baclib.io.fasta.FastaReader.iter_batches]), zero-copy `mmap` bulk
-    loading ([`load`][baclib.io.fasta.FastaReader.load]), and direct in-memory buffer parsing
+    ([`iter_batches`][baclib.io.base.BaseReader.iter_batches]), zero-copy `mmap` bulk
+    loading ([`load`][baclib.io.base.BaseReader.load]), and direct in-memory buffer parsing
     ([`parse_bytes`][baclib.io.fasta.FastaReader.parse_bytes]).
     """
 
-    __slots__ = ("_truncate_id", "_uppercase", "_buf", "_started", "_eof", "_rem")
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.FASTA
+    __slots__ = ("_truncate_id", "_uppercase", "_started")
 
     def __init__(
         self,
         handle: IO[bytes] | BufferedIOBase | RawIOBase,
+        *,
         truncate_id: bool = True,
         uppercase: bool = True,
         chunk_size: int = 4 * 1024 * 1024,
@@ -104,10 +101,7 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
         """
         self._truncate_id = truncate_id
         self._uppercase = uppercase
-        self._buf = bytearray()
         self._started = False
-        self._eof = False
-        self._rem: Seqs | None = None
         super().__init__(handle, chunk_size=chunk_size)
 
     @classmethod
@@ -123,16 +117,18 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
         s = peek.lstrip(b"\xef\xbb\xbf \t\r\n")
         return s.startswith(b">")
 
+    def _can_bulk_load(self) -> bool:
+        return not self._started and super()._can_bulk_load()
+
+    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> Seqs:
+        return self.parse_bytes(raw, truncate_id=self._truncate_id, uppercase=self._uppercase, limit=limit)
+
     def _pull_chunk_batch(self) -> Seqs | None:
-        if self._rem is not None and len(self._rem) > 0:
-            out = self._rem
-            self._rem = None
-            return out
-        buf = self._buf
-        while not self._eof:
+        buf = self._chunk_buf
+        while not self._chunk_eof:
             chunk = self._handle.read(self._chunk_size)
             if not chunk:
-                self._eof = True
+                self._chunk_eof = True
                 break
             buf.extend(chunk)
             if not self._started:
@@ -161,60 +157,17 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
             if (cut := buf.rfind(b"\n>")) > 0:
                 complete = bytes(buf[:cut])
                 del buf[: cut + 1]
-                batch = self.parse_bytes(complete, truncate_id=self._truncate_id, uppercase=self._uppercase)
+                batch = self._parse_raw_bytes(complete)
                 if len(batch) > 0:
                     return batch
 
         if self._started and buf:
             tail = bytes(buf)
             buf.clear()
-            batch = self.parse_bytes(tail, truncate_id=self._truncate_id, uppercase=self._uppercase)
+            batch = self._parse_raw_bytes(tail)
             if len(batch) > 0:
                 return batch
         return None
-
-    def _set_rem(self, rem: Seqs | None) -> None:
-        self._rem = rem
-
-    def iter_batches(self, batch_size: int = 4096) -> Iterator[Seqs]:
-        r"""Stream [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [`Seqs`][baclib.seq.models.Seqs] batches of up to `batch_size` records.
-
-        Reads binary chunks of size `chunk_size`, splits strictly on complete `b"\n>"` record
-        boundaries, parses each chunk in Rust SIMD, and re-packs slices to yield exact
-        `batch_size`-record batches (with a possibly smaller final batch) in
-        $O(\text{chunk\_size} + \text{batch\_size})$ memory.
-
-        Args:
-            batch_size: Maximum number of sequences per yielded `Seqs` batch (must be at
-                least 1).
-
-        Yields:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] batches of at most `batch_size`
-            records.
-
-        Raises:
-            ValueError: If `batch_size < 1`.
-
-        Examples:
-            ```python
-            from baclib.io.fasta import FastaReader
-
-            raw = b">c1\natgc\n>c2\nggcc\n>c3\nttaa\n"
-            with FastaReader.from_bytes(raw) as reader:
-                batches = list(reader.iter_batches(batch_size=2))
-            assert [len(b) for b in batches] == [2, 1]
-            assert batches[0][0].seq.tobytes() == b"ATGC"
-            ```
-        """
-        yield from self._iter_rechunked(self._pull_chunk_batch, batch_size, Seqs.concat, self._set_rem)
-
-    def _iter_records(self) -> Iterator[Seq]:
-        """Yield `Seq` records across chunk boundaries via [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) chunk parsing."""
-        while (batch := self._pull_chunk_batch()) is not None:
-            n = len(batch)
-            for i in range(n):
-                self._rem = batch[i + 1 :] if i + 1 < n else None
-                yield batch[i]
 
     @classmethod
     def parse_bytes(
@@ -272,49 +225,8 @@ class FastaReader(_BaseFastaIO, BaseReader[Seq, Seqs]):
             return Seqs.empty()
         return Seqs(ids=ids_flat.view(f"|S{max_id}"), seqs=seqs_u8, offsets=offs, lengths=lens)
 
-    def load(self, limit: int | None = None) -> Seqs:
-        r"""Load up to `limit` records (or all remaining records) as a contiguous `Seqs` batch.
 
-        When called on an unread reader with `limit=None`, uses the zero-copy bulk fast path
-        (OS `mmap` for plain regular files, [Rayon](https://github.com/rayon-rs/rayon)-parallel
-        decompression for seekable `.zst` files, or direct `Buffer` reuse from `from_bytes()`)
-        to parse the entire payload in a single parallel [Rust](https://www.rust-lang.org/)
-        [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) pass.
-
-        Args:
-            limit: Maximum number of records to load (`None` loads until EOF; `limit <= 0`
-                returns `Seqs.empty()`).
-
-        Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] batch of loaded sequences.
-        """
-        if limit is not None and limit <= 0:
-            return Seqs.empty()
-        if (
-            limit is None
-            and not self._started
-            and not self._eof
-            and not self._buf
-            and self._rem is None
-            and not self._stream_started
-        ):
-            self._eof = True
-            return self.parse_bytes(
-                self._read_all_bytes(),
-                truncate_id=self._truncate_id,
-                uppercase=self._uppercase,
-            )
-        if limit is not None:
-            return next(self.iter_batches(int(limit)), Seqs.empty())
-        parts: list[Seqs] = []
-        while (batch := self._pull_chunk_batch()) is not None:
-            parts.append(batch)
-        if not parts:
-            return Seqs.empty()
-        return parts[0] if len(parts) == 1 else Seqs.concat(parts)
-
-
-class FastaWriter(_BaseFastaIO, BaseWriter[Seq, Seqs]):
+class FastaWriter(BaseWriter[Seq, Seqs]):
     r"""Parallel [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) multi-[FASTA](https://en.wikipedia.org/wiki/FASTA_format) stream writer and `Seqs` batch serializer.
 
     Formats [`Seqs`][baclib.seq.models.Seqs] batches directly from their contiguous sequence
@@ -336,6 +248,7 @@ class FastaWriter(_BaseFastaIO, BaseWriter[Seq, Seqs]):
         ```
     """
 
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.FASTA
     __slots__ = ("_use_indices", "_record_index")
 
     def __init__(
@@ -355,15 +268,8 @@ class FastaWriter(_BaseFastaIO, BaseWriter[Seq, Seqs]):
         self._use_indices = use_indices
         self._record_index = 0
 
-    def _format_scalar(self, item: Seq) -> bytes:
-        """Format a single `Seq` as a [FASTA](https://en.wikipedia.org/wiki/FASTA_format) entry."""
-        if self._use_indices:
-            idx = self._record_index
-            self._record_index += 1
-            return b">%d\n%s\n" % (idx, item.seq.tobytes())
-        return b">%s\n%s\n" % (item.id, item.seq.tobytes())
-
-    def _format_batch_impl(self, batch: Seqs, *, as_buffer: bool) -> Buffer:
+    def _format_batch_buffer(self, batch: Seqs) -> Buffer:
+        """Format a `Seqs` batch as a zero-copy [Rust](https://www.rust-lang.org/) buffer view."""
         n = len(batch.ids)
         if n == 0:
             return b""
@@ -381,14 +287,5 @@ class FastaWriter(_BaseFastaIO, BaseWriter[Seq, Seqs]):
             batch.lengths,
             self._use_indices,
             base,
-            as_buffer=as_buffer,
+            as_buffer=True,
         )
-
-    def _format_batch(self, batch: Seqs) -> bytes:
-        """Format a `Seqs` batch directly from its contiguous byte buffer via [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)."""
-        out = self._format_batch_impl(batch, as_buffer=False)
-        return out if isinstance(out, bytes) else bytes(out)
-
-    def _format_batch_buffer(self, batch: Seqs) -> Buffer:
-        """Format a `Seqs` batch as a zero-copy [Rust](https://www.rust-lang.org/) buffer view."""
-        return self._format_batch_impl(batch, as_buffer=True)

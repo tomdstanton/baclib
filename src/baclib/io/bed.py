@@ -55,7 +55,7 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer, Iterator, Sequence
+from collections.abc import Buffer, Sequence
 from io import BufferedIOBase, RawIOBase
 from typing import IO, Any, ClassVar
 
@@ -77,7 +77,6 @@ class _BaseBed:
         SCORE_KEY: Qualifier key storing BED column 5 (`score`).
     """
 
-    _FORMAT: ClassVar[BioFormat | None] = BioFormat.BED
     CHROM_KEY: ClassVar[bytes] = b"chrom"
     ID_KEY: ClassVar[bytes] = b"ID"
     SCORE_KEY: ClassVar[bytes] = b"score"
@@ -114,6 +113,8 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
         assert int(feats.intervals.strands[1]) == int(Strand.REVERSE)
         ```
     """
+
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.BED
 
     __slots__ = ()
 
@@ -309,24 +310,11 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
         """
         return cls.parse_with_chroms(raw, limit=limit)[0].intervals
 
-    def _iter_records(self) -> Iterator[Feature]:
-        for block in self._iter_line_chunks():
-            yield from self.parse_bytes(block)
-
-    def load(self, limit: int | None = None) -> Features:
-        r"""Load the [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) stream into a contiguous `Features` batch.
-
-        Args:
-            limit: Maximum number of feature records to load (`None` loads all remaining rows).
-
-        Returns:
-            Contiguous [`Features`][baclib.seq.models.Features] batch.
-        """
-        if limit is not None and limit <= 0:
-            return Features.empty()
-        if limit is None and not self._stream_started:
-            return self.parse_bytes(self._read_all_bytes())
-        return super().load(limit=limit)
+    def _pull_chunk_batch(self) -> Features | None:
+        while (block := self._pull_line_chunk_bytes()) is not None:
+            if len(batch := self.parse_bytes(block)) > 0:
+                return batch
+        return None
 
 
 class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
@@ -358,6 +346,7 @@ class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
         ```
     """
 
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.BED
     BED3_COLUMNS: ClassVar[tuple[str, ...]] = ("chrom", "start", "end")
     BED6_COLUMNS: ClassVar[tuple[str, ...]] = ("chrom", "start", "end", "name", "score", "strand")
     _KEY_NAME_CACHE: ClassVar[tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array] | None] = None

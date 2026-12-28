@@ -71,7 +71,7 @@ from typing import IO, Any, ClassVar, Literal, Never, cast, final, overload
 
 import numpy as np
 
-from baclib.io.bacz import BaczReader, BaczWriter
+from baclib.io.bacz import BaczReader
 from baclib.io.base import BaseReader, BaseWriter, BioFormat, PeekableReader, _BaseIO
 from baclib.io.bed import BedReader
 from baclib.io.fasta import FastaReader
@@ -83,7 +83,6 @@ from baclib.io.hmm import HmmReader
 from baclib.io.motif import MemeReader, TransfacReader
 from baclib.io.newick import NewickReader
 from baclib.io.paf import PafReader
-from baclib.io.tsv import TsvWriter
 from baclib.io.vcf import VcfReader
 from baclib.phylo.models import PhyloTree, PhyloTrees
 from baclib.seq.align.hmm import HmmProfile, HmmProfiles
@@ -153,6 +152,34 @@ class BioIO:
     )
     STDIN_SENTINELS: ClassVar[frozenset[str]] = _BaseIO.STDIN_SENTINELS
     STDOUT_SENTINELS: ClassVar[frozenset[str]] = _BaseIO.STDOUT_SENTINELS
+    _TARGET_FORMATS: ClassVar[dict[type[Any], tuple[BioFormat, ...]]] = {
+        Reads: (BioFormat.FASTQ, BioFormat.FASTA, BioFormat.GENBANK, BioFormat.GFF, BioFormat.GFA),
+        Seqs: (BioFormat.FASTA, BioFormat.FASTQ, BioFormat.GENBANK, BioFormat.GFF, BioFormat.GFA),
+        AnnotatedSeqs: (BioFormat.GENBANK, BioFormat.GFF, BioFormat.FASTA, BioFormat.FASTQ, BioFormat.GFA),
+        Features: (BioFormat.GFF, BioFormat.BED, BioFormat.GENBANK),
+        Assemblies: (BioFormat.GFA, BioFormat.GENBANK, BioFormat.GFF, BioFormat.FASTA, BioFormat.FASTQ),
+        Motifs: (BioFormat.MEME, BioFormat.TRANSFAC),
+        PairwiseAlignments: (BioFormat.PAF,),
+        Variants: (BioFormat.VCF,),
+        HmmProfiles: (BioFormat.HMM,),
+        PhyloTrees: (BioFormat.NEWICK,),
+    }
+    _READS_PROMO_KWARGS: ClassVar[tuple[str, ...]] = ("default_qual", "chemistry", "is_long", "run_name")
+    _FASTQ_ONLY_KWARGS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "phred_offset",
+            "bloom",
+            "seeder",
+            "hasher",
+            "k",
+            "canonical",
+            "min_hits",
+            "pair_mode",
+            "interleaved",
+            "validate_mates",
+            "orientation",
+        }
+    )
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Never:
         """Forbid instantiation of the static `BioIO` namespace."""
@@ -167,6 +194,11 @@ class BioIO:
     def is_stdout(cls, value: object) -> bool:
         """Return `True` if `value` is a canonical standard-output path sentinel (`"-"` or `"/dev/stdout"`)."""
         return _BaseIO.is_stdout(value)
+
+    @classmethod
+    def strip_compression(cls, name: str | Path) -> tuple[str, _BaseIO.Compression | None]:
+        """Split an optional trailing compression suffix from a path or filename string."""
+        return _BaseIO.strip_compression(name)
 
     @classmethod
     def open_stream(cls, source: Source) -> PeekableReader:
@@ -443,7 +475,7 @@ class BioIO:
         )
         if resolved_fmt is None:
             raise ValueError("Unable to infer output BioFormat from dest; pass fmt=... explicitly.")
-        writer_cls = TsvWriter if resolved_fmt is BioFormat.TSV else BaseWriter.registered_writers().get(resolved_fmt)
+        writer_cls = BaseWriter.registered_writers().get(resolved_fmt)
         if writer_cls is None:
             raise NotImplementedError(
                 f"BioFormat.{resolved_fmt.name} is read-only; serialize AnnotatedSeqs via BioFormat.GFF instead."
@@ -659,7 +691,10 @@ class BioIO:
         """
         if r2 is not None:
             cls._check_paired_target(as_type, "BioIO.read")
-            return cls.read_reads(source, r2=r2, fmt=fmt, limit=limit, **kwargs)
+            if limit is not None and limit <= 0:
+                return Reads.empty()
+            with cls._open_paired_fastq(source, r2, fmt=fmt, **kwargs) as rdr:
+                return rdr.load(limit=limit)
         if as_type is None:
             if isinstance(source, BaseReader):
                 if fmt is not None and source.format != BioFormat.resolve(fmt):
@@ -667,33 +702,42 @@ class BioIO:
                 return source.load(limit=limit)
             with cls.open_reader(source, fmt=fmt, **kwargs) as rdr:
                 return rdr.load(limit=limit)
+        if not (isinstance(as_type, type) and issubclass(as_type, Batch)):
+            raise TypeError(f"Unsupported BioIO.read target Batch type: {as_type!r}.")
+        if limit is not None and limit <= 0:
+            return as_type.empty()
 
-        dispatch = {
-            Seqs: cls.read_seqs,
-            Reads: cls.read_reads,
-            AnnotatedSeqs: cls.read_annotated,
-            Features: cls.read_features,
-            Motifs: cls.read_motifs,
-            PairwiseAlignments: cls.read_alignments,
-            Variants: cls.read_variants,
-            HmmProfiles: cls.read_hmms,
-            Assemblies: cls.read_assemblies,
-            PhyloTrees: cls.read_trees,
-        }
-        if (fn := dispatch.get(as_type)) is not None:
-            return fn(source, fmt=fmt, limit=limit, **kwargs)
-        if isinstance(as_type, type) and issubclass(as_type, Motifs):
-            return cls.read_motifs(source, fmt=fmt, limit=limit, **kwargs)
-        if isinstance(as_type, type) and issubclass(as_type, Batch):
-            if limit is not None and limit <= 0:
-                return as_type.empty()
-            with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-                if resolved_fmt is not BioFormat.BACZ:
-                    raise ValueError(
-                        f"BioIO.read(..., {as_type.__name__}) only supports BioFormat.BACZ, got {resolved_fmt.name}."
-                    )
-                return cls._read_bacz_as(src, as_type, limit=limit, **kwargs)
-        raise TypeError(f"Unsupported BioIO.read target Batch type: {as_type!r}.")
+        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
+            reader_kw, promo_kw, per_record, expand_twins = cls._prepare_target_kwargs(
+                as_type, resolved_fmt, kwargs, "BioIO.read"
+            )
+            with cls._reader_scope(src, fmt=resolved_fmt, **reader_kw) as rdr:
+                if as_type is Features and resolved_fmt is BioFormat.GFF:
+                    return cast(GffReader, rdr).load_features(limit=limit)
+                expanding = cls._is_expanding_coercion(as_type, resolved_fmt, rdr)
+                if expanding and limit is not None:
+                    parts: list[Any] = []
+                    acc = 0
+                    for chunk in rdr.iter_batches(batch_size=None):
+                        coerced = cls._coerce_batch(
+                            chunk, as_type, promo_kw=promo_kw, per_record=per_record, expand_twins=expand_twins
+                        )
+                        if len(coerced) == 0:
+                            continue
+                        if acc + len(coerced) > limit:
+                            parts.append(coerced[: limit - acc])
+                            break
+                        parts.append(coerced)
+                        acc += len(coerced)
+                        if acc >= limit:
+                            break
+                    if not parts:
+                        return as_type.empty()
+                    return parts[0] if len(parts) == 1 else as_type.concat(parts)
+                loaded = rdr.load(limit=None if expanding else limit)
+            return cls._coerce_batch(
+                loaded, as_type, promo_kw=promo_kw, per_record=per_record, expand_twins=expand_twins
+            )
 
     @overload
     @classmethod
@@ -796,127 +840,24 @@ class BioIO:
             with cls.open_reader(source, fmt=fmt, **kwargs) as rdr:
                 yield from rdr.iter_batches(batch_size=step)
             return
-
         if not (isinstance(as_type, type) and issubclass(as_type, Batch)):
             raise TypeError(f"Unsupported BioIO.iter_batches target Batch type: {as_type!r}.")
 
         with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            if resolved_fmt is BioFormat.BACZ:
-                yield from cls._iter_bacz_as(src, as_type, step, **kwargs)
-                return
-
-            if as_type is Reads:
-                match resolved_fmt:
-                    case BioFormat.FASTQ:
-                        with cls._reader_scope(src, fmt=BioFormat.FASTQ, **kwargs) as rdr:
-                            yield from rdr.iter_batches(batch_size=step)
-                    case BioFormat.FASTA | BioFormat.GENBANK | BioFormat.GFF | BioFormat.GFA:
-                        uppercase = bool(kwargs.pop("uppercase", True))
-                        promo_kw = cls._pop_reads_promo_kwargs(kwargs, resolved_fmt, "BioIO.iter_batches")
-                        for chunk in cls.iter_batches(
-                            src, Seqs, batch_size=step, fmt=resolved_fmt, uppercase=uppercase
-                        ):
-                            yield Reads.from_seqs(chunk, **promo_kw)
-                    case _:
-                        raise ValueError(f"BioIO.iter_batches(..., Reads) does not support format {resolved_fmt.name}.")
-                return
-
-            if as_type is Seqs:
-                match resolved_fmt:
-                    case BioFormat.FASTA | BioFormat.FASTQ:
-                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
-                            yield from rdr.iter_batches(batch_size=step)
-                    case BioFormat.GENBANK | BioFormat.GFF:
-                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
-                            for ann in rdr.iter_batches(batch_size=step):
-                                yield ann.seqs
-                    case BioFormat.GFA:
-                        with cls._reader_scope(src, fmt=BioFormat.GFA, expand_twins=False, **kwargs) as rdr:
-                            for graphs in rdr.iter_batches(batch_size=step):
-                                yield from cls._yield_sliced(cls._assemblies_contigs(graphs), step)
-                    case _:
-                        raise ValueError(f"BioIO.iter_batches(..., Seqs) does not support format {resolved_fmt.name}.")
-                return
-
-            if as_type is AnnotatedSeqs:
-                match resolved_fmt:
-                    case BioFormat.GENBANK | BioFormat.GFF:
-                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
-                            yield from rdr.iter_batches(batch_size=step)
-                    case BioFormat.FASTA | BioFormat.FASTQ:
-                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
-                            for loaded_seqs in rdr.iter_batches(batch_size=step):
-                                yield cls._seqs_to_annotated(loaded_seqs)
-                    case BioFormat.GFA:
-                        with cls._reader_scope(src, fmt=BioFormat.GFA, **kwargs) as rdr:
-                            for asm in rdr.iter_batches(batch_size=step):
-                                yield from cls._yield_sliced(
-                                    cls._seqs_to_annotated(asm.active_contigs, circular=asm.is_circular_nodes), step
-                                )
-                    case _:
-                        raise ValueError(
-                            f"BioIO.iter_batches(..., AnnotatedSeqs) does not support format {resolved_fmt.name}."
-                        )
-                return
-
-            if as_type is Features:
-                match resolved_fmt:
-                    case BioFormat.GFF:
-                        with cls._reader_scope(src, fmt=BioFormat.GFF, **kwargs) as rdr:
-                            yield from cast(GffReader, rdr).iter_feature_batches(batch_size=step)
-                    case BioFormat.BED:
-                        with cls._reader_scope(src, fmt=BioFormat.BED, **kwargs) as rdr:
-                            yield from rdr.iter_batches(batch_size=step)
-                    case BioFormat.GENBANK:
-                        with cls._reader_scope(src, fmt=BioFormat.GENBANK, **kwargs) as rdr:
-                            for ann in rdr.iter_batches(batch_size=step):
-                                yield from cls._yield_sliced(ann.features, step)
-                    case _:
-                        raise ValueError(
-                            f"BioIO.iter_batches(..., Features) does not support format {resolved_fmt.name}."
-                        )
-                return
-
-            if as_type is Assemblies:
-                per_record = bool(kwargs.pop("per_record", False))
-                expand_twins = bool(kwargs.pop("expand_twins", True))
-                match resolved_fmt:
-                    case BioFormat.GFA:
-                        with cls._reader_scope(src, fmt=BioFormat.GFA, expand_twins=expand_twins, **kwargs) as rdr:
-                            yield from rdr.iter_batches(batch_size=step)
-                    case BioFormat.GENBANK | BioFormat.GFF:
-                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
-                            for ann in rdr.iter_batches(batch_size=step):
-                                yield Assemblies.from_annotated(ann, per_record=per_record, expand_twins=expand_twins)
-                    case BioFormat.FASTA | BioFormat.FASTQ:
-                        with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
-                            for seq_b in rdr.iter_batches(batch_size=step):
-                                yield Assemblies.from_seqs(seq_b, per_record=per_record, expand_twins=expand_twins)
-                    case _:
-                        raise ValueError(
-                            f"BioIO.iter_batches(..., Assemblies) does not support format {resolved_fmt.name}."
-                        )
-                return
-
-            allowed: dict[type[Any], tuple[BioFormat, ...]] = {
-                Motifs: (BioFormat.MEME, BioFormat.TRANSFAC),
-                PairwiseAlignments: (BioFormat.PAF,),
-                Variants: (BioFormat.VCF,),
-                HmmProfiles: (BioFormat.HMM,),
-                PhyloTrees: (BioFormat.NEWICK,),
-            }
-            for target_cls, fmts in allowed.items():
-                if as_type is target_cls or issubclass(as_type, target_cls):
-                    if resolved_fmt not in fmts:
-                        raise ValueError(
-                            f"BioIO.iter_batches(..., {target_cls.__name__}) does not support format {resolved_fmt.name}."
-                        )
-                    with cls._reader_scope(src, fmt=resolved_fmt, **kwargs) as rdr:
-                        yield from rdr.iter_batches(batch_size=step)
-                    return
-            raise ValueError(
-                f"BioIO.iter_batches(..., {as_type.__name__}) only supports BioFormat.BACZ, got {resolved_fmt.name}."
+            reader_kw, promo_kw, per_record, expand_twins = cls._prepare_target_kwargs(
+                as_type, resolved_fmt, kwargs, "BioIO.iter_batches"
             )
+            with cls._reader_scope(src, fmt=resolved_fmt, **reader_kw) as rdr:
+                if as_type is Features and resolved_fmt is BioFormat.GFF:
+                    yield from cast(GffReader, rdr).iter_feature_batches(batch_size=step)
+                    return
+                for chunk in rdr.iter_batches(batch_size=step):
+                    yield from cls._yield_sliced(
+                        cls._coerce_batch(
+                            chunk, as_type, promo_kw=promo_kw, per_record=per_record, expand_twins=expand_twins
+                        ),
+                        step,
+                    )
 
     @staticmethod
     def _yield_sliced(batch: Any, step: int) -> Iterator[Any]:
@@ -943,21 +884,59 @@ class BioIO:
         circ = np.zeros(n, dtype=np.bool_) if circular is None else np.ascontiguousarray(circular, dtype=np.bool_)
         return AnnotatedSeqs(plain, circ, Features.empty(), z, z.copy())
 
-    @staticmethod
-    def _pop_reads_promo_kwargs(kwargs: dict[str, Any], resolved_fmt: BioFormat, caller: str) -> dict[str, Any]:
+    @classmethod
+    def _prepare_target_kwargs(
+        cls,
+        as_type: type[Any],
+        resolved_fmt: BioFormat,
+        kwargs: dict[str, Any],
+        caller: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], bool, bool]:
+        if resolved_fmt is not BioFormat.BACZ:
+            allowed = cls._TARGET_FORMATS.get(as_type)
+            if allowed is None and issubclass(as_type, Motifs):
+                allowed = cls._TARGET_FORMATS[Motifs]
+            if allowed is None:
+                raise ValueError(
+                    f"{caller}(..., {as_type.__name__}) only supports BioFormat.BACZ, got {resolved_fmt.name}."
+                )
+            if resolved_fmt not in allowed:
+                raise ValueError(f"{caller}(..., {as_type.__name__}) does not support format {resolved_fmt.name}.")
+
+        reader_kw = dict(kwargs)
         promo_kw: dict[str, Any] = {}
-        for k in ("default_qual", "chemistry", "is_long", "run_name"):
-            if k in kwargs:
-                promo_kw[k] = kwargs.pop(k)
-        if kwargs:
-            raise TypeError(
-                f"{caller}() got unexpected FASTQ-only keyword argument(s) for format {resolved_fmt.name}: "
-                f"{sorted(kwargs)!r}."
+        per_record = False
+        expand_twins = True
+
+        if as_type is Reads and resolved_fmt is not BioFormat.FASTQ:
+            if bad := sorted(reader_kw.keys() & cls._FASTQ_ONLY_KWARGS):
+                raise TypeError(
+                    f"{caller}() got unexpected FASTQ-only keyword argument(s) for format {resolved_fmt.name}: {bad!r}."
+                )
+            for key in cls._READS_PROMO_KWARGS:
+                if key in reader_kw:
+                    promo_kw[key] = reader_kw.pop(key)
+        if as_type in (Seqs, Reads) and resolved_fmt is BioFormat.GFA:
+            reader_kw.setdefault("expand_twins", False)
+        if as_type is Assemblies:
+            per_record = bool(reader_kw.pop("per_record", False))
+            if resolved_fmt is not BioFormat.GFA:
+                expand_twins = bool(reader_kw.pop("expand_twins", True))
+        return reader_kw, promo_kw, per_record, expand_twins
+
+    @staticmethod
+    def _is_expanding_coercion(as_type: type[Any], resolved_fmt: BioFormat, rdr: BaseReader[Any, Any]) -> bool:
+        if resolved_fmt is BioFormat.BACZ:
+            b_type = cast(BaczReader, rdr).batch_type
+            return (as_type is Features and issubclass(b_type, AnnotatedSeqs)) or (
+                as_type in (Seqs, Reads, AnnotatedSeqs) and issubclass(b_type, Assemblies)
             )
-        return promo_kw
+        return (as_type is Features and resolved_fmt is BioFormat.GENBANK) or (
+            as_type in (Seqs, Reads, AnnotatedSeqs) and resolved_fmt is BioFormat.GFA
+        )
 
     @classmethod
-    def _coerce_bacz_batch(
+    def _coerce_batch(
         cls,
         chunk: Batch[Any],
         as_type: type[Any],
@@ -970,9 +949,14 @@ class BioIO:
             kw = promo_kw or {}
             if isinstance(chunk, Reads):
                 return Reads.from_seqs(chunk, **kw) if kw else chunk
-            if isinstance(chunk, (Seqs, AnnotatedSeqs)):
-                return Reads.from_seqs(chunk.seqs if isinstance(chunk, AnnotatedSeqs) else chunk, **kw)
-            raise ValueError(f"BACZ archive contains {type(chunk).__name__}, which cannot be coerced to Reads.")
+            if isinstance(chunk, (Seqs, AnnotatedSeqs, Assemblies)):
+                seqs_b = (
+                    chunk
+                    if isinstance(chunk, Seqs)
+                    else (chunk.seqs if isinstance(chunk, AnnotatedSeqs) else cls._assemblies_contigs(chunk))
+                )
+                return Reads.from_seqs(seqs_b, **kw)
+            raise ValueError(f"Cannot coerce {type(chunk).__name__} batch to Reads.")
         if isinstance(chunk, as_type):
             return chunk
         if as_type is Seqs and isinstance(chunk, (AnnotatedSeqs, Assemblies)):
@@ -989,516 +973,9 @@ class BioIO:
             return Assemblies.from_annotated(chunk, per_record=per_record, expand_twins=expand_twins)
         if as_type is Assemblies and isinstance(chunk, Seqs):
             return Assemblies.from_seqs(chunk, per_record=per_record, expand_twins=expand_twins)
-        if as_type in (Seqs, AnnotatedSeqs, Features, Assemblies):
-            raise ValueError(
-                f"BACZ archive contains {type(chunk).__name__}, which cannot be coerced to {as_type.__name__}."
-            )
-        raise TypeError(f"BACZ archive contains {type(chunk).__name__}, expected {as_type.__name__}.")
-
-    @classmethod
-    def _read_bacz_as(
-        cls,
-        src: Source,
-        as_type: type[Any],
-        *,
-        limit: int | None = None,
-        promo_kw: dict[str, Any] | None = None,
-        per_record: bool = False,
-        expand_twins: bool = True,
-        **kwargs: Any,
-    ) -> Any:
-        with cls._reader_scope(src, fmt=BioFormat.BACZ, **kwargs) as rdr:
-            b_type = cast(BaczReader, rdr).batch_type
-            expanding = (as_type is Features and issubclass(b_type, AnnotatedSeqs)) or (
-                as_type in (Seqs, AnnotatedSeqs) and issubclass(b_type, Assemblies)
-            )
-            if expanding and limit is not None:
-                parts: list[Any] = []
-                acc = 0
-                for chunk in cast(BaczReader, rdr).iter_batches(batch_size=None):
-                    coerced = cls._coerce_bacz_batch(chunk, as_type)
-                    if len(coerced) == 0:
-                        continue
-                    if acc + len(coerced) > limit:
-                        parts.append(coerced[: limit - acc])
-                        break
-                    parts.append(coerced)
-                    acc += len(coerced)
-                    if acc >= limit:
-                        break
-                if not parts:
-                    return as_type.empty()
-                return parts[0] if len(parts) == 1 else as_type.concat(parts)
-            loaded = rdr.load(limit=None if expanding else limit)
-        return cls._coerce_bacz_batch(
-            loaded, as_type, promo_kw=promo_kw, per_record=per_record, expand_twins=expand_twins
-        )
-
-    @classmethod
-    def _iter_bacz_as(cls, src: Source, as_type: type[Any], step: int, **kwargs: Any) -> Iterator[Any]:
-        promo_kw = (
-            cls._pop_reads_promo_kwargs(kwargs, BioFormat.BACZ, "BioIO.iter_batches") if as_type is Reads else None
-        )
-        per_record = bool(kwargs.pop("per_record", False)) if as_type is Assemblies else False
-        expand_twins = bool(kwargs.pop("expand_twins", True)) if as_type is Assemblies else True
-        with cls._reader_scope(src, fmt=BioFormat.BACZ, **kwargs) as rdr:
-            for chunk in rdr.iter_batches(batch_size=step):
-                yield from cls._yield_sliced(
-                    cls._coerce_bacz_batch(
-                        chunk, as_type, promo_kw=promo_kw, per_record=per_record, expand_twins=expand_twins
-                    ),
-                    step,
-                )
-
-    @classmethod
-    def read_reads(
-        cls,
-        source: Source,
-        r2: Source | None = None,
-        *,
-        fmt: BioFormat | str | None = None,
-        limit: int | None = None,
-        **kwargs: Any,
-    ) -> Reads:
-        """Load sequencing reads into a [`Reads`][baclib.seq.reads.models.Reads] batch.
-
-        Supports single-end and interleaved [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format),
-        lockstep paired R1 + R2 FASTQ via `r2`, columnar `.bacz` (`BioFormat.BACZ`), and
-        promotion from [FASTA](https://en.wikipedia.org/wiki/FASTA_format),
-        [GenBank](https://www.ncbi.nlm.nih.gov/genbank/),
-        [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md), or
-        [GFA](https://gfa-spec.github.io/GFA-spec/) via
-        [`Reads.from_seqs`][baclib.seq.reads.models.Reads.from_seqs]. On FASTQ sources, all
-        `FastqReader` options (including `bloom`, `seeder`, `hasher`, `k`, `canonical`,
-        `min_hits`, `pair_mode`, `chemistry`, `orientation`, `run_name`, `phred_offset`, and
-        `interleaved`) are forwarded directly.
-
-        Args:
-            source: Primary input path, `"-"` (stdin), `Buffer`, binary stream, or `BaseReader`.
-            r2: Reverse-mate (R2) FASTQ source paired lockstep with `source` via
-                [`FastqReader.from_paired`][baclib.io.fastq.FastqReader.from_paired].
-            fmt: Explicit format specifier overriding sniffing.
-            limit: Maximum number of read records to load.
-            **kwargs: Forwarded to `FastqReader` on FASTQ sources, or to `Reads.from_seqs`
-                (`default_qual`, `chemistry`, `is_long`, `run_name`, plus `uppercase` on text
-                formats) when promoting non-FASTQ inputs.
-
-        Returns:
-            Contiguous [`Reads`][baclib.seq.reads.models.Reads] batch.
-
-        Raises:
-            ValueError: If `source` resolves to an unsupported format or `r2` is paired with a
-                non-FASTQ `fmt`.
-            TypeError: If FASTQ-only options (such as `bloom`) are passed for a non-FASTQ input.
-        """
-        if r2 is not None:
-            if fmt is not None and BioFormat.resolve(fmt) is not BioFormat.FASTQ:
-                raise ValueError(f"Paired r2 input requires BioFormat.FASTQ, got {BioFormat.resolve(fmt).name}.")
-            if limit is not None and limit <= 0:
-                return Reads.empty()
-            with cls._open_paired_fastq(source, r2, fmt=fmt, **kwargs) as rdr:
-                return rdr.load(limit=limit)
-
-        if limit is not None and limit <= 0:
-            return Reads.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            match resolved_fmt:
-                case BioFormat.FASTQ:
-                    with cls._reader_scope(src, fmt=BioFormat.FASTQ, **kwargs) as rdr:
-                        return cast(Reads, rdr.load(limit=limit))
-                case BioFormat.BACZ:
-                    promo_kw = cls._pop_reads_promo_kwargs(kwargs, resolved_fmt, "BioIO.read_reads")
-                    return cast(Reads, cls._read_bacz_as(src, Reads, limit=limit, promo_kw=promo_kw))
-                case BioFormat.FASTA | BioFormat.GENBANK | BioFormat.GFF | BioFormat.GFA:
-                    uppercase = bool(kwargs.pop("uppercase", True))
-                    promo_kw = cls._pop_reads_promo_kwargs(kwargs, resolved_fmt, "BioIO.read_reads")
-                    loaded_seqs = cls.read_seqs(src, fmt=resolved_fmt, limit=limit, uppercase=uppercase)
-                    return Reads.from_seqs(loaded_seqs, **promo_kw)
-                case _:
-                    raise ValueError(f"BioIO.read_reads does not support format {resolved_fmt.name}.")
-
-    @classmethod
-    def read_seqs(
-        cls,
-        source: Source,
-        *,
-        fmt: BioFormat | str | None = None,
-        limit: int | None = None,
-        uppercase: bool = True,
-        **kwargs: Any,
-    ) -> Seqs:
-        """Load sequences into a `Seqs` (or `Reads` for [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format)) batch from any sequence-bearing format.
-
-        Supports [FASTA](https://en.wikipedia.org/wiki/FASTA_format), FASTQ,
-        [GenBank](https://www.ncbi.nlm.nih.gov/genbank/),
-        [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)
-        (embedded `b"##FASTA"` section), [GFA](https://gfa-spec.github.io/GFA-spec/)
-        (concatenated segment contigs without twin expansion), and `.bacz`.
-
-        Args:
-            source: File path, `"-"` (stdin), `Buffer`, binary stream, or `BaseReader`.
-            fmt: Explicit format specifier overriding header sniffing.
-            limit: Maximum number of sequence records to return.
-            uppercase: Whether to fold lowercase ASCII sequence bytes to uppercase during
-                parsing.
-            **kwargs: Format-applicable keyword arguments forwarded to the resolved reader
-                (for example `truncate_id`, `interleaved`, `phred_offset`, or `chunk_size`).
-
-        Returns:
-            Contiguous [`Seqs`][baclib.seq.models.Seqs] (or [`Reads`][baclib.seq.reads.models.Reads]
-            when reading FASTQ) batch.
-
-        Raises:
-            ValueError: If `source` resolves to a format that does not carry sequences.
-        """
-        if limit is not None and limit <= 0:
-            return Seqs.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            match resolved_fmt:
-                case BioFormat.FASTA | BioFormat.FASTQ:
-                    with cls._reader_scope(src, fmt=resolved_fmt, uppercase=uppercase, **kwargs) as rdr:
-                        return rdr.load(limit=limit)
-                case BioFormat.GENBANK | BioFormat.GFF:
-                    with cls._reader_scope(src, fmt=resolved_fmt, uppercase=uppercase, **kwargs) as rdr:
-                        return rdr.load(limit=limit).seqs
-                case BioFormat.GFA:
-                    with cls._reader_scope(
-                        src, fmt=BioFormat.GFA, uppercase=uppercase, expand_twins=False, **kwargs
-                    ) as rdr:
-                        ctgs = cls._assemblies_contigs(rdr.load())
-                    return ctgs if limit is None else ctgs[:limit]
-                case BioFormat.BACZ:
-                    return cast(Seqs, cls._read_bacz_as(src, Seqs, limit=limit, **kwargs))
-                case _:
-                    raise ValueError(f"BioIO.read_seqs does not support format {resolved_fmt.name}.")
-
-    @classmethod
-    def read_annotated(
-        cls,
-        source: Source,
-        *,
-        seqs: Seqs | None = None,
-        fmt: BioFormat | str | None = None,
-        limit: int | None = None,
-        uppercase: bool = True,
-    ) -> AnnotatedSeqs:
-        """Load annotated contigs or chromosomes into an `AnnotatedSeqs` batch.
-
-        Supports [GenBank](https://www.ncbi.nlm.nih.gov/genbank/),
-        [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md), and
-        `.bacz` natively, and promotes unannotated
-        [FASTA](https://en.wikipedia.org/wiki/FASTA_format) or
-        [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) inputs into linear `AnnotatedSeqs`
-        with an empty `Features` table.
-
-        Args:
-            source: Input path, stream, buffer, or reader.
-            seqs: External `Seqs` batch paired with feature-only GFF3 files lacking an embedded
-                `b"##FASTA"` block.
-            fmt: Explicit format specifier overriding sniffing.
-            limit: Maximum number of annotated records to load.
-            uppercase: Whether to fold sequence bytes to uppercase.
-
-        Returns:
-            Contiguous [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch.
-
-        Raises:
-            ValueError: If `source` resolves to an unsupported format.
-        """
-        if limit is not None and limit <= 0:
-            return AnnotatedSeqs.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            match resolved_fmt:
-                case BioFormat.GENBANK | BioFormat.GFF:
-                    extra = {"seqs": seqs} if resolved_fmt is BioFormat.GFF else {}
-                    with cls._reader_scope(src, fmt=resolved_fmt, uppercase=uppercase, **extra) as rdr:
-                        return rdr.load(limit=limit)
-                case BioFormat.FASTA | BioFormat.FASTQ:
-                    loaded_seqs = cls.read_seqs(src, fmt=resolved_fmt, limit=limit, uppercase=uppercase)
-                    return cls._seqs_to_annotated(loaded_seqs)
-                case BioFormat.GFA:
-                    asm = cls.read_assemblies(src, fmt=BioFormat.GFA, uppercase=uppercase)
-                    ann = cls._seqs_to_annotated(asm.active_contigs, circular=asm.is_circular_nodes)
-                    return ann if limit is None else ann[:limit]
-                case BioFormat.BACZ:
-                    return cast(AnnotatedSeqs, cls._read_bacz_as(src, AnnotatedSeqs, limit=limit))
-                case _:
-                    raise ValueError(f"BioIO.read_annotated does not support format {resolved_fmt.name}.")
-
-    @classmethod
-    def read_features(
-        cls,
-        source: Source,
-        *,
-        fmt: BioFormat | str | None = None,
-        limit: int | None = None,
-        **kwargs: Any,
-    ) -> Features:
-        """Load flat genomic interval annotations into a `Features` batch.
-
-        Supports [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md),
-        [BED](https://samtools.github.io/hts-specs/BEDv1.pdf),
-        [GenBank](https://www.ncbi.nlm.nih.gov/genbank/), and `.bacz` sources.
-
-        Args:
-            source: Input path, stream, buffer, or reader.
-            fmt: Explicit format specifier overriding sniffing.
-            limit: Maximum number of feature intervals to return.
-            **kwargs: Format-applicable keyword arguments forwarded to the resolved reader.
-
-        Returns:
-            Contiguous [`Features`][baclib.seq.models.Features] batch.
-
-        Raises:
-            ValueError: If `source` resolves to a format without interval annotations.
-        """
-        if limit is not None and limit <= 0:
-            return Features.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            match resolved_fmt:
-                case BioFormat.GFF:
-                    with cls._reader_scope(src, fmt=BioFormat.GFF, **kwargs) as rdr:
-                        return cast(GffReader, rdr).load_features(limit=limit)
-                case BioFormat.BED:
-                    with cls._reader_scope(src, fmt=BioFormat.BED, **kwargs) as rdr:
-                        return rdr.load(limit=limit)
-                case BioFormat.GENBANK:
-                    with cls._reader_scope(src, fmt=BioFormat.GENBANK, **kwargs) as rdr:
-                        feats = rdr.load().features
-                    return feats if limit is None else feats[:limit]
-                case BioFormat.BACZ:
-                    return cast(Features, cls._read_bacz_as(src, Features, limit=limit, **kwargs))
-                case _:
-                    raise ValueError(f"BioIO.read_features does not support format {resolved_fmt.name}.")
-
-    @classmethod
-    def _read_direct_or_bacz[B: Batch[Any]](
-        cls,
-        source: Source,
-        target_cls: type[B],
-        allowed: tuple[BioFormat, ...],
-        caller: str,
-        *,
-        fmt: BioFormat | str | None = None,
-        limit: int | None = None,
-        **reader_kw: Any,
-    ) -> B:
-        if limit is not None and limit <= 0:
-            return target_cls.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            if resolved_fmt in allowed:
-                with cls._reader_scope(src, fmt=resolved_fmt, **reader_kw) as rdr:
-                    return cast(B, rdr.load(limit=limit))
-            if resolved_fmt is BioFormat.BACZ:
-                return cast(B, cls._read_bacz_as(src, target_cls, limit=limit))
-            raise ValueError(f"BioIO.{caller} does not support format {resolved_fmt.name}.")
-
-    @classmethod
-    def read_motifs(
-        cls,
-        source: Source,
-        *,
-        fmt: BioFormat | str | None = None,
-        pseudocount: float = 0.0,
-        limit: int | None = None,
-    ) -> Motifs:
-        """Load sequence binding motifs into a `Motifs` batch from [MEME](https://meme-suite.org/), [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC), or `.bacz`.
-
-        Args:
-            source: Input path, stream, buffer, or reader.
-            fmt: Explicit format specifier overriding sniffing.
-            pseudocount: Additive Laplace smoothing pseudocount applied to frequency matrices.
-            limit: Maximum number of motif models to load.
-
-        Returns:
-            Contiguous [`Motifs`][baclib.seq.motifs.Motifs] batch.
-
-        Raises:
-            ValueError: If `source` is not in MEME, TRANSFAC, or `.bacz` format.
-        """
-        return cls._read_direct_or_bacz(
-            source,
-            Motifs,
-            (BioFormat.MEME, BioFormat.TRANSFAC),
-            "read_motifs",
-            fmt=fmt,
-            limit=limit,
-            pseudocount=pseudocount,
-        )
-
-    @classmethod
-    def read_alignments(
-        cls,
-        source: Source,
-        *,
-        queries: Seqs[Any] | None = None,
-        targets: Seqs[Any] | None = None,
-        fmt: BioFormat | str | None = None,
-        limit: int | None = None,
-    ) -> PairwiseAlignments:
-        """Load pairwise sequence alignments into a `PairwiseAlignments` batch from [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) or `.bacz`.
-
-        Args:
-            source: Input path, stream, buffer, or reader.
-            queries: Query `Seqs` batch used to resolve integer query indices.
-            targets: Target `Seqs` batch used to resolve integer target indices.
-            fmt: Explicit format specifier overriding sniffing.
-            limit: Maximum number of alignment rows to load.
-
-        Returns:
-            Contiguous [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]
-            batch.
-
-        Raises:
-            ValueError: If `source` is not in PAF or `.bacz` format.
-        """
-        return cls._read_direct_or_bacz(
-            source,
-            PairwiseAlignments,
-            (BioFormat.PAF,),
-            "read_alignments",
-            fmt=fmt,
-            limit=limit,
-            queries=queries,
-            targets=targets,
-        )
-
-    @classmethod
-    def read_variants(
-        cls,
-        source: Source,
-        *,
-        seqs: Seqs[Any] | None = None,
-        pass_only: bool = False,
-        fmt: BioFormat | str | None = None,
-        limit: int | None = None,
-    ) -> Variants:
-        """Load genomic variant records into a `Variants` batch from [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) or `.bacz`.
-
-        Args:
-            source: Input path, stream, buffer, or reader.
-            seqs: Reference `Seqs` batch used to bind contig identifiers to indices.
-            pass_only: If `True`, retain only records whose FILTER column is `b"PASS"` or
-                `b"."`.
-            fmt: Explicit format specifier overriding sniffing.
-            limit: Maximum number of variant records to load.
-
-        Returns:
-            Contiguous [`Variants`][baclib.seq.variants.Variants] batch.
-
-        Raises:
-            ValueError: If `source` is not in VCF or `.bacz` format.
-        """
-        return cls._read_direct_or_bacz(
-            source, Variants, (BioFormat.VCF,), "read_variants", fmt=fmt, limit=limit, seqs=seqs, pass_only=pass_only
-        )
-
-    @classmethod
-    def read_hmms(
-        cls,
-        source: Source,
-        *,
-        fmt: BioFormat | str | None = None,
-        limit: int | None = None,
-    ) -> HmmProfiles:
-        """Load [HMMER](http://hmmer.org/) profile HMMs into an `HmmProfiles` batch.
-
-        Args:
-            source: Input path, stream, buffer, or reader.
-            fmt: Explicit format specifier overriding sniffing.
-            limit: Maximum number of profile HMM models to load.
-
-        Returns:
-            Contiguous [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch.
-
-        Raises:
-            ValueError: If `source` is not in `BioFormat.HMM` or `.bacz` format.
-        """
-        return cls._read_direct_or_bacz(source, HmmProfiles, (BioFormat.HMM,), "read_hmms", fmt=fmt, limit=limit)
-
-    @classmethod
-    def read_assemblies(
-        cls,
-        source: Source,
-        *,
-        seqs: Seqs | None = None,
-        fmt: BioFormat | str | None = None,
-        limit: int | None = None,
-        uppercase: bool = True,
-        per_record: bool = False,
-        expand_twins: bool = True,
-    ) -> Assemblies:
-        """Load assembly graphs into an `Assemblies` batch from [GFA](https://gfa-spec.github.io/GFA-spec/), [GenBank](https://www.ncbi.nlm.nih.gov/genbank/), [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md), [FASTA](https://en.wikipedia.org/wiki/FASTA_format), [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format), or `.bacz`.
-
-        Args:
-            source: Input path, stream, buffer, or reader.
-            seqs: External `Seqs` batch paired with feature-only GFF3 inputs.
-            fmt: Explicit format specifier overriding sniffing.
-            limit: Maximum number of assembly records (or input records when converting from
-                linear formats) to load.
-            uppercase: Whether to fold sequence bytes to uppercase.
-            per_record: When converting from FASTA, FASTQ, GenBank, or GFF3, emit one separate
-                `Assembly` per contig/record instead of grouping all contigs into one graph.
-            expand_twins: Whether to emit paired forward/reverse-complement twin nodes in the
-                bidirected assembly graph.
-
-        Returns:
-            Contiguous [`Assemblies`][baclib.seq.assembly.Assemblies] batch.
-
-        Raises:
-            ValueError: If `source` resolves to an unsupported format.
-        """
-        if limit is not None and limit <= 0:
-            return Assemblies.empty()
-        with cls._borrow_reader(source, fmt=fmt) as (resolved_fmt, src, _):
-            match resolved_fmt:
-                case BioFormat.GFA:
-                    with cls._reader_scope(
-                        src, fmt=BioFormat.GFA, uppercase=uppercase, expand_twins=expand_twins
-                    ) as rdr:
-                        return rdr.load(limit=limit)
-                case BioFormat.GENBANK | BioFormat.GFF:
-                    ann = cls.read_annotated(src, seqs=seqs, fmt=resolved_fmt, limit=limit, uppercase=uppercase)
-                    return Assemblies.from_annotated(ann, per_record=per_record, expand_twins=expand_twins)
-                case BioFormat.FASTA | BioFormat.FASTQ:
-                    loaded_seqs = cls.read_seqs(src, fmt=resolved_fmt, limit=limit, uppercase=uppercase)
-                    return Assemblies.from_seqs(loaded_seqs, per_record=per_record, expand_twins=expand_twins)
-                case BioFormat.BACZ:
-                    return cast(
-                        Assemblies,
-                        cls._read_bacz_as(
-                            src, Assemblies, limit=limit, per_record=per_record, expand_twins=expand_twins
-                        ),
-                    )
-                case _:
-                    raise ValueError(f"BioIO.read_assemblies does not support format {resolved_fmt.name}.")
-
-    @classmethod
-    def read_trees(
-        cls,
-        source: Source,
-        *,
-        taxa: Sequence[bytes | str] | Types.BytesArray | None = None,
-        fmt: BioFormat | str | None = None,
-        limit: int | None = None,
-    ) -> PhyloTrees:
-        """Load phylogenetic trees into a `PhyloTrees` batch from [Newick](https://en.wikipedia.org/wiki/Newick_format) or `.bacz`.
-
-        Args:
-            source: Input path, stream, buffer, or reader.
-            taxa: Canonical taxon ordering used to align leaf indices across trees.
-            fmt: Explicit format specifier overriding sniffing.
-            limit: Maximum number of Newick trees to load.
-
-        Returns:
-            Contiguous [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batch.
-
-        Raises:
-            ValueError: If `source` is not in Newick or `.bacz` format.
-        """
-        return cls._read_direct_or_bacz(
-            source, PhyloTrees, (BioFormat.NEWICK,), "read_trees", fmt=fmt, limit=limit, taxa=taxa
-        )
+        if as_type in cls._TARGET_FORMATS:
+            raise ValueError(f"Cannot coerce {type(chunk).__name__} batch to {as_type.__name__}.")
+        raise TypeError(f"Loaded {type(chunk).__name__} batch, expected {as_type.__name__}.")
 
     @classmethod
     def _infer_write_format(
@@ -1579,8 +1056,8 @@ class BioIO:
             )
         resolved_fmt = cls._infer_write_format(dest, probe, fmt)
         with cls.open_writer(dest, fmt=resolved_fmt, compression=compression, **kwargs) as writer:
-            written = writer.write(payload)
-        return writer.bytes_written if isinstance(writer, BaczWriter) else written
+            writer.write(payload)
+        return writer.bytes_written
 
     @classmethod
     def to_bytes(

@@ -1,4 +1,4 @@
-r"""Tests for `BioIO.read_*` helpers, kwargs forwarding, interior `// text` handling, GenBank header metadata, and PAF streaming."""
+r"""Tests for `BioIO.read` target coercions, kwargs forwarding, interior `// text` handling, GenBank header metadata, and PAF streaming."""
 
 import numpy as np
 import pytest
@@ -10,6 +10,7 @@ from baclib.io.genbank import GenBankReader
 from baclib.io.hmm import HmmReader, HmmWriter
 from baclib.io.motif import TransfacReader
 from baclib.io.paf import PafReader
+from baclib.phylo.models import PhyloTrees
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.hmm import HmmProfiles
 from baclib.seq.align.pairwise import PairwiseAlignment, PairwiseAlignments
@@ -21,23 +22,42 @@ from baclib.seq.reads.models import Reads
 from baclib.seq.variants import Variants
 
 
-class TestBioIOReadHelpersAndKwargs:
-    def test_all_read_helpers_and_kwargs_forwarding(self) -> None:
+class TestBioIOTargetReadAndKwargs:
+    def test_all_target_coercions_and_kwargs_forwarding(self) -> None:
+        for deleted in (
+            "read_seqs",
+            "read_reads",
+            "read_annotated",
+            "read_features",
+            "read_assemblies",
+            "read_motifs",
+            "read_alignments",
+            "read_variants",
+            "read_hmms",
+            "read_trees",
+        ):
+            assert not hasattr(BioIO, deleted)
+
         dna_mixed = b">ctg1 extra description\nacgtACGT\n>ctg2 second\nttggCCAA\n"
-        seqs_raw = BioIO.read_seqs(dna_mixed, uppercase=False, truncate_id=False)
+        seqs_raw = BioIO.read(dna_mixed, Seqs, uppercase=False, truncate_id=False)
         assert seqs_raw.ids.tolist() == [b"ctg1 extra description", b"ctg2 second"]
         assert seqs_raw[0].seq.tobytes() == b"acgtACGT"
 
-        promoted_reads = BioIO.read_reads(dna_mixed, default_qual=35, run_name=b"runA", limit=1)
+        promoted_reads = BioIO.read(dna_mixed, Reads, default_qual=35, run_name=b"runA", limit=1)
         assert isinstance(promoted_reads, Reads) and len(promoted_reads) == 1
         assert promoted_reads.run_names.tolist() == [b"runA"]
         assert np.all(promoted_reads[0].qual == 35)
         with pytest.raises(TypeError, match="FASTQ-only"):
-            BioIO.read_reads(dna_mixed, phred_offset=33)
+            BioIO.read(dna_mixed, Reads, phred_offset=33)
 
         fq_raw = b"@r1\nACGT\n+\nIIII\n@r2\nTGCA\n+\nHHHH\n"
-        fq_reads = BioIO.read_reads(fq_raw, phred_offset=33, limit=1)
+        fq_reads = BioIO.read(fq_raw, Reads, phred_offset=33, limit=1)
         assert len(fq_reads) == 1 and fq_reads[0].id == b"r1"
+        r1_fq = b"@p1/1\nACGT\n+\nIIII\n@p2/1\nTGCA\n+\nHHHH\n"
+        r2_fq = b"@p1/2\nCGTA\n+\nIIII\n@p2/2\nGCAT\n+\nHHHH\n"
+        paired = BioIO.read(r1_fq, Reads, r2=r2_fq)
+        assert paired.n_pairs == 2 and paired.r1.ids.tolist() == [b"p1", b"p2"]
+        assert Reads.concat(list(BioIO.iter_batches(r1_fq, Reads, r2=r2_fq, batch_size=2))) == paired
 
         dna = Seqs.from_parts([b"ctg1"], [b"ATGCGTACGTAGCTAGCTAG"])
         feat = Feature(
@@ -47,17 +67,17 @@ class TestBioIOReadHelpersAndKwargs:
         )
         ann = AnnotatedSeq(dna[0], Features.from_list([feat]), is_circular=True).to_batch()
         gff_no_fa = BioIO.to_bytes(ann, fmt="gff", include_fasta=False)
-        ann_paired = BioIO.read_annotated(gff_no_fa, seqs=dna)
+        ann_paired = BioIO.read(gff_no_fa, AnnotatedSeqs, seqs=dna)
         assert isinstance(ann_paired, AnnotatedSeqs)
         assert ann_paired.seqs[0].seq.tobytes() == b"ATGCGTACGTAGCTAGCTAG" and len(ann_paired.features) == 1
 
         bed_raw = b"ctg1\t0\t10\tf1\t0\t+\nctg1\t20\t35\tf2\t0\t-\n"
-        feats_lim = BioIO.read_features(bed_raw, limit=1)
+        feats_lim = BioIO.read(bed_raw, Features, limit=1)
         assert len(feats_lim) == 1 and feats_lim.intervals.ends.tolist() == [10]
 
         tf_raw = b"ID  M1\nP0  A  C  G  T\n01  10  0  0  0\n//\n"
-        m_plain = BioIO.read_motifs(tf_raw, pseudocount=0.0)
-        m_smooth = BioIO.read_motifs(tf_raw, pseudocount=1.0)
+        m_plain = BioIO.read(tf_raw, Motifs, pseudocount=0.0)
+        m_smooth = BioIO.read(tf_raw, Motifs, pseudocount=1.0)
         assert isinstance(m_plain, Motifs) and float(m_plain[0].probs[0, 0]) == 1.0
         assert float(m_smooth[0].probs[0, 0]) < 1.0
 
@@ -76,7 +96,7 @@ class TestBioIOReadHelpersAndKwargs:
             mapq=60,
         ).to_batch()
         paf_b = BioIO.to_bytes(aln, queries=queries, targets=targets)
-        alns_rt = BioIO.read_alignments(paf_b, queries=queries, targets=targets)
+        alns_rt = BioIO.read(paf_b, PairwiseAlignments, queries=queries, targets=targets)
         assert isinstance(alns_rt, PairwiseAlignments)
         assert alns_rt.query_indices.tolist() == [1] and alns_rt.target_indices.tolist() == [1]
 
@@ -86,8 +106,8 @@ class TestBioIOReadHelpersAndKwargs:
             b"t1\t5\t.\tT\tC\t90\tPASS\tDP=20;AF=1.0;AO=20\n"
             b"t1\t8\t.\tG\tA\t12\tLowQual\tDP=5;AF=0.4;AO=2\n"
         )
-        v_all = BioIO.read_variants(vcf_raw, seqs=targets, pass_only=False)
-        v_pass = BioIO.read_variants(vcf_raw, seqs=targets, pass_only=True)
+        v_all = BioIO.read(vcf_raw, Variants, seqs=targets, pass_only=False)
+        v_pass = BioIO.read(vcf_raw, Variants, seqs=targets, pass_only=True)
         assert isinstance(v_pass, Variants) and len(v_all) == 2 and len(v_pass) == 1
         assert v_pass.seq_indices.tolist() == [1]
 
@@ -99,14 +119,14 @@ class TestBioIOReadHelpersAndKwargs:
             ],
         )
         hmm_b = BioIO.to_bytes(HmmProfiles.from_seqs(prot))
-        hmms_lim = BioIO.read_hmms(hmm_b, limit=1)
+        hmms_lim = BioIO.read(hmm_b, HmmProfiles, limit=1)
         assert isinstance(hmms_lim, HmmProfiles) and len(hmms_lim) == 1 and hmms_lim[0].id == b"H1"
 
-        asm_multi = BioIO.read_assemblies(dna_mixed, per_record=True, expand_twins=False)
+        asm_multi = BioIO.read(dna_mixed, Assemblies, per_record=True, expand_twins=False)
         assert isinstance(asm_multi, Assemblies) and len(asm_multi) == 2 and asm_multi.total_nodes == 2
 
         nwk = b"((Z2491:0.1,B5055:0.2):0.3,K12:0.4);\n"
-        trees = BioIO.read_trees(nwk, taxa=[b"K12", b"B5055", b"Z2491"])
+        trees = BioIO.read(nwk, PhyloTrees, taxa=[b"K12", b"B5055", b"Z2491"])
         leaf_ids = sorted(int(t) for t in trees.taxon_ids[trees.is_leaf].tolist())
         assert len(trees) == 1 and leaf_ids == [1, 2, 3]
 

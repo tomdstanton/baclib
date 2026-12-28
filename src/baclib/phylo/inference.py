@@ -36,7 +36,7 @@ Examples:
     dm = DistanceMatrices.from_dense(d, taxon_ids=[1, 2, 3, 4])
     t_upgma = UPGMA()(dm)
     t_nj = NeighborJoining()(dm)
-    assert np.allclose(t_nj.patristic_distances(tips_only=True), d, atol=1e-2)
+    assert np.allclose(t_nj.patristic_distances(tips_only=True).to_dense(0), d, atol=1e-2)
 
     rf = float(RobinsonFoulds(unrooted=True)(PhyloTrees.concat([t_upgma, t_nj])).to_dense(0)[0, 1])
     assert rf == 0.0
@@ -114,7 +114,7 @@ class UPGMA(TreeInferrer):
         d = np.array([[0.0, 0.2, 0.8], [0.2, 0.0, 0.8], [0.8, 0.8, 0.0]])
         trees = UPGMA()(DistanceMatrices.from_dense(d, taxon_ids=[1, 2, 3]))
         assert len(trees) == 1 and trees.total_nodes == 5
-        assert np.allclose(trees.patristic_distances(tips_only=True), d, atol=1e-2)
+        assert np.allclose(trees.patristic_distances(tips_only=True).to_dense(0), d, atol=1e-2)
         ```
     """
 
@@ -143,20 +143,12 @@ class UPGMA(TreeInferrer):
 
             dm = DistanceMatrices.from_dense([[0.0, 0.4], [0.4, 0.0]], taxon_ids=[10, 20])
             t = UPGMA()(dm)
-            assert len(t) == 1 and np.allclose(t.patristic_distances(tips_only=True)[0, 1], 0.4, atol=1e-2)
+            assert len(t) == 1 and np.allclose(t.patristic_distances(tips_only=True).to_dense(0)[0, 1], 0.4, atol=1e-2)
             ```
         """
         if len(distances) == 0:
             return PhyloTrees.empty()
-        no, nt, ip, tg, et = NativePhylo.upgma(
-            distances.node_offsets,
-            distances.node_types,
-            distances.edge_indptr,
-            distances.edge_targets,
-            distances.distances,
-            missing_distance=self.missing_distance,
-        )
-        return PhyloTrees(node_types=nt, node_offsets=no, edge_indptr=ip, edge_targets=tg, edge_types=et)
+        return NativePhylo.upgma(distances, missing_distance=self.missing_distance, out_cls=PhyloTrees)
 
 
 class NeighborJoining(TreeInferrer):
@@ -193,7 +185,7 @@ class NeighborJoining(TreeInferrer):
             ]
         )
         trees = NeighborJoining(root_midpoint=True)(DistanceMatrices.from_dense(d, taxon_ids=[1, 2, 3, 4]))
-        assert np.allclose(trees.patristic_distances(tips_only=True), d, atol=1e-2)
+        assert np.allclose(trees.patristic_distances(tips_only=True).to_dense(0), d, atol=1e-2)
         ```
     """
 
@@ -223,21 +215,17 @@ class NeighborJoining(TreeInferrer):
 
             d = np.array([[0.0, 0.2, 0.5], [0.2, 0.0, 0.5], [0.5, 0.5, 0.0]])
             t = NeighborJoining()(DistanceMatrices.from_dense(d, taxon_ids=[1, 2, 3]))
-            assert len(t) == 1 and np.allclose(t.patristic_distances(tips_only=True), d, atol=1e-2)
+            assert len(t) == 1 and np.allclose(t.patristic_distances(tips_only=True).to_dense(0), d, atol=1e-2)
             ```
         """
         if len(distances) == 0:
             return PhyloTrees.empty()
-        no, nt, ip, tg, et = NativePhylo.neighbor_joining(
-            distances.node_offsets,
-            distances.node_types,
-            distances.edge_indptr,
-            distances.edge_targets,
-            distances.distances,
+        return NativePhylo.neighbor_joining(
+            distances,
             root_midpoint=bool(self.root_midpoint),
             missing_distance=self.missing_distance,
+            out_cls=PhyloTrees,
         )
-        return PhyloTrees(node_types=nt, node_offsets=no, edge_indptr=ip, edge_targets=tg, edge_types=et)
 
 
 class RobinsonFoulds(Tool[PhyloTrees, DistanceMatrices]):
@@ -314,16 +302,7 @@ class RobinsonFoulds(Tool[PhyloTrees, DistanceMatrices]):
         if len(trees) == 0:
             return DistanceMatrices.empty()
         rf_mat = NativePhylo.robinson_foulds(
-            trees.node_types,
-            trees.node_offsets,
-            trees.edge_indptr,
-            trees.edge_targets,
-            trees.edge_types,
-            None,
-            None,
-            None,
-            None,
-            None,
+            trees,
             normalize=bool(self.normalize),
             unrooted=bool(self.unrooted),
         )
@@ -377,19 +356,7 @@ class SupportAnnotator(Tool[tuple[PhyloTrees, PhyloTrees], PhyloTrees]):
         """
         if len(trees) == 0 or len(replicates) == 0:
             return trees
-        new_nt = NativePhylo.annotate_supports(
-            trees.node_types,
-            trees.node_offsets,
-            trees.edge_indptr,
-            trees.edge_targets,
-            trees.edge_types,
-            replicates.node_types,
-            replicates.node_offsets,
-            replicates.edge_indptr,
-            replicates.edge_targets,
-            replicates.edge_types,
-            unrooted=bool(self.unrooted),
-        )
+        new_nt = NativePhylo.annotate_supports(trees, replicates, unrooted=bool(self.unrooted))
         return trees.replace(node_types=new_nt)
 
 
@@ -422,8 +389,8 @@ class PhyloSupport[In = Any](Pipeline[In, PhyloTrees]):
         from baclib.seq.kmers.sketches import MinHashSketcher, SketchDistancer
         from baclib.seq.models import Seqs
 
-        a0 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, rng=1)[0].seq.tobytes()
-        b0 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, rng=2)[0].seq.tobytes()
+        a0 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, seed=1)[0].seq.tobytes()
+        b0 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, seed=2)[0].seq.tobytes()
         a1 = bytearray(a0)
         b1 = bytearray(b0)
         for p in range(0, 2500, 100):
@@ -452,17 +419,19 @@ class PhyloSupport[In = Any](Pipeline[In, PhyloTrees]):
             raise TypeError(f"PhyloSupport.estimator must be a Tool instance, got {type(self.estimator).__name__}.")
         if not self.estimator.unary_input_types:
             raise TypeError(f"PhyloSupport.estimator {type(self.estimator).__name__} must accept a unary Batch input.")
-        if not issubclass(self.estimator.out_type, PhyloTrees):
-            raise TypeError(f"PhyloSupport.estimator must output PhyloTrees, got {self.estimator.out_type.__name__}.")
+        if not issubclass(self.estimator.output_type, PhyloTrees):
+            raise TypeError(
+                f"PhyloSupport.estimator must output PhyloTrees, got {self.estimator.output_type.__name__}."
+            )
         if not isinstance(self.resampler, Resampler):
             raise TypeError(
                 f"PhyloSupport.resampler must be a Resampler instance, got {type(self.resampler).__name__}."
             )
         if self.resampler.estimator is None:
             object.__setattr__(self, "resampler", self.resampler.replace(estimator=self.estimator))
-        elif not issubclass(self.resampler.out_type, PhyloTrees):
+        elif not issubclass(self.resampler.output_type, PhyloTrees):
             raise TypeError(
-                f"PhyloSupport.resampler.estimator must output PhyloTrees, got {self.resampler.out_type.__name__}."
+                f"PhyloSupport.resampler.estimator must output PhyloTrees, got {self.resampler.output_type.__name__}."
             )
 
     @property
@@ -470,26 +439,22 @@ class PhyloSupport[In = Any](Pipeline[In, PhyloTrees]):
         r"""Constituent primary `estimator` and bound `resampler` tools."""
         return (self.estimator, self.resampler)
 
-    @property
-    def in_type(self) -> Any:
-        r"""Runtime input `Batch` type specification forwarded from `self.estimator`."""
-        return self.estimator.in_type
+    def _resolve_input_type(self) -> Any:
+        return self.estimator.input_type
 
     @property
     def unary_input_types(self) -> tuple[type[Batch[Any]], ...]:
         r"""Concrete unary `Batch` subclasses forwarded from `self.estimator`."""
         return self.estimator.unary_input_types
 
-    @property
-    def out_type(self) -> type[Batch[Any]]:
-        r"""Always [`PhyloTrees`][baclib.phylo.models.PhyloTrees]."""
+    def _resolve_output_type(self) -> type[Batch[Any]]:
         return PhyloTrees
 
     def __call__(self, batch: In, /) -> PhyloTrees:
         r"""Infer primary trees from `batch` and stamp replicate clade supports in 0 to 100.
 
         Args:
-            batch: Input `Batch` matching `self.in_type`.
+            batch: Input `Batch` matching `self.input_type`.
 
         Returns:
             Primary [`PhyloTrees`][baclib.phylo.models.PhyloTrees] annotated with replicate

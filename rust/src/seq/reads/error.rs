@@ -52,6 +52,33 @@ pub(crate) struct ErrorModelRef<'a> {
     pub n_regimes: usize,
 }
 
+fn markov_stationary(s: usize, trans: &[[f64; MAX_REGIMES]; MAX_REGIMES]) -> [f64; MAX_REGIMES] {
+    let mut pi = [0.0f64; MAX_REGIMES];
+    let n = s.min(MAX_REGIMES);
+    if n <= 1 {
+        pi[0] = 1.0;
+        return pi;
+    }
+    for p in pi.iter_mut().take(n) {
+        *p = 1.0 / (n as f64);
+    }
+    for _ in 0..32 {
+        let mut next = [0.0f64; MAX_REGIMES];
+        for a in 0..n {
+            for b in 0..n {
+                next[b] += pi[a] * trans[a][b].max(0.0);
+            }
+        }
+        let sum: f64 = next[..n].iter().sum();
+        if sum > 0.0 {
+            for b in 0..n {
+                pi[b] = next[b] / sum;
+            }
+        }
+    }
+    pi
+}
+
 impl<'a> ErrorModelRef<'a> {
     /// Convert a raw [`BlErrorModelView`] into a borrowed slice-backed view.
     ///
@@ -95,31 +122,17 @@ impl<'a> ErrorModelRef<'a> {
 
     /// Stationary regime occupancy probabilities via power iteration (`[1, 0, 0, 0]` when `S == 1`).
     pub(crate) fn stationary_regimes(&self) -> [f64; MAX_REGIMES] {
-        let mut pi = [0.0f64; MAX_REGIMES];
         let s = self.n_regimes.clamp(1, MAX_REGIMES);
+        let mut tr = [[0.0f64; MAX_REGIMES]; MAX_REGIMES];
         if s <= 1 || self.regime_trans.len() < s * s {
-            pi[0] = 1.0;
-            return pi;
+            return markov_stationary(1, &tr);
         }
-        for p in pi.iter_mut().take(s) {
-            *p = 1.0 / (s as f64);
-        }
-        for _ in 0..32 {
-            let mut next = [0.0f64; MAX_REGIMES];
-            for a in 0..s {
-                let row = &self.regime_trans[a * s..(a + 1) * s];
-                for b in 0..s {
-                    next[b] += pi[a] * f64::from(row[b]).max(0.0);
-                }
-            }
-            let sum: f64 = next[..s].iter().sum();
-            if sum > 0.0 {
-                for b in 0..s {
-                    pi[b] = next[b] / sum;
-                }
+        for a in 0..s {
+            for b in 0..s {
+                tr[a][b] = f64::from(self.regime_trans[a * s + b]).max(0.0);
             }
         }
-        pi
+        markov_stationary(s, &tr)
     }
 
     #[inline(always)]
@@ -518,24 +531,7 @@ fn fit_markov_regimes(
             s_tr[a][b] = trans[order[a]][order[b]];
         }
     }
-    let mut stat = [0.0f64; MAX_REGIMES];
-    for st in stat.iter_mut().take(s) {
-        *st = 1.0 / (s as f64);
-    }
-    for _ in 0..32 {
-        let mut next = [0.0f64; MAX_REGIMES];
-        for a in 0..s {
-            for b in 0..s {
-                next[b] += stat[a] * s_tr[a][b];
-            }
-        }
-        let sm: f64 = next[..s].iter().sum();
-        if sm > 0.0 {
-            for b in 0..s {
-                stat[b] = next[b] / sm;
-            }
-        }
-    }
+    let stat = markov_stationary(s, &s_tr);
     let mean_shift: f64 = (0..s).map(|k| stat[k] * s_mu[k]).sum();
     for k in 0..s {
         s_mu[k] -= mean_shift;

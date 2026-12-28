@@ -13,8 +13,10 @@ import pytest
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.auto import BioIO
 from baclib.io.bacz import BaczWriter
-from baclib.io.base import BioFormat
+from baclib.io.base import BaseWriter, BioFormat
 from baclib.io.bed import BedReader, BedWriter
+from baclib.io.gff import GffReader, GffWriter
+from baclib.io.motif import MemeReader, MemeWriter
 from baclib.io.paf import PafReader, PafWriter
 from baclib.io.tsv import TsvWriter
 from baclib.io.vcf import VcfReader, VcfWriter
@@ -22,8 +24,11 @@ from baclib.io.zstd import SeekableZstd
 from baclib.math.clustering import Clusters
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.pairwise import PairwiseAlignment
+from baclib.seq.alphabet import Alphabet
+from baclib.seq.annotated import AnnotatedSeq, AnnotatedSeqs
 from baclib.seq.gene import Genes
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers, Seqs
+from baclib.seq.motifs import Motifs
 from baclib.seq.variants import Variant, Variants
 
 
@@ -44,7 +49,7 @@ class _ExpandedProjectionWriter(TsvWriter[Interval, Intervals]):
         super().__init__(handle, **kwargs)
 
     def _preamble(self) -> bytes:
-        return b"#demo-version=1\n" if self.include_header else b""
+        return b"#demo-version=1\n" if self.header else b""
 
     def _extract_columns(self, batch: Intervals, names: tuple[str, ...]) -> dict[str, Any]:
         if self._repeat <= 0:
@@ -110,6 +115,8 @@ class TestTsvWriterCore:
         assert var_tsv == b"positions\trefs\talts\tqualities\n5\tG\tA\t70.0\n"
 
         aln = PairwiseAlignment(
+            query_index=0,
+            target_index=0,
             score=20,
             matches=10,
             mismatches=0,
@@ -155,7 +162,11 @@ class TestTsvWriterCore:
         )
 
         # Custom subclass must never overwrite BioFormat.TSV in the central registry.
-        assert BioFormat.TSV.writer_cls is TsvWriter
+        class _LocalCustomTsv(TsvWriter[Interval, Intervals]):
+            COLUMNS: ClassVar[tuple[str, ...]] = ("starts",)
+
+        assert issubclass(_LocalCustomTsv, TsvWriter)
+        assert BaseWriter._WRITER_REGISTRY[BioFormat.TSV] is TsvWriter and BioFormat.TSV.writer_cls is TsvWriter
         assert BioFormat.BED.writer_cls is BedWriter
         assert BioFormat.VCF.writer_cls is VcfWriter
         assert BioFormat.PAF.writer_cls is PafWriter
@@ -268,9 +279,37 @@ class TestTabularWriterSubclasses:
         vcf_out = tmp_path / "vars.vcf"
         VcfWriter.from_store(store_path, vcf_out, contig_ids=[b"NC_000913.3"])
         assert b"NC_000913.3\t10\t.\tG\tA\t80.00\tPASS\tDP=25;AF=1;AO=25\n" in vcf_out.read_bytes()
-        assert VcfWriter.to_bytes(snps, contig_ids=[b"c1"], include_header=False) == (
+        assert VcfWriter.to_bytes(snps, contig_ids=[b"c1"], header=False) == (
             b"c1\t10\t.\tG\tA\t80.00\tPASS\tDP=25;AF=1;AO=25\n"
         )
+
+    def test_gff_and_meme_from_store_multi_rg_single_header(self, tmp_path: Path) -> None:
+        feat = Feature(FeatureKey.CDS, Interval(0, 9, Strand.FORWARD), Qualifiers.from_mapping({b"ID": b"f1"}))
+        ann = AnnotatedSeqs.concat(
+            [
+                AnnotatedSeq(Seqs.from_parts([b"c1"], [b"ATGCGTACG"])[0], Features.from_list([feat])).to_batch(),
+                AnnotatedSeq(Seqs.from_parts([b"c2"], [b"GCTAGCTAG"])[0], Features.from_list([feat])).to_batch(),
+            ]
+        )
+        ann_store = tmp_path / "ann.bacz"
+        ann.save(ann_store, row_group_size=1, frame_size=1024)
+        gff_out = tmp_path / "multi.gff3"
+        assert GffWriter.from_store(ann_store, gff_out) == gff_out.stat().st_size
+        gff_raw = gff_out.read_bytes()
+        assert gff_raw.count(b"##gff-version 3\n") == 1 and gff_raw.count(b"##FASTA\n") == 1
+        assert gff_raw.index(b"##FASTA\n") > gff_raw.rindex(b"\tCDS\t") and GffReader.parse_bytes(gff_raw) == ann
+
+        probs = np.array([[0.8, 0.1, 0.05, 0.05], [0.1, 0.7, 0.1, 0.1]], dtype=np.float32)
+        motifs = Motifs.from_probs([b"M1", b"M2"], [probs, probs], alphabet=Alphabet.DNA)
+        m_store = tmp_path / "motifs.bacz"
+        motifs.save(m_store, row_group_size=1, frame_size=1024)
+        meme_out = tmp_path / "multi.meme"
+        assert MemeWriter.from_store(m_store, meme_out) == meme_out.stat().st_size
+        meme_raw = meme_out.read_bytes()
+        assert meme_raw.count(b"MEME version 5") == 1 and MemeReader.parse_bytes(meme_raw).ids.tolist() == [
+            b"M1",
+            b"M2",
+        ]
 
     def test_paf_writer_with_and_without_cigar_roundtrip(self) -> None:
         queries = Seqs.from_parts([b"read_1", b"read_2"], [b"ACGTACGTACGTACGT", b"TTTTTTTTTT"])

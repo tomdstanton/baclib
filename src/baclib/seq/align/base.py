@@ -4,21 +4,20 @@ Separates coordinate-level mapping and base-level sequence alignment into three 
 
 - [`PairMatchBase`][baclib.seq.align.base.PairMatchBase]: Shared interval-correspondence contract
   (`query_indices`, `target_indices`, `scores`, `query_intervals`, `target_intervals`) providing
-  vectorized `strands`, per-query best-hit selection (`top_hits`), and paired sequence gathering
-  (`extract_sequences`).
+  vectorized `strands`, per-query best-hit selection (`top_hits`), paired sequence gathering
+  (`extract_sequences`), and coordinate-level `interval_coverage`.
 - [`MappedBase`][baclib.seq.align.base.MappedBase]: Genomic locus-placement mixin (`mapq`,
   `is_primary`, `primary()`, `filter_mapq()`) shared by coordinate-only
   [`Chains`][baclib.seq.align.chaining.Chains] and full
   [`ReadMappings`][baclib.seq.align.mapper.ReadMappings].
 - [`AlignedBase`][baclib.seq.align.base.AlignedBase]: Base- or state-level edit-path mixin
-  (`matches`, `mismatches`, `gaps`, `cigars`, `has_cigars`, `edit_distances`, `fidents`,
-  `left_normalize()`, `pileup()`) shared by
+  (`matches`, `mismatches`, `gaps`, `cigars`, `has_cigars`, `edit_distances`, `fidents`) shared by
   [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments],
   [`HmmHits`][baclib.seq.align.hmm.HmmHits], and
   [`ReadMappings`][baclib.seq.align.mapper.ReadMappings].
 
 Examples:
-    Verify orthogonal `AlignedBase` and `MappedBase` capabilities on pairwise alignments:
+    Verify orthogonal `AlignedBase` and `PairMatchBase` capabilities on pairwise alignments:
 
     ```python
     from baclib.seq.align.base import AlignedBase, PairMatchBase
@@ -39,12 +38,11 @@ from typing import Any, Self
 
 import numpy as np
 
+import baclib.seq.align.pileup
 from baclib._native.variants import NativeVariants
-from baclib.interval import Intervals, LocusBase, Strand
+from baclib.interval import Intervals, LocusBase
 from baclib.math.sparse import PairHitsBase
 from baclib.seq.align.cigar import Cigars
-from baclib.seq.align.pileup import IntervalCoverages, Pileups
-from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs
 from baclib.types import Types
 
@@ -107,8 +105,8 @@ class PairMatchBase(PairHitsBase):
         target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
         min_depth: float = 1.0,
         min_mapq: int = 0,
-        use_weights: bool = True,
-    ) -> IntervalCoverages:
+        weighted: bool = True,
+    ) -> baclib.seq.align.pileup.IntervalCoverages:
         r"""Compute coordinate-level interval `(mean_depth, breadth, min_depth)` in parallel in [Rust](https://www.rust-lang.org/).
 
         Operates directly on `self.target_intervals` without requiring base-level
@@ -116,7 +114,7 @@ class PairMatchBase(PairHitsBase):
         `self` carries `pair_ids` (such as [`ReadMappings`][baclib.seq.align.mapper.ReadMappings]),
         overlapping mates sharing a non-negative `pair_id` on the same target are reconciled so each
         template contributes $\max(w_1, w_2)$ once across overlapping bases; when `self` carries
-        `mapq` or posterior `weights`, `min_mapq` and `use_weights` are applied automatically.
+        `mapq` or posterior `weights`, `min_mapq` and `weighted` are applied automatically.
 
         Args:
             targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch or target sequence lengths.
@@ -126,38 +124,16 @@ class PairMatchBase(PairHitsBase):
                 indexed `LocusBase`, all targets when `intervals is None`, or 0 otherwise.
             min_depth: Minimum fractional depth threshold for computing coverage breadth.
             min_mapq: Inclusive minimum `mapq` required when `self` carries mapping qualities.
-            use_weights: If `True`, weight depth by `self.weights` when available; if `False`,
-                count every passing template with weight 1.0.
+            weighted: If `True`, weight depth by `self.weights` when available; if `False`, count
+                every passing template with weight 1.0.
 
         Returns:
             [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages] batch aligned 1-to-1
             with `intervals`.
         """
+        cov_cls = baclib.seq.align.pileup.IntervalCoverages
         t_lens = self._coerce_target_lengths(targets)
-        if intervals is None:
-            n_t = len(t_lens)
-            iv_t = np.arange(n_t, dtype=np.uint32)
-            ivs = Intervals(
-                starts=np.zeros(n_t, dtype=np.int32),
-                ends=t_lens,
-                strands=np.full(n_t, int(Strand.FORWARD), dtype=np.int8),
-            )
-        else:
-            if isinstance(intervals, LocusBase):
-                ivs = intervals.intervals
-                eff_t = intervals.locus_seq_indices if target_indices is None else target_indices
-            else:
-                ivs = intervals
-                eff_t = target_indices
-            if eff_t is None:
-                iv_t = np.zeros(len(ivs), dtype=np.uint32)
-            else:
-                raw_t = np.ascontiguousarray(eff_t).ravel()
-                if len(raw_t) != len(ivs):
-                    raise ValueError(f"target_indices length ({len(raw_t)}) must match len(intervals) ({len(ivs)}).")
-                if len(raw_t) > 0 and np.any(raw_t < 0):
-                    raise ValueError("target_indices must be non-negative.")
-                iv_t = np.ascontiguousarray(raw_t, dtype=np.uint32)
+        ivs, iv_t = cov_cls._resolve_intervals(t_lens, intervals, target_indices)
         return NativeVariants.mappings_interval_coverage(
             t_lens,
             self.target_indices,
@@ -169,8 +145,8 @@ class PairMatchBase(PairHitsBase):
             ivs,
             float(min_depth),
             int(min_mapq),
-            bool(use_weights),
-            IntervalCoverages,
+            bool(weighted),
+            cov_cls,
         )
 
 
@@ -221,10 +197,7 @@ class AlignedBase(PairMatchBase):
     Equips [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments],
     [`HmmHits`][baclib.seq.align.hmm.HmmHits], and
     [`ReadMappings`][baclib.seq.align.mapper.ReadMappings] with vectorized edit distance
-    (`edit_distances`), fractional identity (`fidents`), `has_cigars`, $5'$
-    [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) left-normalization
-    (`left_normalize`), and base-resolution [`Pileups`][baclib.seq.align.pileup.Pileups]
-    accumulation (`pileup`).
+    (`edit_distances`), fractional identity (`fidents`), and `has_cigars`.
     """
 
     __slots__ = ()
@@ -264,100 +237,3 @@ class AlignedBase(PairMatchBase):
         r"""Vectorized fractional identity $n_{=} / (n_{=} + n_{\mathrm{X}} + n_{\mathrm{gaps}}) \in [0, 1]$."""
         total = self.matches + self.mismatches + self.gaps
         return np.divide(self.matches, total, out=np.zeros(len(total), dtype=np.float32), where=total > 0)
-
-    def left_normalize(
-        self,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        *,
-        alphabet: Alphabet = Alphabet.DNA,
-    ) -> Self:
-        r"""Return a copy of `self` with all non-empty [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) strings $5'$ left-normalized in $O(L)$.
-
-        Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
-            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] supplying complement
-                mapping for reverse-strand alignments.
-
-        Returns:
-            New alignment batch with $5'$ left-aligned CIGARs, or `self` unchanged if empty or
-            without CIGARs.
-        """
-        if len(self) == 0 or not self.has_cigars:
-            return self
-        return self.replace(
-            cigars=self.cigars.left_normalize(
-                queries,
-                targets,
-                query_intervals=self.query_intervals,
-                target_intervals=self.target_intervals,
-                query_indices=self.query_indices,
-                target_indices=self.target_indices,
-                alphabet=alphabet,
-            )
-        )
-
-    def pileup(
-        self,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        *,
-        pair_ids: Types.Int32Array | Sequence[int] | None = None,
-        weights: Types.Float32Array | Types.Float64Array | Sequence[float] | None = None,
-        alphabet: Alphabet = Alphabet.DNA,
-        min_mapq: int = 0,
-        min_baseq: int = 13,
-        min_fident: float = 0.0,
-        edge_trim: int = 0,
-        default_qual: int = 30,
-    ) -> Pileups:
-        r"""Accumulate base-resolution [`Pileups`][baclib.seq.align.pileup.Pileups] across `targets` from `self`.
-
-        Forwards `self.cigars`, aligned intervals, indices, `mapq` (when present), paired-end
-        `pair_ids` (inheriting `self.pair_ids` on `ReadMappings` for overlap deduplication), and
-        posterior `weights` (inheriting `self.weights` on `ReadMappings`) directly to
-        [`Pileups.from_alignments`][baclib.seq.align.pileup.Pileups.from_alignments].
-
-        Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads]
-                batch.
-            targets: Reference target [`Seqs`][baclib.seq.models.Seqs] batch.
-            pair_ids: Fragment identifiers for paired-end overlap deduplication; inherits
-                `self.pair_ids` when `None`.
-            weights: Non-negative alignment observation weights; inherits `self.weights` when
-                `None`.
-            alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] defining pileup column
-                symbols.
-            min_mapq: Minimum alignment `mapq` required to contribute to the pileup.
-            min_baseq: Minimum [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) base
-                quality required to count a base observation.
-            min_fident: Minimum alignment identity fraction in [0, 1] required per alignment.
-            edge_trim: Number of bases to mask at both ends of each aligned query read.
-            default_qual: Uniform Phred quality assigned when `queries` has no quality scores.
-
-        Returns:
-            [`Pileups`][baclib.seq.align.pileup.Pileups] batch covering every target sequence in
-            `targets`.
-        """
-        eff_pair_ids = getattr(self, "pair_ids", None) if pair_ids is None else pair_ids
-        eff_mapq = getattr(self, "mapq", None)
-        eff_weights = getattr(self, "weights", None) if weights is None else weights
-        return Pileups.from_alignments(
-            queries,
-            targets,
-            self.cigars,
-            self.query_intervals,
-            self.target_intervals,
-            query_indices=self.query_indices,
-            target_indices=self.target_indices,
-            pair_ids=eff_pair_ids,
-            mapq=eff_mapq,
-            weights=eff_weights,
-            alphabet=alphabet,
-            min_mapq=min_mapq,
-            min_baseq=min_baseq,
-            min_fident=min_fident,
-            edge_trim=edge_trim,
-            default_qual=default_qual,
-        )

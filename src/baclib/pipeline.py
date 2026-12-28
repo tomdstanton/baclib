@@ -65,7 +65,6 @@ Examples:
     ```
 """
 
-import annotationlib
 import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator
@@ -92,6 +91,21 @@ from baclib.struct import Batch, RaggedBatch, Struct
 
 
 # Callable Tool Operators ----------------------------------------------------------------------------------------------
+class _ToolIOAttr:
+    r"""Non-data descriptor unifying class-level (`Cls.input_type`) and dynamic instance-level (`tool.input_type`) I/O reflection."""
+
+    __slots__ = ("_class_attr", "_method_name")
+
+    def __init__(self, class_attr: str, method_name: str) -> None:
+        self._class_attr = class_attr
+        self._method_name = method_name
+
+    def __get__(self, instance: Any, owner: type[Any]) -> Any:
+        if instance is None:
+            return getattr(owner, self._class_attr, None)
+        return getattr(instance, self._method_name)()
+
+
 @dataclass_transform(frozen_default=True, kw_only_default=True, field_specifiers=(field,))
 class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
     r"""Abstract base class for immutable, keyword-only callable engines transforming `Batch` inputs into `Out`.
@@ -138,7 +152,7 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
             strands=np.array([Strand.FORWARD, Strand.FORWARD], dtype=np.int8),
         )
         bound = OverlapFilter().bind_targets(targets)
-        assert bound.in_type is Intervals and bound.is_streamable
+        assert bound.input_type is Intervals and bound.is_streamable
         assert bound(queries).starts.tolist() == [200]
         ```
     """
@@ -149,10 +163,12 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
     _DEFAULT_KW_ONLY: ClassVar[bool] = True
     streamable: ClassVar[bool] = True
     _preserves_input_indices: ClassVar[bool] = False
-    input_type: ClassVar[Any] = None
-    output_type: ClassVar[type[Any]]
+    _input_type: ClassVar[Any] = None
+    _output_type: ClassVar[type[Batch[Any]] | None] = None
+    input_type: ClassVar[Any] = _ToolIOAttr("_input_type", "_resolve_input_type")
+    output_type: ClassVar[type[Batch[Any]]] = cast(Any, _ToolIOAttr("_output_type", "_resolve_output_type"))
     _unary_in_types: ClassVar[tuple[type[Batch[Any]], ...]] = ()
-    _binary_in_types: ClassVar[tuple[type[Batch[Any]], type[Batch[Any]]] | None] = None
+    _binary_in_types: ClassVar[tuple[tuple[type[Batch[Any]], ...], tuple[type[Batch[Any]], ...]] | None] = None
 
     @staticmethod
     def _unwrap_concrete_batch(tp: Any) -> type[Batch[Any]] | None:
@@ -164,15 +180,40 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
         return None
 
     @classmethod
+    def _unwrap_batch_union(cls, tp: Any) -> tuple[type[Batch[Any]], ...]:
+        while isinstance(tp, TypeAliasType):
+            tp = tp.__value__
+        origin = get_origin(tp)
+        arms = get_args(tp) if origin in (UnionType, Union) else (tp,)
+        out: list[type[Batch[Any]]] = []
+        for a in arms:
+            b_cls = cls._unwrap_concrete_batch(a)
+            if b_cls is None:
+                return ()
+            if b_cls not in out:
+                out.append(b_cls)
+        return tuple(out)
+
+    @staticmethod
+    def _format_union(types: tuple[type[Batch[Any]], ...]) -> Any:
+        res: Any = types[0]
+        for p in types[1:]:
+            res = res | p
+        return res
+
+    @classmethod
     def _parse_input_spec(
         cls, tp: Any, owner_name: str
-    ) -> tuple[tuple[type[Batch[Any]], ...], tuple[type[Batch[Any]], type[Batch[Any]]] | None]:
+    ) -> tuple[
+        tuple[type[Batch[Any]], ...],
+        tuple[tuple[type[Batch[Any]], ...], tuple[type[Batch[Any]], ...]] | None,
+    ]:
         while isinstance(tp, TypeAliasType):
             tp = tp.__value__
         origin = get_origin(tp)
         arms = get_args(tp) if origin in (UnionType, Union) else (tp,)
         unary: list[type[Batch[Any]]] = []
-        binary: tuple[type[Batch[Any]], type[Batch[Any]]] | None = None
+        binary: tuple[tuple[type[Batch[Any]], ...], tuple[type[Batch[Any]], ...]] | None = None
         for arm in arms:
             while isinstance(arm, TypeAliasType):
                 arm = arm.__value__
@@ -180,13 +221,13 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
                 t_args = get_args(arm)
                 if len(t_args) != 2:
                     raise TypeError(f"{owner_name} binary input tuple must have exactly 2 Batch types, got {arm!r}.")
-                q_cls = cls._unwrap_concrete_batch(t_args[0])
-                t_cls = cls._unwrap_concrete_batch(t_args[1])
-                if q_cls is None or t_cls is None:
+                q_types = cls._unwrap_batch_union(t_args[0])
+                t_types = cls._unwrap_batch_union(t_args[1])
+                if not q_types or not t_types:
                     raise TypeError(f"{owner_name} binary input must contain concrete Batch subclasses, got {arm!r}.")
                 if binary is not None:
                     raise TypeError(f"{owner_name} cannot declare multiple binary input tuples: {tp!r}.")
-                binary = (q_cls, t_cls)
+                binary = (q_types, t_types)
             else:
                 b_cls = cls._unwrap_concrete_batch(arm)
                 if b_cls is None:
@@ -200,14 +241,15 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
             raise TypeError(f"{owner_name} must declare at least one concrete Batch input type, got {tp!r}.")
         return tuple(unary), binary
 
-    @staticmethod
+    @classmethod
     def _format_input_spec(
+        cls,
         unary: tuple[type[Batch[Any]], ...],
-        binary: tuple[type[Batch[Any]], type[Batch[Any]]] | None,
+        binary: tuple[tuple[type[Batch[Any]], ...], tuple[type[Batch[Any]], ...]] | None,
     ) -> Any:
         parts: list[Any] = list(unary)
         if binary is not None:
-            parts.append(GenericAlias(tuple, binary))
+            parts.append(GenericAlias(tuple, (cls._format_union(binary[0]), cls._format_union(binary[1]))))
         if not parts:
             return None
         res = parts[0]
@@ -229,12 +271,12 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
                 unary, binary = cls._parse_input_spec(in_arg, cls.__name__)
                 cls._unary_in_types = unary
                 cls._binary_in_types = binary
-                cls.input_type = cls._format_input_spec(unary, binary)
+                cls._input_type = cls._format_input_spec(unary, binary)
             if not isinstance(out_arg, TypeVar) and out_arg is not Any:
                 out_cls = cls._unwrap_concrete_batch(out_arg)
                 if out_cls is None:
                     raise TypeError(f"{cls.__name__} output_type must be a concrete Batch subclass, got {out_arg!r}.")
-                cls.output_type = out_cls
+                cls._output_type = out_cls
             break
 
     @classmethod
@@ -245,7 +287,7 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
     def _validate_concrete_io(cls: type[Any]) -> None:
         if ABC in cls.__bases__ or inspect.isabstract(cls) or cls.__dict__.get("_IS_DYNAMIC_WRAPPER", False):
             return
-        if getattr(cls, "output_type", None) is None:
+        if getattr(cls, "_output_type", None) is None:
             raise TypeError(
                 f"Concrete Tool subclass {cls.__name__} must parameterize a concrete Batch output_type "
                 f"(e.g. Tool[Seqs, Genes])."
@@ -265,15 +307,13 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
         cls._resolve_derived_io()
         cls._validate_concrete_io()
 
-    @property
-    def in_type(self) -> Any:
-        r"""Runtime input `Batch` type specification accepted by this tool."""
-        return type(self).input_type
+    def _resolve_input_type(self) -> Any:
+        return type(self)._input_type
 
-    @property
-    def out_type(self) -> type[Batch[Any]]:
-        r"""Runtime output `Batch` subclass returned by this tool."""
-        return type(self).output_type
+    def _resolve_output_type(self) -> type[Batch[Any]]:
+        out = type(self)._output_type
+        assert out is not None
+        return out
 
     @property
     def unary_input_types(self) -> tuple[type[Batch[Any]], ...]:
@@ -329,12 +369,12 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
     def __or__[NextOut: Batch[Any]](self, other: Tool[Any, NextOut]) -> ChainPipeline[In, NextOut]:
         r"""Compose `self` followed by `other` into a flattened, type-checked [`ChainPipeline`][baclib.pipeline.ChainPipeline].
 
-        Validates eagerly that `self.out_type` is a subclass of at least one type in
+        Validates eagerly that `self.output_type` is a subclass of at least one type in
         `other.unary_input_types` and flattens nested `ChainPipeline` operands into a single linear
         step tuple.
 
         Args:
-            other: Downstream unary `Tool` or `Pipeline` consuming `self.out_type`.
+            other: Downstream unary `Tool` or `Pipeline` consuming `self.output_type`.
 
         Returns:
             Flattened [`ChainPipeline`][baclib.pipeline.ChainPipeline] executing `self` then `other`.
@@ -465,7 +505,7 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
             raise TypeError(
                 f"{type(self).__name__} is not streamable across independent chunks; call it on a full Batch."
             )
-        out_cls = cast(type[Out], self.out_type)
+        out_cls = cast(type[Out], self.output_type)
         with BaczWriter(
             dest,
             out_cls,
@@ -479,9 +519,6 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
                 writer.write(out_chunk)
         return cast(BatchStore[Out], BatchStore.open(dest))
 
-    def _call_bound(self, queries: Any, targets: Any) -> Out:
-        return self(queries, targets)
-
     @abstractmethod
     def __call__(self, *args: Any, **kwargs: Any) -> Out:
         r"""Execute this tool on its input `Batch` (or `(queries, targets)` pair) and return `Out`.
@@ -491,7 +528,7 @@ class Tool[In = Any, Out: Batch[Any] = Batch[Any]](Struct, ABC):
             **kwargs: Optional tool-specific keyword arguments defined by concrete subclasses.
 
         Returns:
-            Computed output `Batch` container of type `out_type`.
+            Computed output `Batch` container of type `output_type`.
         """
         ...
 
@@ -530,27 +567,24 @@ class BoundTool[In: Batch[Any] = Batch[Any], Out: Batch[Any] = Batch[Any]](Tool[
             )
         expected = bin_types[0] if self.side == "queries" else bin_types[1]
         if not isinstance(self.bound_batch, expected):
+            exp_names = " | ".join(c.__name__ for c in expected)
             raise TypeError(
-                f"{type(self.tool).__name__}.bind_{self.side} expects {expected.__name__}, "
+                f"{type(self.tool).__name__}.bind_{self.side} expects {exp_names}, "
                 f"got {type(self.bound_batch).__name__}."
             )
 
+    def _resolve_input_type(self) -> Any:
+        return Tool._format_union(self.unary_input_types)
+
     @property
-    def in_type(self) -> type[Batch[Any]]:
-        r"""Concrete `Batch` subclass expected for the unbound operand."""
+    def unary_input_types(self) -> tuple[type[Batch[Any]], ...]:
+        r"""Concrete `Batch` subclasses accepted for the unbound operand."""
         bin_types = type(self.tool)._binary_in_types
         assert bin_types is not None
         return bin_types[1] if self.side == "queries" else bin_types[0]
 
-    @property
-    def unary_input_types(self) -> tuple[type[Batch[Any]], ...]:
-        r"""Single-element tuple containing the unbound operand's `Batch` subclass."""
-        return (self.in_type,)
-
-    @property
-    def out_type(self) -> type[Batch[Any]]:
-        r"""Output `Batch` subclass forwarded from the wrapped binary `tool`."""
-        return self.tool.out_type
+    def _resolve_output_type(self) -> type[Batch[Any]]:
+        return self.tool.output_type
 
     @property
     def is_streamable(self) -> bool:
@@ -580,8 +614,8 @@ class BoundTool[In: Batch[Any] = Batch[Any], Out: Batch[Any] = Batch[Any]](Tool[
             Output `Batch` produced by the wrapped binary tool.
         """
         if self.side == "queries":
-            return self.tool._call_bound(self.bound_batch, batch)
-        return self.tool._call_bound(batch, self.bound_batch)
+            return self.tool(self.bound_batch, batch)
+        return self.tool(batch, self.bound_batch)
 
 
 # Multi-Tool Composable Pipelines --------------------------------------------------------------------------------------
@@ -627,7 +661,7 @@ class Pipeline[In = Any, Out: Batch[Any] = Batch[Any]](Tool[In, Out], ABC):
 
 
         pipe = ForwardOperons()
-        assert pipe.in_type is Intervals and pipe.out_type is Intervals and len(pipe.tools) == 2
+        assert pipe.input_type is Intervals and pipe.output_type is Intervals and len(pipe.tools) == 2
         iv = Intervals(
             starts=np.array([0, 100, 100], dtype=np.int32),
             ends=np.array([100, 250, 300], dtype=np.int32),
@@ -664,7 +698,7 @@ class Pipeline[In = Any, Out: Batch[Any] = Batch[Any]](Tool[In, Out], ABC):
         if not (isinstance(cand_origin, type) and issubclass(cand_origin, Tool)):
             return None
         unary = cand_origin._unary_in_types
-        out_cls: type[Batch[Any]] | None = getattr(cand_origin, "output_type", None)
+        out_cls: type[Batch[Any]] | None = getattr(cand_origin, "_output_type", None)
         if cand_origin._IS_DYNAMIC_WRAPPER and (t_args := get_args(candidate)) and len(t_args) >= 2:
             if not isinstance(t_args[0], TypeVar) and t_args[0] is not Any:
                 unary, _ = cls._parse_input_spec(t_args[0], cls.__name__)
@@ -678,13 +712,7 @@ class Pipeline[In = Any, Out: Batch[Any] = Batch[Any]](Tool[In, Out], ABC):
     ) -> list[tuple[str, type[Tool[Any, Any]], bool, tuple[type[Batch[Any]], ...], type[Batch[Any]] | None]]:
         if "__dataclass_fields__" not in cls.__dict__:
             return []
-        hints: dict[str, Any] = {}
-        for base in reversed(cls.__mro__):
-            if "__annotations__" in base.__dict__ or hasattr(base, "__annotate_func__"):
-                try:
-                    hints.update(annotationlib.get_annotations(base, format=annotationlib.Format.VALUE))
-                except Exception:
-                    pass
+        hints = cls._collect_mro_hints()
         found: list[tuple[str, type[Tool[Any, Any]], bool, tuple[type[Batch[Any]], ...], type[Batch[Any]] | None]] = []
         for f in fields(cls):
             if not f.init:
@@ -737,15 +765,15 @@ class Pipeline[In = Any, Out: Batch[Any] = Batch[Any]](Tool[In, Out], ABC):
                 )
         else:
             cls._unary_in_types = first_unary
-            cls.input_type = cls._format_input_spec(first_unary, None)
-        if (declared_out := getattr(cls, "output_type", None)) is not None:
+            cls._input_type = cls._format_input_spec(first_unary, None)
+        if (declared_out := getattr(cls, "_output_type", None)) is not None:
             if not issubclass(last_out, declared_out):
                 raise TypeError(
                     f"Pipeline {cls.__name__} declared output {declared_out.__name__} incompatible with last stage "
                     f"{tool_specs[-1][0]} returning {last_out.__name__}."
                 )
         else:
-            cls.output_type = last_out
+            cls._output_type = last_out
         cls._is_auto_sequential = True
 
     @property
@@ -843,7 +871,7 @@ class ChainPipeline[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out]):
                 "bind one side via .bind_queries(...) or .bind_targets(...) first."
             )
         for prev, nxt in zip(flat, flat[1:], strict=False):
-            prev_out = prev.out_type
+            prev_out = prev.output_type
             nxt_in = nxt.unary_input_types
             if not nxt_in:
                 raise TypeError(
@@ -863,29 +891,25 @@ class ChainPipeline[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out]):
         r"""Flattened constituent `Tool` steps in execution order."""
         return self.steps
 
-    @property
-    def in_type(self) -> Any:
-        r"""Runtime input `Batch` type accepted by the first step."""
-        return self.steps[0].in_type
+    def _resolve_input_type(self) -> Any:
+        return self.steps[0].input_type
 
     @property
     def unary_input_types(self) -> tuple[type[Batch[Any]], ...]:
         r"""Concrete unary `Batch` subclasses accepted by the first step."""
         return self.steps[0].unary_input_types
 
-    @property
-    def out_type(self) -> type[Batch[Any]]:
-        r"""Concrete output `Batch` subclass returned by the final step."""
-        return self.steps[-1].out_type
+    def _resolve_output_type(self) -> type[Batch[Any]]:
+        return self.steps[-1].output_type
 
     def __call__(self, batch: In, /) -> Out:
         r"""Execute all chained `steps` sequentially on `batch` and return the final `Batch`.
 
         Args:
-            batch: Input `Batch` matching `self.in_type`.
+            batch: Input `Batch` matching `self.input_type`.
 
         Returns:
-            Final transformed `Batch` of type `self.out_type`.
+            Final transformed `Batch` of type `self.output_type`.
         """
         cur: Any = batch
         for step in self.steps:

@@ -15,16 +15,14 @@ Predefined `ClassVar` singletons pair 1-to-1 with every
 - Per-read chemistry- and homopolymer-aware likelihoods in
   [`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments] and
   [`Polisher`][baclib.seq.variants.Polisher] (including hybrid Illumina + ONT samples).
-- Analytical derivation of matched log-odds
-  [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] tables, affine gap penalties,
-  and seed-recall thresholds (`kmer_survival`, `min_seed_hits`).
+- Analytical seed-recall thresholds (`kmer_survival`, `min_seed_hits`).
 - Empirical run QC and Phred recalibration from mapped alignments via
   [`ErrorModel.from_alignments`][baclib.seq.reads.error.ErrorModel.from_alignments] with
   polymorphic-site masking and Bayesian prior smoothing.
 
 Examples:
-    Inspect platform error singletons, derive matched log-odds alignment scoring, and compute
-    expected k-mer survival across Illumina vs. ONT chemistries:
+    Inspect platform error singletons and compute expected k-mer survival across Illumina vs. ONT
+    chemistries:
 
     ```python
     from baclib.seq.reads.error import ErrorModel
@@ -34,9 +32,7 @@ Examples:
     ont = ErrorModel.for_chemistry(ReadChemistry.ONT)
     assert ill is ErrorModel.ILLUMINA and ont is ErrorModel.ONT
     assert ill.kmer_survival(21) > ont.kmer_survival(21)
-    assert ill.gap_penalties()[0] > ont.gap_penalties()[0]
-    mat = ont.substitution_matrix(scale=1.0, divergence=0.02)
-    assert mat.alphabet is ont.alphabet and int(mat.scores[0, 0]) > 0
+    assert ill.total_error_rate < ont.total_error_rate
     ```
 """
 
@@ -47,10 +43,8 @@ from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
-from baclib._native.reads import NativeReads
 from baclib._native.variants import NativeVariants
 from baclib.seq.align.base import AlignedBase
-from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.kmers.seeds import MinimizerSeeder, RandstrobeSeeder, SeederBase, SyncmerSeeder
 from baclib.seq.models import Seqs
@@ -423,41 +417,6 @@ class ErrorModel(Struct):
         r"""Combined per-base substitution, insertion, and deletion rate `sub_rate + ins_rate + del_rate`."""
         return float(self.sub_rate + self.ins_rate + self.del_rate)
 
-    def expected_errors(self, reads: Reads) -> Types.Float32Array:
-        r"""Compute per-read expected error counts $E_i = \sum_j \epsilon(Q_{i,j})$ using `self.phred_err_lut`."""
-        return NativeReads.reads_qc_stats(
-            reads.quals, reads.offsets, reads.lengths, self.phred_err_lut, want_means=False, want_ees=True
-        )[1]
-
-    def substitution_matrix(self, *, scale: float = 1.0, divergence: float = 0.0) -> SubstitutionMatrix:
-        r"""Derive a log-odds [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] over `self.alphabet`.
-
-        Combines sequencing substitution rate `self.sub_rate` with optional biological sequence
-        `divergence` in [0.0, 0.75) into $S_{ab} = \operatorname{round}(\text{scale} \cdot \log_2(K P(b \mid a)))$.
-        """
-        sc, div = float(scale), float(divergence)
-        if not (math.isfinite(sc) and sc > 0.0) or not (math.isfinite(div) and 0.0 <= div < 0.75):
-            raise ValueError(
-                f"Expected scale > 0 and divergence in [0.0, 0.75), got scale={scale}, divergence={divergence}."
-            )
-        k = len(self.alphabet)
-        eff_sub = min(max(1.0 - (1.0 - self.sub_rate) * (1.0 - div), 1e-6), 0.75)
-        probs = np.maximum(eff_sub * self.sub_spectrum.astype(np.float64), 1e-9)
-        np.fill_diagonal(probs, max(1.0 - eff_sub, 1e-6))
-        scores = np.clip(np.rint(sc * np.log2(float(k) * probs)), -127, 127).astype(np.int8)
-        return SubstitutionMatrix(alphabet=self.alphabet, scores=scores, lambda_=math.log(2.0) / sc, k=0.41)
-
-    def gap_penalties(self, *, scale: float = 1.0) -> tuple[int, int]:
-        r"""Derive matched integer affine `(gap_open, gap_extend)` penalties on log-odds `scale` ($o + e \cdot \ell$)."""
-        sc = float(scale)
-        if not (math.isfinite(sc) and sc > 0.0):
-            raise ValueError(f"scale must be finite and > 0.0, got {scale}.")
-        r_ind = max(self.ins_rate + self.del_rate, 1e-9)
-        ext = min(max(self.indel_extend, 1e-6), 0.999)
-        gap_extend = max(1, round(-sc * math.log2(ext)))
-        pen_1bp = max(gap_extend, round(-sc * math.log2(max(r_ind * (1.0 - ext), 1e-12))))
-        return int(max(0, pen_1bp - gap_extend)), int(gap_extend)
-
     def kmer_survival(self, k: int) -> float:
         r"""Probability $(1 - \epsilon_{\mathrm{tot}})^k$ that a length-`k` seed escapes all sequencing errors."""
         if int(k) < 1:
@@ -479,12 +438,12 @@ class ErrorModel(Struct):
             k_eff, span_len, density = (
                 int(seeder.k),
                 int(seeder.k),
-                1.0 / max(1.0, float(int(seeder.k) - int(seeder.s) + 1)),
+                2.0 / max(1.0, float(int(seeder.k) - int(seeder.s) + 1)),
             )
         elif isinstance(seeder, RandstrobeSeeder):
             k_eff = 2 * int(seeder.k)
             span_len = int(seeder.k) + int(seeder.w_max)
-            density = 1.0 / max(1.0, float(int(seeder.k) - int(seeder.s) + 1))
+            density = 2.0 / max(1.0, float(int(seeder.k) - int(seeder.s) + 1))
         elif isinstance(seeder, SeederBase):
             k_eff, span_len, density = int(seeder.k), int(seeder.k), 1.0
         else:
@@ -505,15 +464,15 @@ class ErrorModel(Struct):
         targets: Seqs[Any],
         alignments: AlignedBase,
         *,
-        base_model: ErrorModel | Literal["auto"] = "auto",
-        alphabet: Alphabet = Alphabet.DNA,
         pair_ids: Types.Int32Array | Sequence[int] | None = None,
         weights: Types.Float32Array | Types.Float64Array | Sequence[float] | None = None,
+        alphabet: Alphabet = Alphabet.DNA,
         min_mapq: int = 20,
         min_baseq: int = 0,
         min_fident: float = 0.85,
         edge_trim: int = 0,
         default_qual: int = 30,
+        base_model: ErrorModel | Literal["auto"] = "auto",
         mask_variants: bool = True,
         max_site_af: float = 0.25,
         min_site_depth: int = 5,
@@ -601,11 +560,9 @@ class ErrorModel(Struct):
             reg_pa_raw,
         ) = NativeVariants.error_model_fit(
             queries,
-            queries.quals if isinstance(queries, Reads) else None,
             targets,
             alignments,
             getattr(alignments, "pair_ids", None) if pair_ids is None else pair_ids,
-            getattr(alignments, "mapq", None),
             getattr(alignments, "weights", None) if weights is None else weights,
             eff_alph,
             min_mapq=int(min_mapq),

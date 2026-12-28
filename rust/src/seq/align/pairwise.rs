@@ -4,7 +4,7 @@ use block_aligner::cigar::{Cigar as BaCigar, Operation as BaOp};
 use block_aligner::scan_block::{Block, PaddedBytes};
 use block_aligner::scores::{AAMatrix, Gaps, Matrix};
 
-use crate::seq::align::cigar::{OP_D, OP_EQ, OP_I, push_cigar_usize};
+use crate::seq::align::cigar::{OP_D, OP_EQ, OP_I, left_normalize_cigar_into, push_cigar_usize};
 use crate::seq::align::score::split_match_run_eqx;
 use crate::seq::align::wfa::{WfaScratch, wfa_align_with_em};
 use crate::soa::simd::{ExactMatchLut, SimdAsciiLut};
@@ -13,7 +13,7 @@ pub mod batch;
 pub mod screen;
 pub mod zscores;
 
-pub use {batch::*, screen::*, zscores::*};
+pub use batch::*;
 
 pub(crate) const MODE_BANDED: i32 = 0;
 const MODE_WFA: i32 = 2;
@@ -34,7 +34,7 @@ static SANITIZE_ASCII_LUT: SimdAsciiLut = SimdAsciiLut::new(&{
 pub struct AlignScratch {
     pub rc_seq: Vec<u8>,
     pub rc_cigar: Vec<u32>,
-    pub(crate) norm_stack: Vec<(u32, u32)>,
+    norm_stack: Vec<(u32, u32)>,
     pub(crate) norm_cigar: Vec<u32>,
     clean_q: Vec<u8>,
     clean_r: Vec<u8>,
@@ -127,6 +127,52 @@ impl AlignScratch {
         if self.block_global.is_none() {
             self.block_global = Some(Block::new(self.cap_q, self.cap_r, self.cap_max_block));
         }
+    }
+
+    /// Project `(qs, qe)` onto the forward query frame when `strand < 0` and left-normalize
+    /// `raw_cigar` into `self.norm_cigar` when `emit_cigar` is enabled.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn finalize_pair_cigar(
+        &mut self,
+        q_seq: &[u8],
+        t_seq: &[u8],
+        qs: i32,
+        qe: i32,
+        ts: i32,
+        te: i32,
+        strand: i8,
+        comp_lut: &[u8; 256],
+        emit_cigar: bool,
+        raw_cigar: &[u32],
+    ) -> (i32, i32) {
+        let len1 = q_seq.len() as i32;
+        let (f_qs, f_qe) = if strand < 0 && qe > qs {
+            (len1 - qe, len1 - qs)
+        } else {
+            (qs, qe)
+        };
+        self.norm_cigar.clear();
+        if emit_cigar && !raw_cigar.is_empty() {
+            if f_qe > f_qs && te > ts {
+                left_normalize_cigar_into(
+                    q_seq,
+                    f_qs as usize,
+                    f_qe as usize,
+                    strand,
+                    t_seq,
+                    ts as usize,
+                    te as usize,
+                    comp_lut,
+                    raw_cigar,
+                    &mut self.norm_stack,
+                    &mut self.norm_cigar,
+                );
+            } else {
+                self.norm_cigar.extend_from_slice(raw_cigar);
+            }
+        }
+        (f_qs, f_qe)
     }
 }
 

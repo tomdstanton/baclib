@@ -565,24 +565,17 @@ class Variants(Batch[Variant], LocusBase):
             return cls.empty()
 
         eff_pair_ids = getattr(alignments, "pair_ids", None) if pair_ids is None else pair_ids
-        eff_mapq = getattr(alignments, "mapq", None)
         eff_weights = getattr(alignments, "weights", None) if weights is None else weights
-        is_reads = isinstance(queries, Reads)
-        quals = queries.quals if is_reads else None
-        q_infos: Types.UInt32Array | None = None
         resolved_models: tuple[ErrorModel, ...] | None = None
         if isinstance(error_model, ErrorModel):
             resolved_models = (error_model,)
-        elif error_model == "auto" and is_reads and len(alphabet) == len(Alphabet.DNA):
-            q_infos = queries.infos
+        elif error_model == "auto" and isinstance(queries, Reads) and len(alphabet) == len(Alphabet.DNA):
             resolved_models = ErrorModel._BY_CHEMISTRY
         return NativeVariants.variants_from_alignments(
             queries,
-            quals,
             targets,
             alignments,
             eff_pair_ids,
-            eff_mapq,
             eff_weights,
             alphabet,
             int(min_mapq),
@@ -598,7 +591,6 @@ class Variants(Batch[Variant], LocusBase):
             phasing_code,
             win_i,
             cls,
-            q_infos=q_infos,
             error_models=resolved_models,
         )
 
@@ -660,8 +652,6 @@ class Variants(Batch[Variant], LocusBase):
                 [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) or
                 [GFF3](https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md)).
             alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
-        error_model: Platform [`ErrorModel`][baclib.seq.reads.error.ErrorModel], `"auto"` (resolve
-            per-read `ReadInfo.CHEMISTRY` across single or hybrid batches), or `None` (neutral Phred).
             code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode]
                 ([NCBI genetic code table](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/))
                 used for bacterial CDS translation and start-codon recognition (`START_RETAINED`
@@ -724,8 +714,6 @@ class Variants(Batch[Variant], LocusBase):
             annotated_seqs: [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] carrying reference
                 sequences and annotated CDS features.
             alphabet: Complement-capable nucleotide [`Alphabet`][baclib.seq.alphabet.Alphabet].
-        error_model: Platform [`ErrorModel`][baclib.seq.reads.error.ErrorModel], `"auto"` (resolve
-            per-read `ReadInfo.CHEMISTRY` across single or hybrid batches), or `None` (neutral Phred).
             code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] used for translation.
             readthrough_bp: Maximum downstream base pairs translated past a `STOP_LOST` codon.
 
@@ -965,7 +953,7 @@ class Polisher(Pipeline[tuple[Seqs[Any], Seqs], Seqs]):
             )
         super().__post_init__()
 
-    def __call__(self, queries: Seqs[Any], targets: Seqs[Any]) -> Seqs[Any]:
+    def __call__(self, queries: Seqs[Any], targets: Seqs[Any], /) -> Seqs[Any]:
         r"""Iteratively map `queries` onto `targets`, call haploid variants, and patch `targets`.
 
         Args:

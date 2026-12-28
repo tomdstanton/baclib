@@ -58,9 +58,8 @@ def _tile_reads(
 
 
 def test_assembler_multi_width_and_validation() -> None:
-    rng = np.random.default_rng(42)
-    for k, seq_len in ((15, 220), (45, 260), (81, 320)):
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=seq_len, rng=rng)
+    for idx, (k, seq_len) in enumerate(((15, 220), (45, 260), (81, 320))):
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=seq_len, seed=42 + idx)
         dna, rc_dna = bytes(seqs[0].seq), bytes(seqs.reverse_complement()[0].seq)
         asm = Assembler(k=k)(seqs)
         assert asm.total_nodes == 1 and int(asm.contig_lengths[0]) == seq_len
@@ -71,7 +70,7 @@ def test_assembler_multi_width_and_validation() -> None:
         assert out_seq in (dna, rc_dna) and set(_kmer_counts([out_seq], k)) == set(_kmer_counts([dna], k))
 
     # Non-canonical stranded graph permits even k and separates s from RC(s)
-    s_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=160, rng=rng)
+    s_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=160, seed=50)
     s_even, rc_even = bytes(s_batch[0].seq), bytes(s_batch.reverse_complement()[0].seq)
     stranded = Seqs.from_parts([b"fwd", b"rev"], [s_even, rc_even])
     asm_even = Assembler(k=16, canonical=False)(stranded)
@@ -99,8 +98,7 @@ def test_assembler_multi_width_and_validation() -> None:
 
 
 def test_assembler_noisy_reads_cleaning() -> None:
-    rng = np.random.default_rng(7)
-    tpl_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=rng)
+    tpl_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=7)
     template, rc_template = bytes(tpl_batch[0].seq), bytes(tpl_batch.reverse_complement()[0].seq)
     clean_reads = _tile_reads(template, read_len=100, step=8, qual=35)
 
@@ -113,9 +111,11 @@ def test_assembler_noisy_reads_cleaning() -> None:
     err_lowq = _mutate(template[250:350], 50)
     q_low = q_hi.copy()
     q_low[50] = 5
-    tip_suffix = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=12, rng=rng)[0].seq)
+    tip_seed = 8
+    tip_suffix = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=12, seed=tip_seed)[0].seq)
     while tip_suffix[:1] == template[240:241]:
-        tip_suffix = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=12, rng=rng)[0].seq)
+        tip_seed += 1
+        tip_suffix = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=12, seed=tip_seed)[0].seq)
     tip_read = template[152:240] + tip_suffix
 
     noise = Reads.from_parts(
@@ -131,16 +131,15 @@ def test_assembler_noisy_reads_cleaning() -> None:
     assert bytes(cleaned.contigs[0].seq) in (template, rc_template)
 
     # Depth pruning drops a 2x isolated contaminant while preserving the ~12x main contig
-    contam = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=90, rng=rng)[0].seq)
+    contam = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=90, seed=99)[0].seq)
     contam_reads = Reads.from_seqs(Seqs.from_parts([b"c1", b"c2"], [contam, contam]), default_qual=35)
     pruned = Assembler(k=21, min_count=2, min_depth=5.0)(Reads.concat([clean_reads, contam_reads]))
     assert pruned.total_nodes == 1 and bytes(pruned.contigs[0].seq) in (template, rc_template)
 
 
 def test_assembler_colored_ccdbg_and_gfa_roundtrip() -> None:
-    rng = np.random.default_rng(19)
-    flank_l, flank_r = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=60, rng=rng))
-    wzy_kl1, wzy_kl2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=80, rng=rng))
+    flank_l, flank_r = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=60, seed=19))
+    wzy_kl1, wzy_kl2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=80, seed=20))
     seq_kl1, seq_kl2 = flank_l + wzy_kl1 + flank_r, flank_l + wzy_kl2 + flank_r
     alleles = Seqs.from_parts([b"KL1", b"KL2"], [seq_kl1, seq_kl2])
 
@@ -170,9 +169,9 @@ def test_assembler_colored_ccdbg_and_gfa_roundtrip() -> None:
 
 
 def test_walk_speller_all_four_tig_modes() -> None:
-    rng, k = np.random.default_rng(101), 11
-    l1, l2, r1, r2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=4, length=45, rng=rng))
-    rep = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=15, rng=rng)[0].seq)
+    k = 11
+    l1, l2, r1, r2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=4, length=45, seed=101))
+    rep = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=15, seed=102)[0].seq)
     s1, s2 = l1 + rep + r1, l2 + rep + r2
     loci = Seqs.from_parts([b"loc1", b"loc2"], [s1, s2])
     expected_kmers = set(_kmer_counts([s1, s2], k))
@@ -194,7 +193,7 @@ def test_walk_speller_all_four_tig_modes() -> None:
 
 def test_circular_plasmid_and_three_stage_pipeline() -> None:
     rng, k = np.random.default_rng(303), 21
-    plasmid = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=300, rng=rng)[0].seq)
+    plasmid = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=300, seed=303)[0].seq)
     circ_reads = _tile_reads(plasmid, read_len=60, step=10, qual=35, circular=True)
 
     asm = Assembler(k=k)(circ_reads)
@@ -210,7 +209,7 @@ def test_circular_plasmid_and_three_stage_pipeline() -> None:
     # End-to-end 3-stage pipeline: Assembler | WalkSpeller(SafeWalker) | OrfFinder
     sense = np.frombuffer(b"GCTGCCCTGATCGTTGACGATGAAAAAAAGTTCTACAACACCGGCCGTTCCCAGCCGGTG", dtype="S3")
     cds = b"ATG" + sense[rng.integers(0, len(sense), size=78)].tobytes() + b"TAA"
-    flanks = Seqs.random(Alphabet.DNA, n_seqs=2, length=72, rng=rng)
+    flanks = Seqs.random(Alphabet.DNA, n_seqs=2, length=72, seed=304)
     contig = bytes(flanks[0].seq[:69]) + b"TAA" + cds + bytes(flanks[1].seq)
     pipe = (
         Assembler(k=21, min_count=2)
@@ -224,8 +223,7 @@ def test_circular_plasmid_and_three_stage_pipeline() -> None:
 
 
 def test_assembler_bubble_popping_and_sharded_kmer_widths() -> None:
-    rng = np.random.default_rng(515)
-    tpl_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=rng)
+    tpl_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=515)
     template, rc_template = bytes(tpl_batch[0].seq), bytes(tpl_batch.reverse_complement()[0].seq)
     clean_reads = _tile_reads(template, read_len=100, step=8, qual=35)
 
@@ -240,13 +238,13 @@ def test_assembler_bubble_popping_and_sharded_kmer_widths() -> None:
     assert popped.total_nodes == 1 and bytes(popped.contigs[0].seq) in (template, rc_template)
 
     # Colored multi-allele bubbles must not be popped across differing colors
-    flank_l, flank_r = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=60, rng=rng))
-    m1, m2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=40, rng=rng))
+    flank_l, flank_r = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=60, seed=516))
+    m1, m2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=40, seed=517))
     alleles = Seqs.from_parts([b"c1", b"c2"], [flank_l + m1 + flank_r, flank_l + m2 + flank_r])
     assert Assembler(k=21, max_bubble_len=200, color_by="record")(alleles).total_nodes == 4
 
     # Cross SHARD_THRESHOLD_BP (65,536 bp) to exercise 256-way parallel sharded counting for u64 & u128
-    g_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, rng=rng)
+    g_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, seed=518)
     genome, rc_genome = bytes(g_batch[0].seq), bytes(g_batch.reverse_complement()[0].seq)
     r_a = _tile_reads(genome, read_len=150, step=8, qual=35, run_name=b"runA")
     r_b = _tile_reads(genome, read_len=150, step=16, qual=35, run_name=b"runB")
@@ -257,3 +255,34 @@ def test_assembler_bubble_popping_and_sharded_kmer_widths() -> None:
         assert asm_u.total_nodes == 1 and bytes(asm_u.contigs[0].seq) in (genome, rc_genome)
         asm_c = Assembler(k=k, min_count=2, color_by="run")(big_reads)
         assert asm_c.is_colored and asm_c.total_nodes == 1 and asm_c.color_names.tolist() == [b"runA", b"runB"]
+
+
+def test_walk_speller_prepopulated_paths_and_graph_index_rebasing() -> None:
+    gfa_a = b"H\tVN:Z:1.0\nS\ta0\tAAAAACGT\nS\ta1\tCGTACGTT\nL\ta0\t+\ta1\t+\t3M\nP\tpa\ta0+,a1+\t*\n"
+    gfa_b = b"H\tVN:Z:1.0\nS\tb0\tGGGGTTTT\nS\tb1\tTTTTCCCC\nL\tb0\t+\tb1\t+\t4M\nP\tpb\tb0+,b1+\t*\n"
+    asm_a, asm_b = GfaReader.parse_bytes(gfa_a), GfaReader.parse_bytes(gfa_b)
+    assert asm_a.paths.graph_indices.tolist() == [0] and asm_b.paths.graph_indices.tolist() == [0]
+
+    speller = WalkSpeller(walker=None)
+    assert bytes(speller(asm_a)[0].seq) == b"AAAAACGTACGTT"
+    assert bytes(speller(asm_b)[0].seq) == b"GGGGTTTTCCCC"
+
+    # Concatenated, sliced, and reordered Assemblies rebase paths.graph_indices and spell accurately
+    cat = Assemblies.concat([asm_a, asm_b])
+    assert cat.paths.graph_indices.tolist() == [0, 1] and cat.path_offsets.tolist() == [0, 1, 2]
+    sp_cat = speller(cat)
+    assert sp_cat.ids.tolist() == [b"pa", b"pb"]
+    assert [bytes(s.seq) for s in sp_cat] == [b"AAAAACGTACGTT", b"GGGGTTTTCCCC"]
+
+    sl = cat[1:]
+    assert sl.paths.graph_indices.tolist() == [0] and sl.path_offsets.tolist() == [0, 1]
+    sp_sl = speller(sl)
+    assert sp_sl.ids.tolist() == [b"pb"] and bytes(sp_sl[0].seq) == b"GGGGTTTTCCCC"
+
+    reord = cat[[1, 0]]
+    assert reord.paths.graph_indices.tolist() == [0, 1] and reord.path_offsets.tolist() == [0, 1, 2]
+    assert [bytes(s.seq) for s in speller(reord)] == [b"GGGGTTTTCCCC", b"AAAAACGTACGTT"]
+
+    no_paths = Assemblies.from_seqs(Seqs.from_parts([b"u0"], [b"ATGCTAGCTGCA"]))
+    assert len(speller(no_paths)) == 0
+    assert speller(no_paths.with_walks()) == WalkSpeller(walker=SafeWalker())(no_paths)

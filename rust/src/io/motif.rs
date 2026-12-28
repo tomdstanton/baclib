@@ -686,6 +686,7 @@ pub unsafe extern "C" fn bl_meme_format(
     k_alpha: usize,
     bg_ptr: *const f32,
     strands_both: u8,
+    include_header: u8,
 ) -> BlBuf {
     let syms_in = unsafe { slice_or_empty(symbols_ptr, k_alpha) };
     let eff_syms: &[u8] = if syms_in.is_empty() {
@@ -699,38 +700,41 @@ pub unsafe extern "C" fn bl_meme_format(
     let probs = unsafe { slice_or_empty(probs_ptr, total_len.saturating_mul(k)) };
     let offsets = unsafe { slice_or_empty(offsets_ptr, n_motifs) };
     let lengths = unsafe { slice_or_empty(lengths_ptr, n_motifs) };
-    let bg_in = unsafe { slice_or_empty(bg_ptr, k) };
 
-    let mut out = Vec::with_capacity(192 + n_motifs * 64 + total_len * k * 10);
-    out.extend_from_slice(b"MEME version 5\n\nALPHABET= ");
-    out.extend_from_slice(eff_syms);
-    out.extend_from_slice(b"\n\n");
+    let hdr_cap = if include_header != 0 { 192 } else { 0 };
+    let mut out = Vec::with_capacity(hdr_cap + n_motifs * 64 + total_len * k * 10);
+    if include_header != 0 {
+        let bg_in = unsafe { slice_or_empty(bg_ptr, k) };
+        out.extend_from_slice(b"MEME version 5\n\nALPHABET= ");
+        out.extend_from_slice(eff_syms);
+        out.extend_from_slice(b"\n\n");
 
-    let is_nuc = eff_syms == DNA_SYMS || eff_syms == RNA_SYMS;
-    if is_nuc {
-        if strands_both != 0 {
-            out.extend_from_slice(b"strands: + -\n\n");
-        } else {
-            out.extend_from_slice(b"strands: +\n\n");
+        let is_nuc = eff_syms == DNA_SYMS || eff_syms == RNA_SYMS;
+        if is_nuc {
+            if strands_both != 0 {
+                out.extend_from_slice(b"strands: + -\n\n");
+            } else {
+                out.extend_from_slice(b"strands: +\n\n");
+            }
         }
-    }
 
-    out.extend_from_slice(b"Background letter frequencies\n");
-    let def_bg = 1.0 / (k as f64);
-    for (a, &sym) in eff_syms.iter().enumerate() {
-        if a > 0 {
-            out.push(if a % 10 == 0 { b'\n' } else { b' ' });
+        out.extend_from_slice(b"Background letter frequencies\n");
+        let def_bg = 1.0 / (k as f64);
+        for (a, &sym) in eff_syms.iter().enumerate() {
+            if a > 0 {
+                out.push(if a % 10 == 0 { b'\n' } else { b' ' });
+            }
+            out.push(sym);
+            out.push(b' ');
+            let bv = if a < bg_in.len() {
+                f64::from(bg_in[a])
+            } else {
+                def_bg
+            };
+            write_f64_fixed6(bv, false, &mut out);
         }
-        out.push(sym);
-        out.push(b' ');
-        let bv = if a < bg_in.len() {
-            f64::from(bg_in[a])
-        } else {
-            def_bg
-        };
-        write_f64_fixed6(bv, false, &mut out);
+        out.extend_from_slice(b"\n\n");
     }
-    out.extend_from_slice(b"\n\n");
 
     for m in 0..n_motifs {
         let mid = fixed_id_slice(ids, m, id_stride, true);

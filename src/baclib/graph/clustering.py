@@ -119,7 +119,7 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
         Args:
             graphs: Input [`Graphs`][baclib.graph.models.Graphs] batch.
             clusters: [`Clusters`][baclib.math.clustering.Clusters] partition whose
-                `n_nodes` equals `graphs.total_nodes`.
+                `n_items` equals `graphs.total_nodes`.
             resolution: Positive resolution parameter $\gamma > 0$ controlling community
                 granularity.
             objective: Community quality objective to evaluate.
@@ -132,7 +132,7 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
 
         Raises:
             ValueError: If `resolution <= 0`, `objective` is unsupported, or
-                `graphs.total_nodes != clusters.n_nodes`.
+                `graphs.total_nodes != clusters.n_items`.
 
         References:
             - Newman, M. E. J., & Girvan, M. (2004). Finding and evaluating community
@@ -158,22 +158,12 @@ class GraphClusterer(Tool[Graphs, Clusters], ABC):
         obj_id = cls._resolve_objective(objective)
         if len(graphs) == 0:
             return Types.EMPTY_F64
-        if graphs.total_nodes != clusters.n_nodes:
+        if graphs.total_nodes != clusters.n_items:
             raise ValueError(
-                f"graphs.total_nodes ({graphs.total_nodes}) must match Clusters.n_nodes ({clusters.n_nodes})."
+                f"graphs.total_nodes ({graphs.total_nodes}) must match Clusters.n_items ({clusters.n_items})."
             )
-        w_sh, w_mx = graphs._edge_weight_spec(use_weights=weighted)
-        return NativeGraph.batch_modularity(
-            graphs.node_offsets,
-            graphs.edge_indptr,
-            graphs.edge_targets,
-            graphs.edge_types,
-            clusters.cluster_ids,
-            res,
-            obj_id,
-            w_sh,
-            w_mx,
-        )
+        w_sh, w_mx = graphs._edge_weight_spec(weighted=weighted)
+        return NativeGraph.batch_modularity(graphs, clusters.cluster_ids, res, obj_id, w_sh, w_mx)
 
 
 # 1. Leiden Community Detection (Traag, Waltman & van Eck, 2019) -------------------------------------------------------
@@ -221,7 +211,7 @@ class LeidenClusterer(GraphClusterer):
         g = Graphs.from_coo(6, [0, 0, 1, 3, 3, 4], [1, 2, 2, 4, 5, 5], directed=False)
         engine = LeidenClusterer(resolution=0.5, objective="cpm", seed=0)
         clusters = engine(g)
-        assert len(clusters) == 2 and clusters.n_nodes == 6
+        assert len(clusters) == 2 and clusters.n_items == 6
         ```
     """
 
@@ -235,10 +225,9 @@ class LeidenClusterer(GraphClusterer):
     seed: int = 42
 
     def __post_init__(self) -> None:
-        res = float(self.resolution)
         GraphClusterer._resolve_objective(self.objective)
-        if res <= 0.0:
-            raise ValueError(f"resolution must be > 0, got {res}.")
+        if self.resolution <= 0.0:
+            raise ValueError(f"resolution must be > 0, got {self.resolution}.")
         if self.max_levels < 1:
             raise ValueError(f"max_levels must be >= 1, got {self.max_levels}.")
         if self.theta < 0.0:
@@ -247,13 +236,6 @@ class LeidenClusterer(GraphClusterer):
             raise ValueError(f"n_iterations must be >= 1, got {self.n_iterations}.")
         if self.tol <= 0.0:
             raise ValueError(f"tol must be > 0, got {self.tol}.")
-        object.__setattr__(self, "resolution", res)
-        object.__setattr__(self, "weighted", bool(self.weighted))
-        object.__setattr__(self, "max_levels", int(self.max_levels))
-        object.__setattr__(self, "theta", float(self.theta))
-        object.__setattr__(self, "n_iterations", int(self.n_iterations))
-        object.__setattr__(self, "tol", float(self.tol))
-        object.__setattr__(self, "seed", int(self.seed))
 
     def __call__(self, graphs: Graphs[Any], /) -> Clusters:
         r"""Partition all vertices across `graphs` using the three-phase [Leiden algorithm](https://en.wikipedia.org/wiki/Leiden_algorithm).
@@ -284,12 +266,9 @@ class LeidenClusterer(GraphClusterer):
         """
         if len(graphs) == 0 or graphs.total_nodes == 0:
             return Clusters.empty()
-        w_sh, w_mx = graphs._edge_weight_spec(use_weights=self.weighted)
-        reps, members, offsets, lengths = NativeGraph.cluster_leiden(
-            graphs.node_offsets,
-            graphs.edge_indptr,
-            graphs.edge_targets,
-            graphs.edge_types,
+        w_sh, w_mx = graphs._edge_weight_spec(weighted=self.weighted)
+        return NativeGraph.cluster_leiden(
+            graphs,
             w_sh,
             w_mx,
             self.resolution,
@@ -299,8 +278,8 @@ class LeidenClusterer(GraphClusterer):
             self.theta,
             self.tol,
             int(SplitMix64.seed_u64(self.seed)),
+            out_cls=Clusters,
         )
-        return Clusters(representatives=reps, members=members, offsets=offsets, lengths=lengths)
 
 
 # 2. Sparse Column-Pruned Markov Clustering (`MCL`; van Dongen, 2000) --------------------------------------------------
@@ -348,7 +327,7 @@ class MarkovClusterer(GraphClusterer):
 
         g = Graphs.from_coo(6, [0, 0, 1, 3, 3, 4], [1, 2, 2, 4, 5, 5], directed=False)
         clusters = MarkovClusterer(inflation=2.5)(g)
-        assert len(clusters) == 2 and clusters.n_nodes == 6
+        assert len(clusters) == 2 and clusters.n_items == 6
         ```
     """
 
@@ -373,13 +352,6 @@ class MarkovClusterer(GraphClusterer):
             raise ValueError(f"max_iter must be >= 1, got {self.max_iter}.")
         if self.tol <= 0.0:
             raise ValueError(f"tol must be > 0.0, got {self.tol}.")
-        object.__setattr__(self, "inflation", float(self.inflation))
-        object.__setattr__(self, "loop_weight", float(self.loop_weight))
-        object.__setattr__(self, "max_neighbors", int(self.max_neighbors))
-        object.__setattr__(self, "prune_threshold", float(self.prune_threshold))
-        object.__setattr__(self, "max_iter", int(self.max_iter))
-        object.__setattr__(self, "tol", float(self.tol))
-        object.__setattr__(self, "weighted", bool(self.weighted))
 
     def __call__(self, graphs: Graphs[Any], /) -> Clusters:
         r"""Partition all vertices across `graphs` via sparse column-pruned [Markov Cluster Algorithm](https://en.wikipedia.org/wiki/Markov_cluster_algorithm) (MCL).
@@ -408,12 +380,9 @@ class MarkovClusterer(GraphClusterer):
         """
         if len(graphs) == 0 or graphs.total_nodes == 0:
             return Clusters.empty()
-        w_sh, w_mx = graphs._edge_weight_spec(use_weights=self.weighted)
-        reps, members, offsets, lengths = NativeGraph.cluster_mcl(
-            graphs.node_offsets,
-            graphs.edge_indptr,
-            graphs.edge_targets,
-            graphs.edge_types,
+        w_sh, w_mx = graphs._edge_weight_spec(weighted=self.weighted)
+        return NativeGraph.cluster_mcl(
+            graphs,
             w_sh,
             w_mx,
             self.inflation,
@@ -422,8 +391,8 @@ class MarkovClusterer(GraphClusterer):
             self.prune_threshold,
             self.max_iter,
             self.tol,
+            out_cls=Clusters,
         )
-        return Clusters(representatives=reps, members=members, offsets=offsets, lengths=lengths)
 
 
 # 3. Priority / Degree-Ordered Greedy Dominating-Set Cover -------------------------------------------------------------
@@ -511,11 +480,9 @@ class GreedyCoverClusterer(GraphClusterer):
             raise ValueError(
                 f"priorities length ({len(priorities)}) must match graphs.total_nodes ({graphs.total_nodes})."
             )
-        reps, members, offsets, lengths = NativeGraph.graphs_greedy_cover(
-            graphs.node_offsets,
-            graphs.edge_indptr,
-            graphs.edge_targets,
+        return NativeGraph.graphs_greedy_cover(
+            graphs,
             priorities=priorities,
             symmetrize=bool(self.symmetrize),
+            out_cls=Clusters,
         )
-        return Clusters(representatives=reps, members=members, offsets=offsets, lengths=lengths)

@@ -1,10 +1,12 @@
-r"""Pairwise sequence alignment SIMD engines (block-aligner, WFA2, Farrar Smith-Waterman) and alignment containers.
+r"""Pairwise sequence alignment SIMD engines (`PairwiseAligner`, `PairwiseSearcher`) and alignment containers.
 
-Provides [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] alongside its result
-containers ([`PairwiseAlignment`][baclib.seq.align.pairwise.PairwiseAlignment],
+Provides [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner] for direct, anchor-guided,
+and chain-guided alignment and [`PairwiseSearcher`][baclib.seq.align.pairwise.PairwiseSearcher] for
+all-vs-all database screening, alongside their result containers
+([`PairwiseAlignment`][baclib.seq.align.pairwise.PairwiseAlignment],
 [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]). Three
 [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
-kernels share one interface:
+kernels back these engines:
 
 - **Adaptive or fixed-band DP ([block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner))**:
   Affine-gap local, anchor-guided, and piecewise chain-guided extension (Liu & Steinegger, 2023)
@@ -13,14 +15,13 @@ kernels share one interface:
   algorithm (Marco-Sola et al., 2021) scaling in $O(s^2)$ with alignment penalty $s$ rather than
   sequence length, suited to high-identity reads, plasmids, and strain-level contigs.
 - **Farrar striped SIMD [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm)**:
-  Exact affine-gap local DP (Smith & Waterman, 1981; Gotoh, 1982; Farrar, 2007) for score-only
-  all-pairs matrices ([`scores`][baclib.seq.align.pairwise.PairwiseAligner.scores]), two-pass
-  database screening ([`search`][baclib.seq.align.pairwise.PairwiseAligner.search]), and
+  Exact affine-gap local DP (Smith & Waterman, 1981; Gotoh, 1982; Farrar, 2007) for two-pass
+  database screening ([`PairwiseSearcher`][baclib.seq.align.pairwise.PairwiseSearcher]) and
   composition-matched target-shuffled Z-scores
   ([`zscores`][baclib.seq.align.pairwise.PairwiseAlignments.zscores]).
 
 Together these kernels support read alignment to reference replicons (such as NC_000913.3),
-piecewise contig alignment via `align_chains`, protein ortholog comparison (dnaA, recA, wzy), and
+piecewise contig alignment via `Chains`, protein ortholog comparison (dnaA, recA, wzy), and
 base-resolution [`Pileups`][baclib.seq.align.pileup.Pileups] accumulation.
 
 References:
@@ -77,7 +78,7 @@ Examples:
 import math
 from collections.abc import Sequence
 from dataclasses import field
-from typing import Any, ClassVar, Literal, overload
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 
@@ -120,6 +121,8 @@ class PairwiseAlignment(View["PairwiseAlignments"]):
 
     def __init__(
         self,
+        query_index: int,
+        target_index: int,
         score: int,
         matches: int,
         mismatches: int,
@@ -128,8 +131,6 @@ class PairwiseAlignment(View["PairwiseAlignments"]):
         target_interval: Interval,
         cigar: Cigar | None = None,
         *,
-        query_index: int = 0,
-        target_index: int = 0,
         mapq: int = 255,
     ) -> None:
         self._bind_row(
@@ -139,9 +140,9 @@ class PairwiseAlignment(View["PairwiseAlignments"]):
             matches=matches,
             mismatches=mismatches,
             gaps=gaps,
-            mapq=max(0, min(int(mapq), 255)),
             query_intervals=query_interval.to_batch(),
             target_intervals=target_interval.to_batch(),
+            mapq=max(0, min(int(mapq), 255)),
             cigars=Cigars.unannotated(1) if cigar is None else cigar.to_batch(),
         )
 
@@ -149,13 +150,12 @@ class PairwiseAlignment(View["PairwiseAlignments"]):
 class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
     r"""Batch of pairwise sequence alignments.
 
-    Stores alignment scores, exact edit counts (`matches`, `mismatches`, `gaps`),
-    [Phred-scaled](https://en.wikipedia.org/wiki/Phred_quality_score) mapping quality (`mapq`),
-    aligned [`Intervals`][baclib.interval.Intervals] on query and target, and BAM-packed
-    [`Cigars`][baclib.seq.align.cigar.Cigars] in contiguous arrays. Supports Karlin-Altschul
-    scoring, shuffled Z-scores, $5'$
-    [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) left-normalization,
-    and [`Pileups`][baclib.seq.align.pileup.Pileups] accumulation.
+    Stores alignment scores, exact edit counts (`matches`, `mismatches`, `gaps`), aligned
+    [`Intervals`][baclib.interval.Intervals] on query and target,
+    [Phred-scaled](https://en.wikipedia.org/wiki/Phred_quality_score) mapping quality (`mapq`), and
+    BAM-packed [`Cigars`][baclib.seq.align.cigar.Cigars] in contiguous arrays. Supports
+    Karlin-Altschul scoring, shuffled Z-scores, and [`Pileups`][baclib.seq.align.pileup.Pileups]
+    accumulation.
 
     Attributes:
         query_indices: Query sequence index per alignment.
@@ -164,9 +164,9 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
         matches: Exact matching residue or base count per record.
         mismatches: Aligned mismatch count per record.
         gaps: Total inserted and deleted column count per record.
-        mapq: Phred-scaled mapping quality (255 when unavailable).
         query_intervals: Aligned [`Intervals`][baclib.interval.Intervals] on query sequences.
         target_intervals: Aligned [`Intervals`][baclib.interval.Intervals] on target sequences.
+        mapq: Phred-scaled mapping quality (defaults to 255 when omitted).
         cigars: [`Cigars`][baclib.seq.align.cigar.Cigars] batch (populated with unannotated *
             records when omitted).
 
@@ -192,15 +192,18 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
     matches: Types.Int32Array
     mismatches: Types.Int32Array
     gaps: Types.Int32Array
-    mapq: Types.UInt8Array
     query_intervals: Intervals
     target_intervals: Intervals
+    mapq: Types.UInt8Array = field(default_factory=lambda: Types.EMPTY_U8)
     cigars: Cigars = field(default_factory=Cigars.empty)
 
     def __post_init__(self) -> None:
         n = len(self.scores)
-        if n > 0 and len(self.cigars) == 0:
-            object.__setattr__(self, "cigars", Cigars.unannotated(n))
+        if n > 0:
+            if len(self.mapq) == 0:
+                object.__setattr__(self, "mapq", np.full(n, 255, dtype=np.uint8))
+            if len(self.cigars) == 0:
+                object.__setattr__(self, "cigars", Cigars.unannotated(n))
 
     def bitscores(self, matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62) -> Types.Float32Array:
         r"""Compute Karlin-Altschul bitscores $(\lambda S - \ln K) / \ln 2$ for all alignments.
@@ -296,25 +299,15 @@ class PairwiseAlignments(Batch[PairwiseAlignment], AlignedBase):
         )
 
 
-# Engine ---------------------------------------------------------------------------------------------------------------
+# Engines --------------------------------------------------------------------------------------------------------------
 class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
-    r"""Batched pairwise sequence aligner backed by Farrar [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data), [block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner), and [WFA2](https://github.com/smarco/WFA2-lib).
+    r"""Batched pairwise sequence aligner backed by [block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner) and [WFA2](https://github.com/smarco/WFA2-lib).
 
-    Supports four workflows through a single immutable `Tool` configuration:
-
-    - **Direct pair or guided alignment (`__call__`)**: 1-to-1, explicit `(query_indices,
-      target_indices)`, [`Anchors`][baclib.seq.align.anchors.Anchors]-guided banded/block
-      extension, or piecewise [`Chains`][baclib.seq.align.chaining.Chains] alignment.
-    - **Score-only matrix (`scores`)**: Exact Farrar striped SIMD
-      [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) scores in
-      $O(L_q L_t / W_{\mathrm{SIMD}})$ without traceback allocation.
-    - **All-vs-all database screening (`search` / `.bind_targets()`)**: Two-pass Farrar SIMD score
-      filter followed by traceback/[CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
-      generation and optional shuffled Z-score filtering on survivors. Binding targets via
-      `.bind_targets(db)` routes through `_call_bound` to `search`.
-    - **Chain-guided base alignment (`align_chains`)**: Piecewise extension across
-      [`Chains`][baclib.seq.align.chaining.Chains] anchors with optional mid-chain Z-drop
-      splitting.
+    Aligns 1-to-1 pairs, explicit `(query_indices, target_indices)` pairs,
+    [`Anchors`][baclib.seq.align.anchors.Anchors]-guided diagonal corridors, or piecewise
+    [`Chains`][baclib.seq.align.chaining.Chains] backbones via `__call__`. For all-vs-all database
+    screening with bitscore, $E$-value, or Z-score filtering, use
+    [`PairwiseSearcher`][baclib.seq.align.pairwise.PairwiseSearcher].
 
     Attributes:
         matrix: Base [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix].
@@ -331,37 +324,18 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         emit_cigar: Reconstruct packed extended CIGAR operations via traceback.
         both_strands: Align both forward and reverse-complement strands on complement-capable
             alphabets, selecting the higher-scoring strand.
+        split_on_zdrop: Split a guided [`Chains`][baclib.seq.align.chaining.Chains] backbone into
+            separate alignments whenever an inter-anchor extension hits `z_drop`.
         alphabet: Target [`Alphabet`][baclib.seq.alphabet.Alphabet] onto which `matrix` is
             projected via [`effective_matrix`][baclib.seq.align.pairwise.PairwiseAligner.effective_matrix].
 
     References:
-        - Smith, T. F., & Waterman, M. S. (1981). Identification of common molecular subsequences.
-          *Journal of Molecular Biology*, 147(1), 195-197.
-        - Gotoh, O. (1982). An improved algorithm for matching biological sequences. *Journal of
-          Molecular Biology*, 162(3), 705-708.
-        - Farrar, M. (2007). Striped Smith-Waterman speeds database searches six times over other
-          SIMD implementations. *Bioinformatics*, 23(2), 156-161.
+        - Li, H. (2018). Minimap2: pairwise alignment for nucleotide sequences. *Bioinformatics*,
+          34(18), 3094-3100.
         - Marco-Sola, S., Moure, J. C., Moreto, M., & Espinosa, A. (2021). Fast gap-affine pairwise
           alignment using the wavefront algorithm. *Bioinformatics*, 37(4), 456-463.
         - Liu, D., & Steinegger, M. (2023). Block Aligner: an adaptive SIMD-accelerated aligner for
           sequences and position-specific scoring matrices. *Bioinformatics*, 39(8), btad487.
-
-    Examples:
-        Run an all-pairs SIMD protein database screen with an $E$-value cutoff:
-
-        ```python
-        from baclib.seq.align.pairwise import PairwiseAligner
-        from baclib.seq.align.score import SubstitutionMatrix
-        from baclib.seq.alphabet import Alphabet
-        from baclib.seq.models import Seqs
-
-        p0 = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQ"
-        db = Seqs.concat([Seqs.from_parts([b"hit0"], [p0]), Seqs.random(Alphabet.AMINO, n_seqs=4, length=64, rng=3)])
-        q = Seqs.from_parts([b"q0"], [p0])
-        hits = PairwiseAligner(matrix=SubstitutionMatrix.BLOSUM62, emit_cigar=True).search(q, db, max_evalue=1e-5)
-        assert hits.target_indices.tolist() == [0]
-        assert float(hits.fidents[0]) == 1.0
-        ```
     """
 
     type Mode = Literal["block", "banded", "wfa"]
@@ -376,11 +350,11 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
     z_drop: int = 100
     emit_cigar: bool = False
     both_strands: bool = False
+    split_on_zdrop: bool = True
     alphabet: Alphabet | None = None
 
     @classmethod
-    def resolve_mode(cls, mode: str) -> int:
-        r"""Resolve a pairwise alignment mode name into its native integer opcode."""
+    def _resolve_mode(cls, mode: str) -> int:
         if not isinstance(mode, str) or (mode_id := cls._MODE_OPCODES.get(mode)) is None:
             raise ValueError(f"Unsupported alignment mode: {mode!r}. Expected one of {tuple(cls._MODE_OPCODES)}.")
         return mode_id
@@ -390,87 +364,12 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
             raise ValueError(f"Expected gap_open >= 0 and gap_extend >= 1, got ({self.gap_open}, {self.gap_extend}).")
         if self.k < 1 or self.block_size < 1:
             raise ValueError("k and block_size must be >= 1.")
-        self.resolve_mode(self.mode)
+        self._resolve_mode(self.mode)
 
     @property
     def effective_matrix(self) -> SubstitutionMatrix:
         r"""Active [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix], projected onto `self.alphabet` if set."""
         return self.matrix if self.alphabet is None else self.matrix.for_alphabet(self.alphabet)
-
-    def bitscores(self, alignments: PairwiseAlignments) -> Types.Float32Array:
-        r"""Compute Karlin-Altschul bitscores $(\lambda S - \ln K) / \ln 2$ using `effective_matrix`.
-
-        Args:
-            alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch
-                produced with this aligner's scoring scheme.
-
-        Returns:
-            Bitscores aligned with `alignments`.
-        """
-        if len(alignments) == 0:
-            return Types.EMPTY_F32
-        return self.effective_matrix.bitscore(alignments.scores)
-
-    def evalues(
-        self,
-        alignments: PairwiseAlignments,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-    ) -> Types.Float64Array:
-        r"""Compute Karlin-Altschul $E$-values $E = m N K e^{-\lambda S}$ for `alignments`.
-
-        Args:
-            alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch.
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch providing per-query lengths $m$.
-            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch providing database length
-                $N = \sum_j L_{t_j}$.
-
-        Returns:
-            $E$-values aligned with `alignments`.
-        """
-        if len(alignments) == 0:
-            return Types.EMPTY_F64
-        q_lens = queries.lengths[alignments.query_indices]
-        db_tot = max(1, int(np.sum(targets.lengths)))
-        return self.effective_matrix.evalue(alignments.scores, q_lens, db_tot)
-
-    def zscores(
-        self,
-        alignments: PairwiseAlignments,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        *,
-        both_strands: bool | None = None,
-        n_shuffles: int = 64,
-        seed: int = 42,
-    ) -> Types.Float32Array:
-        r"""Compute composition-matched target-shuffled Z-scores using this aligner's scoring parameters.
-
-        Delegates to [`PairwiseAlignments.zscores`][baclib.seq.align.pairwise.PairwiseAlignments.zscores]
-        with `self.effective_matrix`, `self.gap_open`, and `self.gap_extend`.
-
-        Args:
-            alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch.
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
-            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            both_strands: Override for `self.both_strands`.
-            n_shuffles: Number of deterministic target permutations per alignment (at least 2).
-            seed: Deterministic RNG seed for SplitMix64 shuffling.
-
-        Returns:
-            Shuffled Z-scores aligned with `alignments`.
-        """
-        eff_both = self.both_strands if both_strands is None else bool(both_strands)
-        return alignments.zscores(
-            queries,
-            targets,
-            matrix=self.effective_matrix,
-            gap_open=self.gap_open,
-            gap_extend=self.gap_extend,
-            both_strands=eff_both,
-            n_shuffles=n_shuffles,
-            seed=seed,
-        )
 
     def __call__(
         self,
@@ -482,7 +381,7 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
         emit_cigar: bool | None = None,
         both_strands: bool | None = None,
-        split_on_zdrop: bool = True,
+        split_on_zdrop: bool | None = None,
     ) -> PairwiseAlignments:
         r"""Perform batched [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) pairwise alignment of `queries` against `targets`.
 
@@ -492,9 +391,8 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
           when indices are omitted) using `self.mode`.
         - `isinstance(guide, Anchors)`: aligns each anchor's `(query_index, target_index)` pair
           centered on its diagonal `offset` and pre-resolved `strand`.
-        - `isinstance(guide, Chains)`: delegates to
-          [`align_chains`][baclib.seq.align.pairwise.PairwiseAligner.align_chains] for piecewise
-          anchor-to-anchor base alignment.
+        - `isinstance(guide, Chains)`: performs piecewise anchor-to-anchor base alignment across
+          collinear chains with optional mid-chain Z-drop splitting, inheriting `mapq` from `guide`.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
@@ -507,8 +405,7 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
             emit_cigar: Override for `self.emit_cigar`.
             both_strands: Override for `self.both_strands` (ignored when `guide` already encodes
                 per-record strands).
-            split_on_zdrop: Passed to `align_chains` when `guide` is a `Chains` batch; splits a
-                chain into multiple alignments if an inter-anchor extension hits `z_drop`.
+            split_on_zdrop: Override for `self.split_on_zdrop` when `guide` is a `Chains` batch.
 
         Returns:
             [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch of aligned
@@ -538,24 +435,44 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
         """
         eff_cigar = self.emit_cigar if emit_cigar is None else bool(emit_cigar)
         eff_both = self.both_strands if both_strands is None else bool(both_strands)
+        eff_split = self.split_on_zdrop if split_on_zdrop is None else bool(split_on_zdrop)
         eff_mat = self.effective_matrix
         alph = eff_mat.alphabet
         if eff_both and not alph.supports_canonical:
             raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {alph}.")
-        if isinstance(guide, Chains):
-            return self.align_chains(queries, targets, guide, emit_cigar=eff_cigar, split_on_zdrop=split_on_zdrop)
-
-        mode_id = self.resolve_mode(self.mode)
-        def_st = int(Strand.FORWARD if alph.supports_canonical else Strand.UNSTRANDED)
-        comp_lut = alph.complement_lut if alph.supports_canonical else Alphabet.DNA.complement_lut
+        is_st = alph.supports_canonical
+        comp_lut = alph.complement_lut if is_st else Alphabet.DNA.complement_lut
 
         match guide:
+            case Chains():
+                if len(guide) == 0 or len(queries) == 0 or len(targets) == 0:
+                    return PairwiseAlignments.empty()
+                if np.any(guide.query_intervals.strands < 0) and not is_st:
+                    raise ValueError(f"Reverse-strand Chains require a complement-capable alphabet, got {alph}.")
+                return NativeAlign.align_chains(
+                    queries,
+                    targets,
+                    guide,
+                    eff_mat.lut,
+                    comp_lut,
+                    int(self.gap_open),
+                    int(self.gap_extend),
+                    int(self.k),
+                    int(self.block_size),
+                    int(self.z_drop),
+                    eff_cigar,
+                    eff_split,
+                    is_st,
+                    PairwiseAlignments,
+                )
             case Anchors():
                 n_pairs = len(guide)
                 if n_pairs == 0 or len(queries) == 0 or len(targets) == 0:
                     return PairwiseAlignments.empty()
-                if np.any(guide.strands < 0) and not alph.supports_canonical:
+                if np.any(guide.strands < 0) and not is_st:
                     raise ValueError(f"Reverse-strand Anchors require a complement-capable alphabet, got {alph}.")
+                mode_id = self._resolve_mode(self.mode)
+                def_st = int(Strand.FORWARD if is_st else Strand.UNSTRANDED)
                 return NativeAlign.align_batched(
                     queries,
                     targets,
@@ -581,13 +498,12 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
                 )
             case None:
                 has_idx = query_indices is not None or target_indices is not None
-                q_arr, t_arr = SubstitutionMatrix.validate_pairs(
-                    query_indices, target_indices, len(queries), len(targets)
-                )
+                q_arr, t_arr = Cigars.validate_pairs(query_indices, target_indices, len(queries), len(targets))
                 n_pairs = len(q_arr)
                 if n_pairs == 0:
                     return PairwiseAlignments.empty()
-
+                mode_id = self._resolve_mode(self.mode)
+                def_st = int(Strand.FORWARD if is_st else Strand.UNSTRANDED)
                 return NativeAlign.align_batched(
                     queries,
                     targets,
@@ -612,235 +528,158 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
                     PairwiseAlignments,
                 )
 
-    @overload
-    def scores(
-        self,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        *,
-        all_pairs: Literal[True],
-        both_strands: bool | None = None,
-    ) -> Types.Int32Array[int, int]: ...
 
-    @overload
-    def scores(
-        self,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        *,
-        query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        all_pairs: Literal[False] = False,
-        both_strands: bool | None = None,
-    ) -> Types.Int32Array: ...
+class PairwiseSearcher(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
+    r"""Two-pass all-vs-all Farrar striped [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) database search engine.
 
-    def scores(
-        self,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        *,
-        query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        all_pairs: bool = False,
-        both_strands: bool | None = None,
-    ) -> Types.Int32Array:
-        r"""Compute exact local [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) scores without traceback via Farrar striped [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data).
+    Pass 1 computes exact score-only Farrar striped SIMD Smith-Waterman scores against per-query
+    integer score floors derived from the strictest of `min_score`, `min_bitscore`, and
+    `max_evalue` (inverted analytically from $E = m N K e^{-\lambda S}$). Pass 2 runs optional
+    target-shuffled Z-score filtering and SIMD traceback/[CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
+    reconstruction strictly on surviving pairs, keeping memory proportional to hit count rather
+    than $N_q \times N_t$. Bind a target database via `.bind_targets(db)` for streaming search.
 
-        Executes exact affine-gap local DP in $O(L_q L_t / W_{\mathrm{SIMD}})$ per pair without
-        traceback storage. When `all_pairs=True`, fills a `(len(queries), len(targets))` score
-        matrix directly in [Rust](https://www.rust-lang.org/) without materializing $N_q \times N_t$
-        index arrays in Python; otherwise scores explicit `(query_indices, target_indices)` pairs
-        or 1-to-1 pairs when indices are omitted.
+    Attributes:
+        matrix: Base [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix].
+        gap_open: Affine gap opening penalty ($o \ge 0$).
+        gap_extend: Affine gap extension penalty ($e \ge 1$) per residue or base.
+        k: Band half-width for traceback refinement.
+        block_size: Initial SIMD block dimension for traceback alignment.
+        z_drop: Z-drop termination threshold for traceback alignment.
+        min_score: Minimum raw alignment score (at least 1).
+        min_bitscore: Minimum Karlin-Altschul bitscore threshold.
+        max_evalue: Maximum Karlin-Altschul $E$-value threshold evaluated against total database
+            length $\sum_j L_{t_j}$.
+        max_hits: Cap on the highest-scoring targets retained per query (at least 1).
+        min_zscore: Minimum target-shuffled Z-score threshold evaluated on Pass 1 survivors.
+        n_shuffles: Number of target permutations per candidate when `min_zscore` is set (at least
+            2).
+        seed: Deterministic RNG seed for shuffled Z-scores.
+        exclude_self: If `True`, skip diagonal pairs where `query_index == target_index`.
+        emit_cigar: Reconstruct packed extended CIGAR operations via traceback.
+        both_strands: Search both forward and reverse-complement strands on complement-capable
+            alphabets.
+        alphabet: Target [`Alphabet`][baclib.seq.alphabet.Alphabet] onto which `matrix` is
+            projected via `effective_matrix`.
 
-        Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
-            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            query_indices: Query indices (mutually exclusive with `all_pairs=True`).
-            target_indices: Target indices (mutually exclusive with `all_pairs=True`).
-            all_pairs: If `True`, compute the full Cartesian `(len(queries), len(targets))` score
-                matrix.
-            both_strands: Override for `self.both_strands` (takes the maximum score across forward
-                and reverse strands).
+    References:
+        - Smith, T. F., & Waterman, M. S. (1981). Identification of common molecular subsequences.
+          *Journal of Molecular Biology*, 147(1), 195-197.
+        - Gotoh, O. (1982). An improved algorithm for matching biological sequences. *Journal of
+          Molecular Biology*, 162(3), 705-708.
+        - Farrar, M. (2007). Striped Smith-Waterman speeds database searches six times over other SIMD
+          implementations. *Bioinformatics*, 23(2), 156-161.
 
-        Returns:
-            Score matrix of shape `(len(queries), len(targets))` when `all_pairs=True`, or pair
-            scores otherwise.
+    Examples:
+        Run an all-pairs SIMD protein database screen with an $E$-value cutoff:
 
-        Raises:
-            ValueError: If `both_strands=True` on a non-complementable alphabet, if `all_pairs=True`
-                is combined with explicit indices, or if explicit indices are invalid.
+        ```python
+        from baclib.seq.align.pairwise import PairwiseSearcher
+        from baclib.seq.align.score import SubstitutionMatrix
+        from baclib.seq.alphabet import Alphabet
+        from baclib.seq.models import Seqs
 
-        Examples:
-            Compute an all-pairs [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM) local score
-            matrix across three protein sequences:
+        p0 = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQ"
+        db = Seqs.concat([Seqs.from_parts([b"hit0"], [p0]), Seqs.random(Alphabet.AMINO, n_seqs=4, length=64, seed=3)])
+        q = Seqs.from_parts([b"q0"], [p0])
+        hits = PairwiseSearcher(matrix=SubstitutionMatrix.BLOSUM62, max_evalue=1e-5, emit_cigar=True)(q, db)
+        assert hits.target_indices.tolist() == [0]
+        assert float(hits.fidents[0]) == 1.0
+        ```
+    """
 
-            ```python
-            from baclib.seq.align.pairwise import PairwiseAligner
-            from baclib.seq.align.score import SubstitutionMatrix
-            from baclib.seq.models import Seqs
+    matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62
+    gap_open: int = 11
+    gap_extend: int = 1
+    k: int = 20
+    block_size: int = 32
+    z_drop: int = 100
+    min_score: int = 1
+    min_bitscore: float | None = None
+    max_evalue: float | None = None
+    max_hits: int | None = None
+    min_zscore: float | None = None
+    n_shuffles: int = 64
+    seed: int = 42
+    exclude_self: bool = False
+    emit_cigar: bool = False
+    both_strands: bool = False
+    alphabet: Alphabet | None = None
 
-            seqs = Seqs.from_parts([b"a", b"b", b"c"], [b"MKVLWAALL", b"MKVLWVALL", b"DDDDDDDDD"])
-            mat = PairwiseAligner(matrix=SubstitutionMatrix.BLOSUM62).scores(seqs, seqs, all_pairs=True)
-            assert mat.shape == (3, 3)
-            assert int(mat[0, 0]) > int(mat[0, 1]) > int(mat[0, 2])
-            ```
-        """
-        eff_both = self.both_strands if both_strands is None else bool(both_strands)
-        eff_mat = self.effective_matrix
-        alph = eff_mat.alphabet
-        if eff_both and not alph.supports_canonical:
-            raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {alph}.")
-        comp_lut = alph.complement_lut if alph.supports_canonical else Alphabet.DNA.complement_lut
+    def __post_init__(self) -> None:
+        if self.gap_open < 0 or self.gap_extend < 1:
+            raise ValueError(f"Expected gap_open >= 0 and gap_extend >= 1, got ({self.gap_open}, {self.gap_extend}).")
+        if self.k < 1 or self.block_size < 1:
+            raise ValueError("k and block_size must be >= 1.")
+        if self.max_hits is not None and self.max_hits < 1:
+            raise ValueError(f"max_hits must be >= 1 when specified, got {self.max_hits}.")
+        if self.min_zscore is not None and self.n_shuffles < 2:
+            raise ValueError(f"n_shuffles must be >= 2 when min_zscore is enabled, got {self.n_shuffles}.")
 
-        if all_pairs:
-            if query_indices is not None or target_indices is not None:
-                raise ValueError("query_indices and target_indices cannot be combined with all_pairs=True.")
-            n_q, n_t = len(queries), len(targets)
-            out_2d = np.zeros((n_q, n_t), dtype=np.int32)
-            if n_q == 0 or n_t == 0:
-                return out_2d
-            NativeAlign.align_scores(
-                queries,
-                targets,
-                True,
-                n_q * n_t,
-                False,
-                None,
-                None,
-                eff_mat.lut,
-                comp_lut,
-                int(self.gap_open),
-                int(self.gap_extend),
-                eff_both,
-                out_2d.ravel(),
-            )
-            return out_2d
+    @property
+    def effective_matrix(self) -> SubstitutionMatrix:
+        r"""Active [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix], projected onto `self.alphabet` if set."""
+        return self.matrix if self.alphabet is None else self.matrix.for_alphabet(self.alphabet)
 
-        has_idx = query_indices is not None or target_indices is not None
-        q_arr, t_arr = SubstitutionMatrix.validate_pairs(query_indices, target_indices, len(queries), len(targets))
-        n_pairs = len(q_arr)
-        out_1d = np.zeros(n_pairs, dtype=np.int32)
-        if n_pairs == 0:
-            return out_1d
-
-        NativeAlign.align_scores(
-            queries,
-            targets,
-            False,
-            n_pairs,
-            has_idx,
-            q_arr if has_idx else None,
-            t_arr if has_idx else None,
-            eff_mat.lut,
-            comp_lut,
-            int(self.gap_open),
-            int(self.gap_extend),
-            eff_both,
-            out_1d,
-        )
-        return out_1d
-
-    def search(
-        self,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        *,
-        min_score: int = 1,
-        min_bitscore: float | None = None,
-        max_evalue: float | None = None,
-        max_hits: int | None = None,
-        min_zscore: float | None = None,
-        n_shuffles: int = 64,
-        seed: int = 42,
-        exclude_self: bool = False,
-        emit_cigar: bool | None = None,
-        both_strands: bool | None = None,
-    ) -> PairwiseAlignments:
+    def __call__(self, queries: Seqs[Any], targets: Seqs[Any], /) -> PairwiseAlignments:
         r"""Screen `queries` against `targets` via two-pass Farrar striped [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) and traceback.
-
-        Pass 1 computes exact score-only Farrar striped SIMD Smith-Waterman scores against
-        per-query integer score floors derived from the strictest of `min_score`, `min_bitscore`,
-        and `max_evalue` (inverted analytically from $E = m N K e^{-\lambda S}$). Pass 2 runs
-        optional shuffled Z-score filtering and SIMD traceback/[CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
-        reconstruction strictly on surviving pairs, keeping memory proportional to hit count rather
-        than $N_q \times N_t$.
 
         Args:
             queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
             targets: Target database [`Seqs`][baclib.seq.models.Seqs] batch.
-            min_score: Minimum raw alignment score (at least 1).
-            min_bitscore: Minimum Karlin-Altschul bitscore threshold.
-            max_evalue: Maximum Karlin-Altschul $E$-value threshold (evaluated against total
-                database length $\sum_j L_{t_j}$).
-            max_hits: Cap on the highest-scoring targets retained per query (at least 1).
-            min_zscore: Minimum target-shuffled Z-score threshold evaluated on Pass 1 survivors.
-            n_shuffles: Number of target permutations per candidate when `min_zscore` is set
-                (at least 2).
-            seed: Deterministic RNG seed for shuffled Z-scores.
-            exclude_self: If `True`, skip diagonal pairs where `query_index == target_index`.
-            emit_cigar: Override for `self.emit_cigar`.
-            both_strands: Override for `self.both_strands`.
 
         Returns:
             [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch of surviving
             hits ordered per query by descending score.
 
         Raises:
-            ValueError: If `max_hits < 1`, `n_shuffles < 2` with `min_zscore` enabled, or
-                `both_strands=True` on a non-complementable alphabet.
+            ValueError: If `both_strands=True` on a non-complementable alphabet.
 
         Examples:
-            Bind a target database with `.bind_targets()` (which delegates to `search`) and query
-            for top homologs:
+            Bind a target database with `.bind_targets()` and query for top homologs:
 
             ```python
-            from baclib.seq.align.pairwise import PairwiseAligner
+            from baclib.seq.align.pairwise import PairwiseSearcher
             from baclib.seq.align.score import SubstitutionMatrix
             from baclib.seq.models import Seqs
 
             db = Seqs.from_parts([b"g1", b"g2"], [b"ATGCTAGCTAGCGATCGATCG", b"GGGGGGGGGGGGGGGGGGGGG"])
             q = Seqs.from_parts([b"q1"], [b"ATGCTAGCTAGCGATCGATCG"])
-            bound = PairwiseAligner(matrix=SubstitutionMatrix.DNA).bind_targets(db)
+            bound = PairwiseSearcher(matrix=SubstitutionMatrix.DNA).bind_targets(db)
             hits = bound(q)
             assert len(hits) >= 1 and int(hits.target_indices[0]) == 0
             ```
         """
-        if max_hits is not None and max_hits < 1:
-            raise ValueError(f"max_hits must be >= 1 when specified, got {max_hits}.")
-        if min_zscore is not None and n_shuffles < 2:
-            raise ValueError(f"n_shuffles must be >= 2 when min_zscore is enabled, got {n_shuffles}.")
         n_q, n_t = len(queries), len(targets)
         if n_q == 0 or n_t == 0:
             return PairwiseAlignments.empty()
 
-        eff_cigar = self.emit_cigar if emit_cigar is None else bool(emit_cigar)
-        eff_both = self.both_strands if both_strands is None else bool(both_strands)
         eff_mat = self.effective_matrix
         alph = eff_mat.alphabet
-        if eff_both and not alph.supports_canonical:
+        if self.both_strands and not alph.supports_canonical:
             raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {alph}.")
 
-        base_floor = max(1, int(min_score))
+        base_floor = max(1, int(self.min_score))
         lam = max(float(eff_mat.lambda_), 1e-12)
-        if min_bitscore is not None:
-            b_req = (float(min_bitscore) * eff_mat.LN_2 + eff_mat.ln_k) / lam
+        if self.min_bitscore is not None:
+            b_req = (float(self.min_bitscore) * eff_mat.LN_2 + eff_mat.ln_k) / lam
             s_bit = max(1, int(math.floor(b_req)))
-            while s_bit > 1 and eff_mat.bitscore(float(s_bit - 1)) >= float(min_bitscore):
+            while s_bit > 1 and eff_mat.bitscore(float(s_bit - 1)) >= float(self.min_bitscore):
                 s_bit -= 1
-            while eff_mat.bitscore(float(s_bit)) < float(min_bitscore):
+            while eff_mat.bitscore(float(s_bit)) < float(self.min_bitscore):
                 s_bit += 1
             base_floor = max(base_floor, s_bit)
 
         q_floors = np.full(n_q, base_floor, dtype=np.int32)
-        if max_evalue is not None:
-            if max_evalue < 0.0:
+        if self.max_evalue is not None:
+            if self.max_evalue < 0.0:
                 return PairwiseAlignments.empty()
             db_tot = max(1, int(np.sum(targets.lengths)))
             space = np.maximum(1.0, queries.lengths.astype(np.float64)) * float(db_tot)
-            log_ev = math.log(max(float(max_evalue), 1e-300))
+            log_ev = math.log(max(float(self.max_evalue), 1e-300))
             raw_s = (np.log(space) + eff_mat.ln_k - log_ev) / lam
             s_ev = np.clip(np.floor(raw_s), 1.0, 2.0e9).astype(np.int32)
-            too_low = eff_mat.evalue(s_ev, queries.lengths, db_tot) > float(max_evalue)
+            too_low = eff_mat.evalue(s_ev, queries.lengths, db_tot) > float(self.max_evalue)
             s_ev = np.where(too_low, s_ev + 1, s_ev).astype(np.int32)
             q_floors = np.maximum(q_floors, s_ev)
 
@@ -850,12 +689,12 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
             queries,
             targets,
             q_floors,
-            0 if max_hits is None else int(max_hits),
-            min_zscore is not None,
-            0.0 if min_zscore is None else float(min_zscore),
-            int(n_shuffles),
-            int(seed),
-            bool(exclude_self),
+            0 if self.max_hits is None else int(self.max_hits),
+            self.min_zscore is not None,
+            0.0 if self.min_zscore is None else float(self.min_zscore),
+            int(self.n_shuffles),
+            int(self.seed),
+            bool(self.exclude_self),
             eff_mat.lut,
             comp_lut,
             int(self.gap_open),
@@ -863,96 +702,8 @@ class PairwiseAligner(Tool[tuple[Seqs, Seqs], PairwiseAlignments]):
             int(self.k),
             int(self.block_size),
             int(self.z_drop),
-            eff_cigar,
-            eff_both,
+            bool(self.emit_cigar),
+            bool(self.both_strands),
             def_st,
-            PairwiseAlignments,
-        )
-
-    def _call_bound(self, queries: Seqs[Any], targets: Seqs[Any]) -> PairwiseAlignments:
-        return self.search(queries, targets)
-
-    def align_chains(
-        self,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        chains: Chains,
-        *,
-        emit_cigar: bool | None = None,
-        split_on_zdrop: bool = True,
-    ) -> PairwiseAlignments:
-        r"""Perform piecewise anchor-guided base alignment across collinear `chains`.
-
-        Connects consecutive anchor seeds within each chain using banded or block affine-gap
-        [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) alignment and
-        extends outward from both chain termini using Z-drop termination. When
-        `split_on_zdrop=True`, any inter-anchor gap triggering `self.z_drop` splits the chain into
-        separate collinear alignments rather than forcing a low-identity bridge.
-
-        Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
-            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            chains: Input [`Chains`][baclib.seq.align.chaining.Chains] batch produced by
-                [`Chainer`][baclib.seq.align.chaining.Chainer].
-            emit_cigar: Override for `self.emit_cigar`.
-            split_on_zdrop: If `True`, split a chain whenever an inter-anchor extension hits
-                `self.z_drop`.
-
-        Returns:
-            [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch carrying
-            base-level coordinates, scores, `mapq` inherited from `chains`, and optional
-            [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) strings.
-
-        Raises:
-            ValueError: If `chains` contains reverse-strand intervals while `effective_matrix` uses
-                a non-complementable alphabet.
-
-        Examples:
-            Chain seed hits across a mutated bacterial contig and reconstruct a base-level CIGAR:
-
-            ```python
-            from baclib.seq.align.anchors import AnchorFinder
-            from baclib.seq.align.chaining import Chainer
-            from baclib.seq.align.pairwise import PairwiseAligner
-            from baclib.seq.align.score import SubstitutionMatrix
-            from baclib.seq.kmers.seeds import MinimizerSeeder
-            from baclib.seq.models import Seqs
-
-            t = Seqs.from_parts([b"t"], [b"ACGTACGTACGTGGGGCCCCAAAATTTTACGTACGTACGTACGT"])
-            q = Seqs.from_parts([b"q"], [b"ACGTACGTACGTGGGCCCCAAAATTTTACGTACGTACGTACGT"])
-            seeder = MinimizerSeeder(k=7, w=2)
-            anchors = AnchorFinder(k=7, mode="all", matrix=SubstitutionMatrix.DNA)(seeder(q), seeder(t))
-            chains = Chainer(min_cnt=2, min_score=10)(anchors, queries=q, primary_only=True)
-            alns = PairwiseAligner(matrix=SubstitutionMatrix.DNA, gap_open=4, gap_extend=2, emit_cigar=True).align_chains(
-                q, t, chains
-            )
-            assert len(alns) == 1 and alns[0].gaps == 1 and alns.has_cigars
-            ```
-        """
-        n_chains = len(chains)
-        if n_chains == 0 or len(queries) == 0 or len(targets) == 0:
-            return PairwiseAlignments.empty()
-        eff_cigar = self.emit_cigar if emit_cigar is None else bool(emit_cigar)
-        eff_mat = self.effective_matrix
-        alph = eff_mat.alphabet
-        if np.any(chains.query_intervals.strands < 0) and not alph.supports_canonical:
-            raise ValueError(f"Reverse-strand Chains require a complement-capable alphabet, got {alph}.")
-        is_st = alph.supports_canonical
-        comp_lut = alph.complement_lut if is_st else Alphabet.DNA.complement_lut
-
-        return NativeAlign.align_chains(
-            queries,
-            targets,
-            chains,
-            eff_mat.lut,
-            comp_lut,
-            int(self.gap_open),
-            int(self.gap_extend),
-            int(self.k),
-            int(self.block_size),
-            int(self.z_drop),
-            eff_cigar,
-            bool(split_on_zdrop),
-            is_st,
             PairwiseAlignments,
         )

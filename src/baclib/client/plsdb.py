@@ -19,8 +19,7 @@ Key capabilities:
 - **Asynchronous job polling**:
   [`PlsdbClient.fetch_seqs`][baclib.client.plsdb.PlsdbClient.fetch_seqs] and
   [`PlsdbClient.search_seqs`][baclib.client.plsdb.PlsdbClient.search_seqs] submit multipart
-  [FASTA](https://en.wikipedia.org/wiki/FASTA_format) and search jobs, poll until completion,
-  and emit status updates to [`ProgressReporter`][baclib.client.progress.ProgressReporter].
+  [FASTA](https://en.wikipedia.org/wiki/FASTA_format) and search jobs and poll until completion.
 
 No API key is required.
 
@@ -106,7 +105,6 @@ from urllib.error import HTTPError
 import numpy as np
 
 from baclib.client.base import Client
-from baclib.client.progress import ProgressReporter
 from baclib.hashing import BytesIndex, KeyedBase
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.fasta import FastaReader, FastaWriter
@@ -427,46 +425,6 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
     offsets: Types.Int32Array
     lengths: Types.Int32Array
 
-    @staticmethod
-    def _as_bytes(val: Any) -> bytes:
-        if val is None or val == "":
-            return b""
-        if isinstance(val, (bytes, bytearray, np.bytes_)):
-            return bytes(val).strip()
-        return str(val).strip().encode("utf-8")
-
-    @staticmethod
-    def _as_int(val: Any, default: int = 0) -> int:
-        if val is None or val == "":
-            return default
-        try:
-            return int(float(val))
-        except TypeError, ValueError:
-            return default
-
-    @staticmethod
-    def _as_float(val: Any, default: float = float("nan")) -> float:
-        if val is None or val == "":
-            return default
-        try:
-            out = float(val)
-            return default if math.isnan(out) else out
-        except TypeError, ValueError:
-            return default
-
-    @staticmethod
-    def _parse_strand(raw: Any) -> Strand:
-        if raw is None:
-            return Strand.UNSTRANDED
-        s = str(raw).strip().lower()
-        match s:
-            case "+" | "plus" | "1" | "+1" | "forward":
-                return Strand.FORWARD
-            case "-" | "minus" | "-1" | "reverse":
-                return Strand.REVERSE
-            case _:
-                return Strand.UNSTRANDED
-
     @classmethod
     def _parse_sequence_annotations(cls, seq_ann: Any) -> Features:
         if not isinstance(seq_ann, Mapping):
@@ -485,8 +443,8 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
             strand: Strand,
             pairs: list[tuple[bytes, bytes]],
         ) -> None:
-            s_val = cls._as_int(raw_start, 0)
-            e_val = cls._as_int(raw_end, 0)
+            s_val = Client.clean_int(raw_start, 0)
+            e_val = Client.clean_int(raw_end, 0)
             if s_val <= 0 or e_val <= 0:
                 return
             lo, hi = (s_val, e_val) if s_val <= e_val else (e_val, s_val)
@@ -508,37 +466,37 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
                 FeatureKey.CDS,
                 amr.get("input_gene_start"),
                 amr.get("input_gene_stop"),
-                cls._parse_strand(amr.get("strand_orientation")),
+                Strand.parse(amr.get("strand_orientation")),
                 [
-                    (b"source", cls._as_bytes(amr.get("analysis_software_name") or b"amrfinderplus")),
-                    (b"gene", cls._as_bytes(amr.get("gene_symbol"))),
-                    (b"product", cls._as_bytes(amr.get("gene_name"))),
-                    (b"drug_class", cls._as_bytes(amr.get("drug_class"))),
-                    (b"antimicrobial_agent", cls._as_bytes(amr.get("antimicrobial_agent"))),
-                    (b"identity", cls._as_bytes(amr.get("sequence_identity"))),
-                    (b"coverage", cls._as_bytes(amr.get("coverage_percentage"))),
+                    (b"source", Client.clean_bytes(amr.get("analysis_software_name") or b"amrfinderplus")),
+                    (b"gene", Client.clean_bytes(amr.get("gene_symbol"))),
+                    (b"product", Client.clean_bytes(amr.get("gene_name"))),
+                    (b"drug_class", Client.clean_bytes(amr.get("drug_class"))),
+                    (b"antimicrobial_agent", Client.clean_bytes(amr.get("antimicrobial_agent"))),
+                    (b"identity", Client.clean_bytes(amr.get("sequence_identity"))),
+                    (b"coverage", Client.clean_bytes(amr.get("coverage_percentage"))),
                 ],
             )
 
         for mob in seq_ann.get("MOB_details") or ():
             if not isinstance(mob, Mapping):
                 continue
-            biomarker = cls._as_bytes(mob.get("biomarker"))
+            biomarker = Client.clean_bytes(mob.get("biomarker"))
             fkey = FeatureKey.REGULATORY if biomarker.lower() == b"orit" else FeatureKey.MOBILE_ELEMENT
             _append_feat(
                 fkey,
                 mob.get("sstart"),
                 mob.get("send"),
-                cls._parse_strand(mob.get("sstrand")),
+                Strand.parse(mob.get("sstrand")),
                 [
                     (b"source", b"mob_suite"),
                     (b"biomarker", biomarker),
-                    (b"element", cls._as_bytes(mob.get("element"))),
-                    (b"mob_suite_id", cls._as_bytes(mob.get("MOB_suite_ID"))),
-                    (b"identity", cls._as_bytes(mob.get("pident"))),
-                    (b"coverage", cls._as_bytes(mob.get("qcovhsp"))),
-                    (b"evalue", cls._as_bytes(mob.get("evalue"))),
-                    (b"bitscore", cls._as_bytes(mob.get("bitscore"))),
+                    (b"element", Client.clean_bytes(mob.get("element"))),
+                    (b"mob_suite_id", Client.clean_bytes(mob.get("MOB_suite_ID"))),
+                    (b"identity", Client.clean_bytes(mob.get("pident"))),
+                    (b"coverage", Client.clean_bytes(mob.get("qcovhsp"))),
+                    (b"evalue", Client.clean_bytes(mob.get("evalue"))),
+                    (b"bitscore", Client.clean_bytes(mob.get("bitscore"))),
                 ],
             )
 
@@ -549,12 +507,12 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
                 FeatureKey.BIOSYNTHETIC_GENE_CLUSTER,
                 bgc.get("start"),
                 bgc.get("end"),
-                cls._parse_strand(bgc.get("strand")),
+                Strand.parse(bgc.get("strand")),
                 [
                     (b"source", b"antismash"),
-                    (b"bgc_type", cls._as_bytes(bgc.get("bgc_type"))),
-                    (b"completeness", cls._as_bytes(bgc.get("completeness"))),
-                    (b"gene_count", cls._as_bytes(bgc.get("gene_count"))),
+                    (b"bgc_type", Client.clean_bytes(bgc.get("bgc_type"))),
+                    (b"completeness", Client.clean_bytes(bgc.get("completeness"))),
+                    (b"gene_count", Client.clean_bytes(bgc.get("gene_count"))),
                 ],
             )
 
@@ -610,44 +568,44 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
                 is_flat = True
                 feats = Features.empty()
 
-            acc = cls._as_bytes(nuc.get("NUCCORE_ACC"))
+            acc = Client.clean_bytes(nuc.get("NUCCORE_ACC"))
             if not acc:
                 continue
             f = cls._field
             rows.append(
                 (
                     acc,
-                    cls._as_bytes(nuc.get("NUCCORE_Description")),
-                    cls._as_int(nuc.get("Length")),
-                    cls._as_float(nuc.get("NUCCORE_GC")),
+                    Client.clean_bytes(nuc.get("NUCCORE_Description")),
+                    Client.clean_int(nuc.get("Length")),
+                    Client.clean_float(nuc.get("NUCCORE_GC")),
                     str(nuc.get("NUCCORE_Topology") or "").strip().lower() == "circular",
-                    cls._as_bytes(nuc.get("NUCCORE_Completeness")),
+                    Client.clean_bytes(nuc.get("NUCCORE_Completeness")),
                     int(PlsdbSource.from_str(nuc.get("NUCCORE_Source"))),
-                    cls._as_bytes(nuc.get("NUCCORE_CreateDate")),
-                    cls._as_bytes(f(bio, "BIOSAMPLE", "BIOSAMPLE_ACC", is_flat=is_flat)),
-                    cls._as_bytes(f(asm, "ASSEMBLY", "ASSEMBLY_ACC", is_flat=is_flat)),
-                    cls._as_int(f(tax, "TAXONOMY", "TAXONOMY_UID", is_flat=is_flat)),
-                    cls._as_bytes(f(tax, "TAXONOMY", "TAXONOMY_taxon_name", is_flat=is_flat)),
+                    Client.clean_bytes(nuc.get("NUCCORE_CreateDate")),
+                    Client.clean_bytes(f(bio, "BIOSAMPLE", "BIOSAMPLE_ACC", is_flat=is_flat)),
+                    Client.clean_bytes(f(asm, "ASSEMBLY", "ASSEMBLY_ACC", is_flat=is_flat)),
+                    Client.clean_int(f(tax, "TAXONOMY", "TAXONOMY_UID", is_flat=is_flat)),
+                    Client.clean_bytes(f(tax, "TAXONOMY", "TAXONOMY_taxon_name", is_flat=is_flat)),
                     int(TaxonomicRank.from_str(f(tax, "TAXONOMY", "TAXONOMY_taxon_rank", is_flat=is_flat))),
-                    cls._as_bytes(f(bio, "BIOSAMPLE", "LOCATION_name", is_flat=is_flat)),
-                    cls._as_float(f(bio, "BIOSAMPLE", "LOCATION_lat", is_flat=is_flat)),
-                    cls._as_float(f(bio, "BIOSAMPLE", "LOCATION_lng", is_flat=is_flat)),
-                    cls._as_bytes(f(bio, "BIOSAMPLE", "ECOSYSTEM_tags", is_flat=is_flat)),
-                    cls._as_bytes(
+                    Client.clean_bytes(f(bio, "BIOSAMPLE", "LOCATION_name", is_flat=is_flat)),
+                    Client.clean_float(f(bio, "BIOSAMPLE", "LOCATION_lat", is_flat=is_flat)),
+                    Client.clean_float(f(bio, "BIOSAMPLE", "LOCATION_lng", is_flat=is_flat)),
+                    Client.clean_bytes(f(bio, "BIOSAMPLE", "ECOSYSTEM_tags", is_flat=is_flat)),
+                    Client.clean_bytes(
                         f(bio, "BIOSAMPLE", "DISEASE_ontid_name", is_flat=is_flat)
                         or f(bio, "BIOSAMPLE", "DISEASE_ontid", is_flat=is_flat)
                     ),
-                    cls._as_bytes(f(typ, "MOB", "rep_type", is_flat=is_flat)),
-                    cls._as_bytes(f(typ, "MOB", "relaxase_type", is_flat=is_flat)),
-                    cls._as_bytes(f(typ, "MOB", "mpf_type", is_flat=is_flat)),
-                    cls._as_bytes(f(typ, "MOB", "orit_type", is_flat=is_flat)),
+                    Client.clean_bytes(f(typ, "MOB", "rep_type", is_flat=is_flat)),
+                    Client.clean_bytes(f(typ, "MOB", "relaxase_type", is_flat=is_flat)),
+                    Client.clean_bytes(f(typ, "MOB", "mpf_type", is_flat=is_flat)),
+                    Client.clean_bytes(f(typ, "MOB", "orit_type", is_flat=is_flat)),
                     int(PlsdbMobility.from_str(f(typ, "MOB", "predicted_mobility", is_flat=is_flat))),
-                    cls._as_bytes(f(typ, "MOB", "primary_cluster_id", is_flat=is_flat)),
-                    cls._as_bytes(f(typ, "MOB", "secondary_cluster_id", is_flat=is_flat)),
-                    cls._as_bytes(f(typ, "MOB", "PMLST_scheme", is_flat=is_flat)),
-                    cls._as_bytes(f(typ, "MOB", "PMLST_alleles", is_flat=is_flat)),
-                    cls._as_bytes(nuc.get("AMR_genes")),
-                    cls._as_bytes(nuc.get("BGC_types")),
+                    Client.clean_bytes(f(typ, "MOB", "primary_cluster_id", is_flat=is_flat)),
+                    Client.clean_bytes(f(typ, "MOB", "secondary_cluster_id", is_flat=is_flat)),
+                    Client.clean_bytes(f(typ, "MOB", "PMLST_scheme", is_flat=is_flat)),
+                    Client.clean_bytes(f(typ, "MOB", "PMLST_alleles", is_flat=is_flat)),
+                    Client.clean_bytes(nuc.get("AMR_genes")),
+                    Client.clean_bytes(nuc.get("BGC_types")),
                 )
             )
             feat_batches.append(feats)
@@ -827,8 +785,8 @@ class PlsdbHits(Batch[PlsdbHit]):
 
     @staticmethod
     def _parse_blast_interval(raw_start: Any, raw_end: Any) -> tuple[int, int, int]:
-        s = PlsdbPlasmids._as_int(raw_start, 0)
-        e = PlsdbPlasmids._as_int(raw_end, 0)
+        s = Client.clean_int(raw_start, 0)
+        e = Client.clean_int(raw_end, 0)
         if s <= 0 or e <= 0:
             return 0, 0, int(Strand.UNSTRANDED)
         if s <= e:
@@ -865,11 +823,11 @@ class PlsdbHits(Batch[PlsdbHit]):
             if search_type is None and params_obj.get("search_type")
             else (PlsdbSearchType.MASH_SCREEN if search_type is None else search_type)
         )
-        sketch_sz = PlsdbPlasmids._as_int(inner.get("sketch_size"), 0)
+        sketch_sz = Client.clean_int(inner.get("sketch_size"), 0)
 
         meta_by_acc: dict[bytes, Mapping[str, Any]] = {}
         for row in inner.get("table_result") or ():
-            if isinstance(row, Mapping) and (acc_b := PlsdbPlasmids._as_bytes(row.get("NUCCORE_ACC"))):
+            if isinstance(row, Mapping) and (acc_b := Client.clean_bytes(row.get("NUCCORE_ACC"))):
                 meta_by_acc[acc_b] = row
 
         raw_hits = inner.get("result")
@@ -886,14 +844,14 @@ class PlsdbHits(Batch[PlsdbHit]):
         for hit in raw_hits:
             if not isinstance(hit, Mapping):
                 continue
-            acc_b = PlsdbPlasmids._as_bytes(hit.get("NUCCORE_ACC") or hit.get("ACC_NUCCORE"))
+            acc_b = Client.clean_bytes(hit.get("NUCCORE_ACC") or hit.get("ACC_NUCCORE"))
             if not acc_b:
                 continue
-            qid_b = PlsdbPlasmids._as_bytes(hit.get("qseqid") or hit.get("query"))
+            qid_b = Client.clean_bytes(hit.get("qseqid") or hit.get("query"))
             if is_blast:
-                pident = PlsdbPlasmids._as_float(hit.get("pident"))
-                qcov = PlsdbPlasmids._as_float(hit.get("qcov") if hit.get("qcov") is not None else hit.get("qcovs"))
-                qcovhsp = PlsdbPlasmids._as_float(hit.get("qcovhsp"))
+                pident = Client.clean_float(hit.get("pident"))
+                qcov = Client.clean_float(hit.get("qcov") if hit.get("qcov") is not None else hit.get("qcovs"))
+                qcovhsp = Client.clean_float(hit.get("qcovhsp"))
                 q_iv = cls._parse_blast_interval(hit.get("qstart"), hit.get("qend"))
                 t_iv = cls._parse_blast_interval(hit.get("sstart"), hit.get("send"))
                 metrics = (
@@ -901,8 +859,8 @@ class PlsdbHits(Batch[PlsdbHit]):
                     nan,
                     qcov / 100.0 if not math.isnan(qcov) else nan,
                     qcovhsp / 100.0 if not math.isnan(qcovhsp) else nan,
-                    PlsdbPlasmids._as_float(hit.get("evalue")),
-                    PlsdbPlasmids._as_float(hit.get("bitscore")),
+                    Client.clean_float(hit.get("evalue")),
+                    Client.clean_float(hit.get("bitscore")),
                     0,
                     0,
                     0,
@@ -910,15 +868,15 @@ class PlsdbHits(Batch[PlsdbHit]):
             else:
                 q_iv = t_iv = (0, 0, unstranded)
                 metrics = (
-                    PlsdbPlasmids._as_float(hit.get("identity")),
-                    PlsdbPlasmids._as_float(hit.get("distance")),
+                    Client.clean_float(hit.get("identity")),
+                    Client.clean_float(hit.get("distance")),
                     nan,
                     nan,
-                    PlsdbPlasmids._as_float(hit.get("pvalue")),
+                    Client.clean_float(hit.get("pvalue")),
                     nan,
-                    PlsdbPlasmids._as_int(hit.get("shared_hashes")),
+                    Client.clean_int(hit.get("shared_hashes")),
                     sketch_sz,
-                    PlsdbPlasmids._as_int(hit.get("median_multiplicity")),
+                    Client.clean_int(hit.get("median_multiplicity")),
                 )
             rows.append((n_type, qid_b, acc_b, *metrics, *q_iv, *t_iv))
             meta_rows.append(meta_by_acc.get(acc_b, {"NUCCORE_ACC": acc_b.decode("ascii", errors="ignore")}))
@@ -970,6 +928,11 @@ class PlsdbClient(Client):
     """
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://ccb-microbe.cs.uni-saarland.de/plsdb2025/api"
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-plsdb-client/0.1"
+    DEFAULT_TIMEOUT: ClassVar[float] = 60.0
+    DEFAULT_MAX_CONCURRENCY: ClassVar[int] = 4
+    DEFAULT_POLITE_DELAY: ClassVar[float] = 0.1
+    DEFAULT_HEADERS: ClassVar[dict[str, str]] = {"Accept": "application/json"}
     _RUNNING_LABELS: ClassVar[frozenset[str]] = frozenset({"started", "running", "queued", "pending"})
     _TAXON_RANK_PARAM: ClassVar[dict[TaxonomicRank, str]] = {
         TaxonomicRank.DOMAIN: "TAXONOMY_superkingdom",
@@ -982,26 +945,8 @@ class PlsdbClient(Client):
         TaxonomicRank.STRAIN: "TAXONOMY_strain",
     }
 
-    def __init__(
-        self,
-        *,
-        base_url: str | bytes = DEFAULT_BASE_URL,
-        timeout: float = 60.0,
-        max_concurrency: int = 4,
-        polite_delay: float = 0.1,
-        max_retries: int = 3,
-        recorder: Any | None = None,
-    ) -> None:
-        super().__init__(
-            base_url=base_url,
-            user_agent="baclib-plsdb-client/0.1",
-            timeout=timeout,
-            max_concurrency=max_concurrency,
-            polite_delay=polite_delay,
-            max_retries=max_retries,
-            recorder=recorder,
-            headers={"Accept": "application/json"},
-        )
+    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+        super().__init__(base_url=base_url, **kwargs)
 
     @classmethod
     def _join_csv(cls, value: str | bytes | Sequence[str | bytes] | None) -> str:
@@ -1045,11 +990,7 @@ class PlsdbClient(Client):
         return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
     @staticmethod
-    def _wait_poll(
-        prog: ProgressReporter, detail: str, job_id: str, poll_interval: float, max_wait: float, deadline: float
-    ) -> None:
-        if prog.is_active:
-            prog.report(0.0, detail=detail)
+    def _wait_poll(job_id: str, poll_interval: float, max_wait: float, deadline: float) -> None:
         if time.monotonic() >= deadline:
             raise TimeoutError(f"PLSDB job {job_id} timed out after {max_wait:.1f}s.")
         time.sleep(min(max(0.0, float(poll_interval)), max(0.0, deadline - time.monotonic())))
@@ -1186,7 +1127,7 @@ class PlsdbClient(Client):
                 raise
             if not isinstance(data, Mapping) or not isinstance(raw_accs := data.get("NUCCORE_ACC"), list):
                 return []
-            return [b for x in raw_accs if (b := PlsdbPlasmids._as_bytes(x))]
+            return [b for x in raw_accs if (b := Client.clean_bytes(x))]
 
         acc_lists: list[list[bytes]] = self.map_concurrent(_fetch_filter, calls)
         if not acc_lists or any(not lst for lst in acc_lists):
@@ -1224,22 +1165,19 @@ class PlsdbClient(Client):
         if not acc_list:
             return PlsdbPlasmids.empty()
 
-        def _fetch_one(acc: str) -> tuple[str, Mapping[str, Any] | None]:
+        def _fetch_one(acc: str) -> Mapping[str, Any] | None:
             try:
                 data = self.get_json("summary", params={"NUCCORE_ACC": acc}, allow_404=True)
             except HTTPError as exc:
                 if exc.code == 401:
-                    return acc, None
+                    return None
                 raise
             if isinstance(data, Mapping) and isinstance(data.get("Metadata_annotations"), Mapping):
-                return acc, data
-            return acc, None
+                return data
+            return None
 
-        fetched: list[tuple[str, Mapping[str, Any] | None]] = self.map_concurrent(_fetch_one, acc_list)
-        missing = [acc for acc, rec in fetched if rec is None]
-        if missing and not allow_missing:
-            raise KeyError(f"PLSDB accession(s) not found or ambiguous: {', '.join(missing)}")
-        return PlsdbPlasmids.from_raw_dicts(rec for _, rec in fetched if rec is not None)
+        valid = self._fetch_optional_items(acc_list, _fetch_one, label="PLSDB", allow_missing=allow_missing)
+        return PlsdbPlasmids.from_raw_dicts(rec for _, rec in valid)
 
     # 3. FASTA Downloads (POST/GET /fasta) -----------------------------------------------------------------------------
     def fetch_seqs(
@@ -1275,7 +1213,6 @@ class PlsdbClient(Client):
         if not pending:
             return Seqs.empty()
 
-        prog = ProgressReporter.current()
         while pending:
             body, ctype = self._encode_multipart({"fastas": ";".join(pending) + ";"})
             submitted = self.post_json("fasta", content=body, headers={"Content-Type": ctype})
@@ -1295,14 +1232,11 @@ class PlsdbClient(Client):
                     status = json.loads(raw)
                     label = str(status.get("label") or "").strip().lower()
                     if label in self._RUNNING_LABELS:
-                        self._wait_poll(
-                            prog, f"PLSDB FASTA job {job_id}: {label}", job_id, poll_interval, max_wait, deadline
-                        )
+                        self._wait_poll(job_id, poll_interval, max_wait, deadline)
                         continue
                     if isinstance(nf := status.get("notfound"), list) and nf:
                         missing_list = [str(x) for x in nf]
-                        if not allow_missing:
-                            raise KeyError(f"PLSDB accession(s) not found: {', '.join(missing_list)}")
+                        self._check_missing(missing_list, label="PLSDB", allow_missing=allow_missing)
                         missing_set = set(missing_list)
                         remaining = [a for a in pending if a not in missing_set]
                         if len(remaining) == len(pending) or not remaining:
@@ -1449,7 +1383,6 @@ class PlsdbClient(Client):
         if not (job_id := str(submitted.get("job_id") or "")):
             raise RuntimeError(f"PLSDB sequence search submission failed ({label!r}): {submitted!r}")
 
-        prog = ProgressReporter.current()
         deadline = time.monotonic() + max(0.0, float(max_wait))
         while True:
             polled = self.get_json("sequence", params={"job_id": job_id})
@@ -1459,14 +1392,7 @@ class PlsdbClient(Client):
             if p_label == "finished":
                 return PlsdbHits.from_search_response(polled, search_type=mode)
             if p_label in self._RUNNING_LABELS:
-                self._wait_poll(
-                    prog,
-                    f"PLSDB {mode.to_api_str()} job {job_id}: {p_label}",
-                    job_id,
-                    poll_interval,
-                    max_wait,
-                    deadline,
-                )
+                self._wait_poll(job_id, poll_interval, max_wait, deadline)
                 continue
             err_msg = polled.get("error") or polled.get("msg") or polled
             raise RuntimeError(f"PLSDB sequence job {job_id} failed ({p_label!r}): {err_msg!r}")

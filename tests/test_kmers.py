@@ -25,8 +25,8 @@ def _make_quartet_cohort() -> tuple[Seqs, Reads]:
         arr[idx] = bases[(np.searchsorted(bases, arr[idx]) + rng.integers(1, 4, size=len(idx))) & 3]
         return arr.tobytes()
 
-    a1 = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, rng=101)[0].seq.tobytes()
-    b1 = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, rng=202)[0].seq.tobytes()
+    a1 = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, seed=101)[0].seq.tobytes()
+    b1 = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, seed=202)[0].seq.tobytes()
     names = [b"A1", b"A2", b"B1", b"B2"]
     seqs = [a1, mutate(a1, 0.015), b1, mutate(b1, 0.015)]
     runs: list[Reads] = []
@@ -49,7 +49,7 @@ def _make_quartet_cohort() -> tuple[Seqs, Reads]:
 
 
 def test_simd_minimizers_canonical_strand_invariance() -> None:
-    dna = Seqs.random(Alphabet.DNA, n_seqs=4, length=5000, rng=7)
+    dna = Seqs.random(Alphabet.DNA, n_seqs=4, length=5000, seed=7)
     dna_rc = dna.reverse_complement()
 
     for k, w in ((15, 5), (15, 10), (15, 11), (13, 15)):
@@ -68,7 +68,7 @@ def test_simd_minimizers_canonical_strand_invariance() -> None:
 
 
 def test_syncmers_canonical_rc_symmetry_and_randstrobes() -> None:
-    dna = Seqs.random(Alphabet.DNA, n_seqs=4, length=5000, rng=19)
+    dna = Seqs.random(Alphabet.DNA, n_seqs=4, length=5000, seed=19)
     sync = SyncmerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=15, s=5)(dna)
     assert sync.total_elements > 0
     assert all(bool(np.all(np.diff(sync[i].positions) > 0)) for i in range(len(dna)))
@@ -80,8 +80,8 @@ def test_syncmers_canonical_rc_symmetry_and_randstrobes() -> None:
     seqs = Seqs.from_parts(
         [b"s1", b"s2"],
         [
-            b"ACGTACGTAAAACCCCGGGGTTTT" + bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=11)[0].seq),
-            bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=450, rng=29)[0].seq),
+            b"ACGTACGTAAAACCCCGGGGTTTT" + bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=11)[0].seq),
+            bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=450, seed=29)[0].seq),
         ],
     )
     rc_seqs = seqs.reverse_complement()
@@ -97,35 +97,36 @@ def test_syncmers_canonical_rc_symmetry_and_randstrobes() -> None:
 
 
 def test_protein_aahash_and_large_k_fallback() -> None:
-    prots = Seqs.random(Alphabet.AMINO, n_seqs=5, length=250, rng=23)
+    prots = Seqs.random(Alphabet.AMINO, n_seqs=5, length=250, seed=23)
     assert MinimizerSeeder(alphabet=Alphabet.AMINO, hasher=AAHash, k=7, w=5, canonical=False)(prots).total_elements > 0
-    dna = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, rng=31)
+    dna = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, seed=31)
     assert MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=41, w=7, canonical=True)(dna).total_elements > 0
 
 
 def test_minhash_and_fracminhash_similarity_metrics() -> None:
-    base = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, rng=101)[0].seq.tobytes()
+    base = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, seed=101)[0].seq.tobytes()
     mut = bytearray(base)
     for pos in range(50, 3950, 100):
         mut[pos] = ord("A") if mut[pos] != ord("A") else ord("C")
-    other = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, rng=202)[0].seq.tobytes()
+    other = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, seed=202)[0].seq.tobytes()
     seqs = Seqs.from_parts([b"s0", b"s1", b"s2"], [base, bytes(mut), other])
 
     jac = MinHashSketcher(k=15, num_hashes=256)(seqs).jaccard()
     assert np.isclose(jac[0, 0], 1.0) and jac[0, 1] > 0.45 and jac[0, 2] < 0.05
+    assert len(MinHashSketcher(k=15, num_hashes=256, group_by="batch")(seqs)) == 1
 
     fmh = FracMinHashSketcher(k=15, scaled=5)(seqs)
     assert fmh.ani(k=15)[0, 1] > 0.96 and fmh.mash_distance(k=15)[0, 1] < 0.04
 
-    u, v, sims = fmh.filter_pairs(min_shared=5, metric="jaccard", min_containment=0.2, upper_triangle=True)
+    u, v, sims = fmh.filter_pairs(min_shared=5, metric="jaccard", min_similarity=0.2, upper_triangle=True)
     assert list(zip(u.tolist(), v.tolist(), strict=True)) == [(0, 1)] and float(sims[0]) > 0.2
 
     # Directional-value containment ordering: min_containment <= max_containment on unequal-length sketches
     sub = FracMinHashSketcher(k=15, scaled=5)(Seqs.from_parts([b"full", b"half"], [base, base[:2000]]))
-    _, _, c_min = sub.filter_pairs(min_shared=1, metric="min_containment", min_containment=0.0, upper_triangle=True)
-    _, _, c_max = sub.filter_pairs(min_shared=1, metric="max_containment", min_containment=0.0, upper_triangle=True)
+    _, _, c_min = sub.filter_pairs(min_shared=1, metric="min_containment", min_similarity=0.0, upper_triangle=True)
+    _, _, c_max = sub.filter_pairs(min_shared=1, metric="max_containment", min_similarity=0.0, upper_triangle=True)
     assert float(c_min[0]) < 0.7 and float(c_max[0]) > 0.95
-    for bad in ("JACCARD", "containment", 1):
+    for bad in ("JACCARD", "containment", "mash_distance", 1):
         bad_metric: Any = bad
         with pytest.raises(ValueError):
             sub.filter_pairs(metric=bad_metric)
@@ -142,7 +143,7 @@ def test_seeded_rolling_hashers_and_sketchers() -> None:
     assert aa2.seed_lut[ord("K")] == aa2.seed_lut[ord("R")] != 0
     assert aa2.seed_lut[ord("D")] != AAHash.LEVEL2.seed_lut[ord("D")] and aa2.seed_lut[ord("X")] == 0
 
-    seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=2000, rng=3)
+    seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=2000, seed=3)
     for hasher in (SplitMix64, NtHash2, NtHash2.DNA):
         s0 = MinHashSketcher(hasher=hasher, k=15, num_hashes=100, seed=0)(seqs)
         s1 = MinHashSketcher(hasher=hasher, k=15, num_hashes=100, seed=11)(seqs)
@@ -177,7 +178,7 @@ def test_abundance_valley_quality_and_grouped_reads() -> None:
     assert len(MinHashSketcher(k=11, num_hashes=20, min_base_qual=20)(q_reads)[0]) == 0
 
     # 1x assembly with a 7-copy repeat operon must fall back safely to min_count=1
-    repeat = Seqs.random(Alphabet.DNA, n_seqs=1, length=200, rng=9)[0].seq.tobytes()
+    repeat = Seqs.random(Alphabet.DNA, n_seqs=1, length=200, seed=9)[0].seq.tobytes()
     asm = Seqs.from_parts([b"asm"], [refs[0].seq.tobytes() + (repeat * 7)])
     assert MinHashSketcher(k=15, num_hashes=200, min_count="auto")(asm) == MinHashSketcher(
         k=15, num_hashes=200, min_count=1
@@ -195,15 +196,16 @@ def test_abundance_valley_quality_and_grouped_reads() -> None:
 
 
 def test_seeded_and_rna_seeders_rc_edge_cases_sketch_distancer_and_profile_seeder() -> None:
-    dna = Seqs.random(Alphabet.DNA, n_seqs=2, length=600, rng=41)
+    dna = Seqs.random(Alphabet.DNA, n_seqs=2, length=600, seed=41)
     dna_rc = dna.reverse_complement()
     rna = Seqs.from_parts(dna.ids, [bytes(s.seq).replace(b"T", b"U") for s in dna])
     rna_rc = rna.reverse_complement(Alphabet.RNA)
 
-    # Non-default NtHash2(seed=13) bypasses default DNA SIMD shortcut for both MinimizerSeeder and SyncmerSeeder
+    # Non-default NtHash2(seed=13) and SeederBase.seed=13 bypass default DNA SIMD shortcut
     min_def = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2.DNA, k=15, w=5, canonical=True)(dna)
     min_s13_sd = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2(seed=13), k=15, w=5, canonical=True)
     min_s13, min_s13_rc = min_s13_sd(dna), min_s13_sd(dna_rc)
+    assert MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=15, w=5, canonical=True, seed=13)(dna) == min_s13
     assert min_s13.total_elements > 0 and not np.array_equal(min_s13.hashes, min_def.hashes)
     assert not np.array_equal(min_s13[0].positions, min_def[0].positions)
     np.testing.assert_array_equal(min_s13[0].hashes, min_s13_rc[0].hashes[::-1])
@@ -260,8 +262,8 @@ def test_seeded_and_rna_seeders_rc_edge_cases_sketch_distancer_and_profile_seede
     assert not np.array_equal(ms_comb[0].hashes, ms_dna(dna)[0].hashes)
 
     # SketchDistancer(metric="asymmetric_containment", max_distance=...) matches unfiltered results
-    base = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, rng=901)[0].seq.tobytes()
-    other = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, rng=902)[0].seq.tobytes()
+    base = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, seed=901)[0].seq.tobytes()
+    other = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, seed=902)[0].seq.tobytes()
     asym_sk = FracMinHashSketcher(k=15, scaled=5)(
         Seqs.from_parts([b"full", b"half", b"three_q", b"other"], [base, base[:2000], base[:3000], other])
     )
@@ -269,7 +271,7 @@ def test_seeded_and_rna_seeders_rc_edge_cases_sketch_distancer_and_profile_seede
     cap = 0.35
     d_filt = SketchDistancer(metric="asymmetric_containment", k=15, max_distance=cap)(asym_sk)
     d_filt_dense = d_filt.to_dense(0)
-    assert d_filt[0].nnz > 0
+    assert d_filt[0].n_nodes == 4 and d_filt[0].nnz > 0
     for i in range(4):
         for j in range(4):
             if i == j:

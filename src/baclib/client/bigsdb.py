@@ -246,14 +246,6 @@ class BigsdbSchemes(Batch[BigsdbScheme]):
     profile_counts: Types.Int32Array
     has_primary_key: Types.BoolArray
 
-    @staticmethod
-    def _parse_int(val: Any, default: int = 0) -> int:
-        if val is None or isinstance(val, bool):
-            return default
-        if isinstance(val, int):
-            return val
-        return int(s) if (s := str(val).strip()).lstrip("-").isdigit() else default
-
     @classmethod
     def from_raw_dicts(cls, items: Iterable[Mapping[str, Any]]) -> Self:
         """Pack [BIGSdb](https://bigsdb.readthedocs.io/) scheme JSON mappings into `BigsdbSchemes`.
@@ -273,7 +265,7 @@ class BigsdbSchemes(Batch[BigsdbScheme]):
         for item in items:
             if not isinstance(item, Mapping):
                 continue
-            sid = cls._parse_int(item.get("id") if item.get("id") is not None else item.get("scheme_id"), -1)
+            sid = Client.clean_int(item.get("id") if item.get("id") is not None else item.get("scheme_id"), -1)
             if (
                 sid < 0
                 and (tail := BigsdbDatabases._trailing_uri_token(item.get("scheme") or item.get("href"))).isdigit()
@@ -284,7 +276,7 @@ class BigsdbSchemes(Batch[BigsdbScheme]):
 
             desc_b = Client.clean_bytes(item.get("description") or item.get("name"))
             if (lc_raw := item.get("locus_count")) is not None:
-                lcnt = max(0, cls._parse_int(lc_raw, 0))
+                lcnt = max(0, Client.clean_int(lc_raw, 0))
             else:
                 lcnt = len(loci_val) if isinstance(loci_val := item.get("loci"), list) else 0
 
@@ -302,7 +294,7 @@ class BigsdbSchemes(Batch[BigsdbScheme]):
             sid_list.append(sid)
             desc_list.append(desc_b)
             lcnt_list.append(lcnt)
-            pcnt_list.append(max(0, cls._parse_int(pc_raw, 0)))
+            pcnt_list.append(max(0, Client.clean_int(pc_raw, 0)))
             pk_list.append(has_pk)
 
         if not sid_list:
@@ -409,8 +401,8 @@ class BigsdbLoci(Batch[BigsdbLocus], KeyedBase):
                 (
                     loc_id,
                     Client.clean_bytes(item.get("data_type")) or b"DNA",
-                    max(0, BigsdbSchemes._parse_int(ac_raw, 0)),
-                    max(0, BigsdbSchemes._parse_int(item.get("length"), 0)),
+                    max(0, Client.clean_int(ac_raw, 0)),
+                    max(0, Client.clean_int(item.get("length"), 0)),
                     bool(item.get("length_varies")),
                 )
             )
@@ -739,7 +731,7 @@ class BigsdbIsolates(Batch[BigsdbIsolate]):
                 if prov.get("id") is not None
                 else (item.get("id") if item.get("id") is not None else item.get("isolate_id"))
             )
-            iso_id = BigsdbSchemes._parse_int(raw_id, -1)
+            iso_id = Client.clean_int(raw_id, -1)
             if (
                 iso_id < 0
                 and (tok := BigsdbDatabases._trailing_uri_token(item.get("isolate") or item.get("href"))).isdigit()
@@ -764,7 +756,7 @@ class BigsdbIsolates(Batch[BigsdbIsolate]):
                 or item.get("provenance_code")
             )
             ct = Client.clean_bytes(prov.get("country") or item.get("country"))
-            yr = max(0, BigsdbSchemes._parse_int(prov.get("year") or item.get("year"), 0))
+            yr = max(0, Client.clean_int(prov.get("year") or item.get("year"), 0))
             rows.append(
                 (
                     iso_id,
@@ -772,8 +764,8 @@ class BigsdbIsolates(Batch[BigsdbIsolate]):
                     pc,
                     ct,
                     yr,
-                    max(0, BigsdbSchemes._parse_int(ccnt_raw, 0)),
-                    max(0, BigsdbSchemes._parse_int(tlen_raw, 0)),
+                    max(0, Client.clean_int(ccnt_raw, 0)),
+                    max(0, Client.clean_int(tlen_raw, 0)),
                 )
             )
         if not rows:
@@ -870,16 +862,6 @@ class AlleleHits(Batch[AlleleHit], LocusBase):
     contigs: Types.BytesArray
     intervals: Intervals
 
-    @staticmethod
-    def _parse_strand(raw_orient: Any) -> Strand:
-        match str(raw_orient or "").strip().lower():
-            case "forward" | "fwd" | "+" | "1" | "sense":
-                return Strand.FORWARD
-            case "reverse" | "rev" | "-" | "-1" | "antisense":
-                return Strand.REVERSE
-            case _:
-                return Strand.UNSTRANDED
-
     @classmethod
     def _parse_single_hit(
         cls, hit: Any, *, default_locus: bytes, default_identity: float
@@ -899,24 +881,21 @@ class AlleleHits(Batch[AlleleHit], LocusBase):
         if not loc_b or not aid_b:
             return None
 
-        try:
-            ident = float(hit["identity"]) if hit.get("identity") is not None else float(default_identity)
-        except ValueError, TypeError:
-            ident = float(default_identity)
+        ident = Client.clean_float(hit.get("identity"), float(default_identity))
 
         aln_raw = (
             hit.get("alignment")
             if hit.get("alignment") is not None
             else (hit.get("alignment_length") if hit.get("alignment_length") is not None else hit.get("length"))
         )
-        aln_len = max(0, BigsdbSchemes._parse_int(aln_raw, 0))
+        aln_len = max(0, Client.clean_int(aln_raw, 0))
         contig_b = Client.clean_bytes(hit.get("contig"))
-        strand = cls._parse_strand(hit.get("orientation") or hit.get("strand"))
+        strand = Strand.parse(hit.get("orientation") or hit.get("strand"))
 
         raw_s = hit.get("start") if hit.get("start") is not None else hit.get("query_start")
         raw_e = hit.get("end") if hit.get("end") is not None else hit.get("query_end")
         if raw_s is not None and raw_e is not None:
-            s_i, e_i = BigsdbSchemes._parse_int(raw_s, 0), BigsdbSchemes._parse_int(raw_e, 0)
+            s_i, e_i = Client.clean_int(raw_s, 0), Client.clean_int(raw_e, 0)
             if s_i > e_i and strand is Strand.UNSTRANDED:
                 strand = Strand.REVERSE
             lo, hi = min(s_i, e_i), max(s_i, e_i)
@@ -1023,27 +1002,13 @@ class BIGSdbClient(Client):
     PUBMLST_URL: ClassVar[str] = "https://rest.pubmlst.org"
     PASTEUR_URL: ClassVar[str] = "https://bigsdb.pasteur.fr/api"
     DEFAULT_BASE_URL: ClassVar[str] = PUBMLST_URL
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-bigsdb-client/0.1"
+    DEFAULT_MAX_CONCURRENCY: ClassVar[int] = 4
+    DEFAULT_POLITE_DELAY: ClassVar[float] = 0.34
+    DEFAULT_HEADERS: ClassVar[dict[str, str]] = {"Accept": "application/json"}
 
-    def __init__(
-        self,
-        base_url: str | bytes = DEFAULT_BASE_URL,
-        *,
-        timeout: float = 30.0,
-        max_concurrency: int = 4,
-        polite_delay: float = 0.34,
-        recorder: Any | None = None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(
-            base_url=base_url,
-            user_agent="baclib-bigsdb-client/0.1",
-            timeout=timeout,
-            max_concurrency=max_concurrency,
-            polite_delay=polite_delay,
-            recorder=recorder,
-            headers={"Accept": "application/json"},
-            **kwargs,
-        )
+    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+        super().__init__(base_url=base_url, **kwargs)
 
     @classmethod
     def pubmlst(cls, **kwargs: Any) -> Self:
@@ -1099,7 +1064,11 @@ class BIGSdbClient(Client):
         self, endpoint: str, *, params: dict[str, str] | None = None, truncate_id: bool = True, uppercase: bool = True
     ) -> FastaReader:
         stream = self.stream_reader("GET", endpoint, params=params, headers={"Accept": "text/plain"}, decompress=True)
-        return FastaReader(stream, truncate_id=truncate_id, uppercase=uppercase)
+        try:
+            return FastaReader(stream, truncate_id=truncate_id, uppercase=uppercase)
+        except BaseException:
+            stream.close()
+            raise
 
     def _fetch_fasta_batch(
         self,
@@ -1114,17 +1083,15 @@ class BIGSdbClient(Client):
         if not items:
             return Seqs.empty()
         hdrs = {"Accept": "text/plain"}
-        blobs = (
-            [self.get_bytes(items[0][1], params=params, headers=hdrs, allow_404=True, decompress=True)]
-            if len(items) == 1
-            else self.map_concurrent(
-                lambda pair: self.get_bytes(pair[1], params=params, headers=hdrs, allow_404=True, decompress=True),
-                items,
-            )
+
+        def _fetch_one(pair: tuple[str, str]) -> bytes | None:
+            raw = self.get_bytes(pair[1], params=params, headers=hdrs, allow_404=True, decompress=True)
+            return raw if raw.strip() else None
+
+        valid = self._fetch_optional_items(
+            items, _fetch_one, label=label, allow_missing=allow_missing, format_key=lambda p: p[0]
         )
-        missing = [tok for (tok, _), raw in zip(items, blobs, strict=True) if not raw.strip()]
-        self._check_missing(missing, label=label, allow_missing=allow_missing)
-        joined = b"\n".join(raw for raw in blobs if raw.strip())
+        joined = b"\n".join(raw for _, raw in valid)
         return FastaReader.parse_bytes(joined, truncate_id=truncate_id, uppercase=uppercase) if joined else Seqs.empty()
 
     # Databases & Schemes ----------------------------------------------------------------------------------------------
@@ -1216,13 +1183,13 @@ class BIGSdbClient(Client):
         if not (clean_loci := self._normalize_tokens(loci)):
             return BigsdbLoci.empty()
         db_q = self._quote_token(database, "database")
-        payloads = self.map_concurrent(
-            lambda loc: self.get_json(f"db/{db_q}/loci/{self._quote_token(loc, 'locus')}", allow_404=True),
-            clean_loci,
-        )
-        missing = [loc for loc, p in zip(clean_loci, payloads, strict=True) if not isinstance(p, Mapping)]
-        self._check_missing(missing, label="BIGSdb locus", allow_missing=allow_missing)
-        return BigsdbLoci.from_raw_items(p for p in payloads if isinstance(p, Mapping))
+
+        def _fetch_one(loc: str) -> Mapping[str, Any] | None:
+            data = self.get_json(f"db/{db_q}/loci/{self._quote_token(loc, 'locus')}", allow_404=True)
+            return data if isinstance(data, Mapping) else None
+
+        valid = self._fetch_optional_items(clean_loci, _fetch_one, label="BIGSdb locus", allow_missing=allow_missing)
+        return BigsdbLoci.from_raw_items(p for _, p in valid)
 
     # Allele FASTA & Profile Matrices ----------------------------------------------------------------------------------
     def stream_locus_alleles(
@@ -1417,10 +1384,13 @@ class BIGSdbClient(Client):
         if not (id_list := self._normalize_int_ids(isolate_ids)):
             return BigsdbIsolates.empty()
         db_q = self._quote_token(database, "database")
-        payloads = self.map_concurrent(lambda iid: self.get_json(f"db/{db_q}/isolates/{iid}", allow_404=True), id_list)
-        missing = [str(iid) for iid, p in zip(id_list, payloads, strict=True) if not isinstance(p, Mapping)]
-        self._check_missing(missing, label="BIGSdb isolate", allow_missing=allow_missing)
-        return BigsdbIsolates.from_raw_items(p for p in payloads if isinstance(p, Mapping))
+
+        def _fetch_one(iid: int) -> Mapping[str, Any] | None:
+            data = self.get_json(f"db/{db_q}/isolates/{iid}", allow_404=True)
+            return data if isinstance(data, Mapping) else None
+
+        valid = self._fetch_optional_items(id_list, _fetch_one, label="BIGSdb isolate", allow_missing=allow_missing)
+        return BigsdbIsolates.from_raw_items(p for _, p in valid)
 
     def stream_isolate_contigs(
         self,

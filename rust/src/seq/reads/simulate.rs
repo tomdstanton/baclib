@@ -1,6 +1,6 @@
 //! Deterministic Rayon-parallel short-read, paired-end, and long-read simulator (`bl_reads_simulate`).
 
-use crate::math::prng::{GOLDEN_GAMMA, Prng, prng_next_int, splitmix64};
+use crate::math::prng::{GOLDEN_GAMMA, Prng, splitmix64};
 use crate::seq::align::cigar::{OP_D, OP_EQ, OP_I, OP_X, push_coalesced, step_len_usize, step_op};
 use crate::seq::reads::error::{
     BlErrorModelView, ErrorModelRef, HP_LUT_LEN, MAX_REGIMES, POS_BINS, compute_homopolymer_lengths,
@@ -120,50 +120,20 @@ struct SimChunkOut {
 }
 
 #[derive(Default)]
-struct SimScratch {
+struct TemplateScratch {
     rc_buf: Vec<u8>,
-    hp_buf: Vec<u8>,
-    raw_ops: Vec<u32>,
     frag_segs: Vec<MolSeg>,
     mate_segs: Vec<MolSeg>,
+}
+
+#[derive(Default)]
+struct SimScratch {
+    hp_buf: Vec<u8>,
+    raw_ops: Vec<u32>,
     mol_pos: usize,
     mol_total: usize,
     regime: usize,
     delta_read: f64,
-}
-
-#[inline]
-fn next_normal(rng: &mut Prng) -> f64 {
-    let u1 = rng.next_f64().clamp(1e-15, 1.0 - 1e-15);
-    (-2.0 * u1.ln()).sqrt() * (core::f64::consts::TAU * rng.next_f64()).cos()
-}
-
-#[inline]
-fn sample_gamma(rng: &mut Prng, shape: f64, scale: f64) -> f64 {
-    let (k, boost) = if shape < 1.0 {
-        (
-            shape + 1.0,
-            rng.next_f64().clamp(1e-15, 1.0).powf(1.0 / shape.max(1e-6)),
-        )
-    } else {
-        (shape, 1.0)
-    };
-    let d = k - (1.0 / 3.0);
-    let c = (9.0 * d).sqrt().recip();
-    for _ in 0..128 {
-        let x = next_normal(rng);
-        let v0 = 1.0 + c * x;
-        if v0 <= 0.0 {
-            continue;
-        }
-        let v = v0 * v0 * v0;
-        let u = rng.next_f64().clamp(1e-15, 1.0);
-        let x2 = x * x;
-        if u < 1.0 - 0.0331 * x2 * x2 || u.ln() < 0.5 * x2 + d * (1.0 - v + v.ln()) {
-            return d * v * boost * scale;
-        }
-    }
-    shape * scale
 }
 
 #[inline]
@@ -173,14 +143,6 @@ fn sample_geom_len(rng: &mut Prng, ext: f64) -> usize {
         len += 1;
     }
     len
-}
-
-#[inline]
-fn sample_discrete(cdf: &[f64], rng: &mut Prng) -> usize {
-    let u = rng.next_f64();
-    cdf.iter()
-        .position(|&c| u <= c)
-        .unwrap_or_else(|| cdf.len().saturating_sub(1))
 }
 
 #[inline]
@@ -201,13 +163,10 @@ fn push_read_meta(
     ch: &mut SimChunkOut,
 ) {
     let base = ch.ids.len();
+    ch.ids.extend_from_slice(tpl_id);
+    ch.ids.extend_from_slice(b":f");
+    write_u64_decimal(frag_idx, &mut ch.ids);
     ch.ids.resize(base + stride, 0);
-    let mut tmp = Vec::with_capacity(stride);
-    tmp.extend_from_slice(tpl_id);
-    tmp.extend_from_slice(b":f");
-    write_u64_decimal(frag_idx, &mut tmp);
-    let n = tmp.len().min(stride);
-    ch.ids[base..base + n].copy_from_slice(&tmp[..n]);
     ch.lengths.push(len as i32);
     ch.infos.push(info);
 }
@@ -274,21 +233,14 @@ fn build_frag_segs(
         && min_seg > 0
         && rng.next_f64() < ctx.chim_rate
     {
-        let split = min_seg + prng_next_int(&mut rng.0, frag_len - 2 * min_seg + 1);
-        let s1 = prng_next_int(&mut rng.0, if is_circ { t_len } else { t_len - split + 1 });
-        push_span_segs(
-            ti as u32,
-            t_len,
-            s1,
-            split,
-            is_circ,
-            has_comp && rng.next_f64() < 0.5,
-            out,
-        );
+        let split = min_seg + rng.next_int(frag_len - 2 * min_seg + 1);
+        let s1 = rng.next_int(if is_circ { t_len } else { t_len - split + 1 });
+        let r1 = has_comp && rng.next_f64() < 0.5;
+        push_span_segs(ti as u32, t_len, s1, split, is_circ, r1, out);
 
         let len2 = frag_len - split;
         let ti2 = if !ctx.tpl_cdf.is_empty() {
-            sample_discrete(ctx.tpl_cdf, rng)
+            rng.sample_discrete(ctx.tpl_cdf)
         } else {
             ti
         };
@@ -300,21 +252,11 @@ fn build_frag_segs(
             (ti, t_len, is_circ)
         };
         let take2 = if u_circ { len2 } else { len2.min(u_len) };
-        let s2 = prng_next_int(&mut rng.0, if u_circ { u_len } else { u_len - take2 + 1 });
-        push_span_segs(
-            u_ti as u32,
-            u_len,
-            s2,
-            take2,
-            u_circ,
-            has_comp && rng.next_f64() < 0.5,
-            out,
-        );
+        let s2 = rng.next_int(if u_circ { u_len } else { u_len - take2 + 1 });
+        let r2 = has_comp && rng.next_f64() < 0.5;
+        push_span_segs(u_ti as u32, u_len, s2, take2, u_circ, r2, out);
     } else {
-        let start = prng_next_int(
-            &mut rng.0,
-            if is_circ { t_len } else { t_len - frag_len + 1 },
-        );
+        let start = rng.next_int(if is_circ { t_len } else { t_len - frag_len + 1 });
         let rev = rand_single && has_comp && rng.next_f64() < 0.5;
         push_span_segs(ti as u32, t_len, start, frag_len, is_circ, rev, out);
     }
@@ -370,9 +312,8 @@ fn emit_junk(
     ch: &mut SimChunkOut,
 ) {
     for _ in 0..rlen {
-        ch.seqs
-            .push(ctx.symbols[prng_next_int(&mut rng.0, ctx.symbols.len())]);
-        ch.quals.push(3 + prng_next_int(&mut rng.0, 7) as u8);
+        ch.seqs.push(ctx.symbols[rng.next_int(ctx.symbols.len())]);
+        ch.quals.push(3 + rng.next_int(7) as u8);
     }
     push_read_meta(tpl_id, f, ctx.out_id_stride, rlen, info, ch);
 }
@@ -396,7 +337,7 @@ fn mutate_span(
 
     while j < l {
         if ctx.s_cnt > 1 {
-            sc.regime = sample_discrete(&ctx.trans_cdf[sc.regime][..ctx.s_cnt], rng);
+            sc.regime = rng.sample_discrete(&ctx.trans_cdf[sc.regime][..ctx.s_cnt]);
         }
         let (q_shift, s_sc, i_sc, d_sc) = ctx.model.regime_param(sc.regime);
         let bin = (((sc.mol_pos + j) * POS_BINS) / total_den).min(POS_BINS - 1);
@@ -415,7 +356,7 @@ fn mutate_span(
             .map_or(0.0, f64::from)
             .max(0.0);
         let q_sample = if q_std > 0.0 {
-            q_mean + (0.5 * sc.delta_read + 0.866_025_403_784_438_6 * next_normal(rng)) * q_std
+            q_mean + (0.5 * sc.delta_read + 0.866_025_403_784_438_6 * rng.next_normal()) * q_std
         } else {
             q_mean
         };
@@ -459,7 +400,7 @@ fn mutate_span(
                 let b = if orig_sym < n_syms && rng.next_f64() < stutter_p {
                     ctx.symbols[orig_sym]
                 } else {
-                    ctx.symbols[prng_next_int(&mut rng.0, n_syms)]
+                    ctx.symbols[rng.next_int(n_syms)]
                 };
                 ch.seqs.push(b);
                 ch.quals.push(q_byte);
@@ -494,24 +435,26 @@ fn mutate_span(
     sc.mol_pos += l;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_molecule(
     lead_ad: &[u8],
     segs: &[MolSeg],
     trail_ad: &[u8],
     ctx: &ChannelCtx<'_>,
-    local_q: u32,
+    rc_buf: &mut Vec<u8>,
     sc: &mut SimScratch,
     rng: &mut Prng,
     ch: &mut SimChunkOut,
 ) -> usize {
+    let local_q = ch.lengths.len() as u32;
     sc.mol_total = lead_ad.len() + segs.iter().map(|s| s.te - s.ts).sum::<usize>() + trail_ad.len();
     sc.mol_pos = 0;
     sc.regime = if ctx.s_cnt > 1 {
-        sample_discrete(&ctx.stat_cdf[..ctx.s_cnt], rng)
+        rng.sample_discrete(&ctx.stat_cdf[..ctx.s_cnt])
     } else {
         0
     };
-    sc.delta_read = next_normal(rng);
+    sc.delta_read = rng.next_normal();
 
     let seq_start = ch.seqs.len();
     let (row_mark, clen_mark, ops_mark) = (
@@ -535,11 +478,9 @@ fn emit_molecule(
         if seg.is_rev
             && let Some(clut) = ctx.comp_lut
         {
-            sc.rc_buf.resize(seg.te - seg.ts, 0);
-            reverse_complement_slice(&t_slice[seg.ts..seg.te], &mut sc.rc_buf, clut);
-            let tmp = std::mem::take(&mut sc.rc_buf);
-            mutate_span(&tmp, ctx, sc, rng, ch, ctx.want_truth);
-            sc.rc_buf = tmp;
+            rc_buf.resize(seg.te - seg.ts, 0);
+            reverse_complement_slice(&t_slice[seg.ts..seg.te], rc_buf, clut);
+            mutate_span(rc_buf, ctx, sc, rng, ch, ctx.want_truth);
         } else {
             mutate_span(&t_slice[seg.ts..seg.te], ctx, sc, rng, ch, ctx.want_truth);
         }
@@ -766,20 +707,20 @@ pub unsafe extern "C" fn bl_reads_simulate(
         | ((u32::from(cfg.is_long != 0)) << READ_IS_LONG_SHIFT)
         | ((u32::from(cfg.run_id) & READ_RUN_ID_MASK) << READ_RUN_ID_SHIFT);
     let (len_mean, len_std) = (cfg.length_mean.max(1.0), cfg.length_std.max(0.0));
-    let ln_sigma = if cfg.is_long != 0 && len_std > 0.0 && cfg.length_dist != 0 {
-        (1.0 + (len_std / len_mean).powi(2)).ln().sqrt()
+    let (ln_mu, ln_sigma, gamma_k, gamma_th) = if cfg.is_long != 0 && len_std > 0.0 {
+        if cfg.length_dist != 0 {
+            let s = (1.0 + (len_std / len_mean).powi(2)).ln().sqrt();
+            (len_mean.ln() - 0.5 * s * s, s, 0.0, 0.0)
+        } else {
+            (
+                0.0,
+                0.0,
+                (len_mean / len_std).powi(2),
+                (len_std * len_std) / len_mean,
+            )
+        }
     } else {
-        0.0
-    };
-    let ln_mu = if ln_sigma > 0.0 {
-        len_mean.ln() - 0.5 * ln_sigma * ln_sigma
-    } else {
-        0.0
-    };
-    let (gamma_k, gamma_th) = if cfg.is_long != 0 && len_std > 0.0 && cfg.length_dist == 0 {
-        ((len_mean / len_std).powi(2), (len_std * len_std) / len_mean)
-    } else {
-        (0.0, 0.0)
+        (0.0, 0.0, 0.0, 0.0)
     };
     let junk_rate = cfg.junk_rate.clamp(0.0, 0.9999);
 
@@ -794,6 +735,7 @@ pub unsafe extern "C" fn bl_reads_simulate(
             infos: Vec::with_capacity(reads_est),
             ..Default::default()
         };
+        let mut tpl = TemplateScratch::default();
         let mut sc = SimScratch::default();
         let mut ti = frag_offsets
             .partition_point(|&off| (off as usize) <= fs)
@@ -816,48 +758,39 @@ pub unsafe extern "C" fn bl_reads_simulate(
             let mut rng = Prng::new(splitmix64(cfg.seed ^ (f as u64).wrapping_mul(GOLDEN_GAMMA)));
 
             if !paired {
-                let sampled = if len_std <= 0.0 {
-                    len_mean.round() as usize
-                } else if cfg.is_long != 0 && cfg.length_dist == 0 {
-                    sample_gamma(&mut rng, gamma_k, gamma_th).round().max(1.0) as usize
-                } else if cfg.is_long != 0 {
-                    (ln_mu + ln_sigma * next_normal(&mut rng)).exp().round() as usize
+                let max_r = if is_circ { max_len } else { max_len.min(t_len) };
+                let rlen = if cfg.is_long != 0 && len_std > 0.0 {
+                    let sampled = if cfg.length_dist == 0 {
+                        rng.sample_gamma(gamma_k, gamma_th).round().max(1.0) as usize
+                    } else {
+                        (ln_mu + ln_sigma * rng.next_normal()).exp().round() as usize
+                    };
+                    sampled.clamp(min_len, max_r)
                 } else {
-                    (len_mean + len_std * next_normal(&mut rng))
-                        .round()
-                        .max(1.0) as usize
+                    rng.sample_clamped_len(len_mean, len_std, min_len, max_r)
                 };
-                let mut rlen = sampled.clamp(min_len, max_len);
-                if !is_circ {
-                    rlen = rlen.min(t_len);
-                }
                 if junk_rate > 0.0 && rng.next_f64() < junk_rate {
                     emit_junk(rlen, tpl_id, f as u64, base_info, &ctx, &mut rng, &mut ch);
                     continue;
                 }
-                let mut segs = std::mem::take(&mut sc.frag_segs);
-                build_frag_segs(&ctx, ti, t_len, is_circ, rlen, true, &mut rng, &mut segs);
-                let local_q = ch.lengths.len() as u32;
-                let ln = emit_molecule(ad5, &segs, ad3, &ctx, local_q, &mut sc, &mut rng, &mut ch);
-                sc.frag_segs = segs;
+                build_frag_segs(
+                    &ctx,
+                    ti,
+                    t_len,
+                    is_circ,
+                    rlen,
+                    true,
+                    &mut rng,
+                    &mut tpl.frag_segs,
+                );
+                let (segs, rc) = (&tpl.frag_segs, &mut tpl.rc_buf);
+                let ln = emit_molecule(ad5, segs, ad3, &ctx, rc, &mut sc, &mut rng, &mut ch);
                 push_read_meta(tpl_id, f as u64, out_id_stride, ln, base_info, &mut ch);
             } else {
                 let max_ins = if is_circ { max_len } else { t_len.min(max_len) };
-                let ins_draw = cfg.insert_mean
-                    + if cfg.insert_std > 0.0 {
-                        cfg.insert_std * next_normal(&mut rng)
-                    } else {
-                        0.0
-                    };
                 let ins_len =
-                    (ins_draw.round() as isize).clamp(min_len as isize, max_ins as isize) as usize;
-                let r_draw = len_mean
-                    + if len_std > 0.0 {
-                        len_std * next_normal(&mut rng)
-                    } else {
-                        0.0
-                    };
-                let raw_rlen = r_draw.round().max(1.0) as usize;
+                    rng.sample_clamped_len(cfg.insert_mean, cfg.insert_std, min_len, max_ins);
+                let raw_rlen = rng.sample_clamped_len(len_mean, len_std, 1, isize::MAX as usize);
                 let (mate_len, overhang) = (
                     raw_rlen.clamp(min_len.min(ins_len), ins_len),
                     raw_rlen.saturating_sub(ins_len),
@@ -866,23 +799,13 @@ pub unsafe extern "C" fn bl_reads_simulate(
 
                 if junk_rate > 0.0 && rng.next_f64() < junk_rate {
                     for mf in [READ_MATE_R1, READ_MATE_R2] {
-                        emit_junk(
-                            mate_len,
-                            tpl_id,
-                            f as u64,
-                            base_info | mf | tag_bits,
-                            &ctx,
-                            &mut rng,
-                            &mut ch,
-                        );
+                        let info = base_info | mf | tag_bits;
+                        emit_junk(mate_len, tpl_id, f as u64, info, &ctx, &mut rng, &mut ch);
                     }
                     continue;
                 }
-                let mut fsegs = std::mem::take(&mut sc.frag_segs);
-                let mut msegs = std::mem::take(&mut sc.mate_segs);
-                build_frag_segs(
-                    &ctx, ti, t_len, is_circ, ins_len, false, &mut rng, &mut fsegs,
-                );
+                let fsegs = &mut tpl.frag_segs;
+                build_frag_segs(&ctx, ti, t_len, is_circ, ins_len, false, &mut rng, fsegs);
                 let frag_len: usize = fsegs.iter().map(|s| s.te - s.ts).sum();
                 let eff_m = mate_len.min(frag_len);
                 let rev_frag = comp_lut.is_some() && rng.next_f64() < 0.5;
@@ -900,38 +823,20 @@ pub unsafe extern "C" fn bl_reads_simulate(
                     [(r_off, rc_r, READ_MATE_R1), (0, rc_l, READ_MATE_R2)]
                 };
                 for (off, rc, mf) in mates {
-                    slice_mol_segs(&fsegs, off, eff_m, rc, &mut msegs);
-                    let rt_ad: &[u8] = if overhang > 0 {
-                        if rc {
-                            &ad5_rc[..overhang.min(ad5_rc.len())]
-                        } else {
-                            &ad3[..overhang.min(ad3.len())]
-                        }
-                    } else {
+                    slice_mol_segs(fsegs, off, eff_m, rc, &mut tpl.mate_segs);
+                    let rt_ad: &[u8] = if overhang == 0 {
                         &[]
+                    } else if rc {
+                        &ad5_rc[..overhang.min(ad5_rc.len())]
+                    } else {
+                        &ad3[..overhang.min(ad3.len())]
                     };
-                    let local_q = ch.lengths.len() as u32;
-                    let ln = emit_molecule(
-                        &[],
-                        &msegs,
-                        rt_ad,
-                        &ctx,
-                        local_q,
-                        &mut sc,
-                        &mut rng,
-                        &mut ch,
-                    );
-                    push_read_meta(
-                        tpl_id,
-                        f as u64,
-                        out_id_stride,
-                        ln,
-                        base_info | mf | tag_bits,
-                        &mut ch,
-                    );
+                    let (msegs, rcb) = (&tpl.mate_segs, &mut tpl.rc_buf);
+                    let ln =
+                        emit_molecule(&[], msegs, rt_ad, &ctx, rcb, &mut sc, &mut rng, &mut ch);
+                    let info = base_info | mf | tag_bits;
+                    push_read_meta(tpl_id, f as u64, out_id_stride, ln, info, &mut ch);
                 }
-                sc.frag_segs = fsegs;
-                sc.mate_segs = msegs;
             }
         }
         ch

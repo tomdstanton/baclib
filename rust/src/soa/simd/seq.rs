@@ -366,12 +366,6 @@ pub unsafe fn format_qual_simd_ptr(src: &[u8], dst: *mut u8, phred_offset: u8) {
     }
 }
 
-#[inline]
-pub fn format_qual_simd(qual_in: &[u8], out: &mut [u8], phred_offset: u8) {
-    assert!(out.len() >= qual_in.len());
-    unsafe { format_qual_simd_ptr(qual_in, out.as_mut_ptr(), phred_offset) };
-}
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn format_qual_avx2_prefix(src: &[u8], dp: *mut u8, phred_offset: u8) -> usize {
@@ -511,26 +505,6 @@ unsafe fn lcp_exact_match_avx2_prefix(s1: &[u8], s2: &[u8], em: &ExactMatchLut) 
         i += 32;
     }
     i
-}
-
-#[inline]
-pub fn lcp_exact_match(s1: &[u8], s2: &[u8], lut: &[i8; 65536]) -> usize {
-    let n = s1.len().min(s2.len());
-    if n < 16 {
-        let mut i = 0usize;
-        while i < n
-            && is_exact_match(
-                unsafe { *s1.get_unchecked(i) },
-                unsafe { *s2.get_unchecked(i) },
-                lut,
-            )
-        {
-            i += 1;
-        }
-        return i;
-    }
-    let em = ExactMatchLut::from_lut(lut);
-    lcp_exact_match_fast(s1, s2, &em, lut)
 }
 
 #[inline]

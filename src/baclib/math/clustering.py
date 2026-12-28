@@ -224,7 +224,7 @@ class Clusters(RaggedBatch[Cluster]):
         from baclib.math.clustering import Clusters
 
         c = Clusters.from_labels([2, 0, 2, 1, 0])
-        assert len(c) == 3 and c.n_nodes == 5
+        assert len(c) == 3 and c.n_items == 5
         assert np.array_equal(c[0].members, [0, 2])
         assert np.array_equal(c.cluster_ids, [0, 1, 0, 2, 1])
         ```
@@ -238,7 +238,7 @@ class Clusters(RaggedBatch[Cluster]):
     lengths: Types.Int32Array
 
     @property
-    def n_nodes(self) -> int:
+    def n_items(self) -> int:
         r"""Total number of assigned items or vertices $N$ across active clusters."""
         return self.total_elements
 

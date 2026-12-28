@@ -41,9 +41,9 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer, Iterable, Iterator
+from collections.abc import Buffer
 from io import BufferedIOBase, RawIOBase
-from typing import IO, Any, ClassVar, cast
+from typing import IO, Any, ClassVar
 
 import numpy as np
 
@@ -193,26 +193,11 @@ class MemeReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
         unpacked = NativeIO.meme_parse(u8, float(pseudocount), 0 if limit is None else int(limit))
         return cls._pack_motifs(unpacked, fmt_name="MEME")
 
-    def load(self, limit: int | None = None) -> Motifs:
-        r"""Load the [MEME](https://meme-suite.org/) stream into a contiguous `Motifs` batch.
+    def _empty_batch(self) -> Motifs:
+        return Motifs.empty(alphabet=Alphabet.DNA)
 
-        Args:
-            limit: Maximum number of motifs to load (`None` loads all motifs).
-
-        Returns:
-            Contiguous [`Motifs`][baclib.seq.motifs.Motifs] batch.
-
-        Raises:
-            ValueError: If the stream contains malformed MEME records.
-        """
-        if limit is not None and limit <= 0:
-            return Motifs.empty(alphabet=Alphabet.DNA)
-        if limit is None and not self._stream_started:
-            return self.parse_bytes(self._read_all_bytes(), pseudocount=self._pseudocount)
-        return super().load(limit=limit)
-
-    def _iter_records(self) -> Iterator[Motif]:
-        yield from self.parse_bytes(self._read_all_bytes(), pseudocount=self._pseudocount)
+    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> Motifs:
+        return self.parse_bytes(raw, pseudocount=self._pseudocount, limit=limit)
 
 
 class MemeWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
@@ -241,7 +226,7 @@ class MemeWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.MEME
 
-    __slots__ = ("_both_strands",)
+    __slots__ = ("_both_strands", "_header_written")
 
     def __init__(
         self,
@@ -258,46 +243,19 @@ class MemeWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
         """
         super().__init__(handle)
         self._both_strands = bool(both_strands)
+        self._header_written = False
 
     def _format_batch_buffer(self, batch: Motifs) -> Buffer:
         if len(batch) == 0:
             return b""
-        return NativeIO.meme_format(batch, both_strands=self._both_strands, as_buffer=True)
-
-    def _format_batch(self, batch: Motifs) -> bytes:
-        if len(batch) == 0:
-            return b""
-        out = NativeIO.meme_format(batch, both_strands=self._both_strands, as_buffer=False)
-        return out if isinstance(out, bytes) else bytes(out)
-
-    def _format_scalar(self, item: Motif) -> bytes:
-        return self._format_batch(item.to_batch())
-
-    def write(self, data: Motif | Motifs | Iterable[Motif | Motifs]) -> int:
-        r"""Write one or more motifs as a complete [MEME](https://meme-suite.org/) v5 document to the stream.
-
-        Args:
-            data: [`Motifs`][baclib.seq.motifs.Motifs] batch, single
-                [`Motif`][baclib.seq.motifs.Motif], or an iterable of them.
-
-        Returns:
-            Number of bytes written to the underlying binary stream.
-        """
-        if self._is_batch(data):
-            batch = data
-        elif self._is_scalar(data):
-            batch = data.to_batch()
-        else:
-            it = iter(data)
-            first = next(it, None)
-            if first is None:
-                return 0
-            if isinstance(first, Motifs):
-                batch = Motifs.concat([first, *(cast(Motifs, c) for c in it)])
-            else:
-                batch = Motifs.from_list([first, *(cast(Motif, m) for m in it)])
-        payload = self._format_batch_buffer(batch)
-        return self._handle.write(payload) if memoryview(payload).nbytes > 0 else 0
+        buf = NativeIO.meme_format(
+            batch,
+            both_strands=self._both_strands,
+            include_header=not self._header_written,
+            as_buffer=True,
+        )
+        self._header_written = True
+        return buf
 
 
 class TransfacReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
@@ -430,40 +388,17 @@ class TransfacReader(_BaseMotifIO, BaseReader[Motif, Motifs]):
         unpacked = NativeIO.transfac_parse(u8, float(pseudocount), 0 if limit is None else int(limit))
         return cls._pack_motifs(unpacked, fmt_name="TRANSFAC")
 
-    def _iter_records(self) -> Iterator[Motif]:
-        buf = bytearray()
-        scan_pos = 0
-        while chunk := self._handle.read(self._chunk_size):
-            buf.extend(chunk)
-            while True:
-                rec_end, scan_pos = self._find_slash_terminator(buf, scan_pos)
-                if rec_end < 0:
-                    break
-                rec_bytes = bytes(buf[:rec_end])
-                del buf[:rec_end]
-                scan_pos = 0
-                if rec_bytes.strip():
-                    yield from self.parse_bytes(rec_bytes, pseudocount=self._pseudocount)
-        if (tail := bytes(buf)).strip():
-            yield from self.parse_bytes(tail, pseudocount=self._pseudocount)
+    def _empty_batch(self) -> Motifs:
+        return Motifs.empty(alphabet=Alphabet.DNA)
 
-    def load(self, limit: int | None = None) -> Motifs:
-        r"""Load the [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) stream into a contiguous `Motifs` batch.
+    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> Motifs:
+        return self.parse_bytes(raw, pseudocount=self._pseudocount, limit=limit)
 
-        Args:
-            limit: Maximum number of motifs to load (`None` loads all motifs).
-
-        Returns:
-            Contiguous [`Motifs`][baclib.seq.motifs.Motifs] batch.
-
-        Raises:
-            ValueError: If the stream contains malformed TRANSFAC blocks.
-        """
-        if limit is not None and limit <= 0:
-            return Motifs.empty(alphabet=Alphabet.DNA)
-        if limit is None and not self._stream_started:
-            return self.parse_bytes(self._read_all_bytes(), pseudocount=self._pseudocount)
-        return super().load(limit=limit)
+    def _pull_chunk_batch(self) -> Motifs | None:
+        while (block := self._pull_slash_chunk_bytes()) is not None:
+            if len(batch := self.parse_bytes(block, pseudocount=self._pseudocount)) > 0:
+                return batch
+        return None
 
 
 class TransfacWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
@@ -512,12 +447,3 @@ class TransfacWriter(_BaseMotifIO, BaseWriter[Motif, Motifs]):
         if len(batch) == 0:
             return b""
         return NativeIO.transfac_format(batch, scale=self._scale, as_buffer=True)
-
-    def _format_batch(self, batch: Motifs) -> bytes:
-        if len(batch) == 0:
-            return b""
-        out = NativeIO.transfac_format(batch, scale=self._scale, as_buffer=False)
-        return out if isinstance(out, bytes) else bytes(out)
-
-    def _format_scalar(self, item: Motif) -> bytes:
-        return self._format_batch(item.to_batch())

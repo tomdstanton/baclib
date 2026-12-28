@@ -41,7 +41,6 @@ pub struct BlGfaParseResult {
     pub path_offsets: BlBuf,
     pub path_lengths: BlBuf,
     pub has_colors: u8,
-    pub n_color_classes: usize,
     pub num_colors: usize,
     pub color_ids: BlBuf,
     pub cs_offsets: BlBuf,
@@ -79,7 +78,6 @@ impl BlGfaParseResult {
             path_offsets: BlBuf::empty::<i32>(),
             path_lengths: BlBuf::empty::<i32>(),
             has_colors: 0,
-            n_color_classes: 0,
             num_colors: 0,
             color_ids: BlBuf::empty::<u32>(),
             cs_offsets: BlBuf::empty::<i32>(),
@@ -159,10 +157,10 @@ impl<'a> SpanIndex<'a> {
 
 fn build_color_sets(
     cl_spans: &[Option<&[u8]>],
-) -> (u8, usize, usize, Vec<u32>, Vec<i32>, Vec<i32>, Vec<i32>) {
+) -> (u8, usize, Vec<u32>, Vec<i32>, Vec<i32>, Vec<i32>) {
     let n_v = cl_spans.len();
     if n_v == 0 || cl_spans.iter().all(Option::is_none) {
-        return (0, 0, 0, vec![0u32; n_v], Vec::new(), Vec::new(), Vec::new());
+        return (0, 0, vec![0u32; n_v], Vec::new(), Vec::new(), Vec::new());
     }
 
     let mut interner = ColorSetInterner::with_capacity(n_v.clamp(16, 1024));
@@ -192,13 +190,11 @@ fn build_color_sets(
     }
 
     if max_col < 0 {
-        return (0, 0, 0, vec![0u32; n_v], Vec::new(), Vec::new(), Vec::new());
+        return (0, 0, vec![0u32; n_v], Vec::new(), Vec::new(), Vec::new());
     }
-    let n_classes = interner.len();
     let (cs_colors, cs_offsets, cs_lengths) = interner.into_parts();
     (
         1,
-        n_classes,
         (max_col + 1) as usize,
         color_ids,
         cs_offsets,
@@ -515,7 +511,7 @@ pub unsafe extern "C" fn bl_gfa_parse_block(
         path_ids[pi * max_pid..pi * max_pid + pid.len()].copy_from_slice(pid);
     }
 
-    let (has_colors, n_color_classes, num_colors, color_ids, cs_offsets, cs_lengths, cs_indices) =
+    let (has_colors, num_colors, color_ids, cs_offsets, cs_lengths, cs_indices) =
         build_color_sets(&s_cl);
 
     unsafe {
@@ -547,7 +543,6 @@ pub unsafe extern "C" fn bl_gfa_parse_block(
             path_offsets: BlBuf::from_vec(path_offsets),
             path_lengths: BlBuf::from_vec(path_lengths),
             has_colors,
-            n_color_classes,
             num_colors,
             color_ids: BlBuf::from_vec(color_ids),
             cs_offsets: BlBuf::from_vec(cs_offsets),

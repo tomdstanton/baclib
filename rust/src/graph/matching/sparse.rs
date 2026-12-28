@@ -1,13 +1,13 @@
 //! Sparse-support Frank-Wolfe solver (`OmegaCsr`, `FaqThreadScratch`, and `faq_solve_sparse`)
 //! operating in `O(|Omega| d_1 d_2)` per iteration over candidate correspondences.
 
-use super::{AttrAdj, EdgeKernel, FaqOutcome, FaqParams};
+use super::{AttrAdj, FaqOutcome, FaqParams, GraphEdgeKernel};
 use crate::math::sparse::matching::SparseHungarianWorkspace;
 use crate::soa::buf::BlCsrView;
 
 // 1. Sparse Candidate Support (Omega) & Reusable Thread Scratch -------------------------------------------------------
 
-pub(super) fn clean_seeds(
+fn clean_seeds(
     seeds: &[(usize, usize)],
     n1: usize,
     n2: usize,
@@ -63,84 +63,6 @@ impl OmegaCsr {
             None
         } else {
             slice.binary_search(&col_v).ok().map(|rel| s + rel)
-        }
-    }
-
-    pub(super) fn build_from_sim_and_seeds(
-        &mut self,
-        n1: usize,
-        n2: usize,
-        sim: BlCsrView,
-        node_weight: f64,
-        seeds: &[(usize, usize)],
-    ) {
-        let mut row_pinned = Vec::new();
-        let mut col_pinned = Vec::new();
-        let valid_seeds = clean_seeds(seeds, n1, n2, &mut row_pinned, &mut col_pinned);
-        let mut seed_for_row = vec![-1i32; n1];
-        for (su, sv) in valid_seeds {
-            seed_for_row[su as usize] = sv;
-        }
-        let has_sim = !(sim.nnz == 0 || sim.n_rows < n1 || sim.indptr.is_null());
-        let s_ip = if has_sim {
-            unsafe { sim.indptr_slice() }
-        } else {
-            &[]
-        };
-        let s_ix = if has_sim {
-            unsafe { sim.indices_slice() }
-        } else {
-            &[]
-        };
-        let s_vl = if has_sim {
-            unsafe { sim.values_slice() }
-        } else {
-            &[]
-        };
-
-        let reserve_nnz = (if has_sim { sim.nnz } else { 0 }) + seeds.len();
-        self.ip.clear();
-        self.ip.reserve(n1 + 1);
-        self.ip.push(0);
-        self.ix.clear();
-        self.ix.reserve(reserve_nnz);
-        self.row_of.clear();
-        self.row_of.reserve(reserve_nnz);
-        self.s_val.clear();
-        self.s_val.reserve(reserve_nnz);
-
-        for r in 0..n1 {
-            let target_seed = seed_for_row[r];
-            let mut seed_inserted = target_seed < 0;
-            if has_sim {
-                let s = s_ip[r].max(0) as usize;
-                let e = (s_ip[r + 1].max(0) as usize)
-                    .min(s_ix.len())
-                    .min(s_vl.len());
-                for p in s.min(e)..e {
-                    let c = s_ix[p];
-                    if c < 0 || (c as usize) >= n2 {
-                        continue;
-                    }
-                    if !seed_inserted && c >= target_seed {
-                        if c > target_seed {
-                            self.ix.push(target_seed);
-                            self.row_of.push(r as u32);
-                            self.s_val.push(0.0);
-                        }
-                        seed_inserted = true;
-                    }
-                    self.ix.push(c);
-                    self.row_of.push(r as u32);
-                    self.s_val.push(node_weight * s_vl[p]);
-                }
-            }
-            if !seed_inserted {
-                self.ix.push(target_seed);
-                self.row_of.push(r as u32);
-                self.s_val.push(0.0);
-            }
-            self.ip.push(self.ix.len() as i32);
         }
     }
 
@@ -494,11 +416,11 @@ impl FaqThreadScratch {
 
 // 2. Sparse-Support Frank-Wolfe Core (O(|Omega| d_1 d_2) per Iteration) -----------------------------------------------
 
-fn sparse_grad_p<K: EdgeKernel>(
+fn sparse_grad_p(
     adj1: &AttrAdj,
     adj2: &AttrAdj,
     omega: &OmegaCsr,
-    kernel: K,
+    kernel: GraphEdgeKernel,
     p: &[f64],
     grad: &mut [f64],
 ) {
@@ -543,11 +465,11 @@ fn sparse_grad_p<K: EdgeKernel>(
     }
 }
 
-fn sparse_grad_discrete<K: EdgeKernel>(
+fn sparse_grad_discrete(
     adj1: &AttrAdj,
     adj2: &AttrAdj,
     omega: &OmegaCsr,
-    kernel: K,
+    kernel: GraphEdgeKernel,
     pairs: &[(i32, i32)],
     grad: &mut [f64],
 ) {
@@ -589,10 +511,10 @@ fn sparse_grad_discrete<K: EdgeKernel>(
     }
 }
 
-pub(super) fn faq_solve_sparse<K: EdgeKernel>(
+pub(super) fn faq_solve_sparse(
     n1: usize,
     n2: usize,
-    kernel: K,
+    kernel: GraphEdgeKernel,
     seeds: &[(usize, usize)],
     params: FaqParams,
     sc: &mut FaqThreadScratch,

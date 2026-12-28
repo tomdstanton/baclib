@@ -18,7 +18,7 @@ This module provides three composable primitives:
   zero-slot (`__slots__ = ()`) mixin registering `_shared_fields = ("color_sets",)` across
   `Batch`, `RaggedBatch`, and `Graphs` containers (`ColoredSeeds`, `ColoredSketches`,
   `Assemblies`, `Genomes`, and custom downstream graphs), exposing `.is_colored`, `.num_colors`,
-  `.color_names`, `.active_color_ids`, `.item_colors`, `.color_counts()`, and `.color_matrix()`.
+  `.color_names`, `.active_color_ids`, and cached `.color_lookup()`.
 - **[`EquivalenceClasses`][baclib.coloring.EquivalenceClasses]** /
   **[`EquivalenceClass`][baclib.coloring.EquivalenceClass]**:
   subclass of [`ColorSets`][baclib.coloring.ColorSets] annotating each compatible target color set
@@ -54,7 +54,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from baclib._native.hash import NativeHash
-from baclib.math.decomposition import DeconvolutionResult, DirichletModel
+from baclib.math.decomposition import DeconvolutionResult, Deconvolver
 from baclib.math.sparse import CSRMatrix
 from baclib.struct import Column, RaggedBatch, View
 from baclib.types import Types
@@ -179,15 +179,7 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
         r"""[Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) row-pointer array of length `len(self) + 1` starting at 0."""
         if len(self) == 0:
             return Types.ZERO_INDPTR_I32
-        out = np.empty(len(self) + 1, dtype=np.int32)
-        out[0] = 0
-        np.cumsum(self.lengths, dtype=np.int32, out=out[1:])
-        return out
-
-    def with_names(self, names: Sequence[bytes | str] | Types.BytesArray) -> Self:
-        r"""Return a copy attaching fixed-width ASCII/UTF-8 `names` to colors 0 to `num_colors - 1`."""
-        arr, eff_nc = self.coerce_names(names, self.num_colors)
-        return self.replace(meta=np.array([eff_nc], dtype=np.int32), names=arr)
+        return np.cumulative_sum(self.lengths, dtype=np.int32, include_initial=True)
 
     def to_csr(self, values: Types.Float64Array | Sequence[float] | None = None) -> CSRMatrix:
         r"""Convert this color-set table to a `(len(self), num_colors)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
@@ -241,44 +233,6 @@ class ColorSets[T: ColorSet[Any] = ColorSet[Any]](RaggedBatch[T]):
             offsets=offs,
             lengths=lens,
             meta=np.array([eff_nc], dtype=np.int32),
-            names=arr_names,
-        )
-
-    @classmethod
-    def from_lists(
-        cls,
-        sets: Sequence[Sequence[int] | Types.Int32Array],
-        *,
-        num_colors: int | None = None,
-        names: Sequence[bytes | str] | Types.BytesArray | None = None,
-    ) -> tuple[Types.UInt32Array, ColorSets]:
-        r"""Sort, deduplicate, and intern a sequence of integer color lists in [Rust](https://www.rust-lang.org/).
-
-        Args:
-            sets: Per-item color lists (unsorted or duplicate entries are normalized).
-            num_colors: Optional minimum total color count $C$.
-            names: Optional color names of length $C$.
-
-        Returns:
-            Tuple `(color_ids, color_sets)` where `color_ids` has length `len(sets)` indexing rows
-            of deduplicated `color_sets`.
-        """
-        min_nc = 0 if num_colors is None else max(0, int(num_colors))
-        arr_names, min_nc = cls.coerce_names(names, min_nc)
-        if len(sets) == 0:
-            return Types.EMPTY_U32, ColorSets(meta=np.array([min_nc], dtype=np.int32), names=arr_names)
-        parts = [np.ascontiguousarray(s, dtype=np.int32).ravel() for s in sets]
-        lens = np.fromiter((len(p) for p in parts), dtype=np.int32, count=len(parts))
-        offs = cls.lengths_to_offsets(lens)
-        flat = np.concatenate(parts) if int(lens.sum()) > 0 else Types.EMPTY_I32
-        nc, cids, cols, c_offs, c_lens = NativeHash.color_sets_from_ragged(flat, offs, lens, min_nc)
-        if len(arr_names) > 0 and len(arr_names) != nc:
-            raise ValueError(f"Color names length ({len(arr_names)}) must match num_colors ({nc}).")
-        return cids, ColorSets(
-            colors=cols,
-            offsets=c_offs,
-            lengths=c_lens,
-            meta=np.array([nc], dtype=np.int32),
             names=arr_names,
         )
 
@@ -339,6 +293,7 @@ class ColoredBase:
 
     __slots__ = ()
     _shared_fields: ClassVar[tuple[str, ...]] = ("color_sets",)
+    _mixin_cache_slots: ClassVar[tuple[str, ...]] = ("_color_lookup_cache",)
 
     @property
     def color_ids(self) -> Types.UInt32Array:
@@ -381,49 +336,38 @@ class ColoredBase:
             return cids[int(no[0]) : int(no[-1])]
         return cids
 
-    @property
-    def item_colors(self) -> ColorSets:
-        r"""Expand `active_color_ids` into a per-item [`ColorSets`][baclib.coloring.ColorSets] batch."""
-        cids = self.active_color_ids
-        if not self.is_colored or len(cids) == 0:
-            return ColorSets(meta=self.color_sets.meta, names=self.color_sets.names)
-        return self.color_sets[cids.astype(np.int32)]
+    @staticmethod
+    def _color_u64_ragged(
+        hashes: Types.UInt64Array,
+        offsets: Types.Int32Array,
+        lengths: Types.Int32Array,
+        *,
+        names: Sequence[bytes | str] | Types.BytesArray | None = None,
+    ) -> tuple[Types.UInt32Array, ColorSets, tuple[Types.UInt64Array, Types.UInt32Array]]:
+        arr_names, eff_nc = ColorSets.coerce_names(names, len(lengths))
+        nc, item_cids, uniq_h, uniq_c, cs_cols, cs_offs, cs_lens = NativeHash.color_u64_ragged(hashes, offsets, lengths)
+        tot_nc = max(nc, eff_nc)
+        cs = ColorSets(
+            colors=cs_cols,
+            offsets=cs_offs,
+            lengths=cs_lens,
+            meta=np.array([tot_nc], dtype=np.int32),
+            names=arr_names if len(arr_names) == tot_nc else Types.EMPTY_BYTES,
+        )
+        return item_cids, cs, (uniq_h, uniq_c)
 
-    def color_counts(self) -> Types.UInt32Array:
-        r"""Count how many active items carry each color $c \in [0, C)$ in $O(N + \text{nnz}_{\text{classes}})$ time.
-
-        Aggregates `active_color_ids` multiplicities across deduplicated color-set classes first so
-        items sharing a color class collapse in one pass.
-
-        Returns:
-            Array of length `self.num_colors` giving item counts per color (empty when uncolored).
-        """
-        if not self.is_colored:
-            return Types.EMPTY_U32
-        n_colors = self.num_colors
-        cids = self.active_color_ids
-        if len(cids) == 0:
-            return np.zeros(n_colors, dtype=np.uint32)
-        cs = self.color_sets
-        n_classes = len(cs)
-        valid = cids < np.uint32(n_classes)
-        class_w = np.bincount(cids[valid], minlength=n_classes).astype(np.uint64, copy=False)
-        s, e = cs.active_bounds
-        if e <= s:
-            return np.zeros(n_colors, dtype=np.uint32)
-        elem_cls = RaggedBatch.expand_offsets_u32(cs.offsets, cs.lengths)
-        return np.bincount(
-            cs.colors[s:e],
-            weights=class_w[elem_cls].astype(np.float64),
-            minlength=n_colors,
-        ).astype(np.uint32)
-
-    def color_matrix(self) -> CSRMatrix:
-        r"""Materialize the `(len(active_color_ids), num_colors)` binary indicator [`CSRMatrix`][baclib.math.sparse.CSRMatrix]."""
-        cids = self.active_color_ids
-        if not self.is_colored or len(cids) == 0:
-            return CSRMatrix.empty(len(cids), self.num_colors)
-        return self.item_colors.to_csr()
+    def color_lookup(self) -> tuple[Types.UInt64Array, Types.UInt32Array]:
+        r"""Return (and lazily build) the sorted unique-hash `(unique_hashes, unique_color_ids)` lookup table."""
+        if (cached := getattr(self, "_color_lookup_cache", None)) is not None:
+            return cached
+        s, e = getattr(self, "active_bounds", (0, len(self.color_ids)))
+        if s >= e:
+            pair: tuple[Types.UInt64Array, Types.UInt32Array] = (Types.EMPTY_U64, Types.EMPTY_U32)
+        else:
+            hashes: Types.UInt64Array = getattr(self, "hashes", Types.EMPTY_U64)
+            pair = NativeHash.dedup_u64_u32(hashes[s:e], self.color_ids[s:e])
+        object.__setattr__(self, "_color_lookup_cache", pair)
+        return pair
 
 
 # Weighted Equivalence Classes -----------------------------------------------------------------------------------------
@@ -464,8 +408,7 @@ class EquivalenceClasses(ColorSets[EquivalenceClass]):
 
     Subclasses [`ColorSets`][baclib.coloring.ColorSets] by adding a per-row `counts` vector and
     shared `query_meta` (`[n_queries, n_mapped]`). Produced by
-    [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner] and
-    [`ColoredSketches.pseudoalign`][baclib.seq.kmers.sketches.ColoredSketches.pseudoalign],
+    [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner],
     coalesced across streamed [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) chunks via
     [`merge`][baclib.coloring.EquivalenceClasses.merge], and deconvolved into locus or strain
     proportions via [`deconvolve`][baclib.coloring.EquivalenceClasses.deconvolve].
@@ -479,6 +422,7 @@ class EquivalenceClasses(ColorSets[EquivalenceClass]):
     _record_fields: ClassVar[tuple[str, ...]] = ("counts",)
     _shared_fields: ClassVar[tuple[str, ...]] = ("meta", "names", "query_meta")
     _view_type: ClassVar[type[Any] | None] = EquivalenceClass
+    _DEFAULT_DECONVOLVER: ClassVar[Deconvolver] = Deconvolver()
 
     counts: Types.Float64Array = field(default_factory=lambda: Types.EMPTY_F64)
     query_meta: Types.UInt64Array = field(default_factory=lambda: np.zeros(2, dtype=np.uint64))
@@ -504,16 +448,6 @@ class EquivalenceClasses(ColorSets[EquivalenceClass]):
     def n_mapped(self) -> int:
         r"""Total number of queries assigned to at least one compatible target."""
         return int(self.query_meta[1])
-
-    @property
-    def mapping_rate(self) -> float:
-        r"""Fraction of input queries that mapped (`n_mapped / n_queries`, or 0.0 when empty)."""
-        return 0.0 if self.n_queries == 0 else float(self.n_mapped) / float(self.n_queries)
-
-    @property
-    def total_counts(self) -> float:
-        r"""Total summed equivalence-class observation weight."""
-        return float(self.counts.sum()) if len(self.counts) > 0 else 0.0
 
     @classmethod
     def merge(cls, batches: Iterable[Self]) -> Self:
@@ -563,52 +497,21 @@ class EquivalenceClasses(ColorSets[EquivalenceClass]):
 
     def deconvolve(
         self,
+        deconvolver: Deconvolver = _DEFAULT_DECONVOLVER,
         *,
-        col_weights: Types.Float64Array | ArrayLike | None = None,
-        prior: float = 1.0,
-        solver: DirichletModel.Solver = "em",
-        max_iter: int = 200,
-        tol: float = 1e-7,
-        min_weight: float = 0.0,
-        min_llr: float = 0.0,
-        bic_prune: bool = False,
+        exposures: Types.Float64Array | ArrayLike | None = None,
     ) -> DeconvolutionResult:
         r"""Estimate target mixture proportions and exposure-normalized rates from equivalence-class counts.
 
         Builds the binary compatibility matrix via [`to_csr`][baclib.coloring.ColorSets.to_csr]
-        and invokes [`DirichletModel.from_reference`][baclib.math.decomposition.DirichletModel.from_reference]
-        followed by [`DirichletModel.deconvolve`][baclib.math.decomposition.DirichletModel.deconvolve].
+        and invokes `deconvolver` on `(design, self.counts, exposures=exposures)`.
 
         Args:
-            col_weights: Optional positive per-target exposure weights (such as effective locus
+            deconvolver: Configured [`Deconvolver`][baclib.math.decomposition.Deconvolver] engine.
+            exposures: Optional positive per-target exposure weights (such as effective locus
                 lengths or indexed seed counts).
-            prior: Symmetric [Dirichlet](https://en.wikipedia.org/wiki/Dirichlet_distribution)
-                concentration parameter $\alpha > 0$.
-            solver: Inference method: SQUAREM
-                [EM](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm) or
-                sparse Dirichlet
-                [Variational Bayes](https://en.wikipedia.org/wiki/Variational_Bayesian_methods).
-            max_iter: Maximum solver iterations per fit.
-            tol: Convergence tolerance on mixture weights.
-            min_weight: Post-convergence sparsity floor zeroing negligible non-essential targets.
-            min_llr: Minimum log-likelihood (or ELBO) drop required to keep a non-essential component.
-            bic_prune: When `True`, apply block-local
-                [BIC](https://en.wikipedia.org/wiki/Bayesian_information_criterion) backward
-                elimination to prune redundant mosaic components lacking exclusive support.
 
         Returns:
             Immutable [`DeconvolutionResult`][baclib.math.decomposition.DeconvolutionResult].
         """
-        return DirichletModel.from_reference(
-            self.to_csr(),
-            exposures=col_weights,
-            doc_topic_prior=prior,
-        ).deconvolve(
-            self.counts,
-            solver=solver,
-            max_iter=max_iter,
-            tol=tol,
-            min_weight=min_weight,
-            min_llr=min_llr,
-            bic_prune=bic_prune,
-        )
+        return deconvolver(self.to_csr(), self.counts, exposures=exposures)

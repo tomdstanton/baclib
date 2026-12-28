@@ -25,12 +25,11 @@ Examples:
     ```
 """
 
-import os
 import struct as binstruct
 import sys
-import tempfile
-from collections.abc import Buffer, Iterable, Iterator
+from collections.abc import Buffer, Iterator
 from compression import zstd
+from contextlib import AbstractContextManager
 from io import BufferedIOBase, BytesIO, RawIOBase
 from pathlib import Path
 from typing import IO, Any, ClassVar, Self, cast
@@ -40,7 +39,7 @@ import numpy as np
 from baclib.io.base import BaseReader, BaseWriter, BioFormat, PeekableReader
 from baclib.io.codec import BaczCodec
 from baclib.io.zstd import SeekableZstdFile
-from baclib.struct import Batch, Struct, View
+from baclib.struct import Batch, View
 
 
 class BaczReader(BaseReader[View[Any], Batch[Any]]):
@@ -68,6 +67,7 @@ class BaczReader(BaseReader[View[Any], Batch[Any]]):
     def __init__(
         self,
         handle: IO[bytes] | BufferedIOBase | RawIOBase,
+        *,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
         """Initialize the streaming `.bacz` v2 reader over a decompressed binary stream."""
@@ -85,6 +85,22 @@ class BaczReader(BaseReader[View[Any], Batch[Any]]):
     def sniff(cls, peek: bytes) -> bool:
         r"""Return `True` if leading uncompressed bytes start with the 8-byte `b"BACZ\x02"` magic."""
         return len(peek) >= 8 and peek[:8] == BaczCodec.BACZ_MAGIC
+
+    @classmethod
+    def parse_bytes(cls, raw: Buffer, *, limit: int | None = None) -> Batch[Any]:
+        """Parse an in-memory `.bacz` v2 byte buffer into a contiguous `Batch`.
+
+        Args:
+            raw: Compressed (Seekable Zstandard) or uncompressed `.bacz` v2 byte buffer.
+            limit: Maximum number of records to decode (`None` decodes all records).
+
+        Returns:
+            Materialized `Batch` instance.
+        """
+        if limit is None:
+            return cast(Batch[Any], BaczCodec.decode_bytes(raw, Batch))
+        with cls.from_bytes(raw) as reader:
+            return reader.load(limit=limit)
 
     def _read_exact(self, n: int) -> bytes:
         if n == 0:
@@ -351,12 +367,11 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
         "frame_size",
         "n_rows",
         "n_row_groups",
-        "bytes_written",
         "_closed",
         "_zstd",
         "_raw_fp",
         "_close_raw",
-        "_tmp_path",
+        "_atomic_cm",
         "_start_pos",
         "_cur_off",
         "_hdr_end",
@@ -423,9 +438,8 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
         self.level: int = int(level)
         self.n_rows: int = 0
         self.n_row_groups: int = 0
-        self.bytes_written: int = 0
         self._closed: bool = False
-        self._tmp_path: Path | None = None
+        self._atomic_cm: AbstractContextManager[Path] | None = None
         self._start_pos: int | None = None
 
         explicit_fs = int(frame_size) if frame_size is not None else None
@@ -434,23 +448,12 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
 
         if isinstance(dest, (str, Path)):
             out_path = Path(dest)
-            is_special = False
-            if out_path.exists():
-                if not overwrite:
-                    raise FileExistsError(f"BACZ archive already exists: {out_path}")
-                if out_path.is_dir():
-                    raise IsADirectoryError(f"Destination exists as a directory: {out_path}")
-                is_special = not out_path.is_file() and not out_path.is_symlink()
+            cm = BaczCodec.atomic_output_file(out_path, overwrite=overwrite)
+            write_target = cm.__enter__()
+            is_special = write_target == out_path
             self.frame_size: int = explicit_fs or (self.PIPE_FRAME_SIZE if is_special else self.DEFAULT_FRAME_SIZE)
             self.path: Path | None = out_path
-            if is_special:
-                write_target = out_path
-            else:
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp_str = tempfile.mkstemp(dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp")
-                os.close(fd)
-                write_target = Path(tmp_str)
-                self._tmp_path = write_target
+            self._atomic_cm = cm
             try:
                 if self.compress:
                     self._zstd: SeekableZstdFile | None = SeekableZstdFile(
@@ -463,9 +466,8 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
                     self._raw_fp = write_target.open("wb")
                     self._close_raw = True
             except BaseException:
-                if self._tmp_path is not None:
-                    self._tmp_path.unlink(missing_ok=True)
-                    self._tmp_path = None
+                self._atomic_cm = None
+                cm.__exit__(*sys.exc_info())
                 raise
         elif hasattr(dest, "write"):
             self.path = None
@@ -553,7 +555,7 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
         elif self._raw_fp is not None and hasattr(self._raw_fp, "flush"):
             self._raw_fp.flush()
 
-    def _format_scalar(self, item: View[Any]) -> bytes:
+    def _format_batch_buffer(self, batch: B) -> Buffer:
         raise NotImplementedError("BaczWriter serializes columnar Row Groups directly via write().")
 
     def _write_raw(self, data: Buffer) -> None:
@@ -567,7 +569,7 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
             self._raw_fp.write(mv)
         self._cur_off += n
 
-    def _emit_header(self) -> None:
+    def _emit_bacz_header(self) -> None:
         if self._hdr_emitted:
             return
         if self.batch_type is None:
@@ -596,7 +598,7 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
 
     def _emit_one_rg(self, rg_batch: B) -> None:
         cols = BaczCodec.prepare_row_group(rg_batch, self._schema)
-        self._emit_header()
+        self._emit_bacz_header()
         entries = BaczCodec.write_row_group(len(rg_batch), cols, self._write_raw, self._emit_col_block)
         if self._zstd is not None:
             self._zstd.flush_frame()
@@ -645,52 +647,11 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
             self._pending_rows = tot - pos
         return self._cur_off - prev_off
 
-    def write(self, data: View[Any] | B | Iterable[View[Any] | B]) -> int:
-        """Write a `Batch`, scalar `View`, or iterable of `Batch`/`View` items to the `.bacz` stream.
+    def _write_scalar(self, item: View[Any]) -> int:
+        return self._write_batch(cast(B, item.to_batch()))
 
-        Args:
-            data: Columnar `Batch`, scalar `View` cursor (promoted via `.to_batch()`), or iterable
-                of `Batch` chunks or `View` cursors.
-
-        Returns:
-            Number of uncompressed logical payload bytes flushed during this call (0 when buffered
-            below `row_group_size` or when `data` is empty).
-
-        Raises:
-            ValueError: If this writer has already been closed.
-            TypeError: If `data` is a non-`Batch` scalar `Struct` or mismatches `batch_type`.
-        """
-        if self._closed:
-            raise ValueError("Cannot write to a closed BaczWriter.")
-        if isinstance(data, Batch):
-            return self._write_batch(cast(B, data))
-        if isinstance(data, View):
-            return self._write_batch(cast(B, data.to_batch()))
-        if isinstance(data, Struct):
-            raise TypeError(
-                "BioFormat.BACZ writers only accept Batch containers or View cursors, not scalar Struct models; "
-                "use Struct.save() instead."
-            )
-        if not isinstance(data, Iterable) or isinstance(data, (bytes, bytearray, str)):
-            raise TypeError(f"Unsupported input type {type(data).__name__} for BaczWriter.write().")
-        it = iter(data)
-        first = next(it, None)
-        if first is None:
-            return 0
-        if isinstance(first, Batch):
-            total = self._write_batch(cast(B, first))
-            for chunk in it:
-                total += self.write(chunk)
-            return total
-        if isinstance(first, View):
-            items: list[View[Any]] = [first]
-            for item in it:
-                if not isinstance(item, View):
-                    raise TypeError(f"Expected View cursor in scalar iterable, got {type(item).__name__}.")
-                items.append(item)
-            b_cls = cast(type[B], first.to_batch().__class__)
-            return self._write_batch(b_cls.from_list(items))
-        raise TypeError(f"Unsupported item type {type(first).__name__} in BaczWriter.write() iterable.")
+    def _write_empty_iterable(self) -> int:
+        return 0
 
     def flush_row_group(self) -> None:
         """Emit any remaining buffered records (fewer than `row_group_size`) immediately as a Row Group."""
@@ -713,9 +674,11 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
         if self._close_raw and self._raw_fp is not None:
             self._raw_fp.close()
             self._raw_fp = None
-        if self._tmp_path is not None:
-            self._tmp_path.unlink(missing_ok=True)
-            self._tmp_path = None
+        if self._atomic_cm is not None:
+            cm = self._atomic_cm
+            self._atomic_cm = None
+            err = RuntimeError("aborted")
+            cm.__exit__(RuntimeError, err, None)
         self._closed = True
 
     def close(self) -> None:
@@ -724,7 +687,7 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
             return
         try:
             self.flush_row_group()
-            self._emit_header()
+            self._emit_bacz_header()
             rg_starts_arr = np.array(self._rg_row_starts, dtype=np.int64)
             tbl_arr = (
                 np.array(self._rg_entries, dtype=np.uint64)
@@ -751,9 +714,10 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
                     self._raw_fp.flush()
                 if self._close_raw:
                     self._raw_fp.close()
-            if self._tmp_path is not None and self.path is not None:
-                os.replace(self._tmp_path, self.path)
-                self._tmp_path = None
+            if self._atomic_cm is not None:
+                cm = self._atomic_cm
+                self._atomic_cm = None
+                cm.__exit__(None, None, None)
             if self.path is not None and self.path.is_file():
                 self.bytes_written = int(self.path.stat().st_size)
             elif self._raw_fp is not None and self._start_pos is not None:

@@ -60,7 +60,6 @@ fn format_npy_header_128(
 
 struct ParsedNpyHeader {
     descr: String,
-    elem_size: usize,
     n_rows: u64,
     inner_dims: Vec<u64>,
     row_stride: usize,
@@ -186,7 +185,6 @@ fn parse_npy_header(prefix: &[u8]) -> Option<ParsedNpyHeader> {
 
     Some(ParsedNpyHeader {
         descr: descr_raw.to_string(),
-        elem_size,
         n_rows,
         inner_dims,
         row_stride,
@@ -622,8 +620,6 @@ pub unsafe extern "C" fn bl_npy_reader_open(
     path_ptr: *const u8,
     path_len: usize,
     out_n_rows: *mut u64,
-    out_elem_size: *mut usize,
-    out_row_stride: *mut usize,
     out_is_compressed: *mut u8,
     out_descr: *mut BlBuf,
     out_inner_dims: *mut BlBuf,
@@ -643,12 +639,6 @@ pub unsafe extern "C" fn bl_npy_reader_open(
     };
     if !out_n_rows.is_null() {
         unsafe { *out_n_rows = rdr.hdr.n_rows };
-    }
-    if !out_elem_size.is_null() {
-        unsafe { *out_elem_size = rdr.hdr.elem_size };
-    }
-    if !out_row_stride.is_null() {
-        unsafe { *out_row_stride = rdr.hdr.row_stride };
     }
     if !out_is_compressed.is_null() {
         unsafe {

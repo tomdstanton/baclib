@@ -70,8 +70,8 @@ def test_read_trimmer_modes_artifacts_and_zero_copy() -> None:
         [b"IIIIIIIIIIII", b"############", b"IIIIIIIIIIII"],
         phred_offset=33,
     )
-    ees = r2.expected_errors
-    assert ees[1] > ees[0]
+    ees = r2.expected_errors()
+    assert ees[1] > ees[0] and float(r2.mean_quals()[0]) > float(r2.mean_quals()[1])
     assert ReadTrimmer(mode="none", min_mean_qual=25.0)(r2).ids.tolist() == [b"p0/2", b"p2/2"]
 
     pe = Reads.from_paired(r1, r2, orientation=PairOrientation.FR, chemistry=ReadChemistry.ILLUMINA, run_name=b"lane1")
@@ -161,7 +161,7 @@ def test_polisher_multi_round_deconvolve_and_chained_pipeline() -> None:
     rng = np.random.default_rng(77)
     sense = np.frombuffer(b"GCTGCCCTGATCGTTGACGATGAAAAAAAGTTCTACAACACCGGCCGTTCCCAGCCGGTG", dtype="S3")
     cds = b"ATG" + sense[rng.integers(0, len(sense), size=78)].tobytes() + b"TAA"
-    flanks = Seqs.random(Alphabet.DNA, n_seqs=2, length=149, rng=rng)
+    flanks = Seqs.random(Alphabet.DNA, n_seqs=2, length=149, seed=78)
     truth = b"T" + bytes(flanks[0].seq[:146]) + b"TAA" + cds + bytes(flanks[1].seq) + b"A"
     rc_truth = bytes(Seqs.from_parts([b"t"], [truth]).reverse_complement()[0].seq)
 
@@ -182,8 +182,8 @@ def test_polisher_multi_round_deconvolve_and_chained_pipeline() -> None:
     assert bytes(polished[0].seq) == truth and expected_prot in {bytes(p.seq) for p in orf_pipe(polished)}
 
     # Shared-flank mixture polishing with deconvolve=True (galF flank shared by KL1 and KL2)
-    galf = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=120, rng=rng)[0].seq)
-    t1, t2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=180, rng=rng))
+    galf = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=120, seed=79)[0].seq)
+    t1, t2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=180, seed=80))
     kl1, kl2 = galf + t1, galf + t2
     kl2_draft = kl2[:200] + (b"G" if kl2[200:201] != b"G" else b"C") + kl2[201:]
     r_kl1 = _tile_reads(kl1, read_len=100, step=20, qual=35)

@@ -22,7 +22,7 @@ from baclib.seq.reads.simulate import ReadSimulator
 
 
 def test_determinism_chemistry_defaults_and_orientations() -> None:
-    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, rng=101)
+    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, seed=101)
 
     sim_ill = ReadSimulator(error_model=ErrorModel.ILLUMINA, coverage=12.0, seed=7)
     r_a = sim_ill(ref, run_name=b"lane1")
@@ -40,7 +40,7 @@ def test_determinism_chemistry_defaults_and_orientations() -> None:
     assert q_5p > q_3p + 2.0
 
     # ONT defaults automatically to unpaired long reads with log-normal length spread.
-    long_ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=25_000, rng=102)
+    long_ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=25_000, seed=102)
     ont = ReadSimulator(
         error_model=ErrorModel.ONT,
         n_fragments=60,
@@ -61,7 +61,7 @@ def test_determinism_chemistry_defaults_and_orientations() -> None:
 
 def test_circular_origin_wrapping_vs_linear_contigs() -> None:
     # Construct a 600 bp plasmid whose origin junction (550..600 + 0..50) is unique.
-    raw = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=202)[0].seq.tobytes()
+    raw = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=202)[0].seq.tobytes()
     junction_20 = raw[-10:] + raw[:10]
     junction_rc = Seqs.from_parts([b"j"], [junction_20]).reverse_complement()[0].seq.tobytes()
 
@@ -89,8 +89,8 @@ def test_circular_origin_wrapping_vs_linear_contigs() -> None:
 
 
 def test_metagenomic_weights_n_fragments_rna_and_pipeline_integration() -> None:
-    chr_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, rng=301)[0].seq.tobytes()
-    pls_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=1000, rng=302)[0].seq.tobytes()
+    chr_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, seed=301)[0].seq.tobytes()
+    pls_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=1000, seed=302)[0].seq.tobytes()
     ann = AnnotatedSeqs.from_parts(Seqs.from_parts([b"chr", b"pls"], [chr_seq, pls_seq]), circular=[False, True])
 
     # 5x copy-number plasmid (1 kb * 5 = 5 kb effective mass vs 4 kb chromosome).
@@ -107,7 +107,7 @@ def test_metagenomic_weights_n_fragments_rna_and_pipeline_integration() -> None:
     assert n_chr + n_pls == 300 and n_pls > n_chr
 
     # Direct-RNA simulation over Alphabet.RNA emits U and zero T bytes.
-    rna_tpl = Seqs.random(Alphabet.RNA, n_seqs=1, length=1000, rng=303)
+    rna_tpl = Seqs.random(Alphabet.RNA, n_seqs=1, length=1000, seed=303)
     rna_model = ErrorModel.from_rates(alphabet=Alphabet.RNA, chemistry=ReadChemistry.ONT, sub_rate=0.01)
     rna_reads = ReadSimulator(
         error_model=rna_model,
@@ -131,7 +131,7 @@ def test_metagenomic_weights_n_fragments_rna_and_pipeline_integration() -> None:
 def test_simulator_validation_and_empty_inputs() -> None:
     empty = Seqs.empty()
     assert len(ReadSimulator(coverage=10.0)(empty)) == 0
-    ref = Seqs.random(Alphabet.DNA, n_seqs=2, length=500, rng=404)
+    ref = Seqs.random(Alphabet.DNA, n_seqs=2, length=500, seed=404)
     assert len(ReadSimulator(n_fragments=0)(ref)) == 0
     assert len(ReadSimulator(coverage=10.0)(ref, weights=[0.0, 0.0])) == 0
 
@@ -154,8 +154,8 @@ def test_simulator_validation_and_empty_inputs() -> None:
 
 
 def test_assemblies_gfa_topology_and_copy_number_weights() -> None:
-    chr_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, rng=501)[0].seq.tobytes()
-    pls_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=502)[0].seq.tobytes()
+    chr_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, seed=501)[0].seq.tobytes()
+    pls_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=502)[0].seq.tobytes()
     junction_20 = pls_seq[-10:] + pls_seq[:10]
     junction_rc = Seqs.from_parts([b"j"], [junction_20]).reverse_complement()[0].seq.tobytes()
 
@@ -167,7 +167,7 @@ def test_assemblies_gfa_topology_and_copy_number_weights() -> None:
     )
     gfa_bytes = BioIO.to_bytes(asm, fmt="gfa")
     loaded_asm = BioIO.read(gfa_bytes, Assemblies)
-    loaded_ann = BioIO.read_annotated(gfa_bytes)
+    loaded_ann = BioIO.read(gfa_bytes, AnnotatedSeqs)
     assert loaded_asm.is_circular_nodes.tolist() == [False, True]
     assert np.allclose(loaded_asm.depths, [1.0, 10.0])
     assert loaded_ann.circular.tolist() == [False, True]
@@ -187,7 +187,7 @@ def test_assemblies_gfa_topology_and_copy_number_weights() -> None:
 
 
 def test_gamma_vs_lognormal_artifacts_adapters_and_with_truth() -> None:
-    long_ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=20_000, rng=601)
+    long_ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=20_000, seed=601)
     for dist in ("gamma", "lognormal"):
         r = ReadSimulator(
             error_model=ErrorModel.ONT,
@@ -221,8 +221,8 @@ def test_gamma_vs_lognormal_artifacts_adapters_and_with_truth() -> None:
     assert all(bytes(r.seq).endswith(ad3) or bytes(r.seq).endswith(ad5_rc) for r in pe_reads)
 
     # End-to-end with_truth across circular plasmid wraps, chimeras, junk reads, and 5'/3' adapters.
-    chr_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, rng=602)[0].seq.tobytes()
-    pls_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=603)[0].seq.tobytes()
+    chr_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, seed=602)[0].seq.tobytes()
+    pls_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=603)[0].seq.tobytes()
     ann = AnnotatedSeqs.from_parts(Seqs.from_parts([b"chr1", b"pls1"], [chr_seq, pls_seq]), circular=[False, True])
     sim = ReadSimulator(
         error_model=ErrorModel.ONT,
@@ -252,15 +252,7 @@ def test_gamma_vs_lognormal_artifacts_adapters_and_with_truth() -> None:
 
     paf_roundtrip = PafReader.parse_bytes(BioIO.to_bytes(truth, fmt="paf"))
     assert len(paf_roundtrip) == len(truth)
-    pileups = Pileups.from_alignments(
-        reads,
-        ann.seqs,
-        truth.cigars,
-        truth.query_intervals,
-        truth.target_intervals,
-        query_indices=truth.query_indices,
-        target_indices=truth.target_indices,
-    )
+    pileups = Pileups.from_alignments(reads, ann.seqs, truth)
     assert float(pileups.depths.mean()) > 1.0
     fitted = ErrorModel.from_alignments(reads, ann.seqs, truth, min_mapq=0, min_fident=0.5)
     assert fitted.n_regimes == 3

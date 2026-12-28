@@ -1,6 +1,6 @@
 //! Deterministic Rayon-parallel bootstrap and order-preserving jackknife resampling kernels.
 
-use crate::math::prng::{Prng, prng_next_u64};
+use crate::math::prng::Prng;
 use crate::soa::buf::{BlBuf, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map};
 
@@ -9,17 +9,17 @@ const MODE_DEDUP_SORTED: u8 = 2;
 const MODE_SYNC_COLUMNS: u8 = 4;
 
 #[inline(always)]
-fn lemire_range(state: &mut u64, bound: usize) -> usize {
+fn lemire_range(rng: &mut Prng, bound: usize) -> usize {
     if bound <= 1 {
-        let _ = prng_next_u64(state);
+        let _ = rng.next_u64();
         return 0;
     }
-    ((u128::from(prng_next_u64(state)) * (bound as u128)) >> 64) as usize
+    ((u128::from(rng.next_u64()) * (bound as u128)) >> 64) as usize
 }
 
 /// Knuth Section 3.4.2 Algorithm S: sample `k` indices from `0..n` without replacement in strictly ascending order.
 #[inline]
-fn sample_without_replacement(n: usize, k: usize, state: &mut u64, mut emit: impl FnMut(usize)) {
+fn sample_without_replacement(n: usize, k: usize, rng: &mut Prng, mut emit: impl FnMut(usize)) {
     let mut rem_n = n;
     let mut rem_k = k.min(n);
     if rem_k == 0 {
@@ -32,7 +32,7 @@ fn sample_without_replacement(n: usize, k: usize, state: &mut u64, mut emit: imp
         return;
     }
     for j in 0..n {
-        let u = u128::from(prng_next_u64(state));
+        let u = u128::from(rng.next_u64());
         if u * (rem_n as u128) < ((rem_k as u128) << 64) {
             emit(j);
             rem_k -= 1;
@@ -70,14 +70,14 @@ pub unsafe extern "C" fn bl_resample_indices(
         return;
     }
     let out = unsafe { slice_mut_or_empty(out_indices_ptr, sample_len) };
-    let mut state = Prng::new(seed).state();
+    let mut rng = Prng::new(seed);
     if with_replacement != 0 {
         for dst in out.iter_mut() {
-            *dst = lemire_range(&mut state, n_items) as i64;
+            *dst = lemire_range(&mut rng, n_items) as i64;
         }
     } else {
         let mut pos = 0usize;
-        sample_without_replacement(n_items, sample_len, &mut state, |j| {
+        sample_without_replacement(n_items, sample_len, &mut rng, |j| {
             out[pos] = j as i64;
             pos += 1;
         });
@@ -125,18 +125,18 @@ pub unsafe extern "C" fn bl_resample_ragged(
             }
             return;
         }
-        let mut state = Prng::new(seed).state();
+        let mut rng = Prng::new(seed);
         let mut cols = Vec::with_capacity(k);
         if with_rep {
             for _ in 0..k {
-                cols.push(lemire_range(&mut state, m) as i64);
+                cols.push(lemire_range(&mut rng, m) as i64);
             }
             if dedup_sorted && cols.len() > 1 {
                 cols.sort_unstable();
                 cols.dedup();
             }
         } else {
-            sample_without_replacement(m, k, &mut state, |j| cols.push(j as i64));
+            sample_without_replacement(m, k, &mut rng, |j| cols.push(j as i64));
         }
         let out_k = cols.len();
         let total = n_records * out_k;
@@ -177,15 +177,15 @@ pub unsafe extern "C" fn bl_resample_ragged(
                 tile_lens.push(0);
                 continue;
             }
-            let mut state = Prng::split(seed, r).state();
+            let mut rng = Prng::split(seed, r);
             if !with_rep {
-                sample_without_replacement(m, k, &mut state, |j| tile_gather.push(off + j as i64));
+                sample_without_replacement(m, k, &mut rng, |j| tile_gather.push(off + j as i64));
                 tile_lens.push(k as i32);
             } else if dedup_sorted {
                 local.clear();
                 local.reserve(k);
                 for _ in 0..k {
-                    local.push(lemire_range(&mut state, m) as i64);
+                    local.push(lemire_range(&mut rng, m) as i64);
                 }
                 if local.len() > 1 {
                     local.sort_unstable();
@@ -197,7 +197,7 @@ pub unsafe extern "C" fn bl_resample_ragged(
                 tile_lens.push(local.len() as i32);
             } else {
                 for _ in 0..k {
-                    tile_gather.push(off + lemire_range(&mut state, m) as i64);
+                    tile_gather.push(off + lemire_range(&mut rng, m) as i64);
                 }
                 tile_lens.push(k as i32);
             }

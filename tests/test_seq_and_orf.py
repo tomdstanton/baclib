@@ -9,10 +9,11 @@ from baclib.interval import Interval, Strand
 from baclib.seq.align.motif import MotifScanner
 from baclib.seq.alphabet import Alphabet, AlphabetSniffer, GeneticCode, ResidueScale
 from baclib.seq.annotated import AnnotatedSeqs
+from baclib.seq.assembly import Assemblies
 from baclib.seq.genome import IntergenicOrientation
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifier, Qualifiers, Seqs
 from baclib.seq.motifs import Motifs
-from baclib.seq.orf import OrfFinder, Orfs
+from baclib.seq.orf import OrfFinder, Orfs, Translator
 
 
 def test_seqs_extract_revcomp_circular_translate_and_sniffer() -> None:
@@ -33,8 +34,9 @@ def test_seqs_extract_revcomp_circular_translate_and_sniffer() -> None:
     rot_b = Seqs.from_parts([b"r"], [b"GACCTGAGTCAGTAT"]).reverse_complement()
     assert rot_a.canonicalize_circular(k=5)[0].seq.tobytes() == rot_b.canonicalize_circular(k=5)[0].seq.tobytes()
 
-    prot = Seqs.from_parts([b"cds"], [b"ATGAAAGGGCCCTAA"]).translate(GeneticCode.BACTERIAL, to_stop=True)
-    assert prot[0].seq.tobytes() == b"MKGP"
+    cds_s = Seqs.from_parts([b"cds"], [b"ATGAAAGGGCCCTAA"])
+    prot = cds_s.translate(GeneticCode.BACTERIAL, to_stop=True)
+    assert prot[0].seq.tobytes() == b"MKGP" and cds_s.translate(None, to_stop=True) == prot
     for scale in (
         ResidueScale.KYTE_DOOLITTLE,
         ResidueScale.CHARGE,
@@ -95,18 +97,33 @@ def test_orf_finder_6frame_and_arrow_roundtrip() -> None:
 
     finder = OrfFinder(min_length=90, require_start=True, longest_per_stop=True, include_partial=False)
     orfs = finder(seqs)
-    assert len(orfs) >= 2
+    assert len(orfs) >= 2 and orfs.seqs.ids[0] == b"orf_00001"
     strands = set(orfs.intervals.strands.tolist())
     assert Strand.FORWARD in strands and Strand.REVERSE in strands
+    assert finder.replace(prefix=b"AB307")(seqs).seqs.ids[0] == b"AB307_00001"
 
     prots = orfs.translate(to_stop=True)
     assert any(p.seq.tobytes() == b"M" + b"A" * 35 for p in prots)
 
-    feats = orfs.to_features(prefix=b"AB307")
-    assert len(feats) == len(orfs)
+    feats = orfs.to_features()
+    assert len(feats) == len(orfs) and feats[0].qualifiers.get(b"ID") == b"orf_00001"
+    fb_feats = Orfs(intervals=orfs.intervals).to_features(prefix=b"AB307")
+    assert fb_feats[0].qualifiers.get(b"ID") == b"AB307_00001"
     orfs_rt = Orfs.from_arrow(orfs)
     assert len(orfs_rt) == len(orfs)
     np.testing.assert_array_equal(orfs_rt.intervals.starts, orfs.intervals.starts)
+
+    # OrfFinder accepts AnnotatedSeqs and Assemblies, inheriting circularity when circular=None
+    circ_body = b"GCTGCTGCTGCTGCTGCT" + b"TAA" + b"CCCCCC" + b"ATGGCTGCT"
+    p_seq = Seqs.from_parts([b"p01"], [circ_body])
+    p_ann = AnnotatedSeqs.from_parts(p_seq, circular=[True])
+    p_asm = Assemblies.from_seqs(p_seq, circular=True)
+    c_finder = OrfFinder(min_length=24, include_partial=False, prefix=b"P")
+    o_ann, o_asm = c_finder(p_ann), c_finder(p_asm)
+    assert len(o_ann) == 1 and int(o_ann.intervals.ends[0]) > len(circ_body)
+    assert o_ann.seqs.ids.tolist() == [b"P_00001"] and o_asm == o_ann
+    assert len(c_finder(p_ann, circular=False)) == 0
+    assert bytes(Translator(to_stop=True, init_met=True)(o_ann)[0].seq) == b"MAAAAAAAA"
 
 
 def test_annotated_seqs_qualifier_values_and_genomes_synteny_graph() -> None:
@@ -139,6 +156,8 @@ def test_annotated_seqs_qualifier_values_and_genomes_synteny_graph() -> None:
     assert int(genomes.edge_lengths[0]) == 2
     assert genomes[0].nnz == 4
     assert len(genomes[0].features) == 3
+    tr = Translator(to_stop=True, init_met=True)
+    assert tr(ann) == prots and tr(genomes) == genomes.translate()
 
     dir_genomes = ann.to_genomes(expand_twins=False)
     assert dir_genomes[0].nnz == 2
@@ -197,7 +216,7 @@ def test_simd_motif_scanner_forward_reverse_qvalues_and_features() -> None:
     bg_right = b"CGCGCGCGCGCGCGCGCGCGCGCGCGCGCGCG"
     seqs = Seqs.from_parts([b"contig_1"], [bg_left + site + bg_mid + site_rc + bg_right])
 
-    hits = MotifScanner(pvalue=1e-4, both_strands=True)(seqs, motifs)
+    hits = MotifScanner(max_pvalue=1e-4, both_strands=True)(motifs, seqs)
     assert len(hits) >= 2
 
     non_ov = hits.select_non_overlapping()
@@ -213,7 +232,7 @@ def test_simd_motif_scanner_forward_reverse_qvalues_and_features() -> None:
 
 
 def test_motif_scanner_dense_and_sparse_pvalue_consistency() -> None:
-    seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=4_000, rng=77)
+    seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=4_000, seed=77)
     rng = np.random.default_rng(77)
     probs = rng.dirichlet([0.5, 0.5, 0.5, 0.5], size=(16,)).astype(np.float32)
     motifs = Motifs.from_probs(
@@ -224,13 +243,13 @@ def test_motif_scanner_dense_and_sparse_pvalue_consistency() -> None:
         alphabet=Alphabet.DNA,
     )
 
-    sparse_hits = MotifScanner(pvalue=1e-3, both_strands=True)(seqs, motifs)
+    sparse_hits = MotifScanner(max_pvalue=1e-3, both_strands=True)(motifs, seqs)
     assert 0 < len(sparse_hits) <= 64
     assert np.all((sparse_hits.pvalues > 0.0) & (sparse_hits.pvalues <= 1e-3 + 1e-5))
     sparse_ref = motifs.pvalues(sparse_hits.scores, motif_indices=sparse_hits.motif_indices)
     assert np.allclose(sparse_hits.pvalues, sparse_ref, atol=1e-6, rtol=1e-5)
 
-    dense_hits = MotifScanner(pvalue=0.25, both_strands=True)(seqs, motifs)
+    dense_hits = MotifScanner(max_pvalue=0.25, both_strands=True)(motifs, seqs)
     assert len(dense_hits) > 64
     dense_ref = motifs.pvalues(dense_hits.scores, motif_indices=dense_hits.motif_indices)
     assert np.allclose(dense_hits.pvalues, dense_ref, atol=5e-3, rtol=5e-2)

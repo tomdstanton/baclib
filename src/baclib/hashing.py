@@ -13,19 +13,18 @@ dnaA, recA, wzy), and [k-mer](https://en.wikipedia.org/wiki/K-mer) abundance fil
   [`UInt64Index`][baclib.hashing.UInt64Index]): power-of-two
   [linear-probing](https://en.wikipedia.org/wiki/Linear_probing) tables backed by parallel Rust
   batch lookups in $O(1)$ expected time per query.
-- **512-bit cache-line blocked probabilistic filters** ([`BloomFilter`][baclib.hashing.BloomFilter]
-  and [`CountingBloomFilter`][baclib.hashing.CountingBloomFilter]): all $k$ probes for a key fall
-  within a single 64-byte CPU cache line via Lemire fast-range block selection and enhanced
-  [double hashing](https://en.wikipedia.org/wiki/Double_hashing), reducing random DRAM misses per
-  query from $k$ to 1.
+- **512-bit cache-line blocked probabilistic filter** ([`BloomFilter`][baclib.hashing.BloomFilter]):
+  all $k$ probes for a key fall within a single 64-byte CPU cache line via Lemire fast-range block
+  selection and enhanced [double hashing](https://en.wikipedia.org/wiki/Double_hashing), reducing
+  random DRAM misses per query from $k$ to 1.
 
 Examples:
-    Hash 64-bit k-mer keys, intern locus tags with `BytesIndex`, and screen membership and counts
-    with cache-line blocked Bloom filters:
+    Hash 64-bit k-mer keys, intern locus tags with `BytesIndex`, and screen membership with a
+    cache-line blocked Bloom filter:
 
     ```python
     import numpy as np
-    from baclib.hashing import BloomFilter, BytesIndex, CountingBloomFilter, SplitMix64, UInt64Index
+    from baclib.hashing import BloomFilter, BytesIndex, SplitMix64, UInt64Index
 
     # Deterministic 64-bit mixing over scalar and array inputs
     keys = np.array([101, 202, 303], dtype=np.uint64)
@@ -39,12 +38,9 @@ Examples:
     u_idx = UInt64Index.build(hashed)
     assert u_idx.get(int(hashed[2])) == 2 and u_idx.lookup_batch(hashed).tolist() == [0, 1, 2]
 
-    # Single-cache-line blocked Bloom & 4-bit counting Bloom filters
+    # Single-cache-line blocked Bloom filter
     bf = BloomFilter.from_hashes(hashed, fpr=0.01)
     assert bf(hashed).all()
-
-    cbf = CountingBloomFilter.from_hashes(np.repeat(hashed, [1, 3, 5]), fpr=0.01)
-    assert (cbf(hashed) >= np.array([1, 3, 5], dtype=np.uint8)).all()
     ```
 """
 
@@ -404,6 +400,14 @@ class BytesIndex(Struct):
         r"""Return `True` if `key` is a byte string present in this index."""
         return isinstance(key, (bytes, np.bytes_)) and self.get(key) >= 0
 
+    @staticmethod
+    def _coerce_keys(keys: Types.BytesArray | Iterable[bytes]) -> Types.BytesArray:
+        return (
+            np.ascontiguousarray(keys)
+            if isinstance(keys, np.ndarray) and keys.dtype.kind in ("S", "a")
+            else np.asarray([bytes(k) for k in keys], dtype=np.bytes_)
+        )
+
     def lookup_batch(self, keys: Types.BytesArray | Iterable[bytes]) -> Types.Int32Array:
         r"""Look up a batch of byte keys in parallel via [Rust](https://www.rust-lang.org/) in $O(M)$ expected time.
 
@@ -413,11 +417,7 @@ class BytesIndex(Struct):
         Returns:
             Array of length $M$ containing 0-based matched indices or -1 for misses.
         """
-        arr = (
-            np.ascontiguousarray(keys)
-            if isinstance(keys, np.ndarray) and keys.dtype.kind in ("S", "a")
-            else np.asarray([bytes(k) for k in keys], dtype=np.bytes_)
-        )
+        arr = self._coerce_keys(keys)
         if (m := len(arr)) == 0:
             return Types.EMPTY_I32
         itemsize = int(arr.dtype.itemsize)
@@ -446,11 +446,7 @@ class BytesIndex(Struct):
             if (pos := self.get(keys)) < 0:
                 raise KeyError(f"{label} {bytes(keys)!r} not found")
             return np.array([pos], dtype=np.int32)
-        arr = (
-            np.ascontiguousarray(keys)
-            if isinstance(keys, np.ndarray) and keys.dtype.kind in ("S", "a")
-            else np.asarray([bytes(k) for k in keys], dtype=np.bytes_)
-        )
+        arr = self._coerce_keys(keys)
         if len(arr) == 0:
             return Types.EMPTY_I32
         idx = self.lookup_batch(arr)
@@ -554,11 +550,7 @@ class KeyedBase:
             keep = np.ones(n, dtype=np.bool_)
             keep[pos] = False
             return cast(Self, cast(Any, self)[keep])
-        arr = (
-            np.ascontiguousarray(keys)
-            if isinstance(keys, np.ndarray) and keys.dtype.kind in ("S", "a")
-            else np.asarray([bytes(k) for k in keys], dtype=np.bytes_)
-        )
+        arr = BytesIndex._coerce_keys(keys)
         if len(arr) == 0:
             return self
         idx = self.key_index().lookup_batch(arr)
@@ -758,7 +750,7 @@ class UInt64Index(Struct):
         return NativeHash.u64_index_lookup_batch(self.keys, self.values, self.slots, q_arr, int(default))
 
 
-# 3. 512-Bit Cache-Line Blocked `BloomFilter` & 4-Bit `CountingBloomFilter` --------------------------------------------
+# 3. 512-Bit Cache-Line Blocked `BloomFilter` --------------------------------------------------------------------------
 class BloomFilter(Struct):
     r"""Immutable 512-bit cache-line blocked [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) with zero false negatives.
 
@@ -981,134 +973,3 @@ class BloomFilter(Struct):
             and self.n_blocks > 0
             and NativeHash.bloom_contains_one(self.words, int(key), self.n_blocks, self.k_hashes)
         )
-
-
-class CountingBloomFilter(Struct):
-    r"""Immutable 512-bit cache-line blocked 4-bit saturating [counting Bloom filter](https://en.wikipedia.org/wiki/Counting_Bloom_filter).
-
-    Packs 128 four-bit saturating counters (0 to 15) into every 64-byte cache-line block. Each
-    64-bit key maps via Lemire fast-range reduction to a single block and probes $k$ nibble slots;
-    querying returns the minimum across all $k$ probed counters, giving a one-sided upper bound on
-    true multiplicity up to 15. With `conservative=True` (Estan & Varghese, 2002), insertion
-    increments only counters tied at the current minimum, limiting collision inflation for
-    sequencing-depth and solid-[k-mer](https://en.wikipedia.org/wiki/K-mer) filtering (such as
-    discarding singleton read errors).
-
-    Attributes:
-        SLOTS_PER_BLOCK: Number of 4-bit counters per 64-byte cache-line block.
-        words: Backing 64-bit word array of length `8 * n_blocks` storing packed 4-bit counters.
-        k_hashes: Number of in-block counter probes $k \in [1, 16]$ evaluated per key.
-
-    References:
-        - Estan, C., & Varghese, G. (2002). New directions in traffic measurement and accounting
-          (conservative update counting filters). *ACM SIGCOMM CCR*, 32(4), 323-336.
-        - Putze, F., Sanders, P., & Singler, J. (2009). Cache-, hash-, and space-efficient Bloom
-          filters. *ACM Journal of Experimental Algorithmics*, 14, Article 4.
-
-    Examples:
-        Distinguish singleton error k-mers from multi-copy genomic k-mers using conservative updates:
-
-        ```python
-        import numpy as np
-        from baclib.hashing import CountingBloomFilter, SplitMix64
-
-        singleton = SplitMix64.hash(np.array([1, 2], dtype=np.uint64))
-        solid = SplitMix64.hash(np.array([10, 20], dtype=np.uint64))
-        stream = np.concatenate([singleton, np.repeat(solid, 5)])
-
-        cbf = CountingBloomFilter.from_hashes(stream, fpr=0.01, conservative=True)
-        assert (cbf(singleton) >= 1).all()
-        assert (cbf(solid) >= 5).all()
-        ```
-    """
-
-    SLOTS_PER_BLOCK: ClassVar[int] = 128
-
-    words: Types.UInt64Array
-    k_hashes: int = 4
-
-    def __post_init__(self) -> None:
-        if len(self.words) % 8 != 0:
-            raise ValueError(
-                f"CountingBloomFilter words must be 1D with length divisible by 8, got {self.words.shape}."
-            )
-        k = int(self.k_hashes)
-        if not (1 <= k <= 16):
-            raise ValueError(f"k_hashes must be in [1, 16], got {self.k_hashes}.")
-        object.__setattr__(self, "k_hashes", k)
-
-    @property
-    def n_blocks(self) -> int:
-        r"""Number of 64-byte cache-line blocks in this filter (`len(words) // 8`)."""
-        return len(self.words) >> 3
-
-    @property
-    def n_counters(self) -> int:
-        r"""Total number of 4-bit saturating counters across all blocks (`len(words) * 16`)."""
-        return len(self.words) << 4
-
-    @classmethod
-    def from_hashes(
-        cls,
-        hashes: Types.UInt64Array | Iterable[int],
-        *,
-        fpr: float = 0.01,
-        expected_items: int | None = None,
-        conservative: bool = True,
-    ) -> Self:
-        r"""Construct and populate a 4-bit `CountingBloomFilter` via block-sharded [Rust](https://www.rust-lang.org/) insertion.
-
-        Args:
-            hashes: 64-bit integer keys or hashes (multiplicity equals occurrences in `hashes`).
-            fpr: Target per-slot collision rate $\varepsilon \in (0, 1)$ used to size `n_blocks`
-                and `k_hashes`.
-            expected_items: Optional capacity hint $n \ge 0$ for distinct keys (`len(hashes)` when
-                `None`).
-            conservative: If `True`, apply Estan & Varghese conservative updates (incrementing only
-                counters tied at the current minimum); if `False`, increment all $k$ counters up
-                to 15.
-
-        Returns:
-            Populated immutable [`CountingBloomFilter`][baclib.hashing.CountingBloomFilter].
-
-        Raises:
-            ValueError: If `expected_items < 0` or `fpr` is not strictly inside $(0, 1)$.
-        """
-        arr = BloomFilter._as_u64_array(hashes)
-        cap = len(arr) if expected_items is None else int(expected_items)
-        n_blocks, k = BloomFilter._optimal_params(cap, fpr, cls.SLOTS_PER_BLOCK)
-        words = np.zeros(n_blocks * 8, dtype=np.uint64)
-        if len(arr) > 0:
-            NativeHash.cbf_insert_row(words, arr, n_blocks, k, bool(conservative))
-        return cls(words=words, k_hashes=k)
-
-    @overload
-    def __call__(self, hashes: int | np.integer[Any]) -> int: ...
-
-    @overload
-    def __call__(self, hashes: Types.UInt64Array | Iterable[int]) -> Types.UInt8Array: ...
-
-    def __call__(self, hashes: int | np.integer[Any] | Types.UInt64Array | Iterable[int]) -> int | Types.UInt8Array:
-        r"""Query saturating count estimates in [0, 15] for one 64-bit key or a batch of keys.
-
-        Returns the minimum across all $k$ probed counters in $O(k)$ time with early exit at 0,
-        parallelized in [Rust](https://www.rust-lang.org/) across batch queries.
-
-        Args:
-            hashes: Single 64-bit integer key or batch of query keys.
-
-        Returns:
-            Scalar count in [0, 15] for a single key, or an array of equal length containing
-            upper-bound saturating counts in [0, 15].
-        """
-        if isinstance(hashes, (int, np.integer)):
-            if self.n_blocks == 0:
-                return 0
-            one = np.array([int(hashes) & HasherBase.MASK64], dtype=np.uint64)
-            return int(NativeHash.cbf_counts_batch(self.words, one, self.n_blocks, self.k_hashes)[0])
-        arr = BloomFilter._as_u64_array(hashes)
-        if len(arr) == 0:
-            return Types.EMPTY_U8
-        if self.n_blocks == 0:
-            return np.zeros(len(arr), dtype=np.uint8)
-        return NativeHash.cbf_counts_batch(self.words, arr, self.n_blocks, self.k_hashes)

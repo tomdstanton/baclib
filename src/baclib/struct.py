@@ -432,16 +432,29 @@ class Struct(ABC, metaclass=_StructMeta):
         """
         return BaczCodec.decode_bytes(data, cls, compressed=compressed)  # type: ignore[no-any-return]
 
-    def save(self, path: str | Path, *, compress: bool = True) -> None:
+    def save(
+        self,
+        path: str | Path,
+        *,
+        compress: bool = True,
+        level: int = 3,
+        frame_size: int = 65_536,
+        row_group_size: int = 65_536,
+    ) -> None:
         r"""Write this `Struct` or `Batch` to disk atomically as a `.bacz` archive.
 
         Args:
             path: Destination filesystem path (conventionally ending in `.bacz`).
-            compress: If `True`, write
+            compress: If `True`, write column-isolated
                 [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
-                compressed frames; if `False`, write uncompressed `.bacz` bytes.
+                frames; if `False`, write uncompressed 8-byte-aligned `.bacz` bytes.
+            level: [Zstandard](https://facebook.github.io/zstd/) compression level when `compress=True`.
+            frame_size: Target uncompressed byte budget per Seekable Zstandard frame.
+            row_group_size: Number of logical records written per Row Group when saving a `Batch`.
         """
-        BaczCodec.write_bytes_atomic(path, self.to_bytes(compress=compress))
+        BaczCodec.save_to_path(
+            self, path, compress=compress, level=level, frame_size=frame_size, row_group_size=row_group_size
+        )
 
     @classmethod
     def load(cls, path: str | Path) -> Self:
@@ -743,7 +756,7 @@ class View[B: Batch[Any] = Any](ABC):
             raise TypeError(f"{cls.__name__} has no associated _batch_type for View.from_bytes()")
         return batch_cls.from_bytes(data, compressed=compressed)[0]
 
-    def save(self, path: str | Path, *, compress: bool = True) -> None:
+    def save(self, path: str | Path, *, compress: bool = True, level: int = 3, frame_size: int = 65_536) -> None:
         r"""Write this single-record `View` as a 1-element `.bacz` archive on disk.
 
         Args:
@@ -751,8 +764,10 @@ class View[B: Batch[Any] = Any](ABC):
             compress: Whether to apply
                 [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
                 compression.
+            level: [Zstandard](https://facebook.github.io/zstd/) compression level when `compress=True`.
+            frame_size: Target uncompressed byte budget per Seekable Zstandard frame.
         """
-        self.to_batch().save(path, compress=compress)
+        self.to_batch().save(path, compress=compress, level=level, frame_size=frame_size)
 
     @classmethod
     def load(cls, path: str | Path) -> Self:
@@ -1435,14 +1450,9 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
         Returns:
             Packed start offsets of length $N$.
         """
-        n = len(lengths)
-        offsets = np.empty(n, dtype=np.int32)
-        if n == 0:
-            return offsets
-        offsets[0] = 0
-        if n > 1:
-            np.cumsum(lengths[:-1], dtype=np.int32, out=offsets[1:])
-        return offsets
+        if len(lengths) == 0:
+            return np.empty(0, dtype=np.int32)
+        return np.cumulative_sum(lengths, dtype=np.int32, include_initial=True)[:-1]
 
     @staticmethod
     def expand_offsets_u32(offsets: Types.Int32Array, lengths: Types.Int32Array) -> Types.UInt32Array:
@@ -1484,6 +1494,7 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
     def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
         r"""Slice both per-record arrays and variable-length ragged arrays/containers in parallel."""
         shared_kw = {f: getattr(self, f) for f in self._shared_fields}
+        rec_fields = (*self._record_fields, *self._record_nested_fields)
         if isinstance(item, slice) and item.step in (None, 1):
             start, stop, _ = item.indices(len(self))
             if stop <= start:
@@ -1492,10 +1503,8 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
                 **{
                     "offsets": self.offsets[start:stop],
                     "lengths": self.lengths[start:stop],
-                    **{f: getattr(self, f) for f in self._ragged_array_fields},
-                    **{f: getattr(self, f) for f in self._ragged_nested_fields},
-                    **{f: getattr(self, f)[start:stop] for f in self._record_fields},
-                    **{f: getattr(self, f)[start:stop] for f in self._record_nested_fields},
+                    **{f: getattr(self, f) for f in (*self._ragged_array_fields, *self._ragged_nested_fields)},
+                    **{f: getattr(self, f)[start:stop] for f in rec_fields},
                     **shared_kw,
                 }
             )
@@ -1508,37 +1517,28 @@ class RaggedBatch[T: View[Any] = View[Any]](Batch[T], ABC):
         new_offsets = self.lengths_to_offsets(new_lengths)
         total_len = int(new_offsets[-1] + new_lengths[-1])
         if total_len == 0:
-            return type(self)(
+            ragged_data: dict[str, Any] = {
                 **{
-                    "offsets": new_offsets,
-                    "lengths": new_lengths,
-                    **{
-                        f: np.empty((0, *getattr(self, f).shape[1:]), dtype=self._field_dtypes[f])
-                        for f in self._ragged_array_fields
-                    },
-                    **{f: child_cls.empty() for f, child_cls in self._ragged_nested_fields.items()},
-                    **{f: getattr(self, f)[indices] for f in self._record_fields},
-                    **{f: getattr(self, f)[indices] for f in self._record_nested_fields},
-                    **shared_kw,
-                }
-            )
-
-        ragged_data: dict[str, Any] = {
-            f: Native.ragged_gather(getattr(self, f), self.offsets, new_offsets, new_lengths, indices, total_len)
-            for f in self._ragged_array_fields
-        }
-
-        if self._ragged_nested_fields:
-            flat_idx = Native.ragged_expand_indices(self.offsets, new_offsets, new_lengths, indices, total_len)
-            ragged_data.update({f: getattr(self, f)[flat_idx] for f in self._ragged_nested_fields})
+                    f: np.empty((0, *getattr(self, f).shape[1:]), dtype=self._field_dtypes[f])
+                    for f in self._ragged_array_fields
+                },
+                **{f: child_cls.empty() for f, child_cls in self._ragged_nested_fields.items()},
+            }
+        else:
+            ragged_data = {
+                f: Native.ragged_gather(getattr(self, f), self.offsets, new_offsets, new_lengths, indices, total_len)
+                for f in self._ragged_array_fields
+            }
+            if self._ragged_nested_fields:
+                flat_idx = Native.ragged_expand_indices(self.offsets, new_offsets, new_lengths, indices, total_len)
+                ragged_data.update({f: getattr(self, f)[flat_idx] for f in self._ragged_nested_fields})
 
         return type(self)(
             **{
                 "offsets": new_offsets,
                 "lengths": new_lengths,
                 **ragged_data,
-                **{f: getattr(self, f)[indices] for f in self._record_fields},
-                **{f: getattr(self, f)[indices] for f in self._record_nested_fields},
+                **{f: getattr(self, f)[indices] for f in rec_fields},
                 **shared_kw,
             }
         )

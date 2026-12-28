@@ -8,9 +8,6 @@ mod kmer;
 pub mod mdbg;
 mod spell;
 
-pub use mdbg::*;
-pub use spell::*;
-
 use crate::soa::buf::{BlBuf, BlSeqsView, slice_or_empty};
 use clean::{clean_and_recompact, compact_state_chains, pack_unitig_result};
 use count::collect_solid_kmers;

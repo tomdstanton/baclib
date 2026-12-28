@@ -6,7 +6,6 @@ use crate::hash::index::{HI_WIDTH, LO_WIDTH, fnv1a64_u64, srol, srol_mod, srol1,
 use crate::math::prng::splitmix64;
 
 pub const HASHER_SEQ: i32 = 0;
-pub const HASHER_SPLITMIX64: i32 = 1;
 pub const HASHER_WANG64: i32 = 2;
 pub const HASHER_FNV1A64: i32 = 3;
 

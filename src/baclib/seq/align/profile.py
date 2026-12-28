@@ -1,20 +1,20 @@
-r"""Position-specific `ProfileAligner` (`Profiles` / `Motifs` vs. `Seqs` via block-aligner) and iterative `search`.
+r"""Position-specific `ProfileAligner` (`Profiles` / `Motifs` vs. `Seqs`) and iterative `ProfileSearcher`.
 
 Provides [`ProfileAligner`][baclib.seq.align.profile.ProfileAligner], a
 [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) position-specific scoring
 matrix (PSSM) alignment engine that aligns [`Profiles`][baclib.seq.motifs.Profiles] or
 [`Motifs`][baclib.seq.motifs.Motifs] against target [`Seqs`][baclib.seq.models.Seqs] using
 [block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner) profile kernels, together with
-an [MMseqs2](https://github.com/soedinglab/MMseqs2)-style iterative profile-enrichment search loop
-([`ProfileAligner.search`][baclib.seq.align.profile.ProfileAligner.search]).
+[`ProfileSearcher`][baclib.seq.align.profile.ProfileSearcher] for
+[MMseqs2](https://github.com/soedinglab/MMseqs2)-style iterative profile-enrichment database search.
 
 Column-specific integer log-odds profiles improve remote homology sensitivity below 25% pairwise
 identity for conserved bacterial families (such as PF00005 ATPases, wzy-associated loci, and cirA
 receptors) by weighting each column according to family-specific conservation rather than a static
 substitution matrix. Local affine-gap alignment runs the
 [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) recurrence over
-column scores, maps raw scores to Karlin-Altschul bitscores and $E$-values using profile-calibrated
-$(\lambda_P, K_P)$ parameters, and during iterative `search` refines the PSSM via
+column scores, maps raw scores to Karlin-Altschul $E$-values using profile-calibrated
+$(\lambda_P, K_P)$ parameters, and during iterative `ProfileSearcher` passes refines the PSSM via
 [`Profiles.from_alignments`][baclib.seq.motifs.Profiles.from_alignments] using substitution-matrix
 pseudocounts (`pseudocount_beta`) and compositional bias correction (`comp_bias`).
 
@@ -28,26 +28,27 @@ References:
       sequences and position-specific scoring matrices. *Bioinformatics*, 39(8), btad487.
 
 Examples:
-    Build a protein `Profiles` batch and run a 2-iteration `ProfileAligner.search` against a small
-    database containing diverged homologs and random decoys:
+    Run a 2-iteration `ProfileSearcher` search against a small database containing diverged
+    homologs and random decoys:
 
     ```python
-    from baclib.seq.align.profile import ProfileAligner
+    from baclib.seq.align.profile import ProfileAligner, ProfileSearcher
     from baclib.seq.alphabet import Alphabet
     from baclib.seq.models import Seqs
 
     p0 = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
     p1 = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPDLRQQTEWQSGQRWELALGRFWEFLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
-    decoys = Seqs.random(Alphabet.AMINO, n_seqs=5, length=90, rng=19)
+    decoys = Seqs.random(Alphabet.AMINO, n_seqs=5, length=90, seed=19)
     db = Seqs.concat([Seqs.from_parts([b"hom_0", b"hom_1"], [p0, p1]), decoys])
     query = Seqs.from_parts([b"q0"], [p0])
 
-    hits = ProfileAligner(emit_cigar=True).search(query, db, num_iterations=2, max_evalue=1e-5)
+    hits = ProfileSearcher(aligner=ProfileAligner(emit_cigar=True), num_iterations=2, max_evalue=1e-5)(query, db)
     assert {0, 1}.issubset(set(hits.target_indices.tolist()))
     ```
 """
 
 from collections.abc import Sequence
+from dataclasses import field
 from typing import Any, ClassVar, Literal
 
 import numpy as np
@@ -55,7 +56,7 @@ import numpy as np
 from baclib._native.align import NativeAlign
 from baclib.hashing import SplitMix64
 from baclib.interval import Strand
-from baclib.pipeline import Tool
+from baclib.pipeline import Pipeline, Tool
 from baclib.seq.align.anchors import AnchorFinder, Anchors
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.pairwise import PairwiseAlignments
@@ -68,19 +69,18 @@ from baclib.types import Types
 
 
 class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
-    r"""Position-specific [block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) PSSM aligner and iterative [MMseqs2](https://github.com/soedinglab/MMseqs2)-style profile search engine.
+    r"""Position-specific [block-aligner](https://github.com/Daniel-Liu-c0deb0t/block-aligner) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) PSSM aligner.
 
     Aligns position-specific [`Motifs`][baclib.seq.motifs.Motifs] or
     [`Profiles`][baclib.seq.motifs.Profiles] batches against target
     [`Seqs`][baclib.seq.models.Seqs] in parallel using block-aligner SIMD profile kernels
-    ($O(L_p \cdot B / W_{\mathrm{SIMD}})$ per pair). Binding target databases via
-    `.bind_targets(db)` routes through `_call_bound` to
-    [`search`][baclib.seq.align.profile.ProfileAligner.search].
+    ($O(L_p \cdot B / W_{\mathrm{SIMD}})$ per pair). For seeded iterative database search, use
+    [`ProfileSearcher`][baclib.seq.align.profile.ProfileSearcher].
 
     Attributes:
         matrix: Fallback [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] supplying
             unknown-residue scores, pseudocount conditionals, and Karlin-Altschul statistics when
-            aligning plain `Motifs` or seeding `Seqs` queries.
+            aligning plain `Motifs`.
         gap_open: Affine gap opening penalty ($o \ge 0$).
         gap_extend: Affine gap extension penalty ($e \ge 1$) per residue or base.
         k: Band half-width for fixed-width banded alignment and anchor-guided diagonal corridors
@@ -92,12 +92,10 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
         emit_cigar: Whether packed
             [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) operations are
             reconstructed.
-        both_strands: Enable forward and reverse-complement search on complement-capable alphabets
-            (DNA/RNA).
+        both_strands: Enable forward and reverse-complement alignment on complement-capable
+            alphabets (DNA/RNA).
 
     References:
-        - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching
-          for the analysis of massive data sets. *Nature Biotechnology*, 35(11), 1026-1028.
         - Liu, D., & Steinegger, M. (2023). Block Aligner: an adaptive SIMD-accelerated aligner for
           sequences and position-specific scoring matrices. *Bioinformatics*, 39(8), btad487.
 
@@ -154,32 +152,6 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
         if isinstance(queries, Profiles):
             return queries.score_scale
         return 1.0 / max(float(eff_mat.lambda_), 1e-6)
-
-    def bitscores(self, alignments: PairwiseAlignments, queries: Motifs[Any] | None = None) -> Types.Float32Array:
-        r"""Compute Karlin-Altschul bitscores $(\lambda S - \ln K) / \ln 2$ for profile alignments.
-
-        Uses calibrated `(queries.lambda_, queries.karlin_k)` parameters when `queries` is a
-        [`Profiles`][baclib.seq.motifs.Profiles] batch, falling back to `self.matrix` (projected
-        onto `queries.alphabet` when provided) otherwise.
-
-        Args:
-            alignments: [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch
-                produced by this aligner.
-            queries: Query [`Motifs`][baclib.seq.motifs.Motifs] or
-                [`Profiles`][baclib.seq.motifs.Profiles] batch providing profile-specific
-                Karlin-Altschul constants.
-
-        Returns:
-            Bitscores aligned with `alignments`.
-        """
-        if len(alignments) == 0:
-            return Types.EMPTY_F32
-        if isinstance(queries, Profiles):
-            lam = queries.lambda_
-            ln_k = float(np.log(max(queries.karlin_k, 1e-12)))
-            return ((alignments.scores.astype(np.float64) * lam - ln_k) / SubstitutionMatrix.LN_2).astype(np.float32)
-        eff_mat = self.matrix.for_alphabet(queries.alphabet) if queries is not None else self.matrix
-        return eff_mat.bitscore(alignments.scores)
 
     def evalues(
         self,
@@ -312,9 +284,7 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
                 )
             case None:
                 has_idx = query_indices is not None or target_indices is not None
-                q_arr, t_arr = SubstitutionMatrix.validate_pairs(
-                    query_indices, target_indices, len(queries), len(targets)
-                )
+                q_arr, t_arr = Cigars.validate_pairs(query_indices, target_indices, len(queries), len(targets))
                 n_pairs = len(q_arr)
                 if n_pairs == 0:
                     return PairwiseAlignments.empty()
@@ -340,127 +310,145 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
                     out_cls=PairwiseAlignments,
                 )
 
-    def _call_bound(self, queries: Motifs[Any], targets: Seqs[Any]) -> PairwiseAlignments:
-        return self.search(queries, targets)
 
-    def search(
-        self,
-        queries: Seqs[Any] | Motifs[Any],
-        targets: Seqs[Any],
-        *,
-        num_iterations: int = 1,
-        max_evalue: float = 1e-3,
-        seed_alphabet: Alphabet | None = None,
-        seed_k: int | None = None,
-        min_seed_score: float | None = None,
-        max_kmer_per_pos: int = 32,
-        pseudocount_beta: float = 10.0,
-        comp_bias: bool = True,
-        emit_cigar: bool | None = None,
-    ) -> PairwiseAlignments:
-        r"""Run [MMseqs2](https://github.com/soedinglab/MMseqs2)-style seeded profile search with up to `num_iterations` enrichment passes.
+class ProfileSearcher(Pipeline[tuple[Seqs | Motifs, Seqs], PairwiseAlignments]):
+    r"""Iterative [MMseqs2](https://github.com/soedinglab/MMseqs2)-style seeded PSSM search pipeline.
 
-        Each iteration generates high-scoring neighborhood $k$-mer seeds from the active
-        [`Profiles`][baclib.seq.motifs.Profiles] via
-        [`ProfileSeeder`][baclib.seq.kmers.seeds.ProfileSeeder] (using `Alphabet.MMSEQS` for
-        proteins), joins them against indexed target $k$-mers via
-        [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder], aligns anchored pairs with
-        [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) profile DP, and
-        retains hits with `score > 0` and $E \le \mathrm{max\_evalue}$. Between iterations,
-        surviving alignments update the PSSM via
-        [`Profiles.from_alignments`][baclib.seq.motifs.Profiles.from_alignments] using
-        substitution-matrix pseudocounts (`pseudocount_beta`) and compositional bias correction
-        (`comp_bias`).
+    Each iteration generates high-scoring neighborhood $k$-mer seeds from the active
+    [`Profiles`][baclib.seq.motifs.Profiles] via
+    [`ProfileSeeder`][baclib.seq.kmers.seeds.ProfileSeeder] (using `Alphabet.MMSEQS` for proteins),
+    joins them against indexed target $k$-mers via
+    [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder], aligns anchored pairs through
+    `self.aligner`, and retains hits with `score > 0` and $E \le \mathrm{max\_evalue}$. Between
+    iterations, surviving alignments update the PSSM via
+    [`Profiles.from_alignments`][baclib.seq.motifs.Profiles.from_alignments] using
+    substitution-matrix pseudocounts (`pseudocount_beta`) and compositional bias correction
+    (`comp_bias`). Bind target databases via `.bind_targets(db)` for streaming search.
+
+    Attributes:
+        aligner: Child [`ProfileAligner`][baclib.seq.align.profile.ProfileAligner] controlling
+            scoring matrix, gap penalties, SIMD kernel mode, CIGAR emission, and strand scanning.
+        num_iterations: Number of search-and-enrichment passes (at least 1; 1 runs a single search
+            without profile updates).
+        max_evalue: Maximum Karlin-Altschul $E$-value required to retain a hit and incorporate it
+            into subsequent profile iterations.
+        seed_alphabet: Reduced [`Alphabet`][baclib.seq.alphabet.Alphabet] for $k$-mer seeding; uses
+            `Alphabet.MMSEQS` for amino queries or the query alphabet otherwise when `None`.
+        seed_k: Seed $k$-mer length; chosen from the seeding alphabet when `None` (7 for
+            `Alphabet.MMSEQS`, 9 for `Alphabet.DNA`, 6 otherwise).
+        min_seed_score: Minimum $k$-mer neighborhood score threshold for
+            [`ProfileSeeder`][baclib.seq.kmers.seeds.ProfileSeeder].
+        max_kmer_per_pos: Maximum high-scoring neighbor $k$-mers emitted per profile column.
+        pseudocount_beta: Pseudocount weight $\beta$ applied during profile construction and
+            iterative enrichment.
+        comp_bias: If `True`, apply compositional bias correction to profile column scores.
+
+    References:
+        - Altschul, S. F., Madden, T. L., Schäffer, A. A., et al. (1997). Gapped BLAST and
+          PSI-BLAST: a new generation of protein database search programs. *Nucleic Acids
+          Research*, 25(17), 3389-3402.
+        - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching
+          for the analysis of massive data sets. *Nature Biotechnology*, 35(11), 1026-1028.
+
+    Examples:
+        Perform a 2-round iterative protein profile search to recover a diverged homolog:
+
+        ```python
+        from baclib.seq.align.profile import ProfileSearcher
+        from baclib.seq.alphabet import Alphabet
+        from baclib.seq.models import Seqs
+
+        q_seq = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
+        hom = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPDLRQQTEWQSGQRWELALGRFWEFLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
+        db = Seqs.concat([Seqs.from_parts([b"h0", b"h1"], [q_seq, hom]), Seqs.random(Alphabet.AMINO, 4, 90, seed=7)])
+        hits = ProfileSearcher(num_iterations=2, max_evalue=1e-4)(Seqs.from_parts([b"q"], [q_seq]), db)
+        assert 0 in hits.target_indices.tolist() and 1 in hits.target_indices.tolist()
+        ```
+    """
+
+    aligner: ProfileAligner = field(default_factory=ProfileAligner)
+    num_iterations: int = 1
+    max_evalue: float = 1e-3
+    seed_alphabet: Alphabet | None = None
+    seed_k: int | None = None
+    min_seed_score: float | None = None
+    max_kmer_per_pos: int = 32
+    pseudocount_beta: float = 10.0
+    comp_bias: bool = True
+
+    def __post_init__(self) -> None:
+        if self.num_iterations < 1:
+            raise ValueError(f"num_iterations must be >= 1, got {self.num_iterations}.")
+        if self.max_kmer_per_pos < 1:
+            raise ValueError(f"max_kmer_per_pos must be >= 1, got {self.max_kmer_per_pos}.")
+
+    def __call__(self, queries: Seqs[Any] | Motifs[Any], targets: Seqs[Any], /) -> PairwiseAlignments:
+        r"""Run seeded profile search of `queries` against `targets` for up to `num_iterations` passes.
 
         Args:
             queries: Seed [`Seqs`][baclib.seq.models.Seqs], [`Motifs`][baclib.seq.motifs.Motifs],
                 or [`Profiles`][baclib.seq.motifs.Profiles] batch.
             targets: Target sequence database [`Seqs`][baclib.seq.models.Seqs].
-            num_iterations: Number of search-and-enrichment passes (at least 1; 1 runs a single
-                search without profile updates).
-            max_evalue: Maximum Karlin-Altschul $E$-value required to retain a hit and incorporate
-                it into subsequent profile iterations.
-            seed_alphabet: Reduced [`Alphabet`][baclib.seq.alphabet.Alphabet] for $k$-mer seeding;
-                uses `Alphabet.MMSEQS` for amino queries or the query alphabet otherwise when
-                `None`.
-            seed_k: Seed $k$-mer length; chosen from the seeding alphabet when `None` (7 for
-                `Alphabet.MMSEQS`, 9 for `Alphabet.DNA`, 6 otherwise).
-            min_seed_score: Minimum $k$-mer neighborhood score threshold for
-                [`ProfileSeeder`][baclib.seq.kmers.seeds.ProfileSeeder].
-            max_kmer_per_pos: Maximum high-scoring neighbor $k$-mers emitted per profile column.
-            pseudocount_beta: Pseudocount weight $\beta$ applied during profile construction and
-                iterative enrichment.
-            comp_bias: If `True`, apply compositional bias correction to profile column scores.
-            emit_cigar: Override for `self.emit_cigar` on the final returned alignments.
 
         Returns:
             [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batch of surviving
             hits ordered by `(query_index, evalue, -score)`.
 
         Raises:
-            ValueError: If `num_iterations < 1` or `self.both_strands=True` on a non-complementable
-                alphabet.
-
-        Examples:
-            Perform a 2-round iterative protein profile search to recover a diverged homolog:
-
-            ```python
-            from baclib.seq.align.profile import ProfileAligner
-            from baclib.seq.alphabet import Alphabet
-            from baclib.seq.models import Seqs
-
-            q_seq = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
-            hom = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPDLRQQTEWQSGQRWELALGRFWEFLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
-            db = Seqs.concat([Seqs.from_parts([b"h0", b"h1"], [q_seq, hom]), Seqs.random(Alphabet.AMINO, 4, 90, rng=7)])
-            hits = ProfileAligner().search(Seqs.from_parts([b"q"], [q_seq]), db, num_iterations=2, max_evalue=1e-4)
-            assert 0 in hits.target_indices.tolist() and 1 in hits.target_indices.tolist()
-            ```
+            ValueError: If `self.aligner.both_strands=True` on a non-complementable alphabet.
         """
-        if num_iterations < 1:
-            raise ValueError(f"num_iterations must be >= 1, got {num_iterations}.")
         if len(queries) == 0 or len(targets) == 0:
             return PairwiseAlignments.empty()
 
-        eff_cigar = self.emit_cigar if emit_cigar is None else bool(emit_cigar)
+        aln = self.aligner
+        eff_cigar = bool(aln.emit_cigar)
         if isinstance(queries, Seqs):
-            eff_mat = self.matrix
+            eff_mat = aln.matrix
             alph = eff_mat.alphabet
             seed_query_seqs = queries
             cur_profiles = Profiles.from_seqs(
                 queries,
                 matrix=eff_mat,
-                gap_open=self.gap_open,
-                pseudocount_beta=pseudocount_beta,
-                comp_bias=comp_bias,
+                gap_open=aln.gap_open,
+                pseudocount_beta=self.pseudocount_beta,
+                comp_bias=self.comp_bias,
             )
         else:
             alph = queries.alphabet
-            eff_mat = self.matrix.for_alphabet(alph)
+            eff_mat = aln.matrix.for_alphabet(alph)
             cur_profiles = (
                 queries
                 if isinstance(queries, Profiles)
-                else Profiles.from_motifs(queries, gap_open=self.gap_open, matrix=eff_mat)
+                else Profiles.from_motifs(queries, gap_open=aln.gap_open, matrix=eff_mat)
             )
             seed_query_seqs = cur_profiles.consensus()
 
-        eff_both = self.both_strands
+        eff_both = bool(aln.both_strands)
         if eff_both and not alph.supports_canonical:
             raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {alph}.")
 
-        s_alph = seed_alphabet if seed_alphabet is not None else (Alphabet.MMSEQS if alph is Alphabet.AMINO else alph)
+        s_alph = (
+            self.seed_alphabet
+            if self.seed_alphabet is not None
+            else (Alphabet.MMSEQS if alph is Alphabet.AMINO else alph)
+        )
         s_k = (
-            int(seed_k)
-            if seed_k is not None
+            int(self.seed_k)
+            if self.seed_k is not None
             else (7 if s_alph is Alphabet.MMSEQS else (9 if alph is Alphabet.DNA else 6))
         )
-        s_min = float(min_seed_score) if min_seed_score is not None else (5.5 if s_alph is Alphabet.MMSEQS else 6.5)
+        s_min = (
+            float(self.min_seed_score)
+            if self.min_seed_score is not None
+            else (5.5 if s_alph is Alphabet.MMSEQS else 6.5)
+        )
 
         p_seeder = ProfileSeeder(
             alphabet=None if s_alph is alph else s_alph,
             hasher=SplitMix64,
             k=s_k,
             min_score=s_min,
-            max_kmer_per_pos=max_kmer_per_pos,
+            max_kmer_per_pos=self.max_kmer_per_pos,
             canonical=False,
         )
         t_seeds = MinimizerSeeder(
@@ -483,8 +471,8 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
         )
 
         hits = PairwiseAlignments.empty()
-        for it in range(num_iterations):
-            is_last = it + 1 == num_iterations
+        for it in range(self.num_iterations):
+            is_last = it + 1 == self.num_iterations
             need_cig = eff_cigar or not is_last
             q_seeds = p_seeder(cur_profiles)
             rc_q_seeds = p_seeder(cur_profiles.reverse_complement()) if eff_both else None
@@ -492,9 +480,9 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
             if len(anchors) == 0:
                 hits = PairwiseAlignments.empty()
                 break
-            alns = self(cur_profiles, targets, guide=anchors, emit_cigar=need_cig)
-            evs = self.evalues(alns, cur_profiles, targets)
-            keep = (alns.scores > 0) & (evs <= float(max_evalue))
+            alns = aln(cur_profiles, targets, guide=anchors, emit_cigar=need_cig)
+            evs = aln.evalues(alns, cur_profiles, targets)
+            keep = (alns.scores > 0) & (evs <= float(self.max_evalue))
             hits = alns.filter(keep)
             if is_last or len(hits) == 0:
                 break
@@ -503,15 +491,15 @@ class ProfileAligner(Tool[tuple[Motifs, Seqs], PairwiseAlignments]):
                 targets,
                 hits,
                 matrix=eff_mat,
-                gap_open=self.gap_open,
-                pseudocount_beta=pseudocount_beta,
-                comp_bias=comp_bias,
+                gap_open=aln.gap_open,
+                pseudocount_beta=self.pseudocount_beta,
+                comp_bias=self.comp_bias,
             )
 
         if len(hits) == 0:
             return hits
         if not eff_cigar and hits.has_cigars:
             hits = hits.replace(cigars=Cigars.unannotated(len(hits)))
-        evs_final = self.evalues(hits, cur_profiles, targets)
+        evs_final = aln.evalues(hits, cur_profiles, targets)
         order = np.lexsort((-hits.scores, evs_final, hits.query_indices))
         return hits[order]

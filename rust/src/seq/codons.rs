@@ -3,8 +3,6 @@
 
 pub mod divergence;
 pub mod encode;
-pub use divergence::*;
-pub use encode::*;
 
 use std::ptr;
 

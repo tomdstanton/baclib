@@ -14,50 +14,6 @@ pub const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[inline(always)]
-pub const fn prng_init_state(seed: u64) -> u64 {
-    if seed != 0 { seed } else { GOLDEN_GAMMA }
-}
-
-#[inline(always)]
-pub const fn prng_split_state(seed: u64, stream: usize) -> u64 {
-    let st = splitmix64(seed.wrapping_add(((stream + 1) as u64).wrapping_mul(GOLDEN_GAMMA)));
-    if st != 0 { st } else { GOLDEN_GAMMA }
-}
-
-#[inline(always)]
-pub fn prng_next_u64(state: &mut u64) -> u64 {
-    let mut s = *state;
-    s ^= s >> 12;
-    s ^= s << 25;
-    s ^= s >> 27;
-    *state = s;
-    s.wrapping_mul(PRNG_MULT)
-}
-
-#[inline(always)]
-pub fn prng_next_f64(state: &mut u64) -> f64 {
-    (prng_next_u64(state) as f64) * INV_U64
-}
-
-#[inline(always)]
-pub fn prng_next_int(state: &mut u64, bound: usize) -> usize {
-    if bound <= 1 {
-        let _ = prng_next_u64(state);
-        return 0;
-    }
-    (prng_next_u64(state) % (bound as u64)) as usize
-}
-
-#[inline]
-pub fn prng_shuffle_slice<T>(arr: &mut [T], state: &mut u64) {
-    let n = arr.len();
-    for i in (1..n).rev() {
-        let j = prng_next_int(state, i + 1);
-        arr.swap(i, j);
-    }
-}
-
 /// Lightweight deterministic `xorshift64*` PRNG wrapper over a non-zero 64-bit state word.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Prng(pub u64);
@@ -65,26 +21,101 @@ pub struct Prng(pub u64);
 impl Prng {
     #[inline(always)]
     pub const fn new(seed: u64) -> Self {
-        Self(prng_init_state(seed))
+        Self(if seed != 0 { seed } else { GOLDEN_GAMMA })
     }
 
     #[inline(always)]
     pub const fn split(seed: u64, stream: usize) -> Self {
-        Self(prng_split_state(seed, stream))
+        let st = splitmix64(seed.wrapping_add(((stream + 1) as u64).wrapping_mul(GOLDEN_GAMMA)));
+        Self(if st != 0 { st } else { GOLDEN_GAMMA })
     }
 
     #[inline(always)]
-    pub const fn state(self) -> u64 {
-        self.0
+    pub fn next_u64(&mut self) -> u64 {
+        let mut s = self.0;
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        self.0 = s;
+        s.wrapping_mul(PRNG_MULT)
     }
 
     #[inline(always)]
     pub fn next_f64(&mut self) -> f64 {
-        prng_next_f64(&mut self.0)
+        (self.next_u64() as f64) * INV_U64
+    }
+
+    #[inline(always)]
+    pub fn next_int(&mut self, bound: usize) -> usize {
+        if bound <= 1 {
+            let _ = self.next_u64();
+            return 0;
+        }
+        (self.next_u64() % (bound as u64)) as usize
     }
 
     #[inline]
     pub fn shuffle_slice<T>(&mut self, arr: &mut [T]) {
-        prng_shuffle_slice(arr, &mut self.0);
+        for i in (1..arr.len()).rev() {
+            let j = self.next_int(i + 1);
+            arr.swap(i, j);
+        }
+    }
+
+    #[inline]
+    pub fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_f64().clamp(1e-15, 1.0 - 1e-15);
+        (-2.0 * u1.ln()).sqrt() * (core::f64::consts::TAU * self.next_f64()).cos()
+    }
+
+    #[inline]
+    pub fn sample_gamma(&mut self, shape: f64, scale: f64) -> f64 {
+        let (k, boost) = if shape < 1.0 {
+            (
+                shape + 1.0,
+                self.next_f64()
+                    .clamp(1e-15, 1.0)
+                    .powf(1.0 / shape.max(1e-6)),
+            )
+        } else {
+            (shape, 1.0)
+        };
+        let d = k - (1.0 / 3.0);
+        let c = (9.0 * d).sqrt().recip();
+        for _ in 0..128 {
+            let x = self.next_normal();
+            let v0 = 1.0 + c * x;
+            if v0 <= 0.0 {
+                continue;
+            }
+            let v = v0 * v0 * v0;
+            let u = self.next_f64().clamp(1e-15, 1.0);
+            let x2 = x * x;
+            if u < 1.0 - 0.0331 * x2 * x2 || u.ln() < 0.5 * x2 + d * (1.0 - v + v.ln()) {
+                return d * v * boost * scale;
+            }
+        }
+        shape * scale
+    }
+
+    #[inline]
+    pub fn sample_discrete(&mut self, cdf: &[f64]) -> usize {
+        let u = self.next_f64();
+        cdf.iter()
+            .position(|&c| u <= c)
+            .unwrap_or_else(|| cdf.len().saturating_sub(1))
+    }
+
+    #[inline]
+    pub fn sample_clamped_len(&mut self, mean: f64, std: f64, min_l: usize, max_l: usize) -> usize {
+        if min_l >= max_l {
+            return min_l;
+        }
+        let raw = if std > 0.0 {
+            mean + std * self.next_normal()
+        } else {
+            mean
+        };
+        (raw.round() as isize).clamp(min_l as isize, max_l as isize) as usize
     }
 }

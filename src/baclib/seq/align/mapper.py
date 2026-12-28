@@ -43,13 +43,12 @@ Examples:
     Build a pre-sorted `MapIndex` for a reference locus, map a short read, and inspect weighted coverage:
 
     ```python
-    import numpy as np
     from baclib.seq.align.chaining import Chainer
     from baclib.seq.align.mapper import MapIndexer, ReadMapper
     from baclib.seq.alphabet import Alphabet
     from baclib.seq.models import Seqs
 
-    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=np.random.default_rng(11))
+    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=11)
     read = Seqs.from_parts([b"r0"], [ref[0].seq.tobytes()[100:250]])
     idx = MapIndexer()(ref)
     maps = ReadMapper(chainer=Chainer(min_cnt=2, min_score=15), min_aln_score=40)(read, idx).primary()
@@ -65,19 +64,18 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
-from baclib._native.loader import Native
 from baclib._native.mapper import NativeMapper
 from baclib._native.seq import NativeSeq
 from baclib.bitfield import BitField, BitPacked
 from baclib.coloring import ColoredBase, ColorSets
 from baclib.hashing import BloomFilter, FNV1a64, HasherBase, SplitMix64, Wang64
 from baclib.interval import Interval, Intervals, LocusBase
-from baclib.math.decomposition import DeconvolutionResult, DirichletModel
+from baclib.math.decomposition import DeconvolutionResult, Deconvolver
 from baclib.math.sparse import CSRMatrix
 from baclib.pipeline import Pipeline
 from baclib.seq.align.base import AlignedBase, MappedBase
 from baclib.seq.align.chaining import Chainer
-from baclib.seq.align.cigar import Cigar, CigarOp, Cigars, CigarStep
+from baclib.seq.align.cigar import Cigar, Cigars
 from baclib.seq.align.pairwise import PairwiseAligner
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
@@ -317,11 +315,6 @@ class MapIndex(Batch[MapIndexEntry], ColoredBase):
         if (preset := self._PRESET_ALPHABETS.get(self.alphabet_symbols.tobytes())) is not None:
             return preset
         return Alphabet(self.alphabet_symbols)
-
-    @property
-    def seeder_kind(self) -> int:
-        r"""Seeder kind (`SEEDER_MINIMIZER`, `SEEDER_SYNCMER`, or `SEEDER_RANDSTROBE`)."""
-        return int(self.config[0]) if len(self.config) == 10 else 0
 
     @property
     def k(self) -> int:
@@ -749,10 +742,13 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
     Composes [`MappedBase`][baclib.seq.align.base.MappedBase] (locus placement, `mapq`, primary /
     supplementary / proper-pair flags, `pair_ids`, signed `template_lengths`, soft-clip overhangs,
     and multi-mapper posterior `weights`) with [`AlignedBase`][baclib.seq.align.base.AlignedBase]
-    (`matches`, `mismatches`, `gaps`, `cigars`, `fidents`, `edit_distances`, `left_normalize`, and
-    overlap-deduplicated `pileup`). Accepted directly by [`PafWriter`][baclib.io.paf.PafWriter] and
+    (`matches`, `mismatches`, `gaps`, `cigars`, `fidents`, and `edit_distances`). Accepted directly
+    by [`PafWriter`][baclib.io.paf.PafWriter],
+    [`Pileups.from_alignments`][baclib.seq.align.pileup.Pileups.from_alignments], and
     [`Variants.from_alignments`][baclib.seq.variants.Variants.from_alignments].
     """
+
+    _DEFAULT_DECONVOLVER: ClassVar[Deconvolver] = Deconvolver()
 
     query_indices: Types.UInt32Array
     target_indices: Types.UInt32Array
@@ -811,67 +807,9 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
         r"""Mask selecting mappings whose partner mate also mapped."""
         return MappingInfo.IS_MATE_MAPPED.extract_array(self.infos).astype(np.bool_, copy=False)
 
-    def proper_pairs(self) -> Self:
-        r"""Filter `self` to concordant paired-end mappings (`self[self.is_proper_pair]`)."""
-        return self[self.is_proper_pair]
-
     def supplementary(self) -> Self:
         r"""Filter `self` to split-read supplementary mappings (`self[self.is_supplementary]`)."""
         return self[self.is_supplementary]
-
-    def sam_cigars(self) -> Cigars:
-        r"""Synthesize SAM-convention [`Cigars`][baclib.seq.align.cigar.Cigars] prepending and appending `CigarOp.S` clips.
-
-        `self.cigars` follows PAF/pileup convention spanning only the aligned query span without
-        soft-clip operations; this method prepends `clip_lefts` and appends `clip_rights` as
-        `CigarOp.S` [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) steps
-        in target orientation whenever soft-clipping is present.
-
-        Returns:
-            New [`Cigars`][baclib.seq.align.cigar.Cigars] batch including explicit leading and
-            trailing soft-clip steps.
-        """
-        n = len(self)
-        if n == 0 or not self.has_cigars:
-            return self.cigars
-        src_ops = self.cigars.ops
-        src_offs = self.cigars.offsets
-        src_lens = self.cigars.lengths
-        has_body = src_lens > 0
-        add_l = has_body & (self.clip_lefts > 0)
-        add_r = has_body & (self.clip_rights > 0)
-        if not bool(np.any(add_l)) and not bool(np.any(add_r)):
-            return self.cigars
-
-        add_l_i32 = add_l.astype(np.int32)
-        add_r_i32 = add_r.astype(np.int32)
-        out_lens = (src_lens + add_l_i32 + add_r_i32).astype(np.int32, copy=False)
-        out_offs = Cigars.lengths_to_offsets(out_lens)
-        total_out = int(out_offs[-1] + out_lens[-1])
-        out_ops = np.empty(total_out, dtype=np.uint32)
-
-        body_offs = Cigars.lengths_to_offsets(src_lens)
-        total_body = int(body_offs[-1] + src_lens[-1])
-        if total_body > 0:
-            s, e = self.cigars.active_bounds
-            if e - s == total_body and np.array_equal(src_offs - s, body_offs):
-                body_flat = src_ops[s:e]
-            else:
-                body_flat = Native.ragged_gather(
-                    src_ops, src_offs, body_offs, src_lens, np.arange(n, dtype=np.int32), total_body
-                )
-            seg_ids = Cigars.expand_offsets_u32(body_offs, src_lens)
-            dest_pos = np.arange(total_body, dtype=np.int32) + (out_offs + add_l_i32 - body_offs)[seg_ids]
-            out_ops[dest_pos] = body_flat
-
-        s_op = np.uint32(CigarStep.OP.pack(int(CigarOp.S)))
-        if bool(np.any(add_l)):
-            out_ops[out_offs[add_l]] = CigarStep.LENGTH.pack_array(self.clip_lefts[add_l].astype(np.uint32)) | s_op
-        if bool(np.any(add_r)):
-            out_ops[out_offs[add_r] + out_lens[add_r] - 1] = (
-                CigarStep.LENGTH.pack_array(self.clip_rights[add_r].astype(np.uint32)) | s_op
-            )
-        return Cigars(ops=out_ops, offsets=out_offs, lengths=out_lens)
 
     def _template_keys(self) -> Types.Int64Array:
         r"""Template identifier per mapping (`pair_id` for pairs, `-(query_index + 1)` for singletons)."""
@@ -959,55 +897,33 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
     def deconvolve(
         self,
         n_targets: int,
+        deconvolver: Deconvolver = _DEFAULT_DECONVOLVER,
         *,
         target_lengths: Types.Int32Array | Sequence[int] | None = None,
-        prior: float = 1.0,
-        solver: DirichletModel.Solver = "em",
-        max_iter: int = 200,
-        tol: float = 1e-7,
-        min_weight: float = 0.0,
-        min_llr: float = 0.0,
-        bic_prune: bool = False,
     ) -> tuple[Self, DeconvolutionResult]:
         r"""Estimate exposure-normalized target abundances over multi-mapping templates and re-weight `self`.
 
         Constructs the sparse `(n_templates, n_targets)` likelihood matrix from non-supplementary
-        mappings (collapsing concordant mate pairs into one template row), fits a fixed-reference
-        [`DirichletModel`][baclib.math.decomposition.DirichletModel] with `exposures=target_lengths`,
-        and re-weights alignments using the deconvolved exposure-normalized rates `res.rates`.
+        mappings (collapsing concordant mate pairs into one template row), runs `deconvolver` with
+        `exposures=target_lengths`, and re-weights alignments using the deconvolved
+        exposure-normalized rates `res.rates`.
 
         Args:
             n_targets: Total number of reference targets $T$.
+            deconvolver: Configured [`Deconvolver`][baclib.math.decomposition.Deconvolver]
+                controlling solver, prior, convergence tolerance, and pruning thresholds.
             target_lengths: Target effective lengths for exposure-normalized inference.
-            prior: Symmetric Dirichlet concentration parameter $\alpha > 0$.
-            solver: Inference method selecting SQUAREM
-                [EM](https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm) or
-                sparse variational Bayes.
-            max_iter: Maximum solver iterations.
-            tol: Relative abundance convergence tolerance.
-            min_weight: Post-convergence block-local floor zeroing negligible non-essential targets.
-            min_llr: Minimum log-likelihood (or ELBO) drop for backward mosaic pruning.
-            bic_prune: If `True`, prune weakly supported targets by block-local $\Delta\mathrm{BIC}$.
 
         Returns:
             Two-tuple `(reweighted_mappings, deconvolution_result)`.
         """
         eff_lens = None if target_lengths is None else np.ascontiguousarray(target_lengths, dtype=np.float64).ravel()
-        if len(self) == 0 or n_targets <= 0:
-            empty_model = DirichletModel.from_reference(
-                CSRMatrix.empty(0, max(0, int(n_targets))),
-                exposures=eff_lens if n_targets > 0 else None,
-                doc_topic_prior=prior,
-            )
-            return self, empty_model.deconvolve(Types.EMPTY_F64, solver=solver, max_iter=max_iter, tol=tol)
+        nt = max(0, int(n_targets))
+        if len(self) == 0 or nt == 0:
+            return self, deconvolver(CSRMatrix.empty(0, nt), Types.EMPTY_F64, exposures=eff_lens if nt > 0 else None)
         ns_idx = np.flatnonzero(~self.is_supplementary & (self.weights > 0.0))
         if len(ns_idx) == 0:
-            empty_model = DirichletModel.from_reference(
-                CSRMatrix.empty(0, int(n_targets)),
-                exposures=eff_lens,
-                doc_topic_prior=prior,
-            )
-            return self, empty_model.deconvolve(Types.EMPTY_F64, solver=solver, max_iter=max_iter, tol=tol)
+            return self, deconvolver(CSRMatrix.empty(0, nt), Types.EMPTY_F64, exposures=eff_lens)
         _, u_keys, u_targets, u_weights, _ = self._group_template_targets(ns_idx)
         _, row_ids = np.unique(u_keys, return_inverse=True)
         n_rows = int(row_ids[-1]) + 1 if len(row_ids) > 0 else 0
@@ -1017,25 +933,13 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
         np.cumsum(row_counts, out=indptr[1:])
         csr = CSRMatrix(
             n_rows=n_rows,
-            n_cols=int(n_targets),
+            n_cols=nt,
             indptr=indptr,
             indices=u_targets.astype(np.int32, copy=False),
             values=u_weights,
         )
         counts = np.ones(n_rows, dtype=np.float64)
-        res = DirichletModel.from_reference(
-            csr,
-            exposures=eff_lens,
-            doc_topic_prior=prior,
-        ).deconvolve(
-            counts,
-            solver=solver,
-            max_iter=max_iter,
-            tol=tol,
-            min_weight=min_weight,
-            min_llr=min_llr,
-            bic_prune=bic_prune,
-        )
+        res = deconvolver(csr, counts, exposures=eff_lens)
         return self.reweight(res.rates), res
 
     def junction_support(

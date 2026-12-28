@@ -48,7 +48,7 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer, Iterator
+from collections.abc import Buffer
 from typing import ClassVar
 
 from baclib._native.hmm import NativeHmm
@@ -160,41 +160,11 @@ class HmmReader(BaseReader[HmmProfile, HmmProfiles]):
         profs = HmmProfiles.from_p7hmm(sub)
         return profs[:limit] if (limit is not None and len(profs) > limit) else profs
 
-    def _iter_records(self) -> Iterator[HmmProfile]:
-        buf = bytearray()
-        scan_pos = 0
-        while chunk := self._handle.read(self._chunk_size):
-            buf.extend(chunk)
-            while True:
-                rec_end, scan_pos = self._find_slash_terminator(buf, scan_pos)
-                if rec_end < 0:
-                    break
-                rec_bytes = bytes(buf[:rec_end])
-                del buf[:rec_end]
-                scan_pos = 0
-                if rec_bytes.strip():
-                    yield from HmmProfiles.from_p7hmm(rec_bytes)
-        if (tail := bytes(buf)).strip():
-            yield from HmmProfiles.from_p7hmm(tail)
-
-    def load(self, limit: int | None = None) -> HmmProfiles:
-        r"""Load the [HMMER](http://hmmer.org/) `.hmm` stream into a contiguous `HmmProfiles` batch.
-
-        Args:
-            limit: Maximum number of HMM profiles to load (`None` loads all remaining models).
-
-        Returns:
-            Contiguous [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch.
-
-        Raises:
-            ValueError: If the stream contains invalid, truncated, or non-amino-acid HMMER3
-                model blocks.
-        """
-        if limit is not None and limit <= 0:
-            return HmmProfiles.empty()
-        if limit is None and not self._stream_started:
-            return self.parse_bytes(self._read_all_bytes())
-        return super().load(limit=limit)
+    def _pull_chunk_batch(self) -> HmmProfiles | None:
+        while (block := self._pull_slash_chunk_bytes()) is not None:
+            if len(batch := HmmProfiles.from_p7hmm(block)) > 0:
+                return batch
+        return None
 
 
 class HmmWriter(BaseWriter[HmmProfile, HmmProfiles]):
@@ -230,12 +200,3 @@ class HmmWriter(BaseWriter[HmmProfile, HmmProfiles]):
         if len(batch) == 0:
             return b""
         return NativeHmm.hmm_format_p7hmm(batch.calibrated(), as_buffer=True)
-
-    def _format_batch(self, batch: HmmProfiles) -> bytes:
-        if len(batch) == 0:
-            return b""
-        out = NativeHmm.hmm_format_p7hmm(batch.calibrated(), as_buffer=False)
-        return out if isinstance(out, bytes) else bytes(out)
-
-    def _format_scalar(self, item: HmmProfile) -> bytes:
-        return self._format_batch(item.to_batch())

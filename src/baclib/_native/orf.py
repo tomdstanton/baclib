@@ -1,11 +1,11 @@
 r"""Typed zero-copy Rust wrappers (`NativeOrf`) for exact 6-frame `OrfFinder` and Prodigal `GeneFinder`."""
 
 import ctypes
-from typing import Any, ClassVar, Never, final
+from typing import Any, final
 
 import numpy as np
 
-from baclib._native.loader import BlBuf, BlSeqsView, Native
+from baclib._native.loader import BlBuf, BlSeqsView, Native, _NativeNamespace
 from baclib.types import Types
 
 
@@ -58,16 +58,11 @@ class BlGeneFindResult(ctypes.Structure):
 
 
 @final
-class NativeOrf:
+class NativeOrf(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` 6-frame ORF and Prodigal gene-finding kernels."""
 
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeOrf is a static namespace class and cannot be instantiated.")
-
-    @staticmethod
-    def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
+    @classmethod
+    def _specs(cls) -> tuple[tuple[str, list[Any], Any], ...]:
         vp, sz, u8 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8
         i32, f64 = ctypes.c_int32, ctypes.c_double
         return (
@@ -111,11 +106,6 @@ class NativeOrf:
             return Types.EMPTY_U8, 0
         arr = np.ascontiguousarray(circular, dtype=np.uint8)
         return arr, Native.ptr(arr)
-
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     @classmethod
     def find_6frame(

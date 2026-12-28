@@ -8,7 +8,7 @@ import pytest
 from baclib.interval import Interval, Intervals, Strand
 from baclib.seq.align.cigar import CigarOp, Cigars, CigarStep
 from baclib.seq.align.mapper import MapIndexer, ReadMapper
-from baclib.seq.align.pairwise import PairwiseAligner, PairwiseAlignments
+from baclib.seq.align.pairwise import PairwiseAlignments
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.kmers.seeds import MinimizerSeeder, RandstrobeSeeder, SyncmerSeeder
 from baclib.seq.models import Seqs
@@ -108,20 +108,9 @@ def test_singletons_bacz_roundtrip_rna_and_validation(tmp_path: Path) -> None:
         )
 
 
-def test_analytical_scoring_seed_survival_and_trimmer_lut() -> None:
+def test_analytical_seed_survival_and_trimmer_lut() -> None:
     ill, ont = ErrorModel.ILLUMINA, ErrorModel.ONT
     assert ill.kmer_survival(21) > ont.kmer_survival(21) > ErrorModel.PACBIO_CLR.kmer_survival(21)
-
-    go_ill, ge_ill = ill.gap_penalties(scale=1.0)
-    go_ont, ge_ont = ont.gap_penalties(scale=1.0)
-    assert go_ill > go_ont >= 0 and ge_ill >= 1 and ge_ont >= 1
-
-    mat_ont = ont.substitution_matrix(scale=1.0, divergence=0.02)
-    assert mat_ont.alphabet is Alphabet.DNA and int(mat_ont.scores[0, 0]) > 0 and int(mat_ont.scores[0, 1]) < 0
-    q = Seqs.from_parts([b"q0"], [b"ACGTACGTACGTACGTACGTACGT"])
-    t = Seqs.from_parts([b"t0"], [b"ACGTACGTACGTCCGTACGTACGT"])
-    alns = PairwiseAligner(matrix=mat_ont, gap_open=go_ont, gap_extend=ge_ont, emit_cigar=True)(q, t)
-    assert len(alns) == 1 and int(alns.matches[0]) == 23
 
     min_s = MinimizerSeeder(k=15, w=10)
     sync_s = SyncmerSeeder(k=15, s=5)
@@ -134,13 +123,20 @@ def test_analytical_scoring_seed_survival_and_trimmer_lut() -> None:
     assert ill.min_seed_hits(150, rand_s) >= 1
     assert ErrorModel.PACBIO_CLR.min_seed_hits(80, 21) == 1
 
-    # Recalibrated phred_err_lut drives both ErrorModel.expected_errors and ReadTrimmer.
+    # Closed-syncmer density is 2 / (k - s + 1) for SyncmerSeeder and RandstrobeSeeder.
+    perfect = ErrorModel.from_rates(sub_rate=0.0, ins_rate=0.0, del_rate=0.0)
+    assert perfect.min_seed_hits(125, sync_s, recall=0.99) == 20  # floor(111 * 2 / (15 - 5 + 1))
+    assert perfect.min_seed_hits(171, rand_s, recall=0.99) == 40  # floor(141 * 2 / (11 - 5 + 1))
+    assert ill.min_seed_hits(150, sync_s, recall=0.99) == 21
+
+    # Recalibrated phred_err_lut drives both Reads.expected_errors and ReadTrimmer.
     reads = Reads.from_parts([b"r0"], [b"ACGTACGTACGT"], [np.full(12, 30, dtype=np.uint8)])
     noisy_lut = Reads.PHRED_ERR_LUT.copy()
     noisy_lut[30] = 0.25
     recal = ErrorModel.ILLUMINA.replace(phred_err_lut=noisy_lut)
-    assert float(recal.expected_errors(reads)[0]) == pytest.approx(3.0, abs=1e-4)
-    assert float(ErrorModel.PHRED.expected_errors(reads)[0]) == pytest.approx(0.012, abs=1e-4)
+    assert float(reads.expected_errors(error_model=recal)[0]) == pytest.approx(3.0, abs=1e-4)
+    assert float(reads.expected_errors(error_model=ErrorModel.PHRED)[0]) == pytest.approx(0.012, abs=1e-4)
+    assert float(reads.expected_errors()[0]) == pytest.approx(0.012, abs=1e-4)
     assert len(ReadTrimmer(mode="none", max_expected_errors=1.0, error_model=ErrorModel.PHRED)(reads)) == 1
     assert len(ReadTrimmer(mode="none", max_expected_errors=1.0, error_model=recal)(reads)) == 0
 
@@ -266,7 +262,7 @@ def test_homopolymer_and_hybrid_chemistry_variant_calling_and_polisher() -> None
 
 
 def test_markov_regime_empirical_fitting_and_autocorrelation() -> None:
-    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, rng=111)
+    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, seed=111)
     tr = np.array([[0.99, 0.01], [0.04, 0.96]], dtype=np.float32)
     pa = np.array([[2.0, 1.0, 1.0, 1.0], [-10.0, 1.0, 1.5, 1.5]], dtype=np.float32)
     two_reg = ErrorModel.from_rates(

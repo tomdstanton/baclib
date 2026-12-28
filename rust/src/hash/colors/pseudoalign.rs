@@ -7,7 +7,6 @@ use crate::soa::buf::{BlBuf, BlRaggedView, slice_or_empty};
 use crate::soa::pool::parallel_map_chunks;
 
 pub const PAIR_MODE_INDEPENDENT: u8 = 0;
-pub const PAIR_MODE_INTERSECT: u8 = 1;
 pub const PAIR_MODE_POOL: u8 = 2;
 
 #[repr(C)]

@@ -3,7 +3,7 @@ r"""Offline deterministic parser, batch-unification, and endpoint tests for `bac
 import gzip
 from collections import deque
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, cast
 from urllib.error import HTTPError
 
 import numpy as np
@@ -52,6 +52,13 @@ class TestBaseClientAndStubContracts:
         Client._check_missing(["MISSING_1"], label="Demo", allow_missing=True)
 
         client = Client("https://example.org", polite_delay=0.0, max_concurrency=2)
+        with pytest.raises(TypeError):
+            cast(Any, KeggClient)("https://example.org")
+        kg_cfg = KeggClient(
+            base_url="https://kegg.example/", user_agent="custom-ua/2", headers={"X-Extra": "1"}, polite_delay=0.0
+        )
+        assert kg_cfg.base_url == "https://kegg.example" and kg_cfg.user_agent == "custom-ua/2"
+        assert kg_cfg.headers["User-Agent"] == "custom-ua/2" and kg_cfg.headers["X-Extra"] == "1"
         assert client.map_batches([], 2, len) == []
         assert client.map_batches(["K01", "K02", "K03", "K04", "K05"], 2, list) == [
             ["K01", "K02"],
@@ -234,7 +241,7 @@ class TestKeggAndInterProClients:
             client.fetch_hmms(["PF00593", "PF99999"])
         partial = client.fetch_hmms(["PF00593", "PF99999", "PR00385"], allow_missing=True)
         assert partial.accessions.tolist() == [b"PF00593"]
-        assert len(HmmAligner().search(panel, seed_seqs)) >= 3
+        assert len(HmmAligner()(panel, seed_seqs)) >= 3
         assert client.fetch_hmms("PF00593").accessions.tolist() == [b"PF00593"]
         assert client.fetch_entries("IPR001045").accessions.tolist() == [b"IPR001045"]
 

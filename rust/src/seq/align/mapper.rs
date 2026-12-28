@@ -3,8 +3,6 @@
 pub mod pairs;
 pub mod structural;
 
-pub use structural::*;
-
 use crate::seq::align::chain_align::{ChainAlnRec, extend_chain_anchors};
 use crate::seq::align::chaining::{
     AnchorRow, ChainDpScratch, RawChain, chain_anchor_slice, classify_ordered_chains, log2_lut,

@@ -1,10 +1,9 @@
 //! Parallel many-vs-many Farrar striped SIMD local Smith-Waterman screening (`bl_align_scores`, `bl_align_search`).
 
-use crate::seq::align::cigar::left_normalize_cigar_into;
 use crate::seq::align::sw_simd::{
     StripedQueryProfile, SwScratch, sw_locate_endpoints, sw_score_only, sw_score_pair_only,
 };
-use crate::soa::buf::{BlSeqsView, slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlSeqsView, csr_bucket_order, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{
     SendMutPtr, num_threads, parallel_for, parallel_for_init, parallel_map, parallel_map_init,
 };
@@ -173,6 +172,37 @@ fn scan_target_range(
     (best1, best2, cands)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn score_target_range(
+    prof: &QueryProfPair,
+    targets: BlSeqsView,
+    t_lo: usize,
+    t_hi: usize,
+    gap_open: i32,
+    gap_extend: i32,
+    sc: &mut SwScratch,
+    p_out: SendMutPtr<i32>,
+    row_base: usize,
+) {
+    let mut ti = t_lo;
+    while ti + 1 < t_hi {
+        let s0 = unsafe { targets.seq_slice_checked(ti) }.unwrap_or(&[]);
+        let s1 = unsafe { targets.seq_slice_checked(ti + 1) }.unwrap_or(&[]);
+        let ((v0, _), (v1, _)) = prof.score_pair(s0, s1, gap_open, gap_extend, sc);
+        unsafe {
+            *p_out.ptr().add(row_base + ti) = v0;
+            *p_out.ptr().add(row_base + ti + 1) = v1;
+        }
+        ti += 2;
+    }
+    if ti < t_hi {
+        let t_seq = unsafe { targets.seq_slice_checked(ti) }.unwrap_or(&[]);
+        let v = prof.score(t_seq, gap_open, gap_extend, sc).0;
+        unsafe { *p_out.ptr().add(row_base + ti) = v };
+    }
+}
+
 /// Score-only striped SIMD local Smith-Waterman (`all_pairs = 1` -> `N_q x N_t` dense matrix;
 /// `all_pairs = 0` -> `n_pairs` explicit `(q_indices, t_indices)` or `1-to-1` pairs).
 #[allow(clippy::too_many_arguments)]
@@ -227,24 +257,17 @@ pub unsafe extern "C" fn bl_align_scores(
                     let tb = tid % t_tiles;
                     let t_lo = tb * TARGET_TILE_SIZE;
                     let t_hi = (t_lo + TARGET_TILE_SIZE).min(n_t);
-                    let prof = &profs[qi];
-                    let row_base = qi * n_t;
-                    let mut ti = t_lo;
-                    while ti + 1 < t_hi {
-                        let s0 = unsafe { targets.seq_slice_checked(ti) }.unwrap_or(&[]);
-                        let s1 = unsafe { targets.seq_slice_checked(ti + 1) }.unwrap_or(&[]);
-                        let ((v0, _), (v1, _)) = prof.score_pair(s0, s1, gap_open, gap_extend, sc);
-                        unsafe {
-                            *p_out.ptr().add(row_base + ti) = v0;
-                            *p_out.ptr().add(row_base + ti + 1) = v1;
-                        }
-                        ti += 2;
-                    }
-                    if ti < t_hi {
-                        let t_seq = unsafe { targets.seq_slice_checked(ti) }.unwrap_or(&[]);
-                        let v = prof.score(t_seq, gap_open, gap_extend, sc).0;
-                        unsafe { *p_out.ptr().add(row_base + ti) = v };
-                    }
+                    score_target_range(
+                        &profs[qi],
+                        targets,
+                        t_lo,
+                        t_hi,
+                        gap_open,
+                        gap_extend,
+                        sc,
+                        p_out,
+                        qi * n_t,
+                    );
                 }
             });
         } else {
@@ -252,23 +275,17 @@ pub unsafe extern "C" fn bl_align_scores(
                 for qi in qs_i..qe_i {
                     let q_seq = unsafe { queries.seq_slice_checked(qi) }.unwrap_or(&[]);
                     let prof = QueryProfPair::new(q_seq, lut, comp_lut, both);
-                    let row_base = qi * n_t;
-                    let mut ti = 0usize;
-                    while ti + 1 < n_t {
-                        let s0 = unsafe { targets.seq_slice_checked(ti) }.unwrap_or(&[]);
-                        let s1 = unsafe { targets.seq_slice_checked(ti + 1) }.unwrap_or(&[]);
-                        let ((v0, _), (v1, _)) = prof.score_pair(s0, s1, gap_open, gap_extend, sc);
-                        unsafe {
-                            *p_out.ptr().add(row_base + ti) = v0;
-                            *p_out.ptr().add(row_base + ti + 1) = v1;
-                        }
-                        ti += 2;
-                    }
-                    if ti < n_t {
-                        let t_seq = unsafe { targets.seq_slice_checked(ti) }.unwrap_or(&[]);
-                        let v = prof.score(t_seq, gap_open, gap_extend, sc).0;
-                        unsafe { *p_out.ptr().add(row_base + ti) = v };
-                    }
+                    score_target_range(
+                        &prof,
+                        targets,
+                        0,
+                        n_t,
+                        gap_open,
+                        gap_extend,
+                        sc,
+                        p_out,
+                        qi * n_t,
+                    );
                 }
             });
         }
@@ -292,25 +309,15 @@ pub unsafe extern "C" fn bl_align_scores(
     };
 
     if has_indices && n_pairs > n_q.saturating_mul(2) {
-        let mut counts = vec![0u32; n_q];
-        for &qi in q_indices {
-            if (qi as usize) < n_q {
-                counts[qi as usize] += 1;
-            }
-        }
-        let mut offs = vec![0usize; n_q + 1];
-        for q in 0..n_q {
-            offs[q + 1] = offs[q] + (counts[q] as usize);
-        }
-        let mut cursor = offs[..n_q].to_vec();
-        let mut order = vec![0u32; n_pairs];
-        for (pos, &qi) in q_indices.iter().enumerate() {
-            let q = qi as usize;
-            if q < n_q {
-                order[cursor[q]] = pos as u32;
-                cursor[q] += 1;
-            } else {
-                unsafe { *p_out.ptr().add(pos) = 0 };
+        let (offs, order) = csr_bucket_order(n_pairs, n_q, |pos| {
+            let q = q_indices[pos] as usize;
+            (q < n_q).then_some(q)
+        });
+        if offs[n_q] < n_pairs {
+            for (pos, &qi) in q_indices.iter().enumerate() {
+                if (qi as usize) >= n_q {
+                    unsafe { *p_out.ptr().add(pos) = 0 };
+                }
             }
         }
         let active_q: Vec<usize> = (0..n_q).filter(|&q| offs[q + 1] > offs[q]).collect();
@@ -319,8 +326,7 @@ pub unsafe extern "C" fn bl_align_scores(
             for &qi in &active_q[as_i..ae_i] {
                 let q_seq = unsafe { queries.seq_slice_checked(qi) }.unwrap_or(&[]);
                 let prof = QueryProfPair::new(q_seq, lut, comp_lut, both);
-                for &pos_u32 in &order[offs[qi]..offs[qi + 1]] {
-                    let pos = pos_u32 as usize;
+                for &pos in &order[offs[qi]..offs[qi + 1]] {
                     let ti = t_indices[pos] as usize;
                     let s = if let Some(t_seq) = unsafe { targets.seq_slice_checked(ti) } {
                         prof.score(t_seq, gap_open, gap_extend, &mut sc).0
@@ -557,7 +563,6 @@ pub unsafe extern "C" fn bl_align_search(
                     unsafe { *ptrs.qst.ptr().add(idx) = sp.strand };
                     continue;
                 };
-                let len1 = seq1.len() as i32;
                 pair_cigar.clear();
 
                 let mut rc_tmp = core::mem::take(&mut aln_sc.rc_seq);
@@ -577,7 +582,7 @@ pub unsafe extern "C" fn bl_align_search(
                 let q_work: &[u8] = if sp.strand < 0 { &rc_tmp } else { seq1 };
                 let q_prof = cached_prof.as_ref().unwrap();
                 let (ep_sc, qs0, qe0, ts0, te0) =
-                    sw_locate_endpoints(q_prof, lut, q_work, seq2, gap_open, gap_extend, sw_sc);
+                    sw_locate_endpoints(q_prof, q_work, seq2, gap_open, gap_extend, sw_sc);
 
                 let mut res = if ep_sc == sp.score && qe0 > qs0 && te0 > ts0 {
                     let g_out = block_global_pair(
@@ -621,36 +626,22 @@ pub unsafe extern "C" fn bl_align_search(
                     res.score = sp.score;
                 }
 
-                let (mut qs, mut qe) = (res.qs, res.qe);
-                if sp.strand < 0 && qe > qs {
-                    qs = len1 - qe;
-                    qe = len1 - res.qs;
-                }
+                let (qs, qe) = aln_sc.finalize_pair_cigar(
+                    seq1, seq2, res.qs, res.qe, res.ts, res.te, sp.strand, comp_lut, emit_cigar,
+                    pair_cigar,
+                );
                 res.qs = qs;
                 res.qe = qe;
-                if emit_cigar && !pair_cigar.is_empty() && qe > qs && res.te > res.ts {
-                    let mut norm_stack = core::mem::take(&mut aln_sc.norm_stack);
-                    let mut norm_cig = core::mem::take(&mut aln_sc.norm_cigar);
-                    left_normalize_cigar_into(
-                        seq1,
-                        qs as usize,
-                        qe as usize,
-                        sp.strand,
-                        seq2,
-                        res.ts as usize,
-                        res.te as usize,
-                        comp_lut,
-                        pair_cigar,
-                        &mut norm_stack,
-                        &mut norm_cig,
-                    );
-                    core::mem::swap(pair_cigar, &mut norm_cig);
-                    aln_sc.norm_stack = norm_stack;
-                    aln_sc.norm_cigar = norm_cig;
-                }
 
                 unsafe {
-                    ptrs.write_row(idx, res, sp.strand, pair_cigar, emit_cigar, local_cigar);
+                    ptrs.write_row(
+                        idx,
+                        res,
+                        sp.strand,
+                        &aln_sc.norm_cigar,
+                        emit_cigar,
+                        local_cigar,
+                    );
                 }
             }
         },

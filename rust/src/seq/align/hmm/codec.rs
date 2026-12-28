@@ -1,5 +1,6 @@
 //! Plan7 `.hmm` ASCII parser & serializer, single-sequence BLOSUM62 model builder, and MSV/Viterbi/Forward calibration.
 
+use std::borrow::Cow;
 use std::io::Write;
 
 use crate::soa::ascii::fixed_id_slice;
@@ -10,7 +11,7 @@ use crate::soa::simd::find_newline;
 use super::*;
 
 #[inline]
-pub(super) fn model_needs_calibration(compo20: &[f32], stats12: &[f32]) -> bool {
+fn model_needs_calibration(compo20: &[f32], stats12: &[f32]) -> bool {
     if compo20.len() < 20 || stats12.len() < 12 || !compo20[0].is_finite() || compo20[0] < 0.0 {
         return true;
     }
@@ -26,7 +27,7 @@ pub(super) fn model_needs_calibration(compo20: &[f32], stats12: &[f32]) -> bool 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn calibrate_missing_models(
+fn calibrate_missing_models(
     offsets: &[i32],
     lengths: &[i32],
     match_em: &[f32],
@@ -108,6 +109,42 @@ pub(super) fn calibrate_missing_models(
         }
     });
     !failed.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn ensure_calibrated_slices<'a>(
+    core: &HmmCoreSlices<'a>,
+    compo_in: &'a [f32],
+    stats_in: &'a [f32],
+    seed: u32,
+) -> Option<(Cow<'a, [f32]>, Cow<'a, [f32]>)> {
+    let n_models = core.lengths.len();
+    let any_uncal = (0..n_models).any(|i| {
+        core.lengths[i] > 0
+            && model_needs_calibration(
+                &compo_in[i * 20..(i + 1) * 20],
+                &stats_in[i * 12..(i + 1) * 12],
+            )
+    });
+    if !any_uncal {
+        return Some((Cow::Borrowed(compo_in), Cow::Borrowed(stats_in)));
+    }
+    let mut lc = compo_in.to_vec();
+    let mut ls = stats_in.to_vec();
+    if !calibrate_missing_models(
+        core.offsets,
+        core.lengths,
+        core.match_em,
+        core.ins_em,
+        core.trans,
+        core.entry_ins,
+        core.entry_trans,
+        seed,
+        &mut lc,
+        &mut ls,
+    ) {
+        return None;
+    }
+    Some((Cow::Owned(lc), Cow::Owned(ls)))
 }
 
 #[inline]
@@ -531,6 +568,7 @@ pub unsafe extern "C" fn bl_hmm_parse_p7hmm(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_hmm_from_seqs(
     seqs: BlSeqsView,
@@ -538,6 +576,8 @@ pub unsafe extern "C" fn bl_hmm_from_seqs(
     ids_buf_len: usize,
     ids_offs_ptr: *const i32,
     ids_lens_ptr: *const i32,
+    bg_ptr: *const f32,
+    cond_ptr: *const f32,
     out: *mut BlHmmProfilesResult,
 ) {
     if out.is_null() {
@@ -548,10 +588,15 @@ pub unsafe extern "C" fn bl_hmm_from_seqs(
         unsafe { *out = BlHmmProfilesResult::empty(1) };
         return;
     }
+    if bg_ptr.is_null() || cond_ptr.is_null() {
+        unsafe { *out = BlHmmProfilesResult::empty(0) };
+        return;
+    }
     let in_ids_buf = unsafe { slice_or_empty(ids_buf_ptr, ids_buf_len) };
     let in_ids_offs = unsafe { slice_or_empty(ids_offs_ptr, n) };
     let in_ids_lens = unsafe { slice_or_empty(ids_lens_ptr, n) };
-    let cond = blosum62_conditional();
+    let bg = unsafe { slice_or_empty(bg_ptr, 20) };
+    let cond = unsafe { slice_or_empty(cond_ptr, 400) };
 
     let mut total_cols = 0usize;
     for i in 0..n {
@@ -608,17 +653,17 @@ pub unsafe extern "C" fn bl_hmm_from_seqs(
         lengths.push(m as i32);
         col_cursor += m as i32;
 
-        entry_ins.extend_from_slice(&AMINO_BG);
+        entry_ins.extend_from_slice(bg);
         entry_trans.extend_from_slice(&DEFAULT_ENTRY_TRANS);
 
         for (pos, &b) in raw.iter().enumerate() {
             let d = AMINO_DIGITAL_LUT[b as usize] as usize;
             if d < 20 {
-                match_em.extend_from_slice(&cond[d]);
+                match_em.extend_from_slice(&cond[d * 20..(d + 1) * 20]);
             } else {
-                match_em.extend_from_slice(&AMINO_BG);
+                match_em.extend_from_slice(bg);
             }
-            ins_em.extend_from_slice(&AMINO_BG);
+            ins_em.extend_from_slice(bg);
             if pos + 1 == m {
                 trans.extend_from_slice(&DEFAULT_END_TRANS);
             } else {
@@ -669,51 +714,32 @@ pub unsafe extern "C" fn bl_hmm_from_seqs(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_hmm_calibrate(
-    n_models: usize,
-    total_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    match_em_ptr: *const f32,
-    ins_em_ptr: *const f32,
-    trans_ptr: *const f32,
-    entry_ins_ptr: *const f32,
-    entry_trans_ptr: *const f32,
+    hmms: BlHmmProfilesView,
     seed: u32,
     inout_compo_ptr: *mut f32,
     inout_stats12_ptr: *mut f32,
 ) -> u8 {
+    let n_models = hmms.n_models;
     if n_models == 0 {
         return 1;
     }
-    if offsets_ptr.is_null()
-        || lengths_ptr.is_null()
-        || entry_ins_ptr.is_null()
-        || entry_trans_ptr.is_null()
-        || inout_compo_ptr.is_null()
-        || inout_stats12_ptr.is_null()
-        || (total_len > 0
-            && (match_em_ptr.is_null() || ins_em_ptr.is_null() || trans_ptr.is_null()))
-    {
+    if inout_compo_ptr.is_null() || inout_stats12_ptr.is_null() {
         return 0;
     }
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n_models) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n_models) };
-    let match_em = unsafe { slice_or_empty(match_em_ptr, total_len.saturating_mul(20)) };
-    let ins_em = unsafe { slice_or_empty(ins_em_ptr, total_len.saturating_mul(20)) };
-    let trans = unsafe { slice_or_empty(trans_ptr, total_len.saturating_mul(7)) };
-    let entry_ins = unsafe { slice_or_empty(entry_ins_ptr, n_models.saturating_mul(20)) };
-    let entry_trans = unsafe { slice_or_empty(entry_trans_ptr, n_models.saturating_mul(7)) };
+    let Some(core) = (unsafe { hmms.core_slices() }) else {
+        return 0;
+    };
     let compo = unsafe { slice_mut_or_empty(inout_compo_ptr, n_models.saturating_mul(20)) };
     let stats12 = unsafe { slice_mut_or_empty(inout_stats12_ptr, n_models.saturating_mul(12)) };
 
     u8::from(calibrate_missing_models(
-        offsets,
-        lengths,
-        match_em,
-        ins_em,
-        trans,
-        entry_ins,
-        entry_trans,
+        core.offsets,
+        core.lengths,
+        core.match_em,
+        core.ins_em,
+        core.trans,
+        core.entry_ins,
+        core.entry_trans,
         seed,
         compo,
         stats12,
@@ -741,107 +767,48 @@ fn write_prob_row(probs: &[f32], out: &mut Vec<u8>) {
     }
 }
 
-/// Serialize `n_models` Plan7 Profile-HMMs to lossless HMMER3/f `[3.4 | baclib]` ASCII `.hmm` bytes
+/// Serialize `hmms` Plan7 Profile-HMMs to lossless HMMER3/f `[3.4 | baclib]` ASCII `.hmm` bytes
 /// (auto-calibrating uncalibrated models in parallel).
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_hmm_format_p7hmm(
-    n_models: usize,
-    total_len: usize,
+    hmms: BlHmmProfilesView,
     ids_ptr: *const u8,
     id_stride: usize,
     acc_ptr: *const u8,
     acc_stride: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    match_em_ptr: *const f32,
-    ins_em_ptr: *const f32,
-    trans_ptr: *const f32,
-    entry_ins_ptr: *const f32,
-    entry_trans_ptr: *const f32,
-    compo_ptr: *const f32,
-    stats12_ptr: *const f32,
     seed: u32,
     out_buf: *mut BlBuf,
 ) -> u8 {
     if out_buf.is_null() {
         return 0;
     }
+    let n_models = hmms.n_models;
     if n_models == 0 {
         unsafe { *out_buf = BlBuf::empty::<u8>() };
         return 1;
     }
-    if offsets_ptr.is_null()
-        || lengths_ptr.is_null()
-        || entry_ins_ptr.is_null()
-        || entry_trans_ptr.is_null()
-        || compo_ptr.is_null()
-        || stats12_ptr.is_null()
-        || (total_len > 0
-            && (match_em_ptr.is_null() || ins_em_ptr.is_null() || trans_ptr.is_null()))
-    {
+    let Some((core, compo_in, stats_in)) = (unsafe { hmms.validated_slices() }) else {
         unsafe { *out_buf = BlBuf::empty::<u8>() };
         return 0;
-    }
-
+    };
+    let Some((compo_cow, stats_cow)) = ensure_calibrated_slices(&core, compo_in, stats_in, seed)
+    else {
+        unsafe { *out_buf = BlBuf::empty::<u8>() };
+        return 0;
+    };
+    let HmmCoreSlices {
+        offsets,
+        lengths,
+        match_em,
+        ins_em,
+        trans,
+        entry_ins,
+        entry_trans,
+    } = core;
+    let compo: &[f32] = &compo_cow;
+    let stats: &[f32] = &stats_cow;
     let ids = unsafe { slice_or_empty(ids_ptr, n_models.saturating_mul(id_stride)) };
     let accs = unsafe { slice_or_empty(acc_ptr, n_models.saturating_mul(acc_stride)) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n_models) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n_models) };
-    let match_em = unsafe { slice_or_empty(match_em_ptr, total_len.saturating_mul(20)) };
-    let ins_em = unsafe { slice_or_empty(ins_em_ptr, total_len.saturating_mul(20)) };
-    let trans = unsafe { slice_or_empty(trans_ptr, total_len.saturating_mul(7)) };
-    let entry_ins = unsafe { slice_or_empty(entry_ins_ptr, n_models.saturating_mul(20)) };
-    let entry_trans = unsafe { slice_or_empty(entry_trans_ptr, n_models.saturating_mul(7)) };
-    let compo_in = unsafe { slice_or_empty(compo_ptr, n_models.saturating_mul(20)) };
-    let stats_in = unsafe { slice_or_empty(stats12_ptr, n_models.saturating_mul(12)) };
-
-    for i in 0..n_models {
-        if lengths[i] < 0 || offsets[i] < 0 {
-            unsafe { *out_buf = BlBuf::empty::<u8>() };
-            return 0;
-        }
-        let end = (offsets[i] as usize).saturating_add(lengths[i] as usize);
-        if end > total_len {
-            unsafe { *out_buf = BlBuf::empty::<u8>() };
-            return 0;
-        }
-    }
-
-    let any_uncal = (0..n_models).any(|i| {
-        lengths[i] > 0
-            && model_needs_calibration(
-                &compo_in[i * 20..(i + 1) * 20],
-                &stats_in[i * 12..(i + 1) * 12],
-            )
-    });
-
-    let owned_compo: Vec<f32>;
-    let owned_stats: Vec<f32>;
-    let (compo, stats): (&[f32], &[f32]) = if any_uncal {
-        let mut lc = compo_in.to_vec();
-        let mut ls = stats_in.to_vec();
-        if !calibrate_missing_models(
-            offsets,
-            lengths,
-            match_em,
-            ins_em,
-            trans,
-            entry_ins,
-            entry_trans,
-            seed,
-            &mut lc,
-            &mut ls,
-        ) {
-            unsafe { *out_buf = BlBuf::empty::<u8>() };
-            return 0;
-        }
-        owned_compo = lc;
-        owned_stats = ls;
-        (&owned_compo, &owned_stats)
-    } else {
-        (compo_in, stats_in)
-    };
 
     let model_chunks: Vec<Vec<u8>> = parallel_map(n_models, |m_idx| {
         let m_len = lengths[m_idx] as usize;

@@ -183,19 +183,19 @@ class StrainPassports(Batch[StrainPassport]):
                 continue
             si_obj = strain_sub if isinstance(strain_sub := raw.get("strain"), dict) else raw
             raw_id = raw_si if (raw_si := si_obj.get("siID")) is not None else si_obj.get("id")
-            if not ((raw_id_s := str(raw_id or "")).isdigit() and (si_id := int(raw_id_s)) > 0):
+            if (si_id := Client.clean_int(raw_id, 0)) <= 0:
                 continue
 
             taxon = si_obj.get("taxon")
             if isinstance(taxon, dict):
-                taxon_name = str(taxon.get("name") or "").strip().encode("utf-8")
-                ncbi_taxid = int(ncbi_s) if (ncbi_s := str(taxon.get("ncbi") or "")).isdigit() else 0
+                taxon_name = Client.clean_bytes(taxon.get("name"))
+                ncbi_taxid = max(0, Client.clean_int(taxon.get("ncbi"), 0))
             else:
                 taxon_name = b""
                 ncbi_taxid = 0
 
             raw_bd = bd_val if (bd_val := si_obj.get("bdID")) is not None else si_obj.get("bacdive")
-            bacdive_id = int(raw_bd_s) if (raw_bd_s := str(raw_bd or "")).isdigit() else 0
+            bacdive_id = max(0, Client.clean_int(raw_bd, 0))
             type_strain = bool(si_obj["typeStrain"] if "typeStrain" in si_obj else si_obj.get("type_strain"))
 
             des_seen: dict[bytes, None] = {}
@@ -284,25 +284,12 @@ class StrainInfoClient(Client):
     """
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.straininfo.dsmz.de/v2"
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-straininfo-client/0.1"
+    DEFAULT_POLITE_DELAY: ClassVar[float] = 0.05
+    DEFAULT_HEADERS: ClassVar[dict[str, str]] = {"Accept": "application/json"}
 
-    def __init__(
-        self,
-        *,
-        base_url: str | bytes = DEFAULT_BASE_URL,
-        timeout: float = 30.0,
-        max_concurrency: int = 5,
-        polite_delay: float = 0.05,
-        recorder: Any | None = None,
-    ) -> None:
-        super().__init__(
-            base_url=base_url,
-            user_agent="baclib-straininfo-client/0.1",
-            timeout=timeout,
-            max_concurrency=max_concurrency,
-            polite_delay=polite_delay,
-            recorder=recorder,
-            headers={"Accept": "application/json"},
-        )
+    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+        super().__init__(base_url=base_url, **kwargs)
 
     def _search_ids(self, path: str) -> Types.Int32Array:
         if isinstance(raw_ids := self.get_json(path, allow_404=True), list) and raw_ids:
@@ -398,14 +385,12 @@ class StrainInfoClient(Client):
                 return [item for item in items if isinstance(item, dict)]
             return []
 
-        batches = self.map_batches(
-            unique_ids, batch_size, _fetch_chunk, label="StrainInfo passports", report_single=True
-        )
+        batches = self.map_batches(unique_ids, batch_size, _fetch_chunk)
         passports = StrainPassports.from_raw_dicts(d for res in batches for d in res)
         if not allow_missing:
-            found = set(passports.si_ids.tolist())
-            missing = [str(uid) for uid in unique_ids if uid not in found]
-            self._check_missing(missing, label="StrainInfo SI-ID", allow_missing=False)
+            self._verify_fetched_keys(
+                unique_ids, passports.si_ids.tolist(), label="StrainInfo SI-ID", allow_missing=False
+            )
         return passports
 
     def fetch_taxon_passports(self, taxon_name: str | bytes, *, batch_size: int = 50) -> StrainPassports:

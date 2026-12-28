@@ -1,8 +1,8 @@
 //! Sparse Attributed Graph Matching (`SparseFAQ`) via Frank-Wolfe optimization over sparse
-//! candidate correspondences (`CSRMatrix` multi-channel & Rayon-batched `Graphs` pairs).
+//! candidate correspondences (`Rayon`-batched `Graphs` pairs).
 
 use crate::graph::ops::extract_edge_weight;
-use crate::soa::buf::{BlBuf, BlCsrView, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlCsrView, BlGraphsView, slice_or_empty};
 use crate::soa::pool::parallel_map_init;
 
 pub mod dense;
@@ -134,86 +134,6 @@ impl AttrAdj {
         }
     }
 
-    fn build_from_csr_channels(&mut self, n_nodes: usize, channels: &[BlCsrView]) {
-        self.out_ip.clear();
-        self.out_ip.resize(n_nodes + 1, 0);
-        self.in_ip.clear();
-        self.in_ip.resize(n_nodes + 1, 0);
-
-        for ch in channels {
-            if ch.nnz == 0 || ch.n_rows < n_nodes {
-                continue;
-            }
-            let ip = unsafe { ch.indptr_slice() };
-            let ix = unsafe { ch.indices_slice() };
-            let vl = unsafe { ch.values_slice() };
-            for u in 0..n_nodes {
-                let s = ip[u].max(0) as usize;
-                let e = ip[u + 1].max(0) as usize;
-                for p in s..e {
-                    let v = ix[p];
-                    let w = vl[p];
-                    if v >= 0 && (v as usize) < n_nodes && w != 0.0 {
-                        self.out_ip[u + 1] += 1;
-                        self.in_ip[v as usize + 1] += 1;
-                    }
-                }
-            }
-        }
-        for u in 0..n_nodes {
-            self.out_ip[u + 1] += self.out_ip[u];
-            self.in_ip[u + 1] += self.in_ip[u];
-        }
-        let total = self.out_ip[n_nodes];
-        let zero_e = AttrEdge {
-            nbr: 0,
-            tag: 0,
-            weight: 0.0,
-            undirected: false,
-        };
-        self.out_edges.clear();
-        self.out_edges.resize(total, zero_e);
-        self.in_edges.clear();
-        self.in_edges.resize(total, zero_e);
-
-        let mut out_cur = self.out_ip[..n_nodes].to_vec();
-        let mut in_cur = self.in_ip[..n_nodes].to_vec();
-        for (c_idx, ch) in channels.iter().enumerate() {
-            if ch.nnz == 0 || ch.n_rows < n_nodes {
-                continue;
-            }
-            let tag = c_idx as u32;
-            let ip = unsafe { ch.indptr_slice() };
-            let ix = unsafe { ch.indices_slice() };
-            let vl = unsafe { ch.values_slice() };
-            for u in 0..n_nodes {
-                let s = ip[u].max(0) as usize;
-                let e = ip[u + 1].max(0) as usize;
-                for p in s..e {
-                    let v_i32 = ix[p];
-                    let w = vl[p];
-                    if v_i32 >= 0 && (v_i32 as usize) < n_nodes && w != 0.0 {
-                        let v = v_i32 as usize;
-                        self.out_edges[out_cur[u]] = AttrEdge {
-                            nbr: v as u32,
-                            tag,
-                            weight: w,
-                            undirected: false,
-                        };
-                        out_cur[u] += 1;
-                        self.in_edges[in_cur[v]] = AttrEdge {
-                            nbr: u as u32,
-                            tag,
-                            weight: w,
-                            undirected: false,
-                        };
-                        in_cur[v] += 1;
-                    }
-                }
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn build_from_graph_span(
         &mut self,
@@ -293,44 +213,14 @@ impl AttrAdj {
     }
 }
 
-pub(super) trait EdgeKernel: Copy {
-    fn compat(self, e1: AttrEdge, e2: AttrEdge) -> f64;
-    fn pair_scale(self, t1: u32, u1: bool, t2: u32, u2: bool) -> f64;
-}
-
 #[derive(Clone, Copy)]
-struct ChannelKernel<'a> {
-    weights: &'a [f64],
-}
-
-impl EdgeKernel for ChannelKernel<'_> {
-    #[inline(always)]
-    fn compat(self, e1: AttrEdge, e2: AttrEdge) -> f64 {
-        if e1.tag == e2.tag {
-            self.weights[e1.tag as usize] * e1.weight * e2.weight
-        } else {
-            0.0
-        }
-    }
-
-    #[inline(always)]
-    fn pair_scale(self, t1: u32, _u1: bool, t2: u32, _u2: bool) -> f64 {
-        if t1 == t2 {
-            self.weights[t1 as usize]
-        } else {
-            0.0
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct GraphEdgeKernel {
+pub(super) struct GraphEdgeKernel {
     edge_weight: f64,
 }
 
-impl EdgeKernel for GraphEdgeKernel {
+impl GraphEdgeKernel {
     #[inline(always)]
-    fn compat(self, e1: AttrEdge, e2: AttrEdge) -> f64 {
+    pub(super) fn compat(self, e1: AttrEdge, e2: AttrEdge) -> f64 {
         if e1.tag == e2.tag {
             let sym = if e1.undirected && e2.undirected {
                 0.5
@@ -344,7 +234,7 @@ impl EdgeKernel for GraphEdgeKernel {
     }
 
     #[inline(always)]
-    fn pair_scale(self, t1: u32, u1: bool, t2: u32, u2: bool) -> f64 {
+    pub(super) fn pair_scale(self, t1: u32, u1: bool, t2: u32, u2: bool) -> f64 {
         if t1 == t2 {
             let sym = if u1 && u2 { 0.5 } else { 1.0 };
             self.edge_weight * sym
@@ -354,117 +244,15 @@ impl EdgeKernel for GraphEdgeKernel {
     }
 }
 
-// 3. C-ABI FFI Entry Points -------------------------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_faq_match_csr(
-    a_channels_ptr: *const BlCsrView,
-    b_channels_ptr: *const BlCsrView,
-    channel_weights_ptr: *const f64,
-    n_channels: usize,
-    has_sim: u8,
-    sim: BlCsrView,
-    seed_rows_ptr: *const i32,
-    seed_cols_ptr: *const i32,
-    n_seeds: usize,
-    max_iter: usize,
-    tol: f64,
-    max_cardinality: u8,
-    min_gain: f64,
-    node_weight: f64,
-    score_only: u8,
-    out: *mut BlGraphMatchingsResult,
-) {
-    if out.is_null() {
-        return;
-    }
-    if n_channels == 0
-        || a_channels_ptr.is_null()
-        || b_channels_ptr.is_null()
-        || channel_weights_ptr.is_null()
-    {
-        unsafe { *out = BlGraphMatchingsResult::empty() };
-        return;
-    }
-    let a_ch = unsafe { slice_or_empty(a_channels_ptr, n_channels) };
-    let b_ch = unsafe { slice_or_empty(b_channels_ptr, n_channels) };
-    let ch_w = unsafe { slice_or_empty(channel_weights_ptr, n_channels) };
-    let n1 = a_ch[0].n_rows;
-    let n2 = b_ch[0].n_rows;
-    if n1 == 0 || n2 == 0 {
-        unsafe { *out = BlGraphMatchingsResult::empty() };
-        return;
-    }
-
-    let mut seeds = Vec::with_capacity(n_seeds);
-    if n_seeds > 0 && !seed_rows_ptr.is_null() && !seed_cols_ptr.is_null() {
-        let sr = unsafe { slice_or_empty(seed_rows_ptr, n_seeds) };
-        let sc = unsafe { slice_or_empty(seed_cols_ptr, n_seeds) };
-        for i in 0..n_seeds {
-            if sr[i] >= 0 && sc[i] >= 0 {
-                seeds.push((sr[i] as usize, sc[i] as usize));
-            }
-        }
-    }
-
-    let params = FaqParams {
-        max_iter: max_iter.max(1),
-        tol: tol.max(0.0),
-        max_cardinality: max_cardinality != 0,
-        min_gain,
-    };
-    let kernel = ChannelKernel { weights: ch_w };
-    let mut sc = FaqThreadScratch::new();
-    sc.adj1.build_from_csr_channels(n1, a_ch);
-    sc.adj2.build_from_csr_channels(n2, b_ch);
-
-    let outcome = if has_sim != 0 {
-        sc.omega
-            .build_from_sim_and_seeds(n1, n2, sim, node_weight, &seeds);
-        faq_solve_sparse(n1, n2, kernel, &seeds, params, &mut sc, score_only != 0)
-    } else {
-        faq_solve_dense(
-            n1,
-            n2,
-            &sc.adj1,
-            &sc.adj2,
-            kernel,
-            &seeds,
-            params,
-            &mut sc.hungarian,
-            score_only != 0,
-        )
-    };
-
-    unsafe {
-        *out = BlGraphMatchingsResult::from_outcomes(vec![outcome]);
-    }
-}
+// 3. C-ABI FFI Entry Point --------------------------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_graphs_faq_match_pairs(
-    q_node_offsets_ptr: *const u32,
-    n_q_graphs: usize,
-    q_node_types_ptr: *const u32,
-    q_total_nt: usize,
-    q_edge_indptr_ptr: *const u32,
-    q_edge_ip_len: usize,
-    q_edge_targets_ptr: *const u32,
-    q_edge_types_ptr: *const u32,
-    q_total_nnz: usize,
+    queries: BlGraphsView,
     q_labels_ptr: *const u32,
     q_labels_len: usize,
-    t_node_offsets_ptr: *const u32,
-    n_t_graphs: usize,
-    t_node_types_ptr: *const u32,
-    t_total_nt: usize,
-    t_edge_indptr_ptr: *const u32,
-    t_edge_ip_len: usize,
-    t_edge_targets_ptr: *const u32,
-    t_edge_types_ptr: *const u32,
-    t_total_nnz: usize,
+    targets: BlGraphsView,
     t_labels_ptr: *const u32,
     t_labels_len: usize,
     pair_q_ptr: *const u32,
@@ -499,11 +287,13 @@ pub unsafe extern "C" fn bl_graphs_faq_match_pairs(
     if out.is_null() {
         return;
     }
+    let n_q_graphs = queries.n_graphs;
+    let n_t_graphs = targets.n_graphs;
     if n_pairs == 0
         || n_q_graphs == 0
         || n_t_graphs == 0
-        || q_node_offsets_ptr.is_null()
-        || t_node_offsets_ptr.is_null()
+        || queries.node_offsets.is_null()
+        || targets.node_offsets.is_null()
         || pair_q_ptr.is_null()
         || pair_t_ptr.is_null()
     {
@@ -511,22 +301,22 @@ pub unsafe extern "C" fn bl_graphs_faq_match_pairs(
         return;
     }
 
-    let q_no = unsafe { slice_or_empty(q_node_offsets_ptr, n_q_graphs + 1) };
-    let q_nt = unsafe { slice_or_empty(q_node_types_ptr, q_total_nt) };
-    let q_ip = unsafe { slice_or_empty(q_edge_indptr_ptr, q_edge_ip_len) };
-    let q_tg = unsafe { slice_or_empty(q_edge_targets_ptr, q_total_nnz) };
-    let q_et = unsafe { slice_or_empty(q_edge_types_ptr, q_total_nnz) };
+    let q_no = unsafe { queries.node_offsets_slice() };
+    let q_nt = unsafe { queries.node_types_slice() };
+    let q_ip = unsafe { queries.edge_indptr_slice() };
+    let q_tg = unsafe { queries.edge_targets_slice() };
+    let q_et = unsafe { queries.edge_types_slice() };
     let q_lbl = if !q_labels_ptr.is_null() && q_labels_len > 0 {
         Some(unsafe { slice_or_empty(q_labels_ptr, q_labels_len) })
     } else {
         None
     };
 
-    let t_no = unsafe { slice_or_empty(t_node_offsets_ptr, n_t_graphs + 1) };
-    let t_nt = unsafe { slice_or_empty(t_node_types_ptr, t_total_nt) };
-    let t_ip = unsafe { slice_or_empty(t_edge_indptr_ptr, t_edge_ip_len) };
-    let t_tg = unsafe { slice_or_empty(t_edge_targets_ptr, t_total_nnz) };
-    let t_et = unsafe { slice_or_empty(t_edge_types_ptr, t_total_nnz) };
+    let t_no = unsafe { targets.node_offsets_slice() };
+    let t_nt = unsafe { targets.node_types_slice() };
+    let t_ip = unsafe { targets.edge_indptr_slice() };
+    let t_tg = unsafe { targets.edge_targets_slice() };
+    let t_et = unsafe { targets.edge_types_slice() };
     let t_lbl = if !t_labels_ptr.is_null() && t_labels_len > 0 {
         Some(unsafe { slice_or_empty(t_labels_ptr, t_labels_len) })
     } else {
@@ -574,7 +364,7 @@ pub unsafe extern "C" fn bl_graphs_faq_match_pairs(
             let te = t_no[ti + 1] as usize;
             let n1 = qe.saturating_sub(qs);
             let n2 = te.saturating_sub(ts);
-            if n1 == 0 || n2 == 0 {
+            if n1 == 0 || n2 == 0 || qe >= q_ip.len() || te >= t_ip.len() {
                 return FaqOutcome::empty();
             }
 

@@ -16,8 +16,3 @@ pub mod profile_seeds;
 pub mod score;
 pub mod sw_simd;
 pub mod wfa;
-
-pub use {
-    anchors::*, chain_align::*, chaining::*, cigar::*, hmm::*, mapper::*, motif::*, pairwise::*,
-    pileup::*, profile::*, profile_build::*, profile_seeds::*, score::*, sw_simd::*, wfa::*,
-};

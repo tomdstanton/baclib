@@ -6,40 +6,29 @@ storage in a ragged container ([`Cigars`][baclib.seq.align.cigar.Cigars]) with z
 [`CigarOp`][baclib.seq.align.cigar.CigarOp] code (0 to 8) in bits 0 to 3 and a 28-bit run length
 (up to $2^{28} - 1$) in bits 4 to 31 (`(length << 4) | op`), matching the SAM/BAM binary
 specification (Li et al., 2009) so [Rust](https://www.rust-lang.org/)
-[Rayon](https://github.com/rayon-rs/rayon) kernels can parse, format, coalesce, reverse, count, and
-left-normalize alignments without Python object overhead.
+[Rayon](https://github.com/rayon-rs/rayon) kernels can parse, format, reverse, and count alignments
+without Python object overhead.
 
 Consumed spans follow SAM/BAM rules: query span sums M, I, S, =, X; target span sums M, D, N, =,
-X; and alignment length sums M, I, D, =, X. From extended =/X operations, `op_counts` and
-`gap_opens` distinguish BLAST-style identity from gap-compressed identity, while `left_normalize`
-rolls indels $5'$-ward across homopolymers and tandem repeats prior to variant calling on replicons
-such as NC_000913.3 (Tan et al., 2015).
+X; and alignment length sums M, I, D, =, X. From extended =/X operations, `op_counts`, `matches`,
+`mismatches`, `insertions`, `deletions`, and `gaps` summarize edit composition in parallel across
+large alignment batches.
 
 References:
     - Li, H., Handsaker, B., Wysoker, A., et al. (2009). The Sequence Alignment/Map format and
       SAMtools. *Bioinformatics*, 25(16), 2078-2079.
-    - Tan, A., Abecasis, G. R., & Kang, H. M. (2015). Unified representation of genetic variants.
-      *Bioinformatics*, 31(13), 2202-2204.
 
 Examples:
-    Parse extended CIGARs, compare BLAST vs. gap-compressed identity across a 10 bp deletion, and
-    left-normalize a homopolymer insertion:
+    Parse extended CIGARs and inspect consumed spans and operation counts:
 
     ```python
     from baclib.seq.align.cigar import Cigars
-    from baclib.seq.models import Seqs
 
     cigs = Cigars.parse([b"50=1X10D49="])
-    blast_id = float(cigs.matches[0]) / float(cigs.alignment_lengths[0])
-    gc_id = float(cigs.matches[0]) / float(cigs.matches[0] + cigs.mismatches[0] + cigs.gap_opens[0])
     assert int(cigs.query_lengths[0]) == 100
     assert int(cigs.target_lengths[0]) == 110
-    assert gc_id > blast_id
-
-    q = Seqs.from_parts([b"q"], [b"ACAAAAT"])
-    t = Seqs.from_parts([b"t"], [b"ACAAAT"])
-    norm = Cigars.parse([b"4=1I2="]).left_normalize(q, t)
-    assert norm.to_bytes_list() == [b"2=1I4="]
+    assert int(cigs.alignment_lengths[0]) == 110
+    assert int(cigs.matches[0]) == 99 and int(cigs.mismatches[0]) == 1 and int(cigs.gaps[0]) == 10
     ```
 """
 
@@ -51,9 +40,6 @@ import numpy as np
 
 from baclib._native.align import NativeAlign
 from baclib.bitfield import BitField, BitPacked
-from baclib.interval import Intervals, Strand
-from baclib.seq.alphabet import Alphabet
-from baclib.seq.models import Seqs
 from baclib.struct import RaggedBatch, View
 from baclib.types import Types
 
@@ -138,8 +124,7 @@ class Cigars(RaggedBatch[Cigar]):
     Stores all CIGAR operations across a batch in a contiguous 32-bit word tape (`ops`) indexed by
     per-record `offsets` and `lengths` (4 bytes per operation). An empty slice (`lengths[i] == 0`)
     represents an unannotated SAM * CIGAR. Parsing, ASCII formatting, coordinate span projection,
-    operation histograms, coalescing, reversal, and $5'$ left-normalization execute in parallel in
-    [Rust](https://www.rust-lang.org/).
+    operation histograms, and reversal execute in parallel in [Rust](https://www.rust-lang.org/).
 
     Attributes:
         ops: Flat tape of BAM-packed [`CigarStep`][baclib.seq.align.cigar.CigarStep] words across
@@ -148,16 +133,15 @@ class Cigars(RaggedBatch[Cigar]):
         lengths: Operation count of each CIGAR (0 encodes unannotated *).
 
     Examples:
-        Construct, inspect, and normalize a batch of CIGAR records:
+        Construct and inspect a batch of CIGAR records:
 
         ```python
         from baclib.seq.align.cigar import Cigars
 
-        cigs = Cigars.parse([b"10=2X3I5=", b"4M6M", b"*"])
+        cigs = Cigars.parse([b"10=2X3I5=", b"10M", b"*"])
         assert len(cigs) == 3
         assert cigs.query_lengths.tolist() == [20, 10, 0]
         assert cigs.target_lengths.tolist() == [17, 10, 0]
-        assert cigs.coalesce().to_bytes_list()[1] == b"10M"
         ```
     """
 
@@ -248,34 +232,6 @@ class Cigars(RaggedBatch[Cigar]):
 
     # Parallel Rust Parsing & Formatting -------------------------------------------------------------------------------
     @classmethod
-    def from_bytes_spans(cls, buf: Types.UInt8Array, starts: Types.Int32Array, ends: Types.Int32Array) -> Self:
-        r"""Parse ASCII [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) byte spans `buf[starts[i]:ends[i]]` into a `Cigars` batch in parallel.
-
-        Designed for zero-copy streaming parsers (PAF, SAM, GFA) holding delimited ASCII records in
-        a flat byte buffer. Runs in parallel in $O\!\left(\sum_i (e_i - s_i)\right)$ time.
-
-        Args:
-            buf: Contiguous ASCII byte buffer containing CIGAR substrings.
-            starts: Inclusive start offsets into `buf`.
-            ends: Exclusive end offsets into `buf` (same length as `starts`).
-
-        Returns:
-            Parsed [`Cigars`][baclib.seq.align.cigar.Cigars] batch of length `len(starts)`.
-
-        Raises:
-            ValueError: If `len(starts) != len(ends)` or any span contains an invalid CIGAR
-                operation, overflowed 28-bit length, or trailing digits.
-        """
-        if len(starts) != len(ends):
-            raise ValueError(f"starts ({len(starts)}) and ends ({len(ends)}) must have equal length.")
-        if len(starts) == 0:
-            return cls.empty()
-        ok, cigars = NativeAlign.cigar_parse_spans(buf, starts, ends, cls)
-        if not ok:
-            raise ValueError("Malformed CIGAR string encountered in byte buffer.")
-        return cigars
-
-    @classmethod
     def parse(cls, strings: Sequence[bytes | str] | Types.BytesArray) -> Self:
         r"""Parse a sequence or byte array of ASCII [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) strings into a `Cigars` batch.
 
@@ -313,7 +269,10 @@ class Cigars(RaggedBatch[Cigar]):
         ends = starts + lens
         joined = b"".join(raw_parts)
         buf = np.frombuffer(joined, dtype=np.uint8) if joined else Types.EMPTY_U8
-        return cls.from_bytes_spans(buf, starts, ends)
+        ok, cigars = NativeAlign.cigar_parse_spans(buf, starts, ends, cls)
+        if not ok:
+            raise ValueError("Malformed CIGAR string encountered in byte buffer.")
+        return cigars
 
     @classmethod
     def from_exact_matches(cls, match_lengths: Types.Int32Array | Sequence[int]) -> Self:
@@ -344,28 +303,15 @@ class Cigars(RaggedBatch[Cigar]):
         ops = CigarStep.LENGTH.pack_array(valid_lens.astype(np.uint32)) | np.uint32(CigarStep.OP.encode(CigarOp.M))
         return cls(ops=ops, offsets=offsets, lengths=counts)
 
-    def format_bytes(self) -> tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
-        r"""Format all [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) records in parallel into a flat ASCII byte tape.
-
-        Empty records (`lengths[i] == 0`) format as `b"*"`. Runs in parallel in
-        $O\!\left(\sum_i |\mathrm{ops}_i|\right)$ time without per-record Python allocations.
-
-        Returns:
-            Three-tuple `(flat_bytes, byte_offsets, byte_lengths)` where
-            `flat_bytes[byte_offsets[i] : byte_offsets[i] + byte_lengths[i]]` holds the ASCII
-            representation of record `i`.
-        """
-        if len(self) == 0:
-            return Types.EMPTY_U8, Types.EMPTY_I32, Types.EMPTY_I32
-        return NativeAlign.cigar_format_bytes(self)
-
     def to_bytes_list(self) -> list[bytes]:
         r"""Materialize formatted ASCII [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) `bytes` strings for every record in `self`.
 
         Returns:
             List of `len(self)` ASCII `bytes` CIGAR strings (`b"*"` for empty records).
         """
-        buf, offs, lens = self.format_bytes()
+        if len(self) == 0:
+            return []
+        buf, offs, lens = NativeAlign.cigar_format_bytes(self)
         mv = buf.data
         return [bytes(mv[int(o) : int(o) + int(ln)]) for o, ln in zip(offs, lens, strict=False)]
 
@@ -384,11 +330,6 @@ class Cigars(RaggedBatch[Cigar]):
     def alignment_lengths(self) -> Types.Int32Array:
         r"""Aligned column counts (M, I, D, =, X) per [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)."""
         return NativeAlign.cigar_span_lengths(self)[2]
-
-    @property
-    def exact_overlap_lengths(self) -> Types.Int32Array:
-        r"""Exact length $L$ when a [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) is a single M or = step (0 for 0M), or -1 otherwise."""
-        return NativeAlign.cigar_span_lengths(self)[3]
 
     def reverse(self, *, swap_indels: bool = True) -> Self:
         r"""Reverse [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) operation order per record, optionally swapping insertions and deletions.
@@ -420,20 +361,13 @@ class Cigars(RaggedBatch[Cigar]):
             return self
         return NativeAlign.cigar_reverse(self, bool(swap_indels))
 
-    # Vectorized Operation Counts & RLE Coalescing ----------------------------------------------------------------------
+    # Vectorized Operation Counts --------------------------------------------------------------------------------------
     @property
     def op_counts(self) -> Types.Int32Array[int, int]:
         r"""Per-record matrix of total residue counts across the 9 [`CigarOp`][baclib.seq.align.cigar.CigarOp] codes."""
         if len(self) == 0:
             return np.empty((0, 9), dtype=np.int32)
-        return NativeAlign.cigar_op_stats(self)[0]
-
-    @property
-    def gap_opens(self) -> Types.Int32Array:
-        r"""Indel run counts (`CigarOp.I` + `CigarOp.D` steps) per [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)."""
-        if len(self) == 0:
-            return Types.EMPTY_I32
-        return NativeAlign.cigar_op_stats(self)[1]
+        return NativeAlign.cigar_op_stats(self)
 
     @property
     def matches(self) -> Types.Int32Array:
@@ -460,129 +394,3 @@ class Cigars(RaggedBatch[Cigar]):
         r"""Total indel (`CigarOp.I` + `CigarOp.D`) base counts per [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)."""
         c = self.op_counts
         return c[:, int(CigarOp.I)] + c[:, int(CigarOp.D)]
-
-    def coalesce(self) -> Self:
-        r"""Merge adjacent identical [`CigarOp`][baclib.seq.align.cigar.CigarOp] runs per record.
-
-        Runs in parallel in $O(N_{\mathrm{ops}})$ time, summing lengths of contiguous steps that
-        share the same opcode (for example, `b"3M2M"` becomes `b"5M"`).
-
-        Returns:
-            New [`Cigars`][baclib.seq.align.cigar.Cigars] batch with run-length-coalesced steps.
-        """
-        if len(self) == 0:
-            return self
-        return NativeAlign.cigar_normalize(self, False, False)
-
-    def collapse_matches(self) -> Self:
-        r"""Collapse extended `CigarOp.EQ` and `CigarOp.X` steps into `CigarOp.M` and coalesce adjacent runs.
-
-        Useful when exporting [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
-        strings to legacy SAM/BAM tools that do not accept extended =/X opcodes. Runs in parallel
-        in $O(N_{\mathrm{ops}})$ time.
-
-        Returns:
-            New [`Cigars`][baclib.seq.align.cigar.Cigars] batch using `CigarOp.M` in place of
-            `CigarOp.EQ` and `CigarOp.X`.
-        """
-        if len(self) == 0:
-            return self
-        return NativeAlign.cigar_normalize(self, True, False)
-
-    def strip_clips(self) -> Self:
-        r"""Remove soft (`CigarOp.S`) and hard (`CigarOp.H`) clipping steps and coalesce newly adjacent runs.
-
-        Runs in parallel in $O(N_{\mathrm{ops}})$ time.
-
-        Returns:
-            New [`Cigars`][baclib.seq.align.cigar.Cigars] batch without clipping operations.
-        """
-        if len(self) == 0:
-            return self
-        return NativeAlign.cigar_normalize(self, False, True)
-
-    def left_normalize(
-        self,
-        queries: Seqs[Any],
-        targets: Seqs[Any],
-        *,
-        query_intervals: Intervals | None = None,
-        target_intervals: Intervals | None = None,
-        query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        alphabet: Alphabet = Alphabet.DNA,
-    ) -> Self:
-        r"""Roll `CigarOp.I` and `CigarOp.D` runs $5'$-ward across identical flanking bases in $O(L)$ per [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations).
-
-        Shifts every insertion and deletion as far left (toward target coordinate 0) as possible
-        while preserving sequence equivalence, eliminating representation ambiguity in homopolymers
-        and tandem repeats (Tan et al., 2015). Query slices with negative `query_intervals.strands`
-        are reverse-complemented via `alphabet.complement_lut`. Runs in parallel in
-        $O\!\left(\sum_i L_i\right)$ time.
-
-        Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
-            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            query_intervals: Aligned query intervals; spans full queries when `None`.
-            target_intervals: Aligned target intervals; spans full targets when `None`.
-            query_indices: Query sequence indices; 0 to `len(self) - 1` when `None`.
-            target_indices: Target sequence indices; 0 to `len(self) - 1` when `None`.
-            alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] providing complement
-                mapping for reverse-strand queries.
-
-        Returns:
-            New [`Cigars`][baclib.seq.align.cigar.Cigars] batch with canonically left-aligned
-            indels and coalesced neighboring runs.
-
-        Raises:
-            ValueError: If interval or index lengths disagree with `len(self)`, indices are out of
-                bounds, or reverse-strand intervals are paired with a non-complementable alphabet.
-
-        References:
-            - Tan, A., Abecasis, G. R., & Kang, H. M. (2015). Unified representation of genetic
-              variants. *Bioinformatics*, 31(13), 2202-2204.
-
-        Examples:
-            Shift a deletion inside a poly-G tract to its canonical $5'$ coordinate:
-
-            ```python
-            from baclib.seq.align.cigar import Cigars
-            from baclib.seq.models import Seqs
-
-            q = Seqs.from_parts([b"q"], [b"ATGGGCA"])
-            t = Seqs.from_parts([b"t"], [b"ATGGGGCA"])
-            norm = Cigars.parse([b"5=1D2="]).left_normalize(q, t)
-            assert norm.to_bytes_list() == [b"2=1D5="]
-            ```
-        """
-        n = len(self)
-        if n == 0:
-            return self
-        q_idx, t_idx = self.validate_pairs(query_indices, target_indices, len(queries), len(targets), expected_len=n)
-        def_st = int(Strand.FORWARD if alphabet.supports_canonical else Strand.UNSTRANDED)
-        if query_intervals is None:
-            q_ivs = Intervals(
-                np.zeros(n, dtype=np.int32),
-                np.ascontiguousarray(queries.lengths[q_idx], dtype=np.int32),
-                np.full(n, def_st, dtype=np.int8),
-            )
-        else:
-            if len(query_intervals) != n:
-                raise ValueError(f"query_intervals length ({len(query_intervals)}) must match len(self) ({n}).")
-            q_ivs = query_intervals
-        if target_intervals is None:
-            t_ivs = Intervals(
-                np.zeros(n, dtype=np.int32),
-                np.ascontiguousarray(targets.lengths[t_idx], dtype=np.int32),
-                np.full(n, def_st, dtype=np.int8),
-            )
-        else:
-            if len(target_intervals) != n:
-                raise ValueError(f"target_intervals length ({len(target_intervals)}) must match len(self) ({n}).")
-            t_ivs = target_intervals
-        if np.any(q_ivs.strands < 0) and not alphabet.supports_canonical:
-            raise ValueError(
-                f"Reverse-strand CIGAR left_normalize requires a complement-capable alphabet, got {alphabet}."
-            )
-        comp_lut = alphabet.complement_lut if alphabet.supports_canonical else Alphabet.DNA.complement_lut
-        return NativeAlign.cigar_left_normalize(queries, targets, self, q_idx, t_idx, q_ivs, t_ivs, comp_lut)

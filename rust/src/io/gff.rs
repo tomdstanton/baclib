@@ -16,7 +16,6 @@ use crate::soa::simd::{copy_uppercase_simd_ptr, find_byte, find_newline};
 pub mod format;
 
 pub use crate::io::annot::*;
-pub use format::*;
 
 // GFF3 Escaping, Unescaping, and Line Parsing -------------------------------------------------------------------------
 #[inline]

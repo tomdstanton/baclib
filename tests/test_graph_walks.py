@@ -66,7 +66,7 @@ def test_shortest_paths_csr_and_graphs() -> None:
     assert d_c[2] == 3.0 and np.isinf(d_c[3])
     d_h, _, _ = mat.shortest_paths(0, max_hops=1)
     assert d_h[2] == 5.0 and np.isinf(d_h[3])
-    d_u, p_u, _ = mat.shortest_paths(0, unweighted=True)
+    d_u, p_u, _ = mat.shortest_paths(0, weighted=False)
     assert d_u.tolist() == [0.0, 1.0, 1.0, 2.0, float("inf")] and p_u[2] == 0
 
     err_cases: tuple[tuple[CSRMatrix, dict[str, Any], str], ...] = (
@@ -84,8 +84,9 @@ def test_shortest_paths_csr_and_graphs() -> None:
     et_g = Edge.WEIGHT.pack_array(np.array([1, 6, 2, 3], dtype=np.uint32)) | dir_b
     g = Graphs.from_coo(4, [0, 0, 1, 2], [1, 2, 2, 3], et_g, directed=True)
     gd, gp, gr = g.shortest_paths(0)
+    assert g[0].n_nodes == 4
     assert gd.tolist() == [0.0, 1.0, 3.0, 6.0] and gp.tolist() == [-1, 0, 1, 2] and gr.tolist() == [0, 0, 0, 0]
-    assert g.shortest_paths(0, use_weights=False)[0].tolist() == [0.0, 1.0, 1.0, 2.0]
+    assert g.shortest_paths(0, weighted=False)[0].tolist() == [0.0, 1.0, 1.0, 2.0]
 
 
 def test_walks_container_roundtrip_gfa_and_streaming(tmp_path: Path) -> None:
@@ -199,7 +200,7 @@ def test_eulerian_and_postman_walkers() -> None:
     )
     assert (
         len(EulerianWalker(cover="edges")(w_cheap)) == 3
-        and len(PostmanWalker(cover="edges", break_cost=3, use_weights=True)(w_cheap)) == 2
+        and len(PostmanWalker(cover="edges", break_cost=3, weighted=True)(w_cheap)) == 2
     )
     w_heavy = Graphs.from_coo(
         6,
@@ -208,7 +209,7 @@ def test_eulerian_and_postman_walkers() -> None:
         Edge.WEIGHT.pack_array(np.array([5, 5, 10, 5, 5], dtype=np.uint32)) | dir_b,
         directed=True,
     )
-    assert len(PostmanWalker(cover="edges", break_cost=3, use_weights=True)(w_heavy)) == 3
+    assert len(PostmanWalker(cover="edges", break_cost=3, weighted=True)(w_heavy)) == 3
 
 
 def test_bidirected_assemblies_and_genomes_walks() -> None:

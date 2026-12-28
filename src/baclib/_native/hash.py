@@ -1,11 +1,11 @@
-r"""Typed zero-copy Rust `SIMD` wrappers (`NativeHash`) for 64-bit hashers, `BytesIndex`, `BloomFilter`, and `CountingBloomFilter`."""
+r"""Typed zero-copy Rust `SIMD` wrappers (`NativeHash`) for 64-bit hashers, `BytesIndex`, `UInt64Index`, and `BloomFilter`."""
 
 import ctypes
-from typing import Any, ClassVar, Never, final
+from typing import Any, ClassVar, final
 
 import numpy as np
 
-from baclib._native.loader import BlBuf, BlRaggedView, Native
+from baclib._native.loader import BlBuf, BlRaggedView, Native, _NativeNamespace
 from baclib.types import Types
 
 
@@ -21,7 +21,7 @@ class BlU64IndexResult(ctypes.Structure):
 
 
 class BlColorInternResult(ctypes.Structure):
-    r"""C-ABI output struct for `bl_color_sets_from_pairs` and `bl_color_sets_from_ragged`."""
+    r"""C-ABI output struct for `bl_color_sets_from_pairs`."""
 
     _fields_ = (
         ("num_colors", ctypes.c_size_t),
@@ -65,20 +65,15 @@ class BlEquivClassesResult(ctypes.Structure):
 
 
 @final
-class NativeHash:
+class NativeHash(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` hashing, `BytesIndex`, `UInt64Index`, and blocked Bloom filter entry points."""
-
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
 
     PAIR_MODE_INDEPENDENT: ClassVar[int] = 0
     PAIR_MODE_INTERSECT: ClassVar[int] = 1
     PAIR_MODE_POOL: ClassVar[int] = 2
 
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeHash is a static namespace class and cannot be instantiated.")
-
-    @staticmethod
-    def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
+    @classmethod
+    def _specs(cls) -> tuple[tuple[str, list[Any], Any], ...]:
         vp, sz, u8, i32, i64, u64, f64 = (
             ctypes.c_void_p,
             ctypes.c_size_t,
@@ -105,10 +100,7 @@ class NativeHash:
             ("bl_bloom_insert_row", [vp, sz, sz, vp, sz], None),
             ("bl_bloom_contains_one", [vp, sz, sz, u64], u8),
             ("bl_bloom_contains_batch", [vp, sz, sz, vp, sz, vp], None),
-            ("bl_cbf_insert_row", [vp, sz, sz, u8, vp, sz], None),
-            ("bl_cbf_counts_batch", [vp, sz, sz, vp, sz, vp], None),
             ("bl_color_sets_from_pairs", [sz, vp, vp, sz, sz, p_ci], None),
-            ("bl_color_sets_from_ragged", [BlRaggedView, sz, p_ci], None),
             ("bl_color_u64_ragged", [BlRaggedView, p_ch], None),
             ("bl_dedup_u64_u32", [vp, vp, sz, p_buf, p_buf], None),
             (
@@ -118,11 +110,6 @@ class NativeHash:
             ),
             ("bl_equiv_classes_merge", [BlRaggedView, vp, sz, p_ec], None),
         )
-
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     # 1. Batch 64-Bit Hashers ------------------------------------------------------------------------------------------
     @classmethod
@@ -221,7 +208,7 @@ class NativeHash:
         )
         return out
 
-    # 3. 512-Bit Blocked `BloomFilter` & 4-Bit `CountingBloomFilter` ---------------------------------------------------
+    # 3. 512-Bit Blocked `BloomFilter` ---------------------------------------------------------------------------------
     @classmethod
     def bloom_insert_row(
         cls,
@@ -258,39 +245,6 @@ class NativeHash:
         out = np.empty(m, dtype=np.uint8)
         cls._lib().bl_bloom_contains_batch(Native.ptr(r_c), int(n_blocks), int(k), Native.ptr(q_c), m, Native.ptr(out))
         return out.view(np.bool_)
-
-    @classmethod
-    def cbf_insert_row(
-        cls,
-        row: Types.UInt64Array,
-        hashes: Types.UInt64Array,
-        n_blocks: int,
-        k: int,
-        conservative: bool,
-    ) -> None:
-        if len(hashes) == 0 or n_blocks == 0:
-            return
-        h_c = np.ascontiguousarray(hashes, dtype=np.uint64)
-        cls._lib().bl_cbf_insert_row(
-            Native.ptr(row), int(n_blocks), int(k), int(bool(conservative)), Native.ptr(h_c), len(h_c)
-        )
-
-    @classmethod
-    def cbf_counts_batch(
-        cls,
-        row: Types.UInt64Array,
-        queries: Types.UInt64Array,
-        n_blocks: int,
-        k: int,
-    ) -> Types.UInt8Array:
-        q_c = np.ascontiguousarray(queries, dtype=np.uint64)
-        m = len(q_c)
-        if m == 0:
-            return Types.EMPTY_U8
-        r_c = np.ascontiguousarray(row, dtype=np.uint64)
-        out = np.empty(m, dtype=np.uint8)
-        cls._lib().bl_cbf_counts_batch(Native.ptr(r_c), int(n_blocks), int(k), Native.ptr(q_c), m, Native.ptr(out))
-        return out
 
     # 4. Open-Addressed `UInt64Index` ----------------------------------------------------------------------------------
     @classmethod
@@ -374,34 +328,6 @@ class NativeHash:
             max(0, int(min_num_colors)),
             ctypes.byref(res),
         )
-        return (
-            int(res.num_colors),
-            Native.take_array(res.item_color_ids, np.uint32),
-            Native.take_array(res.colors, np.int32),
-            Native.take_array(res.offsets, np.int32),
-            Native.take_array(res.lengths, np.int32),
-        )
-
-    @classmethod
-    def color_sets_from_ragged(
-        cls,
-        colors: Types.Int32Array,
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-        min_num_colors: int,
-    ) -> tuple[int, Types.UInt32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
-        c_c = np.ascontiguousarray(colors, dtype=np.int32)
-        o_c = np.ascontiguousarray(offsets, dtype=np.int32)
-        l_c = np.ascontiguousarray(lengths, dtype=np.int32)
-        view = BlRaggedView(
-            data=Native.ptr(c_c),
-            data_len=len(c_c),
-            offsets=Native.ptr(o_c),
-            lengths=Native.ptr(l_c),
-            n_records=len(o_c),
-        )
-        res = BlColorInternResult()
-        cls._lib().bl_color_sets_from_ragged(view, max(0, int(min_num_colors)), ctypes.byref(res))
         return (
             int(res.num_colors),
             Native.take_array(res.item_color_ids, np.uint32),

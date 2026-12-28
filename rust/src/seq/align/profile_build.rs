@@ -4,14 +4,16 @@
 use crate::seq::align::cigar::{
     OP_D, OP_EQ, OP_I, OP_M, OP_N, OP_S, OP_X, cigar_span, step_len_usize, step_op,
 };
-use crate::soa::buf::{BlBuf, BlSeqsView, slice_or_empty};
+use crate::soa::buf::{
+    BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView, csr_bucket_order, slice_or_empty,
+};
 use crate::soa::pool::parallel_map_init;
 use crate::soa::simd::SimdAsciiLut;
 
 const MSA_GAP_CODE: u8 = 254;
 
 #[repr(C)]
-pub struct BlProfilesBuildResult {
+pub struct BlProfilesResult {
     pub n_profiles: usize,
     pub total_len: usize,
     pub n_syms: usize,
@@ -24,9 +26,7 @@ pub struct BlProfilesBuildResult {
     pub lengths: BlBuf,
 }
 
-pub type BlProfilesResult = BlProfilesBuildResult;
-
-impl BlProfilesBuildResult {
+impl BlProfilesResult {
     fn empty(n_profiles: usize, n_syms: usize) -> Self {
         Self {
             n_profiles,
@@ -196,10 +196,10 @@ fn regularize_profile_columns(
     }
 }
 
-fn pack_built_profiles(n_syms: usize, profiles: Vec<BuiltProfile>) -> BlProfilesBuildResult {
+fn pack_built_profiles(n_syms: usize, profiles: Vec<BuiltProfile>) -> BlProfilesResult {
     let n_prof = profiles.len();
     if n_prof == 0 {
-        return BlProfilesBuildResult::empty(0, n_syms);
+        return BlProfilesResult::empty(0, n_syms);
     }
     let mut offsets = Vec::with_capacity(n_prof);
     let mut lengths = Vec::with_capacity(n_prof);
@@ -221,7 +221,7 @@ fn pack_built_profiles(n_syms: usize, profiles: Vec<BuiltProfile>) -> BlProfiles
         gap_del.extend_from_slice(&p.gap_open_del);
         gap_ins.extend_from_slice(&p.gap_open_ins);
     }
-    BlProfilesBuildResult {
+    BlProfilesResult {
         n_profiles: n_prof,
         total_len: cur,
         n_syms,
@@ -418,14 +418,14 @@ pub unsafe extern "C" fn bl_profile_from_msas(
     min_col_occupancy: f64,
     use_henikoff: u8,
     apply_comp_bias: u8,
-    out: *mut BlProfilesBuildResult,
+    out: *mut BlProfilesResult,
 ) {
     if out.is_null() {
         return;
     }
     if n_msas == 0 || n_syms == 0 || msa_indptr_ptr.is_null() || sym_lut_ptr.is_null() {
         unsafe {
-            *out = BlProfilesBuildResult::empty(n_msas, n_syms);
+            *out = BlProfilesResult::empty(n_msas, n_syms);
         }
         return;
     }
@@ -468,22 +468,16 @@ pub unsafe extern "C" fn bl_profile_from_msas(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_profile_from_alignments(
     queries: BlSeqsView,
     targets: BlSeqsView,
-    n_aln: usize,
     q_idx_ptr: *const u32,
     t_idx_ptr: *const u32,
-    q_starts_ptr: *const i32,
-    q_ends_ptr: *const i32,
-    q_strands_ptr: *const i8,
-    t_starts_ptr: *const i32,
-    t_ends_ptr: *const i32,
-    cigar_ops_ptr: *const u32,
-    cigar_ops_len: usize,
-    cigar_offs_ptr: *const i32,
-    cigar_lens_ptr: *const i32,
+    q_ivs: BlIntervalsView,
+    t_ivs: BlIntervalsView,
+    cigars: BlRaggedView,
     n_syms: usize,
     sym_lut_ptr: *const u8,
     comp_lut_ptr: *const u8,
@@ -493,7 +487,7 @@ pub unsafe extern "C" fn bl_profile_from_alignments(
     base_gap_open: i32,
     pseudocount_beta: f64,
     apply_comp_bias: u8,
-    out: *mut BlProfilesBuildResult,
+    out: *mut BlProfilesResult,
 ) {
     if out.is_null() {
         return;
@@ -501,7 +495,7 @@ pub unsafe extern "C" fn bl_profile_from_alignments(
     let n_q = queries.n_seqs;
     if n_q == 0 || n_syms == 0 || sym_lut_ptr.is_null() {
         unsafe {
-            *out = BlProfilesBuildResult::empty(n_q, n_syms);
+            *out = BlProfilesResult::empty(n_q, n_syms);
         }
         return;
     }
@@ -522,37 +516,26 @@ pub unsafe extern "C" fn bl_profile_from_alignments(
     let bg = unsafe { slice_or_empty(bg_ptr, n_syms) };
     let cond = unsafe { slice_or_empty(cond_ptr, n_syms * n_syms) };
 
+    let n_aln = cigars.n_records.min(q_ivs.len).min(t_ivs.len);
     let q_idx = unsafe { slice_or_empty(q_idx_ptr, n_aln) };
     let t_idx = unsafe { slice_or_empty(t_idx_ptr, n_aln) };
-    let q_starts = unsafe { slice_or_empty(q_starts_ptr, n_aln) };
-    let q_ends = unsafe { slice_or_empty(q_ends_ptr, n_aln) };
-    let q_strands = unsafe { slice_or_empty(q_strands_ptr, n_aln) };
-    let t_starts = unsafe { slice_or_empty(t_starts_ptr, n_aln) };
-    let t_ends = unsafe { slice_or_empty(t_ends_ptr, n_aln) };
-    let c_ops = unsafe { slice_or_empty(cigar_ops_ptr, cigar_ops_len) };
-    let c_offs = unsafe { slice_or_empty(cigar_offs_ptr, n_aln) };
-    let c_lens = unsafe { slice_or_empty(cigar_lens_ptr, n_aln) };
-
-    let mut deg = vec![0usize; n_q];
-    for &qi in q_idx {
-        if (qi as usize) < n_q {
-            deg[qi as usize] += 1;
-        }
-    }
-    let mut indptr = vec![0usize; n_q + 1];
-    for q in 0..n_q {
-        indptr[q + 1] = indptr[q] + deg[q];
-    }
-    let mut aln_ids = vec![0usize; indptr[n_q]];
-    let mut heads = indptr[..n_q].to_vec();
-    for (a_i, &qi) in q_idx.iter().enumerate() {
-        let qu = qi as usize;
-        if qu < n_q {
-            let pos = heads[qu];
-            aln_ids[pos] = a_i;
-            heads[qu] = pos + 1;
-        }
-    }
+    let q_starts = unsafe { q_ivs.starts_slice() };
+    let q_ends = unsafe { q_ivs.ends_slice() };
+    let q_strands = unsafe { q_ivs.strands_slice() };
+    let t_starts = unsafe { t_ivs.starts_slice() };
+    let t_ends = unsafe { t_ivs.ends_slice() };
+    let c_ops = unsafe { cigars.data_slice::<u32>() };
+    let c_offs = unsafe { cigars.offsets_slice() };
+    let c_lens = unsafe { cigars.lengths_slice() };
+    let n_valid = n_aln
+        .min(q_idx.len())
+        .min(t_idx.len())
+        .min(q_starts.len())
+        .min(q_ends.len())
+        .min(q_strands.len())
+        .min(t_starts.len())
+        .min(t_ends.len());
+    let (indptr, aln_ids) = csr_bucket_order(n_valid, n_q, |i| Some(q_idx[i] as usize));
 
     let built: Vec<BuiltProfile> = parallel_map_init(
         n_q,

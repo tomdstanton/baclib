@@ -9,7 +9,7 @@ from baclib.interval import Interval, Strand
 from baclib.io.bacz import BaczWriter
 from baclib.io.gfa import GfaReader, GfaWriter
 from baclib.io.store import BatchStore
-from baclib.math.decomposition import DeconvolutionResult, DirichletModel
+from baclib.math.decomposition import DeconvolutionResult, Deconvolver
 from baclib.math.sparse import CSRMatrix
 from baclib.seq.align.anchors import AnchorFinder
 from baclib.seq.alphabet import Alphabet
@@ -75,10 +75,6 @@ class TestColorSetsAndColoredBase:
         assert csr.shape == (3, 3) and ColorSets.from_csr(csr, names=csets.names) == csets
         assert ColorSet([2, 0, 2]).colors.tolist() == [0, 2]
 
-        cids2, csets2 = ColorSets.from_lists([[2, 0], [1], [0, 2], []], names=[b"KL1", b"KL2", b"KL107"])
-        assert cids2.tolist() == [0, 1, 0, 2] and csets2 == csets
-        assert csets.with_names([b"A", b"B", b"C"]).names.tolist() == [b"A", b"B", b"C"]
-
     def test_gfa_assemblies_and_genomes_color_propagation(self) -> None:
         gfa = (
             b"H\tVN:Z:1.0\n"
@@ -89,15 +85,11 @@ class TestColorSetsAndColoredBase:
         )
         asm = GfaReader.parse_bytes(gfa)
         assert asm.is_colored and asm.num_colors == 3 and asm.color_ids.tolist() == [0, 1, 0]
-        assert (
-            asm.color_counts().tolist() == [2, 1, 2]
-            and asm.color_matrix().shape == (3, 3)
-            and len(asm.item_colors) == 3
-        )
+        assert asm.color_sets.to_csr().shape == (2, 3) and asm.active_color_ids.tolist() == [0, 1, 0]
 
         gfa_rt = GfaReader.parse_bytes(GfaWriter.to_bytes(asm))
-        assert gfa_rt.is_colored and gfa_rt.color_counts().tolist() == [2, 1, 2]
-        assert gfa_rt.color_matrix().to_dense().tolist() == asm.color_matrix().to_dense().tolist()
+        assert gfa_rt.is_colored and gfa_rt.num_colors == 3
+        assert [gfa_rt.color_sets[int(c)].colors.tolist() for c in gfa_rt.color_ids] == [[0, 2], [1], [0, 2]]
 
         feats = Features.from_list(
             [
@@ -108,11 +100,10 @@ class TestColorSetsAndColoredBase:
         )
         genomes = asm.to_genomes(feats, [0, 1, 2])
         assert genomes.is_colored and genomes.num_colors == 3 and genomes[0].color_ids.tolist() == [0, 1, 0]
-        assert genomes.color_counts().tolist() == [2, 1, 2]
 
         sub = genomes.subgraph([0, 2])
-        assert sub.is_colored and sub.color_counts().tolist() == [2, 0, 2]
-        assert Genomes.concat([genomes, genomes]).color_counts().tolist() == [4, 2, 4]
+        assert sub.is_colored and sub.color_ids.tolist() == [0, 0]
+        assert Genomes.concat([genomes, genomes]).color_ids.tolist() == [0, 1, 0, 0, 1, 0]
         assert genomes.with_ids([10, 20, 30]).color_sets == genomes.color_sets
 
 
@@ -120,7 +111,7 @@ class TestSerializationAndArrowRoundTrips:
     r"""Verify `.bacz`, `BatchStore` (compressed + `mmap`), and Arrow round-trips for colored containers."""
 
     def test_bacz_store_and_arrow_roundtrips(self, tmp_path: Path) -> None:
-        loci = Seqs.random(Alphabet.DNA, n_seqs=3, length=350, rng=17)
+        loci = Seqs.random(Alphabet.DNA, n_seqs=3, length=350, seed=17)
         seeder = MinimizerSeeder(k=13, w=5, canonical=True)
         cseeds = (seeder | SeedColorer(names=loci.ids))(loci)
         csketches = (FracMinHashSketcher(k=13, scaled=2) | SketchColorer(names=loci.ids))(loci)
@@ -148,7 +139,7 @@ class TestSerializationAndArrowRoundTrips:
         for compress in (True, False):
             assert ColorSets.from_bytes(cseeds.color_sets.to_bytes(compress=compress)) == cseeds.color_sets
             cseeds_rt = ColoredSeeds.from_bytes(cseeds.to_bytes(compress=compress))
-            assert cseeds_rt == cseeds and cseeds_rt._color_lookup_cache is None
+            assert cseeds_rt == cseeds and getattr(cseeds_rt, "_color_lookup_cache", None) is None
             u_h_rt, u_c_rt = cseeds_rt.color_lookup()
             assert np.array_equal(u_h_rt, u_h_orig) and np.array_equal(u_c_rt, u_c_orig)
             assert EquivalenceClasses.from_bytes(ec.to_bytes(compress=compress)) == ec
@@ -171,7 +162,7 @@ class TestPseudoalignAndMosaicDeconvolution:
 
     def test_pseudoaligner_streaming_and_bic_mosaic_pruning(self) -> None:
         # 4 synthetic loci: KL1 (rmlA+wzy1+u1), KL2 (rmlA+wzy2+u2), KL_mosaic (rmlA+wzy1+wzy2+um), KL3 (decoy)
-        blocks = Seqs.random(Alphabet.DNA, n_seqs=7, length=900, rng=42)
+        blocks = Seqs.random(Alphabet.DNA, n_seqs=7, length=900, seed=42)
         rmla = blocks[0].seq.tobytes()
         wzy1, uniq1 = blocks[1].seq.tobytes(), blocks[2].seq.tobytes()
         wzy2, uniq2 = blocks[3].seq.tobytes(), blocks[4].seq.tobytes()
@@ -196,13 +187,13 @@ class TestPseudoalignAndMosaicDeconvolution:
         ecs_full = pipeline(reads)
         ecs_stream = EquivalenceClasses.merge(pipeline.stream(iter([reads[:200], reads[200:450], reads[450:]])))
         assert ecs_stream.n_queries == ecs_full.n_queries == len(reads) and ecs_stream.n_mapped == ecs_full.n_mapped
-        assert ecs_stream.mapping_rate > 0.90 and np.isclose(ecs_stream.total_counts, ecs_full.total_counts)
-        assert np.allclose(
-            ecs_stream.deconvolve(bic_prune=True).proportions, ecs_full.deconvolve(bic_prune=True).proportions
-        )
+        assert ecs_stream.n_mapped / ecs_stream.n_queries > 0.90
+        assert np.isclose(ecs_stream.counts.sum(), ecs_full.counts.sum())
+        bic_deconv = Deconvolver(bic_prune=True)
+        assert np.allclose(ecs_stream.deconvolve(bic_deconv).proportions, ecs_full.deconvolve(bic_deconv).proportions)
 
         # BIC backward pruning eliminates phantom KL_mosaic and decoy KL3
-        res = ecs_full.deconvolve(bic_prune=True)
+        res = ecs_full.deconvolve(bic_deconv)
         assert isinstance(res, DeconvolutionResult) and res.n_active == 2
         assert res.proportions[2] == 0.0 and res.proportions[3] == 0.0
         assert np.allclose(res.proportions[:2], [0.6, 0.4], atol=0.07)
@@ -214,11 +205,11 @@ class TestPseudoalignAndMosaicDeconvolution:
         reads_with_mosaic = Seqs.concat(
             [reads, _sample_reads(Seqs.from_parts([b"m"], [uniq_m]), [60], read_len=150, seed=88, err_rate=0.01)]
         )
-        res_m = pipeline(reads_with_mosaic).deconvolve(bic_prune=True)
+        res_m = pipeline(reads_with_mosaic).deconvolve(bic_deconv)
         assert res_m.n_active == 3 and res_m.exclusive_counts[2] > 0.0 and res_m.proportions[2] > 0.03
 
     def test_paired_pseudoaligner_modes_and_chunked_records(self) -> None:
-        parts = Seqs.random(Alphabet.DNA, n_seqs=5, length=400, rng=77)
+        parts = Seqs.random(Alphabet.DNA, n_seqs=5, length=400, seed=77)
         rmla, wzy1, wzy2, wzy3, flank_bg = (
             bytes(parts[0].seq),
             bytes(parts[1].seq)[:300],
@@ -261,18 +252,20 @@ class TestPseudoalignAndMosaicDeconvolution:
         )
         ecs_chunked = Pseudoaligner(min_fraction=0.8, pair_mode="intersect")(seeder(pe_all), index)
         assert ecs_chunked.n_queries == 200 and ecs_chunked.n_mapped == 100
-        assert np.allclose(ecs_chunked.deconvolve(bic_prune=True).proportions, [0.7, 0.3, 0.0], atol=0.02)
+        assert np.allclose(ecs_chunked.deconvolve(Deconvolver(bic_prune=True)).proportions, [0.7, 0.3, 0.0], atol=0.02)
 
     def test_colored_sketches_strict_mode_and_empty_inputs(self) -> None:
-        loci = Seqs.random(Alphabet.DNA, n_seqs=3, length=1200, rng=91)
+        loci = Seqs.random(Alphabet.DNA, n_seqs=3, length=1200, seed=91)
         sk_tool = FracMinHashSketcher(k=15, scaled=2)
         csk = (sk_tool | SketchColorer(names=loci.ids))(loci)
         assert isinstance(csk, Sketches) and csk.is_colored and csk.num_colors == 3
-        assert csk.color_counts().sum() == csk.total_elements
+        assert len(csk.active_color_ids) == csk.total_elements
 
         q_sk = sk_tool(Seqs.from_parts([b"q0", b"q1"], [loci[0].seq.tobytes()[:600], loci[2].seq.tobytes()[:600]]))
-        ecs_sk = csk.pseudoalign(q_sk, min_fraction=0.5, min_hits=2)
-        assert ecs_sk.n_queries == 2 and ecs_sk.n_mapped == 2 and ecs_sk.deconvolve(bic_prune=True).n_active == 2
+        ecs_sk = Pseudoaligner(min_fraction=0.5, min_hits=2)(q_sk, csk)
+        bic_deconv = Deconvolver(bic_prune=True)
+        assert ecs_sk.n_queries == 2 and ecs_sk.n_mapped == 2
+        assert ecs_sk.deconvolve(bic_deconv, exposures=[1.0, 1.0, 1.0]).n_active == 2
 
         seeder = MinimizerSeeder(k=15, w=5, canonical=True)
         cs = SeedColorer(names=loci.ids)(seeder(loci))
@@ -280,8 +273,6 @@ class TestPseudoalignAndMosaicDeconvolution:
         assert strict_ecs.n_mapped == 1 and strict_ecs[0].colors.tolist() == [0]
 
         empty_ec = Pseudoaligner()(Seeds.empty(), cs)
-        assert len(empty_ec) == 0 and empty_ec.n_queries == 0 and empty_ec.mapping_rate == 0.0
-        empty_res = DirichletModel.from_reference(CSRMatrix.empty(0, 3)).deconvolve(
-            np.empty(0, dtype=np.float64), bic_prune=True
-        )
+        assert len(empty_ec) == 0 and empty_ec.n_queries == 0 and empty_ec.n_mapped == 0
+        empty_res = bic_deconv(CSRMatrix.empty(0, 3), np.empty(0, dtype=np.float64))
         assert empty_res.n_active == 0 and empty_res.iters == 0 and empty_res.log_likelihood == 0.0

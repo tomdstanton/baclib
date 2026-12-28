@@ -37,8 +37,8 @@ Examples:
     ```
 """
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import field, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import field
 from typing import Any, ClassVar, Self
 
 import numpy as np
@@ -49,6 +49,8 @@ from baclib.arrow import Arrow
 from baclib.interval import Interval, Intervals, LocusBase
 from baclib.pipeline import Tool
 from baclib.seq.alphabet import Alphabet, GeneticCode
+from baclib.seq.annotated import AnnotatedSeqs
+from baclib.seq.assembly import Assemblies
 from baclib.seq.genome import Genomes
 from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
 from baclib.struct import Batch, Column, View
@@ -132,7 +134,7 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
 
     _input_index_fields: ClassVar[tuple[str, ...]] = ("contig_indices",)
     _seq_index_field: ClassVar[str | None] = "contig_indices"
-    _preserve_on_replace: ClassVar[tuple[str, ...]] = ("_genetic_code",)
+    _shared_fields: ClassVar[tuple[str, ...]] = ("genetic_code",)
 
     intervals: Intervals = field(default_factory=Intervals.empty)
     seqs: Seqs = field(default_factory=Seqs.empty)
@@ -140,7 +142,7 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
     is_partial: Types.BoolArray = field(default_factory=lambda: Types.EMPTY_BOOL)
     partial_5p: Types.BoolArray = field(default_factory=lambda: Types.EMPTY_BOOL)
     partial_3p: Types.BoolArray = field(default_factory=lambda: Types.EMPTY_BOOL)
-    _genetic_code: GeneticCode = field(default=GeneticCode.BACTERIAL, init=False, repr=False, compare=False, hash=False)
+    genetic_code: GeneticCode = field(default=GeneticCode.BACTERIAL, kw_only=True)
 
     def __post_init__(self) -> None:
         r"""Backfill omitted auxiliary columns and enforce `is_partial == (is_partial | partial_5p | partial_3p)`."""
@@ -169,17 +171,24 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
                 if not np.array_equal(merged, self.is_partial):
                     object.__setattr__(self, "is_partial", merged)
 
+    @classmethod
+    def empty(cls) -> Self:
+        r"""Return an empty 0-record `Orfs` batch bound to `GeneticCode.BACTERIAL`."""
+        return cls()
+
+    @classmethod
+    def from_row(cls, **scalars: Any) -> Self:
+        r"""Construct a 1-record `Orfs` batch from scalar fields, defaulting `genetic_code` to `GeneticCode.BACTERIAL`."""
+        scalars.setdefault("genetic_code", GeneticCode.BACTERIAL)
+        return super().from_row(**scalars)
+
     def _container_eq(self, other: object) -> bool:
-        if not super()._container_eq(other):
+        if type(self) is not type(other):
             return False
         assert isinstance(other, Orfs)
-        a_gc, b_gc = self._genetic_code, other._genetic_code
-        return a_gc is b_gc or (np.array_equal(a_gc.codons, b_gc.codons) and np.array_equal(a_gc.starts, b_gc.starts))
-
-    @property
-    def genetic_code(self) -> GeneticCode:
-        r"""Bound [`GeneticCode`][baclib.seq.alphabet.GeneticCode] (initially `GeneticCode.BACTERIAL`)."""
-        return self._genetic_code
+        return self.genetic_code.same_as(other.genetic_code) and super()._container_eq(
+            other.with_genetic_code(self.genetic_code)
+        )
 
     def with_genetic_code(self, code: GeneticCode) -> Self:
         r"""Return a shallow copy of this batch bound to `code` without copying underlying arrays.
@@ -190,32 +199,11 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
         Returns:
             Shallow copy of `self` bound to `code` (or `self` unchanged if `code is self.genetic_code`).
         """
-        if code is self._genetic_code:
-            return self
-        out = replace(self)
-        object.__setattr__(out, "_genetic_code", code)
-        return out
-
-    def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
-        return super()._get_slice(item).with_genetic_code(self._genetic_code)
-
-    @classmethod
-    def concat(cls, batches: Iterable[Self]) -> Self:
-        r"""Concatenate multiple `Orfs` batches into one contiguous batch, preserving the first non-empty genetic code.
-
-        Args:
-            batches: Iterable of `Orfs` batches to concatenate.
-
-        Returns:
-            Concatenated `Orfs` batch inheriting `genetic_code` from the first non-empty input.
-        """
-        batches_list = [b for b in batches if len(b) > 0]
-        out = super().concat(batches_list)
-        return out.with_genetic_code(batches_list[0]._genetic_code) if batches_list else out
+        return self if code is self.genetic_code else self.replace(genetic_code=code)
 
     def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
         cols: dict[str, Any] = {}
-        shared = getattr(self, "_shared_fields_set", frozenset())
+        shared = self._shared_fields_set
         for f in self._all_fields:
             if f in shared:
                 continue
@@ -224,73 +212,26 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
                 cols[key] = getattr(self, f)
             elif f in self._nested_fields:
                 cols.update(Arrow.to_columns(getattr(self, f), prefix=f"{key}."))
-        n_rec = len(self)
-        cols[f"{prefix}_code_codons"] = Arrow.wrap_shared_column(n_rec, self._genetic_code.codons)
-        cols[f"{prefix}_code_starts"] = Arrow.wrap_shared_column(n_rec, self._genetic_code.starts)
-        cols[f"{prefix}_code_table_id"] = Arrow.wrap_shared_column(
-            n_rec, np.array([self._genetic_code.table_id], dtype=np.int32)
-        )
+        cols.update(self.genetic_code.pack_arrow_columns(len(self), prefix=prefix))
         return cols
 
     @classmethod
     def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
         kwargs: dict[str, Any] = {}
-        shared = getattr(cls, "_shared_fields_set", frozenset())
+        shared = cls._shared_fields_set
         for f in cls._all_fields:
+            if f in shared:
+                continue
             key = f"{prefix}{f}"
             if f in cls._field_dtypes:
                 if key not in cols:
-                    if f in shared:
-                        kwargs[f] = np.empty((0,) * cls._field_ndims.get(f, 1), dtype=cls._field_dtypes[f])
-                        continue
                     raise KeyError(f"Missing required Arrow column {key!r} for {cls.__name__}")
                 kwargs[f] = Arrow.coerce_column(cols[key], cls._field_dtypes[f])
             elif f in cls._nested_fields:
-                child_cls = cls._nested_fields[f]
-                if f in shared and not any(ck.startswith(f"{key}.") for ck in cols):
-                    kwargs[f] = child_cls.empty()
-                else:
-                    kwargs[f] = Arrow.from_columns(child_cls, cols, prefix=f"{key}.")
-        out = cls(**kwargs)
-        tid_k = f"{prefix}_code_table_id"
-        cod_k = f"{prefix}_code_codons"
-        st_k = f"{prefix}_code_starts"
-        if tid_k not in cols:
-            return out
-        raw_tid = cols[tid_k]
-        tid_arr = Arrow.coerce_column(
-            raw_tid.values if isinstance(raw_tid, Arrow.Column) and not raw_tid.binary else raw_tid,
-            np.dtype(np.int32),
-        )
-        if len(tid_arr) == 0:
-            return out
-        tid = int(tid_arr[0])
-        cod_arr = (
-            Arrow.coerce_column(
-                cols[cod_k].values if isinstance(cols[cod_k], Arrow.Column) and not cols[cod_k].binary else cols[cod_k],
-                np.dtype(np.uint8),
-            )
-            if cod_k in cols
-            else None
-        )
-        st_arr = (
-            Arrow.coerce_column(
-                cols[st_k].values if isinstance(cols[st_k], Arrow.Column) and not cols[st_k].binary else cols[st_k],
-                np.dtype(np.uint8),
-            )
-            if st_k in cols
-            else None
-        )
-        if tid in (1, 4, 11):
-            canon = GeneticCode.from_table(tid)
-            if cod_arr is None or (
-                np.array_equal(cod_arr, canon.codons) and (st_arr is None or np.array_equal(st_arr, canon.starts))
-            ):
-                return out.with_genetic_code(canon)
-        if cod_arr is not None and len(cod_arr) > 0:
-            starts = st_arr if (st_arr is not None and len(st_arr) > 0) else GeneticCode.DEFAULT_START_CODONS
-            return out.with_genetic_code(GeneticCode(codons=cod_arr, starts=starts, table_id=tid))
-        return out
+                kwargs[f] = Arrow.from_columns(cls._nested_fields[f], cols, prefix=f"{key}.")
+        if (code := GeneticCode.unpack_arrow_columns(cols, prefix=prefix)) is not None:
+            kwargs["genetic_code"] = code
+        return cls(**kwargs)
 
     def translate(
         self,
@@ -318,8 +259,8 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
         Returns:
             Translated protein [`Seqs`][baclib.seq.models.Seqs] aligned 1-to-1 with `self`.
         """
-        eff_code = self._genetic_code if code is None else code
-        prots = self.seqs.translate(code=eff_code, to_stop=to_stop)
+        eff_code = self.genetic_code if code is None else code
+        prots = self.seqs.translate(eff_code, to_stop=to_stop)
         if not init_met:
             return prots
         return eff_code.patch_initiator_met(self.seqs, prots, self.partial_5p)
@@ -333,7 +274,7 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
         n_contigs: int | None = None,
         circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
         contig_lengths: Sequence[int] | np.ndarray[Any, Any] | None = None,
-        per_contig: bool = False,
+        per_record: bool = False,
         genome_offsets: Sequence[int] | np.ndarray[Any, Any] | None = None,
         expand_twins: bool = True,
     ) -> Genomes:
@@ -353,8 +294,8 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
                 terminal genes link across the origin breakpoint.
             contig_lengths: Per-contig lengths in base pairs (`None` falls back to
                 `contigs.lengths`).
-            per_contig: If `True` and `genome_offsets` is omitted, treat each contig as a separate
-                genome; otherwise group all contigs into one genome.
+            per_record: If `True` and `genome_offsets` is omitted, treat each contig record as a
+                separate genome; otherwise group all contigs into one genome.
             genome_offsets: Explicit CSR offset array partitioning ORFs into genomes.
             expand_twins: If `True`, expand overlapping twin loci into parallel graph branches.
 
@@ -381,7 +322,7 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
                     else (
                         max(len(genome_offsets) - 1, 0)
                         if genome_offsets is not None
-                        else (len(names) if (names is not None and per_contig) else 0)
+                        else (len(names) if (names is not None and per_record) else 0)
                     )
                 )
             )
@@ -395,7 +336,7 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
         )
         if genome_offsets is not None:
             g_offs = np.ascontiguousarray(genome_offsets, dtype=np.uint32).ravel()
-        elif per_contig:
+        elif per_record:
             counts = (
                 np.bincount(self.contig_indices, minlength=eff_nc).astype(np.uint32, copy=False)
                 if n > 0
@@ -451,7 +392,7 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
         """
         if (n := len(self)) == 0:
             return Features.empty()
-        id_arr = self._resolve_orf_ids(self.seqs.ids, n, prefix, pad_width=4)
+        id_arr = self._resolve_orf_ids(self.seqs.ids, n, prefix, pad_width=5)
         id_offs, id_lens, id_data = Native.arrow_unpack_fixed_bytes(id_arr)
         part = self.is_partial
         n_part = int(np.count_nonzero(part))
@@ -493,14 +434,15 @@ class Orfs[T: Orf[Any] = Orf](Batch[T], LocusBase):
         )
 
 
-class OrfFinder(Tool[Seqs, Orfs]):
+class OrfFinder(Tool[Seqs | AnnotatedSeqs | Assemblies, Orfs]):
     r"""Parallel 6-frame [open reading frame](https://en.wikipedia.org/wiki/Open_reading_frame) scanner with circular replicon support.
 
     Scans all three forward reading frames and, when `both_strands=True`, all three
     reverse-complement frames using 64-entry (4 x 4 x 4) start and stop codon masks in
     $O(\sum_i L_i / P)$ parallel time across [Rayon](https://github.com/rayon-rs/rayon) worker
-    threads. When invoked with `circular=True` (or a per-contig mask), circular replicons are
-    unwrapped across the origin breakpoint so wrap-around ORFs (`intervals.ends[i] > len(contig)`)
+    threads. Accepts plain [`Seqs`][baclib.seq.models.Seqs], [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs],
+    or [`Assemblies`][baclib.seq.assembly.Assemblies], automatically inheriting per-replicon
+    circularity flags when `circular` is `None` so wrap-around ORFs (`intervals.ends[i] > len(contig)`)
     are recovered without double-counting.
 
     Attributes:
@@ -522,6 +464,7 @@ class OrfFinder(Tool[Seqs, Orfs]):
             [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
             start codons in `genetic_code.starts` (such as CTG, ATT, ATC, ATA in addition to ATG,
             GTG, TTG for Table 11); otherwise restrict to `genetic_code.primary_starts`.
+        prefix: Byte prefix for generated ORF identifiers.
 
     Examples:
         Extract complete ORFs across both strands of a bacterial sequence fragment:
@@ -548,6 +491,7 @@ class OrfFinder(Tool[Seqs, Orfs]):
     include_partial: bool = True
     both_strands: bool = True
     alternative_starts: bool = False
+    prefix: bytes = b"orf"
 
     def __post_init__(self) -> None:
         r"""Validate `min_length` and complement capability for `both_strands`.
@@ -570,40 +514,61 @@ class OrfFinder(Tool[Seqs, Orfs]):
             raise ValueError(f"circular length ({len(arr)}) must match len(seqs) ({n_seqs}).")
         return arr if bool(np.any(arr)) else None
 
+    @classmethod
+    def resolve_input(
+        cls,
+        seqs: Seqs[Any] | AnnotatedSeqs | Assemblies,
+        circular: bool | Sequence[bool] | np.ndarray[Any, Any] | None = None,
+    ) -> tuple[Seqs[Any], Types.BoolArray | None]:
+        r"""Extract nucleotide `Seqs` and coerced circularity mask from `Seqs`, `AnnotatedSeqs`, or `Assemblies`."""
+        if isinstance(seqs, AnnotatedSeqs):
+            raw_seqs = seqs.seqs
+            eff_circ: bool | Sequence[bool] | np.ndarray[Any, Any] = seqs.circular if circular is None else circular
+        elif isinstance(seqs, Assemblies):
+            raw_seqs = seqs.active_contigs
+            eff_circ = seqs.is_circular_nodes if circular is None else circular
+        else:
+            raw_seqs = seqs
+            eff_circ = False if circular is None else circular
+        return raw_seqs, cls.coerce_circular(eff_circ, len(raw_seqs))
+
     def __call__(
         self,
-        seqs: Seqs[Any],
+        seqs: Seqs[Any] | AnnotatedSeqs | Assemblies,
+        /,
         *,
-        circular: bool | Sequence[bool] | np.ndarray[Any, Any] = False,
-        prefix: bytes = b"orf",
+        circular: bool | Sequence[bool] | np.ndarray[Any, Any] | None = None,
     ) -> Orfs:
         r"""Scan `seqs` in parallel across up to 6 reading frames and return extracted `Orfs`.
 
         Runs in $O(\sum_i L_i / P)$ time across [Rayon](https://github.com/rayon-rs/rayon) worker
-        threads. For circular contigs (`circular=True` or `circular[i]=True`), ORFs that wrap across
-        the sequence origin are emitted with $0 \le \mathrm{start} < L < \mathrm{end}$ and contiguous unwrapped
-        5'-to-3' bytes in `orfs.seqs`.
+        threads. For circular contigs (`circular=True`, a per-contig mask, or inferred from
+        `AnnotatedSeqs`/`Assemblies` when `circular=None`), ORFs wrapping across the origin are
+        emitted with $0 \le \mathrm{start} < L < \mathrm{end}$ and contiguous unwrapped 5'-to-3'
+        bytes in `orfs.seqs`.
 
         Args:
-            seqs: Input [`Seqs`][baclib.seq.models.Seqs] batch of nucleotide contigs or replicons.
-            circular: Whether contigs are circular replicons (scalar or per-contig mask).
-            prefix: Byte prefix for generated ORF identifiers.
+            seqs: Positional nucleotide [`Seqs`][baclib.seq.models.Seqs],
+                [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs], or
+                [`Assemblies`][baclib.seq.assembly.Assemblies] input.
+            circular: Optional override for replicon circularity (`None` inherits `seqs.circular` /
+                `seqs.is_circular_nodes` on `AnnotatedSeqs` / `Assemblies`, or `False` on `Seqs`).
 
         Returns:
             [`Orfs`][baclib.seq.orf.Orfs] batch bound to `self.genetic_code`.
 
         Raises:
-            ValueError: If `circular` is a sequence whose length does not match `len(seqs)`.
+            ValueError: If `circular` is a sequence whose length does not match the input sequence count.
         """
-        circ_arr = self.coerce_circular(circular, len(seqs))
-        if len(seqs) == 0:
+        raw_seqs, circ_arr = self.resolve_input(seqs, circular)
+        if len(raw_seqs) == 0:
             return Orfs.empty().with_genetic_code(self.genetic_code)
         start_mask, stop_mask = self.genetic_code.codon_masks_64(
             self.alphabet, primary_only=not self.alternative_starts
         )
         comp_lut = self.alphabet.complement_lut if self.alphabet.supports_canonical else Types.IDENT_U8
         starts, ends, strands, c_idx, part_5p, part_3p, cds_buf, cds_offs, cds_lens = NativeOrf.find_6frame(
-            seqs,
+            raw_seqs,
             self.alphabet.kmer_lut,
             comp_lut,
             start_mask,
@@ -618,7 +583,7 @@ class OrfFinder(Tool[Seqs, Orfs]):
         n = len(starts)
         if n == 0:
             return Orfs.empty().with_genetic_code(self.genetic_code)
-        ids = Native.format_prefixed_ids(prefix + b"_", n, pad_width=5, start=1)
+        ids = Native.format_prefixed_ids(self.prefix + b"_", n, pad_width=5, start=1)
         return Orfs(
             intervals=Intervals(starts, ends, strands),
             seqs=Seqs(ids=ids, seqs=cds_buf, offsets=cds_offs, lengths=cds_lens),
@@ -626,18 +591,18 @@ class OrfFinder(Tool[Seqs, Orfs]):
             is_partial=part_5p | part_3p,
             partial_5p=part_5p,
             partial_3p=part_3p,
-        ).with_genetic_code(self.genetic_code)
+            genetic_code=self.genetic_code,
+        )
 
 
-class Translator(Tool[Seqs | Orfs, Seqs]):
-    r"""Streamable 1-to-1 nucleotide translation engine for `Seqs`, `Orfs`, and `Genes`.
+class Translator(Tool[Seqs | Orfs | AnnotatedSeqs | Genomes, Seqs]):
+    r"""Streamable 1-to-1 nucleotide translation engine for `Seqs`, `Orfs`, `Genes`, `AnnotatedSeqs`, and `Genomes`.
 
     Composes via `|` with [`OrfFinder`][baclib.seq.orf.OrfFinder] or
     [`GeneFinder`][baclib.seq.gene.GeneFinder] to translate coding sequences into protein
     [`Seqs`][baclib.seq.models.Seqs] in parallel via [Rust](https://www.rust-lang.org/)
     [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data). When `genetic_code` is
-    `None`, respects each [`Orfs`][baclib.seq.orf.Orfs] or [`Genes`][baclib.seq.gene.Genes] batch's
-    bound code (including mixed
+    `None`, respects each batch's bound code or per-feature translation tables (including mixed
     [NCBI genetic code](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/data-processing/taxonomy-processing/genetic-codes/)
     Table 11 and Table 4 metagenomic batches) and uses `GeneticCode.BACTERIAL` for plain `Seqs`.
 
@@ -645,9 +610,8 @@ class Translator(Tool[Seqs | Orfs, Seqs]):
         genetic_code: Explicit [`GeneticCode`][baclib.seq.alphabet.GeneticCode] override (`None`
             preserves the source batch's genetic code, or uses `GeneticCode.BACTERIAL`).
         to_stop: If `True`, stop translation before the first in-frame stop codon (*).
-        init_met: If `True` and `source` is an [`Orfs`][baclib.seq.orf.Orfs] or
-            [`Genes`][baclib.seq.gene.Genes] batch, rewrite N-terminal residues of 5'-complete
-            alternative start codons (such as GTG and TTG) to M.
+        init_met: If `True` and `source` is `Orfs`, `Genes`, `AnnotatedSeqs`, or `Genomes`, rewrite
+            N-terminal residues of 5'-complete alternative start codons (such as GTG and TTG) to M.
 
     Examples:
         Chain `OrfFinder` and `Translator` into a single reusable pipeline:
@@ -666,17 +630,18 @@ class Translator(Tool[Seqs | Orfs, Seqs]):
     to_stop: bool = True
     init_met: bool = True
 
-    def __call__(self, source: Seqs[Any] | Orfs[Any], /) -> Seqs[Any]:
-        r"""Translate `source` (`Seqs`, `Orfs`, or `Genes`) into 1-to-1 aligned protein `Seqs`.
+    def __call__(self, source: Seqs[Any] | Orfs[Any] | AnnotatedSeqs | Genomes, /) -> Seqs[Any]:
+        r"""Translate `source` (`Seqs`, `Orfs`, `Genes`, `AnnotatedSeqs`, or `Genomes`) into protein `Seqs`.
 
         Args:
             source: Positional input [`Seqs`][baclib.seq.models.Seqs], [`Orfs`][baclib.seq.orf.Orfs],
-                or [`Genes`][baclib.seq.gene.Genes] batch to translate.
+                [`Genes`][baclib.seq.gene.Genes], [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs],
+                or [`Genomes`][baclib.seq.genome.Genomes] batch to translate.
 
         Returns:
-            Translated amino-acid [`Seqs`][baclib.seq.models.Seqs] batch aligned 1-to-1 with `source`.
+            Translated amino-acid [`Seqs`][baclib.seq.models.Seqs] batch.
         """
-        if isinstance(source, Orfs):
-            return source.translate(code=self.genetic_code, to_stop=self.to_stop, init_met=self.init_met)
+        if isinstance(source, (Orfs, AnnotatedSeqs, Genomes)):
+            return source.translate(self.genetic_code, to_stop=self.to_stop, init_met=self.init_met)
         eff_code = GeneticCode.BACTERIAL if self.genetic_code is None else self.genetic_code
-        return source.translate(code=eff_code, to_stop=self.to_stop)
+        return source.translate(eff_code, to_stop=self.to_stop)

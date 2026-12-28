@@ -1,11 +1,11 @@
 r"""Typed zero-copy Rust `SIMD` wrappers (`NativeCodons`) for lossless codon-delta encoding, decoding, and $d_N / d_S$."""
 
 import ctypes
-from typing import Any, ClassVar, Never, final
+from typing import Any, final
 
 import numpy as np
 
-from baclib._native.loader import BlAllelesResult, BlBuf, BlRaggedView, BlSeqsView, Native
+from baclib._native.loader import BlAllelesResult, BlBuf, BlRaggedView, BlSeqsView, Native, _NativeNamespace
 from baclib.types import Types
 
 
@@ -41,16 +41,11 @@ class BlCodonDivergenceResult(ctypes.Structure):
 
 
 @final
-class NativeCodons:
+class NativeCodons(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` codon-delta codec and Nei-Gojobori divergence kernels."""
 
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeCodons is a static namespace class and cannot be instantiated.")
-
-    @staticmethod
-    def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
+    @classmethod
+    def _specs(cls) -> tuple[tuple[str, list[Any], Any], ...]:
         vp, sz, u8, f64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_double
         return (
             (
@@ -101,11 +96,6 @@ class NativeCodons:
                 f64,
             ),
         )
-
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     @classmethod
     def encode(

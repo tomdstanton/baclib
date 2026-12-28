@@ -1,7 +1,7 @@
 //! Core CSR graph primitives, weighted CSR slicers, and batch BFS.
 
 use crate::math::sparse::{BlCsrResult, CsrOut};
-use crate::soa::buf::{BlBuf, slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlGraphsView, slice_mut_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 
 #[inline(always)]
@@ -22,8 +22,6 @@ pub struct LocalTypedCsr {
     pub indptr: Vec<i32>,
     pub targets: Vec<i32>,
     pub etypes: Vec<u32>,
-    pub out_deg: Vec<i32>,
-    pub in_deg: Vec<i32>,
 }
 
 pub fn local_typed_csr(
@@ -33,11 +31,9 @@ pub fn local_typed_csr(
     edge_targets: &[u32],
     edge_types: &[u32],
     expand_directed: bool,
-    keep_self_loops: bool,
 ) -> LocalTypedCsr {
     let n_v = n_e.saturating_sub(n_s);
-    let mut out_deg = vec![0i32; n_v];
-    let mut in_deg = vec![0i32; n_v];
+    let mut deg = vec![0i32; n_v];
     for u in 0..n_v {
         let s = edge_indptr[n_s + u] as usize;
         let e = edge_indptr[n_s + u + 1] as usize;
@@ -45,12 +41,10 @@ pub fn local_typed_csr(
             let gv = edge_targets[k] as usize;
             if gv >= n_s && gv < n_e {
                 let v = gv - n_s;
-                if keep_self_loops || u != v {
-                    out_deg[u] += 1;
-                    in_deg[v] += 1;
-                    if expand_directed && u != v && edge_is_directed(edge_types[k]) {
-                        out_deg[v] += 1;
-                        in_deg[u] += 1;
+                if u != v {
+                    deg[u] += 1;
+                    if expand_directed && edge_is_directed(edge_types[k]) {
+                        deg[v] += 1;
                     }
                 }
             }
@@ -58,7 +52,7 @@ pub fn local_typed_csr(
     }
     let mut indptr = vec![0i32; n_v + 1];
     for u in 0..n_v {
-        indptr[u + 1] = indptr[u] + out_deg[u];
+        indptr[u + 1] = indptr[u] + deg[u];
     }
     let nnz = indptr[n_v] as usize;
     let mut targets = vec![0i32; nnz];
@@ -71,13 +65,13 @@ pub fn local_typed_csr(
             let gv = edge_targets[k] as usize;
             if gv >= n_s && gv < n_e {
                 let v = gv - n_s;
-                if keep_self_loops || u != v {
+                if u != v {
                     let et = edge_types[k];
                     let pu = heads[u] as usize;
                     targets[pu] = v as i32;
                     etypes[pu] = et;
                     heads[u] += 1;
-                    if expand_directed && u != v && edge_is_directed(et) {
+                    if expand_directed && edge_is_directed(et) {
                         let pv = heads[v] as usize;
                         targets[pv] = u as i32;
                         etypes[pv] = et;
@@ -91,8 +85,6 @@ pub fn local_typed_csr(
         indptr,
         targets,
         etypes,
-        out_deg,
-        in_deg,
     }
 }
 
@@ -246,6 +238,9 @@ pub(crate) fn span_logical_edge_count(
     edge_targets: &[u32],
     edge_types: &[u32],
 ) -> usize {
+    if n_e <= n_s || n_e >= edge_indptr.len() {
+        return 0;
+    }
     let mut cnt = 0usize;
     for gu in n_s..n_e {
         let s = edge_indptr[gu] as usize;
@@ -262,32 +257,55 @@ pub(crate) fn span_logical_edge_count(
 
 // C-ABI Exports -------------------------------------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_graphs_slice_csr(
-    n_s: usize,
-    n_e: usize,
-    edge_indptr_ptr: *const u32,
-    indptr_len: usize,
-    edge_targets_ptr: *const u32,
-    edge_types_ptr: *const u32,
-    edges_len: usize,
+    graphs: BlGraphsView,
     symmetrize: u8,
     sum_duplicates: u8,
     drop_self_loops: u8,
     weight_shift: i32,
     weight_max: u32,
     out_csr: *mut BlCsrResult,
-    out_loops: *mut BlBuf,
 ) {
     if out_csr.is_null() {
         return;
     }
+    if graphs.n_graphs == 0 || graphs.node_offsets.is_null() {
+        unsafe {
+            *out_csr = BlCsrResult::from_out(
+                0,
+                0,
+                CsrOut {
+                    indptr: vec![0i32],
+                    indices: Vec::new(),
+                    values: Vec::new(),
+                },
+            );
+        }
+        return;
+    }
+    let no = unsafe { graphs.node_offsets_slice() };
+    let n_s = no[0] as usize;
+    let n_e = no[graphs.n_graphs] as usize;
     let n_v = n_e.saturating_sub(n_s);
-    let ip = unsafe { slice_or_empty(edge_indptr_ptr, indptr_len) };
-    let tg = unsafe { slice_or_empty(edge_targets_ptr, edges_len) };
-    let et = unsafe { slice_or_empty(edge_types_ptr, edges_len) };
-    let (csr, loops) = slice_weighted_csr(
+    let ip = unsafe { graphs.edge_indptr_slice() };
+    let tg = unsafe { graphs.edge_targets_slice() };
+    let et = unsafe { graphs.edge_types_slice() };
+    if n_v == 0 || n_e >= ip.len() {
+        unsafe {
+            *out_csr = BlCsrResult::from_out(
+                n_v,
+                n_v,
+                CsrOut {
+                    indptr: vec![0i32; n_v + 1],
+                    indices: Vec::new(),
+                    values: Vec::new(),
+                },
+            );
+        }
+        return;
+    }
+    let (csr, _) = slice_weighted_csr(
         n_s,
         n_e,
         ip,
@@ -301,31 +319,23 @@ pub unsafe extern "C" fn bl_graphs_slice_csr(
     );
     unsafe {
         *out_csr = BlCsrResult::from_out(n_v, n_v, csr);
-        if !out_loops.is_null() {
-            *out_loops = BlBuf::from_vec(loops);
-        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_graphs_logical_edge_lengths(
-    node_offsets_ptr: *const u32,
-    n_graphs: usize,
-    edge_indptr_ptr: *const u32,
-    indptr_len: usize,
-    edge_targets_ptr: *const u32,
-    edge_types_ptr: *const u32,
-    edges_len: usize,
-    out_ptr: *mut u32,
-) {
+pub unsafe extern "C" fn bl_graphs_logical_edge_lengths(graphs: BlGraphsView, out_ptr: *mut u32) {
+    let n_graphs = graphs.n_graphs;
     if n_graphs == 0 || out_ptr.is_null() {
         return;
     }
-    let no = unsafe { slice_or_empty(node_offsets_ptr, n_graphs + 1) };
-    let ip = unsafe { slice_or_empty(edge_indptr_ptr, indptr_len) };
-    let tg = unsafe { slice_or_empty(edge_targets_ptr, edges_len) };
-    let et = unsafe { slice_or_empty(edge_types_ptr, edges_len) };
+    if graphs.node_offsets.is_null() {
+        unsafe { slice_mut_or_empty(out_ptr, n_graphs) }.fill(0);
+        return;
+    }
+    let no = unsafe { graphs.node_offsets_slice() };
+    let ip = unsafe { graphs.edge_indptr_slice() };
+    let tg = unsafe { graphs.edge_targets_slice() };
+    let et = unsafe { graphs.edge_types_slice() };
     let p_out = SendMutPtr(out_ptr);
 
     if n_graphs < 32 {

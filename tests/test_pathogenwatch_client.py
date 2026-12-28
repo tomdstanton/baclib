@@ -1,7 +1,7 @@
 r"""Offline deterministic tests for `baclib.client.pathogenwatch`."""
 
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -123,6 +123,13 @@ class TestPathogenwatchClient:
         monkeypatch.delenv("PATHOGENWATCH_API_KEY", raising=False)
         with pytest.raises(ValueError, match="PW_API_KEY"):
             PathogenwatchClient()
+        with pytest.raises(TypeError):
+            cast(Any, PathogenwatchClient)("test-key", "https://pw.example")
+        pw_cfg = PathogenwatchClient(
+            api_key="test-key", base_url="https://pw.example", user_agent="pw-ua/1", headers={"X-Team": "bio"}
+        )
+        assert pw_cfg.base_url == "https://pw.example/api" and pw_cfg.headers["User-Agent"] == "pw-ua/1"
+        assert pw_cfg.headers["X-Team"] == "bio" and pw_cfg.headers["X-API-Key"] == "test-key"
 
         orgs_payload = [
             {"organismId": "573", "fullName": "Taxon 573"},

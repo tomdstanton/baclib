@@ -2,12 +2,14 @@
 //! CD-HIT / Linclust greedy alignment clustering (`bl_align_greedy_cluster`).
 
 pub mod matrix;
+use matrix::ClusterAlnRef;
 pub use matrix::*;
 
 use block_aligner::scores::AAMatrix;
 
 use crate::graph::cluster::BlGreedyClustersResult;
 use crate::seq::align::pairwise::{AlignScratch, align_one_pair, build_aa_matrix};
+use crate::seq::models::dedup::compute_seqs_self_scores;
 use crate::soa::buf::{BlBuf, BlPairsResult, BlSeqsView, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, num_threads, parallel_for, parallel_map_chunks};
 use crate::soa::simd::{ExactMatchLut, reverse_complement_into};
@@ -17,15 +19,61 @@ pub(super) const COV_SHORTER: i32 = 1;
 pub(super) const COV_LONGER: i32 = 2;
 pub(super) const COV_UNIDIRECTIONAL: i32 = 3;
 
-pub(super) const SEED_CONTAINMENT: i32 = 1;
-pub(super) const SEED_JACCARD: i32 = 2;
-pub(super) const SEED_UNGAPPED_SCORE: i32 = 3;
+const SEED_CONTAINMENT: i32 = 1;
+const SEED_JACCARD: i32 = 2;
+const SEED_UNGAPPED_SCORE: i32 = 3;
 
-pub(super) const ALN_IDENTITY: i32 = 0;
-pub(super) const ALN_BITSCORE: i32 = 1;
+const ALN_IDENTITY: i32 = 0;
+const ALN_BITSCORE: i32 = 1;
 pub(super) const ALN_NORMALIZED_SCORE: i32 = 3;
 
 const EDGE_MAX_WEIGHT: i64 = (1i64 << 31) - 1;
+
+#[inline(always)]
+pub(super) fn eval_seed_edge(
+    score: u32,
+    seeds_u: i32,
+    seeds_v: i32,
+    len_u: i32,
+    len_v: i32,
+    metric_id: i32,
+    min_shared_seeds: i32,
+    min_similarity: f64,
+    min_coverage: f64,
+    cov_mode: i32,
+) -> Option<f64> {
+    let sc = i64::from(score);
+    if metric_id != SEED_UNGAPPED_SCORE && sc < i64::from(min_shared_seeds) {
+        return None;
+    }
+    if !length_coverage_passes(len_u, len_v, min_coverage, cov_mode) {
+        return None;
+    }
+    let su = i64::from(seeds_u);
+    let sv = i64::from(seeds_v);
+    let sim = if metric_id == SEED_CONTAINMENT {
+        let min_s = su.min(sv);
+        if min_s > 0 {
+            ((sc as f64) / (min_s as f64)).min(1.0)
+        } else {
+            0.0
+        }
+    } else if metric_id == SEED_JACCARD {
+        let denom = su + sv - sc;
+        if denom > 0 {
+            ((sc as f64) / (denom as f64)).min(1.0)
+        } else {
+            0.0
+        }
+    } else {
+        sc as f64
+    };
+    if sim >= min_similarity && sim > 0.0 {
+        Some(sim)
+    } else {
+        None
+    }
+}
 
 #[inline(always)]
 pub(super) fn length_coverage_passes(
@@ -221,33 +269,18 @@ pub unsafe extern "C" fn bl_cluster_filter_seed_anchors(
             if u == v || u >= n_seqs || v >= n_seqs {
                 continue;
             }
-            let sc = i64::from(scores[i]);
-            if metric_id != SEED_UNGAPPED_SCORE && sc < i64::from(min_shared_seeds) {
-                continue;
-            }
-            if !length_coverage_passes(seq_lens[u], seq_lens[v], min_coverage, cov_mode) {
-                continue;
-            }
-            let su = i64::from(seed_counts[u]);
-            let sv = i64::from(seed_counts[v]);
-            let sim = if metric_id == SEED_CONTAINMENT {
-                let min_s = su.min(sv);
-                if min_s > 0 {
-                    ((sc as f64) / (min_s as f64)).min(1.0)
-                } else {
-                    0.0
-                }
-            } else if metric_id == SEED_JACCARD {
-                let denom = su + sv - sc;
-                if denom > 0 {
-                    ((sc as f64) / (denom as f64)).min(1.0)
-                } else {
-                    0.0
-                }
-            } else {
-                sc as f64
-            };
-            if sim >= min_similarity && sim > 0.0 {
+            if let Some(sim) = eval_seed_edge(
+                scores[i],
+                seed_counts[u],
+                seed_counts[v],
+                seq_lens[u],
+                seq_lens[v],
+                metric_id,
+                min_shared_seeds,
+                min_similarity,
+                min_coverage,
+                cov_mode,
+            ) {
                 local.push((
                     u as u32,
                     v as u32,
@@ -259,52 +292,6 @@ pub unsafe extern "C" fn bl_cluster_filter_seed_anchors(
     });
 
     merge_coo_chunks(chunks, out);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_cluster_upper_triangle_pairs(
-    n_seqs: usize,
-    seq_lengths_ptr: *const i32,
-    min_coverage: f64,
-    cov_mode: i32,
-    out: *mut BlPairsResult,
-) {
-    if out.is_null() {
-        return;
-    }
-    if n_seqs <= 1 || seq_lengths_ptr.is_null() {
-        unsafe { *out = BlPairsResult::empty::<u32, f64>() };
-        return;
-    }
-    let seq_lens = unsafe { slice_or_empty(seq_lengths_ptr, n_seqs) };
-    let vecs = parallel_map_chunks(n_seqs, 8, |us, ue| {
-        let mut lu_vec: Vec<u32> = Vec::new();
-        let mut lv_vec: Vec<u32> = Vec::new();
-        for (u, &lu) in seq_lens.iter().enumerate().take(ue).skip(us) {
-            for (v, &lv) in seq_lens.iter().enumerate().skip(u + 1) {
-                if length_coverage_passes(lu, lv, min_coverage, cov_mode) {
-                    lu_vec.push(u as u32);
-                    lv_vec.push(v as u32);
-                }
-            }
-        }
-        (lu_vec, lv_vec)
-    });
-    let total: usize = vecs.iter().map(|(a, _)| a.len()).sum();
-    let mut out_u = Vec::with_capacity(total);
-    let mut out_v = Vec::with_capacity(total);
-    for (a, b) in vecs {
-        out_u.extend_from_slice(&a);
-        out_v.extend_from_slice(&b);
-    }
-    unsafe {
-        *out = BlPairsResult {
-            n_pairs: total,
-            first: BlBuf::from_vec(out_u),
-            second: BlBuf::from_vec(out_v),
-            values: BlBuf::empty::<f64>(),
-        };
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,107 +362,29 @@ pub(super) fn eval_alignment_edge(
     if w > 0.0 { Some(w) } else { None }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_cluster_filter_alignments(
-    n_pairs: usize,
-    u_ptr: *const u32,
-    v_ptr: *const u32,
-    scores_ptr: *const i32,
-    matches_ptr: *const i32,
-    mismatches_ptr: *const i32,
-    gaps_ptr: *const i32,
-    q_starts_ptr: *const i32,
-    q_ends_ptr: *const i32,
-    t_starts_ptr: *const i32,
-    t_ends_ptr: *const i32,
-    n_seqs: usize,
-    seq_lengths_ptr: *const i32,
-    self_scores_ptr: *const i32,
-    lambda_: f64,
-    ln_k: f64,
-    metric_id: i32,
-    min_identity: f64,
-    min_coverage: f64,
-    cov_mode: i32,
-    min_score: i32,
-    min_bitscore: f64,
+    view_ptr: *const BlClusterAlnView,
     weight_scale: f64,
     out: *mut BlPairsResult,
 ) {
     if out.is_null() {
         return;
     }
-    if n_pairs == 0
-        || n_seqs == 0
-        || u_ptr.is_null()
-        || v_ptr.is_null()
-        || scores_ptr.is_null()
-        || matches_ptr.is_null()
-        || mismatches_ptr.is_null()
-        || gaps_ptr.is_null()
-        || q_starts_ptr.is_null()
-        || q_ends_ptr.is_null()
-        || t_starts_ptr.is_null()
-        || t_ends_ptr.is_null()
-        || seq_lengths_ptr.is_null()
-    {
+    let aln = if view_ptr.is_null() {
+        None
+    } else {
+        unsafe { ClusterAlnRef::from_raw(&*view_ptr) }
+    };
+    let Some(aln) = aln else {
         unsafe { *out = BlPairsResult::empty::<u32, u32>() };
         return;
-    }
-    let u_idx = unsafe { slice_or_empty(u_ptr, n_pairs) };
-    let v_idx = unsafe { slice_or_empty(v_ptr, n_pairs) };
-    let scores = unsafe { slice_or_empty(scores_ptr, n_pairs) };
-    let matches = unsafe { slice_or_empty(matches_ptr, n_pairs) };
-    let mismatches = unsafe { slice_or_empty(mismatches_ptr, n_pairs) };
-    let gaps = unsafe { slice_or_empty(gaps_ptr, n_pairs) };
-    let q_starts = unsafe { slice_or_empty(q_starts_ptr, n_pairs) };
-    let q_ends = unsafe { slice_or_empty(q_ends_ptr, n_pairs) };
-    let t_starts = unsafe { slice_or_empty(t_starts_ptr, n_pairs) };
-    let t_ends = unsafe { slice_or_empty(t_ends_ptr, n_pairs) };
-    let seq_lens = unsafe { slice_or_empty(seq_lengths_ptr, n_seqs) };
-    let need_self = metric_id == ALN_NORMALIZED_SCORE;
-    let self_scores =
-        unsafe { slice_or_empty(self_scores_ptr, if need_self { n_seqs } else { 0 }) };
+    };
 
-    let chunks = parallel_map_chunks(n_pairs, 1024, |s, e| {
+    let chunks = parallel_map_chunks(aln.n_pairs, 1024, |s, e| {
         let mut local: Vec<(u32, u32, u32)> = Vec::new();
         for i in s..e {
-            let u = u_idx[i] as usize;
-            let v = v_idx[i] as usize;
-            if u == v || u >= n_seqs || v >= n_seqs {
-                continue;
-            }
-            let su = if need_self && u < self_scores.len() {
-                self_scores[u]
-            } else {
-                0
-            };
-            let sv = if need_self && v < self_scores.len() {
-                self_scores[v]
-            } else {
-                0
-            };
-            if let Some(w) = eval_alignment_edge(
-                scores[i],
-                matches[i],
-                mismatches[i],
-                gaps[i],
-                q_ends[i] - q_starts[i],
-                t_ends[i] - t_starts[i],
-                seq_lens[u],
-                seq_lens[v],
-                su,
-                sv,
-                lambda_,
-                ln_k,
-                metric_id,
-                min_identity,
-                min_coverage,
-                cov_mode,
-                min_score,
-                min_bitscore,
-            ) {
+            if let Some((u, v, w)) = aln.eval_pair(i, true) {
                 local.push((
                     u as u32,
                     v as u32,
@@ -755,17 +664,8 @@ pub unsafe extern "C" fn bl_align_greedy_cluster(
     let aa_mat = build_aa_matrix(lut);
     let em = ExactMatchLut::from_lut(lut);
     let self_scores: Vec<i32> = if metric_id == ALN_NORMALIZED_SCORE {
-        let mut diag_lut = [0i32; 256];
-        for b in 0..256 {
-            diag_lut[b] = i32::from(lut[b * 256 + b]);
-        }
         let mut ss = vec![0i32; n];
-        for (i, slot) in ss.iter_mut().enumerate() {
-            let sl = unsafe { seqs.seq_slice(i) };
-            *slot = sl
-                .iter()
-                .fold(0i32, |acc, &b| acc.saturating_add(diag_lut[b as usize]));
-        }
+        unsafe { compute_seqs_self_scores(seqs, lut, &mut ss) };
         ss
     } else {
         Vec::new()

@@ -62,18 +62,19 @@ class TestGraphsAndCommunityDetection:
         v_list.append(6)
 
         g = Graphs.from_coo(12, u_list, v_list, directed=False, expand_undirected=True)
-        assert Graphs.from_arrow(g) == g
-        leiden = LeidenClusterer(resolution=1.0, objective="modularity", seed=42)
+        assert Graphs.from_arrow(g) == g and g[0].n_nodes == 12
+        leiden = LeidenClusterer(resolution=1.0, objective="modularity", weighted=True, seed=42)
         cl = leiden(g)
         cids = cl.cluster_ids
         assert (
             len(cl) == 2
+            and cl.n_items == 12
             and len(set(cids[:6].tolist())) == 1
             and len(set(cids[6:].tolist())) == 1
             and cids[0] != cids[6]
         )
 
-        q_vals = GraphClusterer.modularity(g, cl, resolution=1.0)
+        q_vals = GraphClusterer.modularity(g, cl, resolution=1.0, weighted=True)
         assert float(q_vals[0]) > 0.35
 
         np.testing.assert_array_equal(cl.cluster_ids, leiden(g).cluster_ids)
@@ -112,7 +113,7 @@ class TestGraphsAndCommunityDetection:
         g_hi = Graphs.from_coo(12, u_list, v_list, edge_types=w_hi, directed=False, expand_undirected=True)
         g_lo = Graphs.from_coo(12, u_list, v_list, edge_types=w_lo, directed=False, expand_undirected=True)
 
-        mcl = MarkovClusterer(inflation=2.0, loop_weight=1.0, max_neighbors=8, prune_threshold=1e-4)
+        mcl = MarkovClusterer(inflation=2.0, loop_weight=1.0, max_neighbors=8, prune_threshold=1e-4, weighted=True)
         cl_hi, cl_lo = mcl(g_hi), mcl(g_lo)
         for cl in (cl_hi, cl_lo):
             cids = cl.cluster_ids
@@ -120,6 +121,10 @@ class TestGraphsAndCommunityDetection:
             assert cids[0] != cids[6] and cids[11] not in (cids[0], cids[6])
 
         assert len(mcl(Graphs.concat([g_hi, g_lo]))) == len(cl_hi) + len(cl_lo)
+        assert g_hi.to_csr(weighted=True, drop_self_loops=True).values.max() == 1000.0
+        assert g_hi.to_csr(weighted=False, drop_self_loops=True).values.max() == 1.0
+        rand_g = Graphs.random(2, n_nodes=5, p=0.4, seed=7)
+        assert len(rand_g) == 2 and rand_g[0].n_nodes == 5 and rand_g == Graphs.random(2, n_nodes=5, p=0.4, seed=7)
 
         cl_cpm = LeidenClusterer(resolution=200.0, objective="cpm", theta=0.005, n_iterations=3, seed=7)(g_hi)
         cids_cpm = cl_cpm.cluster_ids

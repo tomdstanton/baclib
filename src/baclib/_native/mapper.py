@@ -1,7 +1,7 @@
 r"""Typed zero-copy Rust `SIMD` wrappers (`NativeMapper`) for pre-indexed read mapping and structural completeness kernels."""
 
 import ctypes
-from typing import Any, ClassVar, Never, final
+from typing import Any, final
 
 import numpy as np
 
@@ -12,6 +12,7 @@ from baclib._native.loader import (
     BlRaggedView,
     BlSeqsView,
     Native,
+    _NativeNamespace,
 )
 from baclib.types import Types
 
@@ -84,13 +85,8 @@ class BlBreakpointsResult(ctypes.Structure):
 
 
 @final
-class NativeMapper:
+class NativeMapper(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` fused read-mapping and structural analysis entry points."""
-
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeMapper is a static namespace class and cannot be instantiated.")
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
@@ -120,11 +116,6 @@ class NativeMapper:
             ("bl_read_mappings_junctions", [sz, *[vp] * 8, sz, *[vp] * 5, i32, u8, *[vp] * 4], None),
             ("bl_read_mappings_breakpoints", [sz, vp, sz, *[vp] * 10, u16, u32, i32, u8, p_bp], None),
         )
-
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     @classmethod
     def map_reads(

@@ -1,6 +1,5 @@
 //! Exact maximum-weight bipartite matching via Hungarian Dijkstra + Johnson potentials.
 
-use crate::soa::buf::{BlBuf, BlCsrView};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -436,50 +435,4 @@ impl SparseHungarianWorkspace {
         }
         total_weight
     }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_csr_max_weight_matching(
-    a: BlCsrView,
-    max_cardinality: u8,
-    out_rows: *mut BlBuf,
-    out_cols: *mut BlBuf,
-) -> f64 {
-    if out_rows.is_null() || out_cols.is_null() {
-        return 0.0;
-    }
-    if a.n_rows == 0 || a.n_cols == 0 || a.nnz == 0 {
-        unsafe {
-            *out_rows = BlBuf::empty::<i32>();
-            *out_cols = BlBuf::empty::<i32>();
-        }
-        return 0.0;
-    }
-    let ip = unsafe { a.indptr_slice() };
-    let ix = unsafe { a.indices_slice() };
-    let vl = unsafe { a.values_slice() };
-    let mut ws = SparseHungarianWorkspace::new();
-    let mut pairs = Vec::new();
-    let total_weight = ws.solve_csr(
-        a.n_rows,
-        a.n_cols,
-        ip,
-        ix,
-        vl,
-        max_cardinality != 0,
-        None,
-        None,
-        &mut pairs,
-    );
-    let mut rows_vec = Vec::with_capacity(pairs.len());
-    let mut cols_vec = Vec::with_capacity(pairs.len());
-    for (r, c) in pairs {
-        rows_vec.push(r);
-        cols_vec.push(c);
-    }
-    unsafe {
-        *out_rows = BlBuf::from_vec(rows_vec);
-        *out_cols = BlBuf::from_vec(cols_vec);
-    }
-    total_weight
 }

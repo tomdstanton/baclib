@@ -2,16 +2,14 @@
 
 use crate::math::prng::splitmix64;
 use crate::phylo::ops::{
-    BlPhyloTreeResult, EulerTourRmq, UNANNOTATED_SUPPORT, build_csr_from_parents, f64_to_f16_bits,
-    unpack_phylo_node, with_phylo_support,
+    EulerTourRmq, TreeVecs, UNANNOTATED_SUPPORT, build_csr_from_parents, f64_to_f16_bits,
+    stitch_phylo_batch, unpack_phylo_node, with_phylo_support,
 };
 use crate::phylo::topology::reroot_midpoint_core;
-use crate::soa::buf::{BlBuf, slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlGraphsResult, BlGraphsView, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map};
 
-type TreeVecs = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
-
-// CSR DistanceMatrix Unpacking & Batched Tree Stitching ---------------------------------------------------------------
+// CSR DistanceMatrix Unpacking ----------------------------------------------------------------------------------------
 
 #[inline(always)]
 fn condensed_idx(n: usize, i: usize, j: usize) -> usize {
@@ -28,6 +26,9 @@ fn extract_condensed_from_csr(
     missing_dist: f64,
 ) -> Result<(Vec<f64>, Vec<u32>, Vec<u8>), ()> {
     let n = n_e.saturating_sub(n_s);
+    if n_e > node_types.len() || n_e >= edge_indptr.len() {
+        return Err(());
+    }
     let mut leaf_tids = Vec::with_capacity(n);
     let mut leaf_ranks = Vec::with_capacity(n);
     for &w in &node_types[n_s..n_e] {
@@ -44,7 +45,9 @@ fn extract_condensed_from_csr(
     let mut counts = vec![0u32; n_pairs];
     for u in 0..n {
         let e_s = edge_indptr[n_s + u] as usize;
-        let e_e = edge_indptr[n_s + u + 1] as usize;
+        let e_e = (edge_indptr[n_s + u + 1] as usize)
+            .min(edge_targets.len())
+            .min(distances.len());
         for idx in e_s..e_e {
             let tg = edge_targets[idx] as usize;
             if tg < n_s || tg >= n_e {
@@ -81,43 +84,6 @@ fn extract_condensed_from_csr(
         }
     }
     Ok((condensed, leaf_tids, leaf_ranks))
-}
-
-fn stitch_phylo_batch(trees: Vec<TreeVecs>) -> (BlBuf, BlPhyloTreeResult) {
-    let total_nodes: usize = trees.iter().map(|t| t.0.len()).sum();
-    let total_edges: usize = trees.iter().map(|t| t.2.len()).sum();
-    let mut out_no = Vec::with_capacity(trees.len() + 1);
-    let mut out_nt = Vec::with_capacity(total_nodes);
-    let mut out_ip = Vec::with_capacity(total_nodes + 1);
-    let mut out_tg = Vec::with_capacity(total_edges);
-    let mut out_et = Vec::with_capacity(total_edges);
-    out_no.push(0u32);
-    out_ip.push(0u32);
-
-    let mut node_off = 0u32;
-    let mut edge_off = 0u32;
-    for (nt, ip, tg, et) in trees {
-        let nv = nt.len() as u32;
-        let ne = tg.len() as u32;
-        out_nt.extend_from_slice(&nt);
-        if ip.len() > 1 {
-            for &p in &ip[1..] {
-                out_ip.push(edge_off + p);
-            }
-        }
-        for &v in &tg {
-            out_tg.push(node_off + v);
-        }
-        out_et.extend_from_slice(&et);
-        node_off += nv;
-        edge_off += ne;
-        out_no.push(node_off);
-    }
-
-    (
-        BlBuf::from_vec(out_no),
-        BlPhyloTreeResult::from_vecs(out_nt, out_ip, out_tg, out_et),
-    )
 }
 
 // UPGMA (`kodama` O(N^2) Nearest-Neighbor Chain) & Neighbor-Joining Inference -----------------------------------------
@@ -271,7 +237,7 @@ fn neighbor_joining_core(
 
     let (nt, ip, tg, et) = build_csr_from_parents(&parents, &taxon_ids, &ranks, &supports, &bl_f16);
     if root_midpoint && nt.len() > 2 {
-        reroot_midpoint_core(0, nt.len(), &nt, &ip, &tg, &et).into_vecs()
+        reroot_midpoint_core(0, nt.len(), &nt, &ip, &tg, &et)
     } else {
         (nt, ip, tg, et)
     }
@@ -518,37 +484,28 @@ fn intersect_sorted_u32(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
 
 // C-ABI Exports -------------------------------------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_upgma(
-    no_ptr: *const u32,
-    n_mats: usize,
-    nt_ptr: *const u32,
-    nt_len: usize,
-    ip_ptr: *const u32,
-    ip_len: usize,
-    tg_ptr: *const u32,
+    mats: BlGraphsView,
     dist_ptr: *const f64,
-    edges_len: usize,
     missing_dist: f64,
-    out_no: *mut BlBuf,
-    out: *mut BlPhyloTreeResult,
+    out: *mut BlGraphsResult,
 ) -> i32 {
-    if out_no.is_null() || out.is_null() {
+    if out.is_null() {
         return -1;
     }
-    if n_mats == 0 {
+    let n_mats = mats.n_graphs;
+    if n_mats == 0 || mats.node_offsets.is_null() {
         unsafe {
-            *out_no = BlBuf::from_vec(vec![0u32]);
-            *out = BlPhyloTreeResult::empty();
+            *out = BlGraphsResult::empty();
         }
         return 0;
     }
-    let no = unsafe { slice_or_empty(no_ptr, n_mats + 1) };
-    let nt = unsafe { slice_or_empty(nt_ptr, nt_len) };
-    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
-    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
-    let dist = unsafe { slice_or_empty(dist_ptr, edges_len) };
+    let no = unsafe { mats.node_offsets_slice() };
+    let nt = unsafe { mats.node_types_slice() };
+    let ip = unsafe { mats.edge_indptr_slice() };
+    let tg = unsafe { mats.edge_targets_slice() };
+    let dist = unsafe { slice_or_empty(dist_ptr, mats.total_edges) };
 
     let results: Vec<Result<TreeVecs, ()>> = parallel_map(n_mats, |b| {
         let n_s = no[b] as usize;
@@ -569,53 +526,41 @@ pub unsafe extern "C" fn bl_phylo_upgma(
             Ok(t) => trees.push(t),
             Err(()) => {
                 unsafe {
-                    *out_no = BlBuf::from_vec(vec![0u32]);
-                    *out = BlPhyloTreeResult::empty();
+                    *out = BlGraphsResult::empty();
                 }
                 return -1;
             }
         }
     }
-    let (buf_no, tree_res) = stitch_phylo_batch(trees);
     unsafe {
-        *out_no = buf_no;
-        *out = tree_res;
+        *out = stitch_phylo_batch(trees);
     }
     0
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_neighbor_joining(
-    no_ptr: *const u32,
-    n_mats: usize,
-    nt_ptr: *const u32,
-    nt_len: usize,
-    ip_ptr: *const u32,
-    ip_len: usize,
-    tg_ptr: *const u32,
+    mats: BlGraphsView,
     dist_ptr: *const f64,
-    edges_len: usize,
     missing_dist: f64,
     root_midpoint: u8,
-    out_no: *mut BlBuf,
-    out: *mut BlPhyloTreeResult,
+    out: *mut BlGraphsResult,
 ) -> i32 {
-    if out_no.is_null() || out.is_null() {
+    if out.is_null() {
         return -1;
     }
-    if n_mats == 0 {
+    let n_mats = mats.n_graphs;
+    if n_mats == 0 || mats.node_offsets.is_null() {
         unsafe {
-            *out_no = BlBuf::from_vec(vec![0u32]);
-            *out = BlPhyloTreeResult::empty();
+            *out = BlGraphsResult::empty();
         }
         return 0;
     }
-    let no = unsafe { slice_or_empty(no_ptr, n_mats + 1) };
-    let nt = unsafe { slice_or_empty(nt_ptr, nt_len) };
-    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
-    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
-    let dist = unsafe { slice_or_empty(dist_ptr, edges_len) };
+    let no = unsafe { mats.node_offsets_slice() };
+    let nt = unsafe { mats.node_types_slice() };
+    let ip = unsafe { mats.edge_indptr_slice() };
+    let tg = unsafe { mats.edge_targets_slice() };
+    let dist = unsafe { slice_or_empty(dist_ptr, mats.total_edges) };
     let mid = root_midpoint != 0;
 
     let results: Vec<Result<TreeVecs, ()>> = parallel_map(n_mats, |b| {
@@ -638,235 +583,122 @@ pub unsafe extern "C" fn bl_phylo_neighbor_joining(
             Ok(t) => trees.push(t),
             Err(()) => {
                 unsafe {
-                    *out_no = BlBuf::from_vec(vec![0u32]);
-                    *out = BlPhyloTreeResult::empty();
+                    *out = BlGraphsResult::empty();
                 }
                 return -1;
             }
         }
     }
-    let (buf_no, tree_res) = stitch_phylo_batch(trees);
     unsafe {
-        *out_no = buf_no;
-        *out = tree_res;
+        *out = stitch_phylo_batch(trees);
     }
     0
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_robinson_foulds(
-    x_nt_ptr: *const u32,
-    x_nt_len: usize,
-    x_no_ptr: *const u32,
-    nx: usize,
-    x_ip_ptr: *const u32,
-    x_ip_len: usize,
-    x_tg_ptr: *const u32,
-    x_et_ptr: *const u32,
-    x_edges_len: usize,
-    y_nt_ptr: *const u32,
-    y_nt_len: usize,
-    y_no_ptr: *const u32,
-    ny: usize,
-    y_ip_ptr: *const u32,
-    y_ip_len: usize,
-    y_tg_ptr: *const u32,
-    y_et_ptr: *const u32,
-    y_edges_len: usize,
-    symmetric_flag: u8,
+    trees: BlGraphsView,
     normalize_flag: u8,
     unrooted_flag: u8,
     out_ptr: *mut f64,
 ) {
-    let is_sym = symmetric_flag != 0;
-    let rows = nx;
-    let cols = if is_sym { nx } else { ny };
-    if rows == 0 || cols == 0 || out_ptr.is_null() {
+    let n = trees.n_graphs;
+    if n == 0 || out_ptr.is_null() {
         return;
     }
-    let out = unsafe { slice_mut_or_empty(out_ptr, rows * cols) };
+    let out = unsafe { slice_mut_or_empty(out_ptr, n * n) };
     out.fill(0.0);
+    if n <= 1 || trees.node_offsets.is_null() {
+        return;
+    }
 
-    let x_nt = unsafe { slice_or_empty(x_nt_ptr, x_nt_len) };
-    let x_no = unsafe { slice_or_empty(x_no_ptr, nx + 1) };
-    let x_ip = unsafe { slice_or_empty(x_ip_ptr, x_ip_len) };
-    let x_tg = unsafe { slice_or_empty(x_tg_ptr, x_edges_len) };
-    let x_et = unsafe { slice_or_empty(x_et_ptr, x_edges_len) };
-
+    let nt = unsafe { trees.node_types_slice() };
+    let no = unsafe { trees.node_offsets_slice() };
+    let ip = unsafe { trees.edge_indptr_slice() };
+    let tg = unsafe { trees.edge_targets_slice() };
+    let et = unsafe { trees.edge_types_slice() };
     let normalize = normalize_flag != 0;
     let unrooted = unrooted_flag != 0;
 
-    let topos_x: Vec<PreparedTreeTopology> = parallel_map(nx, |i| {
-        PreparedTreeTopology::from_span(
-            x_no[i] as usize,
-            x_no[i + 1] as usize,
-            x_nt,
-            x_ip,
-            x_tg,
-            x_et,
-        )
+    let topos: Vec<PreparedTreeTopology> = parallel_map(n, |i| {
+        PreparedTreeTopology::from_span(no[i] as usize, no[i + 1] as usize, nt, ip, tg, et)
     });
 
-    if is_sym {
-        if nx <= 1 {
-            return;
-        }
-        let ref_leaves = &topos_x[0].sorted_leaf_tids;
-        let same_leaves = topos_x[1..]
-            .iter()
-            .all(|t| &t.sorted_leaf_tids == ref_leaves);
-
-        let p_out = SendMutPtr(out.as_mut_ptr());
-        if same_leaves {
-            let splits_x: Vec<Vec<(u64, u64)>> =
-                parallel_map(nx, |i| topos_x[i].extract_splits(ref_leaves, unrooted));
-            parallel_for(nx, 4, |is, ie| {
-                for i in is..ie {
-                    let si = &splits_x[i];
-                    for (j, sj) in splits_x.iter().enumerate().skip(i + 1) {
-                        let d = sorted_splits_rf(si, sj, normalize);
-                        unsafe {
-                            *p_out.ptr().add(i * nx + j) = d;
-                            *p_out.ptr().add(j * nx + i) = d;
-                        }
-                    }
-                }
-            });
-        } else {
-            parallel_for(nx, 1, |is, ie| {
-                let mut shared = Vec::new();
-                for i in is..ie {
-                    let ti = &topos_x[i];
-                    for (j, tj) in topos_x.iter().enumerate().skip(i + 1) {
-                        intersect_sorted_u32(
-                            &ti.sorted_leaf_tids,
-                            &tj.sorted_leaf_tids,
-                            &mut shared,
-                        );
-                        if shared.len() <= if unrooted { 3 } else { 2 } {
-                            continue;
-                        }
-                        let si = ti.extract_splits(&shared, unrooted);
-                        let sj = tj.extract_splits(&shared, unrooted);
-                        let d = sorted_splits_rf(&si, &sj, normalize);
-                        unsafe {
-                            *p_out.ptr().add(i * nx + j) = d;
-                            *p_out.ptr().add(j * nx + i) = d;
-                        }
-                    }
-                }
-            });
-        }
-        return;
-    }
-
-    let y_nt = unsafe { slice_or_empty(y_nt_ptr, y_nt_len) };
-    let y_no = unsafe { slice_or_empty(y_no_ptr, ny + 1) };
-    let y_ip = unsafe { slice_or_empty(y_ip_ptr, y_ip_len) };
-    let y_tg = unsafe { slice_or_empty(y_tg_ptr, y_edges_len) };
-    let y_et = unsafe { slice_or_empty(y_et_ptr, y_edges_len) };
-
-    let topos_y: Vec<PreparedTreeTopology> = parallel_map(ny, |j| {
-        PreparedTreeTopology::from_span(
-            y_no[j] as usize,
-            y_no[j + 1] as usize,
-            y_nt,
-            y_ip,
-            y_tg,
-            y_et,
-        )
-    });
-
-    let ref_leaves = &topos_x[0].sorted_leaf_tids;
-    let same_leaves = topos_x[1..]
-        .iter()
-        .all(|t| &t.sorted_leaf_tids == ref_leaves)
-        && topos_y.iter().all(|t| &t.sorted_leaf_tids == ref_leaves);
-
+    let ref_leaves = &topos[0].sorted_leaf_tids;
+    let same_leaves = topos[1..].iter().all(|t| &t.sorted_leaf_tids == ref_leaves);
     let p_out = SendMutPtr(out.as_mut_ptr());
+
     if same_leaves {
-        let splits_x: Vec<Vec<(u64, u64)>> =
-            parallel_map(nx, |i| topos_x[i].extract_splits(ref_leaves, unrooted));
-        let splits_y: Vec<Vec<(u64, u64)>> =
-            parallel_map(ny, |j| topos_y[j].extract_splits(ref_leaves, unrooted));
-        parallel_for(nx, 4, |is, ie| {
+        let splits: Vec<Vec<(u64, u64)>> =
+            parallel_map(n, |i| topos[i].extract_splits(ref_leaves, unrooted));
+        parallel_for(n, 4, |is, ie| {
             for i in is..ie {
-                let si = &splits_x[i];
-                let row = unsafe { core::slice::from_raw_parts_mut(p_out.ptr().add(i * ny), ny) };
-                for (j, sj) in splits_y.iter().enumerate() {
-                    row[j] = sorted_splits_rf(si, sj, normalize);
+                let si = &splits[i];
+                for (j, sj) in splits.iter().enumerate().skip(i + 1) {
+                    let d = sorted_splits_rf(si, sj, normalize);
+                    unsafe {
+                        *p_out.ptr().add(i * n + j) = d;
+                        *p_out.ptr().add(j * n + i) = d;
+                    }
                 }
             }
         });
     } else {
-        parallel_for(nx, 1, |is, ie| {
+        parallel_for(n, 1, |is, ie| {
             let mut shared = Vec::new();
             for i in is..ie {
-                let ti = &topos_x[i];
-                let row = unsafe { core::slice::from_raw_parts_mut(p_out.ptr().add(i * ny), ny) };
-                for (j, tj) in topos_y.iter().enumerate() {
+                let ti = &topos[i];
+                for (j, tj) in topos.iter().enumerate().skip(i + 1) {
                     intersect_sorted_u32(&ti.sorted_leaf_tids, &tj.sorted_leaf_tids, &mut shared);
                     if shared.len() <= if unrooted { 3 } else { 2 } {
                         continue;
                     }
                     let si = ti.extract_splits(&shared, unrooted);
                     let sj = tj.extract_splits(&shared, unrooted);
-                    row[j] = sorted_splits_rf(&si, &sj, normalize);
+                    let d = sorted_splits_rf(&si, &sj, normalize);
+                    unsafe {
+                        *p_out.ptr().add(i * n + j) = d;
+                        *p_out.ptr().add(j * n + i) = d;
+                    }
                 }
             }
         });
     }
 }
 
-/// Stamp rounded 0..100 clade/bipartition support frequencies from `y` replicates onto `x` trees.
-#[allow(clippy::too_many_arguments)]
+/// Stamp rounded 0..100 clade/bipartition support frequencies from `replicates` onto `trees`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_annotate_supports(
-    x_nt_ptr: *const u32,
-    x_nt_len: usize,
-    x_no_ptr: *const u32,
-    nx: usize,
-    x_ip_ptr: *const u32,
-    x_ip_len: usize,
-    x_tg_ptr: *const u32,
-    x_et_ptr: *const u32,
-    x_edges_len: usize,
-    y_nt_ptr: *const u32,
-    y_nt_len: usize,
-    y_no_ptr: *const u32,
-    ny: usize,
-    y_ip_ptr: *const u32,
-    y_ip_len: usize,
-    y_tg_ptr: *const u32,
-    y_et_ptr: *const u32,
-    y_edges_len: usize,
+    trees: BlGraphsView,
+    replicates: BlGraphsView,
     unrooted_flag: u8,
     out_nt: *mut BlBuf,
 ) {
     if out_nt.is_null() {
         return;
     }
-    if x_nt_len == 0 || x_nt_ptr.is_null() {
+    if trees.total_nodes == 0 || trees.node_types.is_null() {
         unsafe { *out_nt = BlBuf::empty::<u32>() };
         return;
     }
-    let x_nt = unsafe { slice_or_empty(x_nt_ptr, x_nt_len) };
+    let x_nt = unsafe { trees.node_types_slice() };
     let mut updated = x_nt.to_vec();
-    if nx == 0 || ny == 0 || x_no_ptr.is_null() || y_no_ptr.is_null() {
+    let nx = trees.n_graphs;
+    let ny = replicates.n_graphs;
+    if nx == 0 || ny == 0 || trees.node_offsets.is_null() || replicates.node_offsets.is_null() {
         unsafe { *out_nt = BlBuf::from_vec(updated) };
         return;
     }
 
-    let x_no = unsafe { slice_or_empty(x_no_ptr, nx + 1) };
-    let x_ip = unsafe { slice_or_empty(x_ip_ptr, x_ip_len) };
-    let x_tg = unsafe { slice_or_empty(x_tg_ptr, x_edges_len) };
-    let x_et = unsafe { slice_or_empty(x_et_ptr, x_edges_len) };
-    let y_nt = unsafe { slice_or_empty(y_nt_ptr, y_nt_len) };
-    let y_no = unsafe { slice_or_empty(y_no_ptr, ny + 1) };
-    let y_ip = unsafe { slice_or_empty(y_ip_ptr, y_ip_len) };
-    let y_tg = unsafe { slice_or_empty(y_tg_ptr, y_edges_len) };
-    let y_et = unsafe { slice_or_empty(y_et_ptr, y_edges_len) };
+    let x_no = unsafe { trees.node_offsets_slice() };
+    let x_ip = unsafe { trees.edge_indptr_slice() };
+    let x_tg = unsafe { trees.edge_targets_slice() };
+    let x_et = unsafe { trees.edge_types_slice() };
+    let y_nt = unsafe { replicates.node_types_slice() };
+    let y_no = unsafe { replicates.node_offsets_slice() };
+    let y_ip = unsafe { replicates.edge_indptr_slice() };
+    let y_tg = unsafe { replicates.edge_targets_slice() };
+    let y_et = unsafe { replicates.edge_types_slice() };
     let unrooted = unrooted_flag != 0;
 
     let topos_x: Vec<PreparedTreeTopology> = parallel_map(nx, |i| {

@@ -11,6 +11,7 @@ import pytest
 from baclib.client.ncbi import AssemblyLevel, NcbiDatasetsClient, NcbiNuccoreClient, NuccoreQuery
 from baclib.client.uniprot import UniProtClient, UniProtEntries, UniProtEntry
 from baclib.interval import Strand
+from baclib.io.fasta import FastaReader
 from baclib.seq.annotated import AnnotatedSeqs
 
 type _StubFn = Callable[[Any, Mapping[Any, Any]], list[Any]]
@@ -35,7 +36,10 @@ class TestNcbiClients:
         assert AssemblyLevel.from_str("Complete Genome") == AssemblyLevel.COMPLETE_GENOME
         assert AssemblyLevel.COMPLETE_GENOME.to_api_str() == "complete_genome"
 
-        ds = NcbiDatasetsClient(polite_delay=0.0, max_concurrency=2)
+        ds = NcbiDatasetsClient(polite_delay=0.0, max_concurrency=2, user_agent="ncbi-ua/1", headers={"X-Team": "bio"})
+        assert ds.user_agent == "ncbi-ua/1" and ds.headers["X-Team"] == "bio"
+        with pytest.raises(TypeError):
+            cast(Any, UniProtClient)("https://example.org")
         g1, g2, g_bad = "GCF_000005845.2", "GCF_000006945.2", "GCF_999999999.1"
         base = "/datasets/v2"
         d = "ncbi_dataset/data"
@@ -198,7 +202,11 @@ class TestUniProtClient:
             return io.BytesIO(fa_505 if params.get("format") == "fasta" else tsv_505)
 
         monkeypatch.setattr(up, "stream_reader", _fake_stream)
-        assert [r.id for r in up.stream_seqs("gene:rpsB", limit=1)] == [b"sp|P00000|ID_0"]
+        with up.stream_seqs("gene:rpsB") as reader:
+            assert isinstance(reader, FastaReader)
+            assert reader.load(limit=1).ids.tolist() == [b"sp|P00000|ID_0"]
+        with up.stream_seqs("gene:rpsB") as reader:
+            assert [len(b) for b in reader.iter_batches(batch_size=250)] == [250, 250, 5]
 
         streamed_seqs = up.search_seqs("gene:rpsB", limit=501)
         assert len(streamed_seqs) == 501

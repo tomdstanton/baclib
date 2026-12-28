@@ -25,7 +25,7 @@ Examples:
     from baclib.seq.kmers.sketches import MinHashSketcher
     from baclib.seq.models import Seqs
 
-    seqs = Seqs.random(Alphabet.DNA, n_seqs=3, length=1000, rng=7)
+    seqs = Seqs.random(Alphabet.DNA, n_seqs=3, length=1000, seed=7)
     sketches = MinHashSketcher(k=15, num_hashes=100)(seqs)
 
     # Order-preserving 50% hash jackknife keeps every sketch strictly sorted
@@ -138,18 +138,14 @@ class Resampler[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out], ABC):
             return (RaggedBatch, Padded)
         return (Batch,)
 
-    @property
-    def in_type(self) -> Any:
-        r"""Runtime input `Batch` type specification accepted by this resampler."""
+    def _resolve_input_type(self) -> Any:
         if self.estimator is not None:
-            return self.estimator.in_type
+            return self.estimator.input_type
         return self._format_input_spec(self.unary_input_types, None)
 
-    @property
-    def out_type(self) -> type[Batch[Any]]:
-        r"""Runtime output `Batch` subclass returned by this resampler."""
+    def _resolve_output_type(self) -> type[Batch[Any]]:
         if self.estimator is not None:
-            return self.estimator.out_type
+            return self.estimator.output_type
         return RaggedBatch if self.axis == "elements" else Batch
 
     def _target_len(self, m: int) -> int:
@@ -292,7 +288,7 @@ class Resampler[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out], ABC):
         split_idx = len(est.steps)
         while split_idx > 1:
             step = est.steps[split_idx - 1]
-            if not step.is_streamable or step.out_type._input_index_fields:
+            if not step.is_streamable or step.output_type._input_index_fields:
                 break
             if self.axis == "seeds" and self._has_seed_field(step):
                 break
@@ -312,11 +308,11 @@ class Resampler[In = Any, Out: Batch[Any] = Batch[Any]](Pipeline[In, Out], ABC):
         r"""Resample `batch` directly or evaluate `self.estimator` across `effective_replicates` replicates.
 
         Args:
-            batch: Input `Batch` or `RaggedBatch` matching `self.in_type`.
+            batch: Input `Batch` or `RaggedBatch` matching `self.input_type`.
 
         Returns:
             Resampled `Batch` (standalone mode) or concatenated replicate outputs of type
-            `self.out_type` (wrapped estimator mode).
+            `self.output_type` (wrapped estimator mode).
 
         Raises:
             ValueError: If `axis="seeds"` is invoked without an estimator exposing a `seed` field,
@@ -376,7 +372,7 @@ class Bootstrap[In = Any, Out: Batch[Any] = Batch[Any]](Resampler[In, Out]):
         from baclib.seq.kmers.sketches import MinHashSketcher
         from baclib.seq.models import Seqs
 
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=500, rng=3)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=500, seed=3)
         boot = Bootstrap(estimator=MinHashSketcher(k=15, num_hashes=64), axis="seeds", n_replicates=3, seed=5)
         reps = boot(seqs)
         assert len(reps) == 6

@@ -8,6 +8,8 @@ import pytest
 
 from baclib.interval import Interval, Intervals, Strand
 from baclib.seq.alphabet import Alphabet, GeneticCode
+from baclib.seq.annotated import AnnotatedSeqs
+from baclib.seq.assembly import Assemblies
 from baclib.seq.gene import Gene, GeneFinder, Genes, TrainingInfo
 from baclib.seq.models import Seq, Seqs
 from baclib.seq.orf import Orf, OrfFinder, Orfs
@@ -50,14 +52,22 @@ def test_gene_finder_defaults_and_validation() -> None:
     gf = GeneFinder()
     assert not gf.meta and not gf.closed and not gf.mask and not gf.force_nonsd
     assert (gf.min_mask, gf.min_gene, gf.min_edge_gene, gf.max_overlap) == (50, 90, 60, 60)
-    assert (gf.min_train_length, gf.translation_table) == (0, 11)
+    assert (gf.min_train_length, gf.genetic_code, gf.training_info, gf.prefix) == (
+        0,
+        GeneticCode.BACTERIAL,
+        None,
+        b"cds",
+    )
     assert gf.start_weight == pytest.approx(4.35)
+    assert not gf.is_streamable and GeneFinder(meta=True).is_streamable
+    assert GeneFinder(genetic_code=1).genetic_code is GeneticCode.STANDARD
 
     bad_cases: tuple[tuple[dict[str, Any], str], ...] = (
-        ({"translation_table": 0}, "translation_table"),
-        ({"translation_table": 2}, "translation_table"),
-        ({"translation_table": 4}, "translation_table"),
-        ({"translation_table": 15}, "translation_table"),
+        ({"genetic_code": 0}, "translation table"),
+        ({"genetic_code": 2}, "translation table"),
+        ({"genetic_code": 4}, "genetic_code"),
+        ({"genetic_code": GeneticCode.MYCOPLASMA}, "genetic_code"),
+        ({"genetic_code": 15}, "translation table"),
         ({"min_gene": 2}, "min_gene"),
         ({"min_edge_gene": 0}, "min_edge_gene"),
         ({"min_mask": 0}, "min_mask"),
@@ -111,16 +121,21 @@ def test_single_genome_train_persistence_and_find_equivalence(tmp_path: Path) ->
 
     gf = GeneFinder()
     ti = gf.train(seqs)
-    assert isinstance(ti, TrainingInfo) and ti.translation_table == 11 and 0.35 < ti.gc < 0.65 and ti.uses_sd
+    assert isinstance(ti, TrainingInfo) and ti.genetic_code is GeneticCode.BACTERIAL
+    assert 0.35 < ti.gc < 0.65 and ti.uses_sd
 
     model_path = tmp_path / "prodigal_train.npz.zst"
     ti.save(model_path)
     ti_loaded = TrainingInfo.load(model_path)
     assert ti_loaded == ti and Struct.load(model_path) == ti
 
+    gf_pre = GeneFinder(training_info=ti_loaded)
+    assert gf_pre.is_streamable
     genes_auto = gf(seqs)
-    genes_pre = gf(seqs, training_info=ti_loaded)
+    genes_pre = gf_pre(seqs)
     assert len(genes_auto) >= 24 and genes_auto == genes_pre
+    assert genes_auto.seqs.ids[0] == b"cds_00001"
+    assert GeneFinder(training_info=ti_loaded, prefix=b"AB307")(seqs).seqs.ids[0] == b"AB307_00001"
     assert bool(np.any(genes_auto.intervals.strands == 1)) and bool(np.any(genes_auto.intervals.strands == -1))
     assert bool(np.all(genes_auto.scores > 0.0))
 
@@ -132,7 +147,7 @@ def test_single_genome_train_persistence_and_find_equivalence(tmp_path: Path) ->
     # Non-SD forced training mode also converges
     ti_nonsd = GeneFinder(force_nonsd=True).train(seqs)
     assert not ti_nonsd.uses_sd
-    assert len(GeneFinder(force_nonsd=True)(seqs, training_info=ti_nonsd)) >= 20
+    assert len(GeneFinder(force_nonsd=True, training_info=ti_nonsd)(seqs)) >= 20
 
 
 def test_meta_mode_auto_fallback_closed_mask_and_table1() -> None:
@@ -146,7 +161,7 @@ def test_meta_mode_auto_fallback_closed_mask_and_table1() -> None:
 
     ti_full = GeneFinder().train(_seqs([_synthetic_contig(12)]))
     with pytest.raises(ValueError, match="training_info"):
-        GeneFinder(meta=True)(seqs, training_info=ti_full)
+        GeneFinder(meta=True, training_info=ti_full)
 
     # Edge partiality: closed=False predicts edge-truncated CDSs; closed=True forbids them
     body = b"GCTGAAGCCCTGGTTAAAGACCTGATCGAAGCC" * 12
@@ -164,7 +179,7 @@ def test_meta_mode_auto_fallback_closed_mask_and_table1() -> None:
     assert all(b"N" * 50 not in bytes(g.seq.seq) for g in g_masked)
 
     # Translation table 1 attaches GeneticCode.STANDARD
-    g_tt1 = GeneFinder(translation_table=1)(_seqs([_synthetic_contig(12)]))
+    g_tt1 = GeneFinder(genetic_code=1)(_seqs([_synthetic_contig(12)]))
     assert g_tt1.genetic_code is GeneticCode.STANDARD and len(g_tt1) >= 10
 
 
@@ -188,7 +203,7 @@ def test_genes_view_serialization_features_genomes_and_parallel_determinism(tmp_
     g_par_1.save(npz_path)
     assert Genes.load(npz_path) == g_par_1
     assert len(g_par_1.to_features()) == len(g_par_1)
-    assert len(g_par_1.to_genomes(n_contigs=4, per_contig=True)) == 4
+    assert len(g_par_1.to_genomes(n_contigs=4, per_record=True)) == 4
 
 
 def test_circular_gene_finder_origin_spanning_mixed_and_validation() -> None:
@@ -227,6 +242,9 @@ def test_circular_gene_finder_origin_spanning_mixed_and_validation() -> None:
     c1 = [called_mix[i] for i in range(len(called_mix)) if called_mix[i].contig_index == 1]
     assert any(g.interval.end > L and not g.is_partial for g in c0)
     assert all(g.interval.end <= L for g in c1) and any(g.is_partial for g in c1)
+    ann_mix = AnnotatedSeqs.from_parts(mixed_batch, circular=[True, False])
+    asm_mix = Assemblies.from_seqs(mixed_batch, circular=[True, False])
+    assert gf_meta(ann_mix) == called_mix and gf_meta(asm_mix) == called_mix
     with pytest.raises(ValueError, match="circular length"):
         gf_meta(mixed_batch, circular=[True])
 
@@ -237,7 +255,7 @@ def test_circular_gene_finder_origin_spanning_mixed_and_validation() -> None:
     mid = (ref_s[2].interval.start + ref_s[2].interval.end) // 2
     rot_big = _seqs([big[mid:] + big[:mid]], ids=[b"big_rot"])
     tinfo = gf_single.train(rot_big, circular=True)
-    called_s = gf_single(rot_big, circular=True, training_info=tinfo)
+    called_s = GeneFinder(training_info=tinfo)(rot_big, circular=True)
     wrap_s = [called_s[i] for i in range(len(called_s)) if called_s[i].interval.end > len(big)]
     assert len(wrap_s) == 1 and wrap_s[0].seq.seq.tobytes() == ref_s[2].seq.seq.tobytes() and not wrap_s[0].is_partial
 

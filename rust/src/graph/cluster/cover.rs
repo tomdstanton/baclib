@@ -1,6 +1,6 @@
 //! Greedy CSR dominating-set cover (`GreedyCoverClusterer`).
 
-use crate::soa::buf::slice_or_empty;
+use crate::soa::buf::{BlGraphsView, slice_or_empty};
 use crate::soa::pool::parallel_map;
 
 use super::*;
@@ -31,15 +31,14 @@ fn greedy_cover_single(
     indices: &[u32],
     priorities: Option<&[i64]>,
     base_vertex_out: i32,
-) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
+) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
     if n == 0 {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let order = priority_order_slice(n, indptr, priorities);
     let mut assigned = vec![0u8; n];
     let mut reps: Vec<i32> = Vec::with_capacity(n);
     let mut members: Vec<i32> = Vec::with_capacity(n);
-    let mut offsets: Vec<i32> = Vec::with_capacity(n);
     let mut lengths: Vec<i32> = Vec::with_capacity(n);
 
     for &u_u32 in &order {
@@ -50,7 +49,6 @@ fn greedy_cover_single(
         assigned[u] = 1;
         let c_start = members.len();
         reps.push(base_vertex_out + u as i32);
-        offsets.push(c_start as i32);
         members.push(base_vertex_out + u as i32);
 
         let s = indptr[u] as usize;
@@ -69,7 +67,7 @@ fn greedy_cover_single(
         lengths.push(c_len as i32);
     }
 
-    (reps, members, offsets, lengths)
+    (reps, members, lengths)
 }
 
 struct GraphCoverChunk {
@@ -78,15 +76,9 @@ struct GraphCoverChunk {
     lengths: Vec<i32>,
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_graphs_greedy_cover(
-    n_graphs: usize,
-    node_offsets_ptr: *const u32,
-    indptr_len: usize,
-    edge_indptr_ptr: *const u32,
-    nnz: usize,
-    edge_targets_ptr: *const u32,
+    graphs: BlGraphsView,
     priorities_ptr: *const i64,
     has_priorities: u8,
     symmetrize: u8,
@@ -95,19 +87,20 @@ pub unsafe extern "C" fn bl_graphs_greedy_cover(
     if out.is_null() {
         return;
     }
-    if n_graphs == 0 || node_offsets_ptr.is_null() || edge_indptr_ptr.is_null() {
+    let n_graphs = graphs.n_graphs;
+    if n_graphs == 0 || graphs.node_offsets.is_null() || graphs.edge_indptr.is_null() {
         unsafe { *out = BlGreedyClustersResult::empty() };
         return;
     }
-    let node_offsets = unsafe { slice_or_empty(node_offsets_ptr, n_graphs + 1) };
+    let node_offsets = unsafe { graphs.node_offsets_slice() };
     let base_node = node_offsets[0] as usize;
     let total_nodes = (node_offsets[n_graphs] as usize).saturating_sub(base_node);
     if total_nodes == 0 {
         unsafe { *out = BlGreedyClustersResult::empty() };
         return;
     }
-    let edge_indptr = unsafe { slice_or_empty(edge_indptr_ptr, indptr_len) };
-    let edge_targets = unsafe { slice_or_empty(edge_targets_ptr, nnz) };
+    let edge_indptr = unsafe { graphs.edge_indptr_slice() };
+    let edge_targets = unsafe { graphs.edge_targets_slice() };
     let priorities = if has_priorities != 0 && !priorities_ptr.is_null() {
         Some(unsafe { slice_or_empty(priorities_ptr, total_nodes) })
     } else {
@@ -160,7 +153,7 @@ pub unsafe extern "C" fn bl_graphs_greedy_cover(
             loc_ip[u + 1] = loc_ip[u] + loc_deg[u];
         }
         let loc_tg: Vec<u32> = edges.iter().map(|&ek| (ek & 0xFFFF_FFFF) as u32).collect();
-        let (reps, members, _offs, lengths) =
+        let (reps, members, lengths) =
             greedy_cover_single(n_v, &loc_ip, &loc_tg, pri_slice, loc_s as i32);
         GraphCoverChunk {
             reps,

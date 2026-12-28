@@ -2,11 +2,11 @@ r"""Typed zero-copy Rust `SIMD` wrappers (`NativeIO`) for `FASTQ`, `FASTA`, `Gen
 
 import ctypes
 from collections.abc import Buffer, Sequence
-from typing import Any, ClassVar, Never, final
+from typing import Any, ClassVar, final
 
 import numpy as np
 
-from baclib._native.loader import BlBuf, BlSeqsView, Native
+from baclib._native.loader import BlBuf, BlSeqsView, Native, _NativeNamespace
 from baclib.types import Types
 
 
@@ -127,7 +127,6 @@ class BlGfaParseResult(ctypes.Structure):
         ("path_offsets", BlBuf),
         ("path_lengths", BlBuf),
         ("has_colors", ctypes.c_uint8),
-        ("n_color_classes", ctypes.c_size_t),
         ("num_colors", ctypes.c_size_t),
         ("color_ids", BlBuf),
         ("cs_offsets", BlBuf),
@@ -171,10 +170,9 @@ class BlTsvCol(ctypes.Structure):
 
 
 @final
-class NativeIO:
+class NativeIO(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` sequence & graph I/O codecs."""
 
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
     FASTQ_FALLBACK: ClassVar[int] = 0
     FASTQ_OK: ClassVar[int] = 1
     FASTQ_ERR_MATE: ClassVar[int] = 2
@@ -190,11 +188,8 @@ class NativeIO:
     SIEVE_SYNCMER: ClassVar[int] = 2
     SIEVE_RANDSTROBE: ClassVar[int] = 3
 
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeIO is a static namespace class and cannot be instantiated.")
-
-    @staticmethod
-    def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
+    @classmethod
+    def _specs(cls) -> tuple[tuple[str, list[Any], Any], ...]:
         vp, sz, u8, f32 = (
             ctypes.c_void_p,
             ctypes.c_size_t,
@@ -288,16 +283,11 @@ class NativeIO:
                 BlBuf,
             ),
             ("bl_meme_parse", [vp, sz, f32, sz, p_mot], None),
-            ("bl_meme_format", [vp, sz, sz, vp, sz, vp, vp, vp, sz, vp, u8], BlBuf),
+            ("bl_meme_format", [vp, sz, sz, vp, sz, vp, vp, vp, sz, vp, u8, u8], BlBuf),
             ("bl_transfac_parse", [vp, sz, f32, sz, p_mot], None),
             ("bl_transfac_format", [vp, sz, sz, vp, sz, vp, vp, vp, sz, f32], BlBuf),
             ("bl_tsv_format_batch", [ctypes.POINTER(BlTsvCol), sz, sz, vp, sz, vp, sz], BlBuf),
         )
-
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     # FASTQ & FASTA ----------------------------------------------------------------------------------------------------
     @staticmethod
@@ -763,7 +753,6 @@ class NativeIO:
             t(res.path_offsets, np.int32),
             t(res.path_lengths, np.int32),
             bool(res.has_colors),
-            int(res.n_color_classes),
             int(res.num_colors),
             t(res.color_ids, np.uint32),
             t(res.cs_offsets, np.int32),
@@ -782,7 +771,7 @@ class NativeIO:
         as_buffer: bool = False,
     ) -> Buffer | bytes:
         ver_arr = np.frombuffer(version, dtype=np.uint8)
-        n_v = int(g.num_nodes)
+        n_v = int(g.n_nodes)
         if n_v == 0:
             buf = cls._lib().bl_gfa_format_graph(
                 Native.ptr(ver_arr),
@@ -937,7 +926,14 @@ class NativeIO:
         return cls._unpack_motifs_result(res)
 
     @classmethod
-    def meme_format(cls, motifs: Any, *, both_strands: bool = True, as_buffer: bool = False) -> Buffer | bytes:
+    def meme_format(
+        cls,
+        motifs: Any,
+        *,
+        both_strands: bool = True,
+        include_header: bool = True,
+        as_buffer: bool = False,
+    ) -> Buffer | bytes:
         n_m = len(motifs.ids)
         stride = max(int(motifs.ids.dtype.itemsize), 1) if n_m > 0 else 0
         ids_u8 = np.ascontiguousarray(motifs.ids).view(np.uint8) if n_m > 0 else Types.EMPTY_U8
@@ -953,6 +949,7 @@ class NativeIO:
             len(motifs.symbols),
             Native.ptr(motifs.background),
             int(bool(both_strands)),
+            int(bool(include_header)),
         )
         return Native.take_buffer(buf) if as_buffer else Native.take_bytes(buf)
 

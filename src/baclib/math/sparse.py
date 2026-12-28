@@ -17,17 +17,12 @@ profiles:
   [`CSRMatrix.normalize_similarity`][baclib.math.sparse.CSRMatrix.normalize_similarity]
   turns binary genome-by-ortholog or genome-by-k-mer matrices into pruned cosine, Jaccard,
   Dice, or containment similarity graphs in one pass.
-- **Graph clustering and coarsening**: [`CSRMatrix.coarsen`][baclib.math.sparse.CSRMatrix.coarsen],
-  [`CSRMatrix.connected_components`][baclib.math.sparse.CSRMatrix.connected_components],
-  and [`CSRMatrix.normalize_rows`][baclib.math.sparse.CSRMatrix.normalize_rows] supply
-  multi-level aggregation, component labeling, and Markov transition operators.
-- **Bipartite assignment and decomposition**:
-  [`CSRMatrix.max_weight_matching`][baclib.math.sparse.CSRMatrix.max_weight_matching]
-  solves exact 1-to-1 gene/node assignment via
-  [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm) with Johnson
-  dual potentials, while [`baclib.math.decomposition`][baclib.math.decomposition] builds
-  [Latent Dirichlet allocation](https://en.wikipedia.org/wiki/Latent_Dirichlet_allocation)
-  and sparse mixture deconvolution on top of `CSRMatrix`.
+- **Graph connectivity and deconvolution**:
+  [`CSRMatrix.connected_components`][baclib.math.sparse.CSRMatrix.connected_components] and
+  [`CSRMatrix.shortest_paths`][baclib.math.sparse.CSRMatrix.shortest_paths] supply linear-time
+  component labeling and graph distances, while
+  [`baclib.math.decomposition`][baclib.math.decomposition] builds sparse mixture deconvolution
+  ([`Deconvolver`][baclib.math.decomposition.Deconvolver]) on top of `CSRMatrix`.
 - **Shortest, longest, and bottleneck paths**: Switching the
   [semiring](https://en.wikipedia.org/wiki/Semiring) $(\oplus, \otimes, 0_\oplus, 1_\otimes)$
   generalizes matrix multiplication $(A \otimes B)_{ij} = \bigoplus_{k} (A_{ik} \otimes B_{kj})$
@@ -96,7 +91,7 @@ class CSRMatrix(Struct):
         a = CSRMatrix.from_coo(3, 3, [0, 0, 1, 2], [0, 2, 1, 0], [2.0, 1.0, 3.0, 4.0])
         x = np.array([1.0, 2.0, 3.0])
         assert np.allclose(a @ x, [5.0, 6.0, 4.0])
-        assert a.has_entry(0, 2) and not a.has_entry(1, 0)
+        assert a.nnz == 4 and a.T.shape == (3, 3)
         ```
     """
 
@@ -153,8 +148,8 @@ class CSRMatrix(Struct):
 
     @property
     def T(self) -> CSRMatrix:
-        r"""Transpose $A^\top$ computed via [`transpose`][baclib.math.sparse.CSRMatrix.transpose]."""
-        return self.transpose()
+        r"""Transpose $A^\top$ in $O(M + N + \text{nnz})$ counting-sort time."""
+        return NativeSparse.csr_transpose(self)
 
     def __repr__(self) -> str:
         return f"CSRMatrix(shape=({self.n_rows}, {self.n_cols}), nnz={self.nnz})"
@@ -192,7 +187,7 @@ class CSRMatrix(Struct):
                 return CSRMatrix.empty(self.n_rows, self.n_cols)
             if s == 1.0:
                 return self
-            return NativeSparse.csr_ewise_add(self, CSRMatrix.empty(self.n_rows, self.n_cols), s, 0.0)
+            return self.replace(values=self.values * s)
         return NotImplemented
 
     def __rmul__(self, other: float | np.number[Any]) -> CSRMatrix:
@@ -257,22 +252,6 @@ class CSRMatrix(Struct):
         if arr.ndim == 2:
             return PlusTimes.spmm(self, arr)
         raise ValueError(f"CSRMatrix @ ndarray requires 1D or 2D operand, got shape {arr.shape}.")
-
-    def has_entry(self, row: int, col: int) -> bool:
-        r"""Check whether structural entry `(row, col)` exists via binary search in $O(\log \deg(\text{row}))$.
-
-        Args:
-            row: Zero-based row index.
-            col: Zero-based column index.
-
-        Returns:
-            `True` if `(row, col)` is explicitly stored in the
-            [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
-            structure, else `False` (including for out-of-bounds coordinates).
-        """
-        if not (0 <= row < self.n_rows and 0 <= col < self.n_cols):
-            return False
-        return NativeSparse.csr_has_entry(self, int(row), int(col))
 
     @classmethod
     def empty(cls, n_rows: int = 0, n_cols: int = 0) -> CSRMatrix:
@@ -413,15 +392,6 @@ class CSRMatrix(Struct):
             out[np.repeat(np.arange(self.n_rows, dtype=np.int32), np.diff(self.indptr)), self.indices] = self.values
         return out
 
-    def transpose(self) -> CSRMatrix:
-        r"""Compute the exact [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) transpose $A^\top$ in $O(M + N + \text{nnz})$ counting-sort time.
-
-        Returns:
-            Transposed `(n_cols, n_rows)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] with
-            strictly ascending column indices per row.
-        """
-        return NativeSparse.csr_transpose(self)
-
     def row_sums(self) -> Types.Float64Array:
         r"""Compute per-row sums $d_i = \sum_{j} A_{ij}$ in $O(M + \text{nnz})$ time.
 
@@ -451,18 +421,6 @@ class CSRMatrix(Struct):
             New [`CSRMatrix`][baclib.math.sparse.CSRMatrix] with updated diagonal entries.
         """
         return NativeSparse.csr_with_diagonal(self, np.ascontiguousarray(diag, dtype=np.float64))
-
-    def normalize_rows(self) -> CSRMatrix:
-        r"""Row-normalize `self` into a row-stochastic transition matrix $D^{-1} A$.
-
-        Divides each stored entry $A_{ij}$ by its row sum $\sum_k A_{ik}$ (leaving rows
-        with zero sum unchanged at 0.0). Runs in $O(M + \text{nnz})$ time.
-
-        Returns:
-            Row-normalized [`CSRMatrix`][baclib.math.sparse.CSRMatrix] with the same
-            sparsity pattern as `self`.
-        """
-        return NativeSparse.csr_normalize_rows(self)
 
     def scale(
         self,
@@ -587,41 +545,6 @@ class CSRMatrix(Struct):
             self, rn, cn, m_id, float(threshold), max(0, int(max_keep)), bool(drop_diagonal)
         )
 
-    def row_pair_overlaps(
-        self,
-        rows_a: Types.Int32Array | ArrayLike,
-        rows_b: Types.Int32Array | ArrayLike,
-        *,
-        weighted: bool = False,
-    ) -> Types.Float64Array:
-        r"""Compute sparse row intersections or inner products for explicit `(rows_a, rows_b)` pairs.
-
-        Performs parallel two-pointer merge scans over sorted
-        [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
-        rows without forming the full Gram matrix (for example, scoring candidate pairs
-        prefiltered by [MinHash](https://en.wikipedia.org/wiki/MinHash)). Returns either
-        the shared column count $|S_{r_a} \cap S_{r_b}|$ (`weighted=False`) or the dot
-        product $\sum_k A_{r_a, k} A_{r_b, k}$ (`weighted=True`) in
-        $O(\deg(r_a) + \deg(r_b))$ time per pair.
-
-        Args:
-            rows_a: First row indices.
-            rows_b: Second row indices (same length as `rows_a`).
-            weighted: When `True`, sum products of matching values; when `False`, count
-                shared column indices.
-
-        Returns:
-            Overlap scores aligned with `(rows_a, rows_b)`.
-
-        Raises:
-            ValueError: If `rows_a` and `rows_b` have different lengths.
-        """
-        ra = np.ascontiguousarray(rows_a, dtype=np.int32).ravel()
-        rb = np.ascontiguousarray(rows_b, dtype=np.int32).ravel()
-        if len(ra) != len(rb):
-            raise ValueError(f"rows_a ({len(ra)}) and rows_b ({len(rb)}) must have matching lengths.")
-        return NativeSparse.csr_row_pair_overlaps(self, ra, rb, bool(weighted))
-
     def prune(self, threshold: float = 0.0, max_keep: int = 0, drop_diagonal: bool = False) -> CSRMatrix:
         """Prune small entries, optional diagonal elements, and keep at most top-`max_keep` entries per row.
 
@@ -635,32 +558,6 @@ class CSRMatrix(Struct):
             Pruned [`CSRMatrix`][baclib.math.sparse.CSRMatrix] with sorted column indices.
         """
         return NativeSparse.csr_prune(self, float(threshold), int(max_keep), bool(drop_diagonal))
-
-    def coarsen(self, row_labels: Types.Int32Array, n_groups: int) -> CSRMatrix:
-        r"""Aggregate a square `(N, N)` matrix into a `(n_groups, n_groups)` quotient matrix $P^\top A P$.
-
-        Sums weights across all entries $(u, v)$ sharing super-node labels
-        $(\text{row\_labels}[u], \text{row\_labels}[v])$ in $O(N + G + \text{nnz})$ time,
-        where $G = \text{n\_groups}$.
-
-        Args:
-            row_labels: Group assignment array of length `n_rows` with values in $[0, G)$.
-            n_groups: Number of super-nodes $G$ in the coarsened square matrix.
-
-        Returns:
-            Coarsened `(n_groups, n_groups)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix].
-
-        Raises:
-            ValueError: If `self` is not square or `len(row_labels) != self.n_rows`.
-        """
-        if self.n_rows != self.n_cols:
-            raise ValueError(f"CSRMatrix.coarsen requires a square matrix, got shape {self.shape}.")
-        ng = max(0, int(n_groups))
-        if self.n_rows == 0 or ng == 0 or len(self.values) == 0:
-            return CSRMatrix.empty(ng, ng)
-        if len(row_labels) != self.n_rows:
-            raise ValueError(f"coarsen row_labels length ({len(row_labels)}) must match self.n_rows ({self.n_rows}).")
-        return NativeSparse.csr_coarsen_f64(self, ng, row_labels)
 
     def connected_components(self, min_weight: float = 0.0) -> tuple[Types.Int32Array, int]:
         r"""Compute weakly connected components of a square adjacency matrix in $O(N + \text{nnz})$ time.
@@ -717,15 +614,15 @@ class CSRMatrix(Struct):
         *,
         max_cost: float = float("inf"),
         max_hops: int | None = None,
-        unweighted: bool = False,
+        weighted: bool = True,
     ) -> tuple[Types.Float64Array, Types.Int32Array, Types.Int32Array]:
         r"""Compute single- or multi-source shortest paths on a square directed [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) matrix.
 
         Executes level-ordered [breadth-first search](https://en.wikipedia.org/wiki/Breadth-first_search)
-        (BFS) in $O(N + \text{nnz})$ time when `unweighted=True`, or binary-heap
+        (BFS) in $O(N + \text{nnz})$ time when `weighted=False`, or binary-heap
         [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm) in
         $O((N + \text{nnz}) \log N)$ time over non-negative edge weights $A_{uv} \ge 0$
-        when `unweighted=False`. Multi-source ties break deterministically by smallest
+        when `weighted=True`. Multi-source ties break deterministically by smallest
         source vertex index.
 
         Args:
@@ -733,8 +630,8 @@ class CSRMatrix(Struct):
             max_cost: Maximum cumulative path cost to explore.
             max_hops: Optional maximum edge-hop budget (`None` disables the hop limit;
                 0 retains only the source vertices).
-            unweighted: If `True`, treat every stored entry as unit cost and run
-                linear-time BFS.
+            weighted: If `True`, use stored non-negative edge weights via Dijkstra; if `False`,
+                treat every stored entry as unit cost and run linear-time BFS.
 
         Returns:
             Tuple `(distances, predecessors, roots)` of length-`n_rows` arrays:
@@ -744,7 +641,7 @@ class CSRMatrix(Struct):
 
         Raises:
             ValueError: If this matrix is not square, `max_hops < 0`, any source index is
-                out of bounds, or `unweighted=False` encounters negative or NaN weights.
+                out of bounds, or `weighted=True` encounters negative or NaN weights.
 
         Examples:
             ```python
@@ -772,38 +669,8 @@ class CSRMatrix(Struct):
             src_arr,
             float(max_cost),
             None if max_hops is None else int(max_hops),
-            bool(unweighted),
+            not bool(weighted),
         )
-
-    def max_weight_matching(self, *, max_cardinality: bool = False) -> tuple[Types.Int32Array, Types.Int32Array, float]:
-        r"""Solve exact 1-to-1 maximum-weight bipartite matching via [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm) with Johnson dual potentials.
-
-        Finds an injective pairing maximizing $\sum_{(r, c) \in M} A_{rc}$ for the
-        [Linear assignment problem](https://en.wikipedia.org/wiki/Assignment_problem)
-        (LAP) in $O(\min(M, N) \cdot (\text{nnz} + (M + N) \log(M + N)))$ time, used by
-        [`SparseFAQ`][baclib.graph.matching.SparseFAQ] and for 1-to-1 ortholog pairing.
-
-        Args:
-            max_cardinality: When `False`, match only positive-weight edges ($A_{rc} > 0$)
-                maximizing total weight; when `True`, maximize cardinality first across
-                all finite stored edges and total weight second.
-
-        Returns:
-            Tuple `(row_indices, col_indices, total_weight)` with matched index arrays
-            sorted ascending by `row_indices` and total objective weight.
-
-        Examples:
-            ```python
-            import numpy as np
-            from baclib.math.sparse import CSRMatrix
-
-            scores = CSRMatrix.from_dense([[10.0, 1.0], [2.0, 9.0]])
-            rows, cols, total = scores.max_weight_matching()
-            assert np.array_equal(rows, [0, 1]) and np.array_equal(cols, [0, 1])
-            assert np.isclose(total, 19.0)
-            ```
-        """
-        return NativeSparse.csr_max_weight_matching(self, bool(max_cardinality))
 
     @classmethod
     def bmat(cls, blocks: Sequence[Sequence[CSRMatrix | None]]) -> CSRMatrix:
@@ -1094,47 +961,6 @@ class MaxPlus(Semiring):
     ZERO: ClassVar[float] = -np.inf
     ONE: ClassVar[float] = 0.0
     _SEMIRING_ID: ClassVar[int] = 2
-
-    @classmethod
-    def dag_longest_path(
-        cls, dag: CSRMatrix, node_weights: Types.Float64Array | ArrayLike, source: int, sink: int
-    ) -> tuple[Types.Int32Array, float]:
-        r"""Compute the maximum-weight directed path from `source` to `sink` in a DAG.
-
-        Evaluates topological dynamic programming over vertex weights $w_v$ and edge
-        weights $A_{uv}$, maximizing $\sum_{v \in P} w_v + \sum_{(u, v) \in P} A_{uv}$
-        in $O(V + E)$ time (for example, ORF chaining, synteny block chaining, or
-        critical-path scoring in assembly DAGs).
-
-        Args:
-            dag: Square `(V, V)` [`CSRMatrix`][baclib.math.sparse.CSRMatrix] representing
-                a directed acyclic graph with edge weights in `values`.
-            node_weights: Vertex score vector of length `V`.
-            source: Starting vertex index in $[0, V)$.
-            sink: Terminal vertex index in $[0, V)$.
-
-        Returns:
-            Tuple `(path, best_score)` containing the vertex sequence from `source` to
-            `sink` (empty if unreachable) and the total path score (negative infinity if
-            unreachable or out of bounds).
-
-        Examples:
-            ```python
-            import numpy as np
-            from baclib.math.sparse import CSRMatrix, MaxPlus
-
-            dag = CSRMatrix.from_coo(4, 4, [0, 0, 1, 2], [1, 2, 3, 3], [2.0, 5.0, 3.0, 1.0])
-            path, score = MaxPlus.dag_longest_path(dag, [1.0, 4.0, 1.0, 2.0], source=0, sink=3)
-            assert np.array_equal(path, [0, 1, 3])
-            assert np.isclose(score, 12.0)
-            ```
-        """
-        return NativeSparse.maxplus_dag_longest_path(
-            dag,
-            np.ascontiguousarray(node_weights, dtype=np.float64),
-            int(source),
-            int(sink),
-        )
 
 
 @final

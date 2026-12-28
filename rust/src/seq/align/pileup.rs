@@ -7,8 +7,7 @@ use crate::soa::pool::{SendMutPtr, parallel_map_init};
 pub mod coverage;
 pub(crate) mod extract;
 
-pub use coverage::*;
-pub use extract::{BlAlnInputView, left_align_deletion, left_align_insertion};
+pub use extract::BlAlnInputView;
 
 use coverage::add_pair_diff_spans;
 use extract::{AlnTargetBuckets, BaseObs, TemplateExtractScratch};

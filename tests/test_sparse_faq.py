@@ -7,7 +7,7 @@ import pytest
 
 from baclib.graph.clustering import LeidenClusterer
 from baclib.graph.matching import GraphMatching, GraphMatchings, SparseFAQ
-from baclib.graph.models import Graphs
+from baclib.graph.models import Edge, Graphs
 from baclib.interval import Intervals
 from baclib.io.store import BatchStore
 from baclib.math.sparse import CSRMatrix
@@ -39,7 +39,7 @@ class TestSparseFAQGraphs:
         g_q = _chain_graph([1, 2, 10, 3, 4, 10, 5])
         g_t = _chain_graph([4, 10, 5, 91, 92, 93, 94, 95, 1, 2, 10, 3, 99])
 
-        res = SparseFAQ(node_weight=1.0, edge_weight=2.0, min_gain=0.5).match_pairs(g_q, g_t)
+        res = SparseFAQ(node_weight=1.0, edge_weight=2.0, min_gain=0.5)(g_q, g_t)
         assert len(res) == 1
         m = res[0]
         assert isinstance(m, GraphMatching) and len(m) == 7
@@ -48,7 +48,7 @@ class TestSparseFAQGraphs:
         assert np.isclose(m.edge_score, 10.0) and np.isclose(m.node_score, 7.0) and np.isclose(m.score, 17.0)
 
         # Unconnected noise label 50 (node_weight=0.4 <= min_gain=0.5) is dropped
-        m_noise = SparseFAQ(node_weight=0.4, edge_weight=1.0, min_gain=0.5).match_pairs(
+        m_noise = SparseFAQ(node_weight=0.4, edge_weight=1.0, min_gain=0.5)(
             _chain_graph([1, 2, 3, 50]), _chain_graph([1, 2, 3, 77, 50])
         )[0]
         assert dict(zip(m_noise.query_nodes.tolist(), m_noise.target_nodes.tolist(), strict=True)) == {0: 0, 1: 1, 2: 2}
@@ -65,7 +65,7 @@ class TestSparseFAQGraphs:
         sub = Genomes.concat([g0, ga, gb])[1:]
         cand = CSRMatrix.from_coo(2, 2, [0], [1], [1.0])
 
-        res = SparseFAQ(node_weight=1.0, edge_weight=2.0).match_pairs(sub, candidates=cand)
+        res = SparseFAQ(node_weight=1.0, edge_weight=2.0)(sub, candidates=cand)
         m = res[0]
         assert len(res) == 1 and np.isclose(m.edge_score, 10.0)
         assert dict(zip(m.query_nodes.tolist(), m.target_nodes.tolist(), strict=True)) == {
@@ -97,13 +97,13 @@ class TestSparseFAQGraphs:
             ],
             dtype=np.uint32,
         )
-        res_ext = SparseFAQ(node_weight=1.0, edge_weight=2.0).match_pairs(sub, candidates=cand, query_labels=ext_labels)
+        res_ext = SparseFAQ(node_weight=1.0, edge_weight=2.0)(sub, candidates=cand, query_labels=ext_labels)
         assert np.isclose(res_ext.scores[0], res.scores[0])
         assert np.array_equal(res_ext[0].query_nodes, m.query_nodes) and np.array_equal(
             res_ext[0].target_nodes, m.target_nodes
         )
 
-    def test_match_pairs_continuous_similarity_and_global_seeds(self, sliced_chains: tuple[Graphs, CSRMatrix]) -> None:
+    def test_continuous_similarity_and_global_seeds(self, sliced_chains: tuple[Graphs, CSRMatrix]) -> None:
         sub, cand = sliced_chains
         assert int(sub.node_offsets[0]) == 2 and sub.total_nodes == 8
 
@@ -115,7 +115,7 @@ class TestSparseFAQGraphs:
             np.full(16, 0.5),
         )
         q_w = np.array([2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0], dtype=np.float64)
-        res = SparseFAQ(node_weight=1.0, edge_weight=2.0, max_iter=30).match_pairs(
+        res = SparseFAQ(node_weight=1.0, edge_weight=2.0, max_iter=30)(
             sub, candidates=cand, similarity=sim, seeds=([0], [7]), query_node_weights=q_w
         )
         m = res[0]
@@ -123,9 +123,7 @@ class TestSparseFAQGraphs:
         assert dict(zip(m.query_nodes.tolist(), m.target_nodes.tolist(), strict=True)) == {0: 3, 1: 2, 2: 1, 3: 0}
         assert np.isclose(m.node_score, 3.5) and np.isclose(m.edge_score, 6.0)
 
-    def test_match_pairs_label_similarity_zero_based_and_node_weights(
-        self, sliced_chains: tuple[Graphs, CSRMatrix]
-    ) -> None:
+    def test_label_similarity_zero_based_and_node_weights(self, sliced_chains: tuple[Graphs, CSRMatrix]) -> None:
         sub, cand = sliced_chains
         labels = np.array([0, 1, 2, 3, 3, 2, 4, 0], dtype=np.uint32)
         h_mat = CSRMatrix.from_coo(
@@ -157,52 +155,19 @@ class TestSparseFAQGraphs:
             faq0(sub, candidates=cand, query_labels=labels, query_node_weights=np.full(8, -1.0))
 
 
-class TestSparseFAQCtrAndPersistence:
-    def test_multi_channel_csr_and_pinned_seeds(self) -> None:
-        perm = np.array([2, 4, 0, 3, 1], dtype=np.int32)
-        p_mat = CSRMatrix.from_coo(5, 5, np.arange(5), perm, np.ones(5))
-        a0 = CSRMatrix.from_coo(5, 5, [0, 1, 2, 3, 4], [1, 2, 3, 4, 0], np.ones(5))
-        a1 = CSRMatrix.from_coo(5, 5, [0, 2], [2, 4], [2.0, 1.5])
-        b0, b1 = p_mat.T @ a0 @ p_mat, p_mat.T @ a1 @ p_mat
-
-        sim_cols = np.column_stack([perm, (perm + [1, 2, 1, 1, 2]) % 5]).ravel().astype(np.int32)
-        sim = CSRMatrix.from_coo(5, 5, np.repeat(np.arange(5, dtype=np.int32), 2), sim_cols, np.full(10, 0.2))
-
-        faq = SparseFAQ(node_weight=1.0, edge_weight=1.0, max_iter=30)
-        res = faq.match_csr([a0, a1], [b0, b1], sim, channel_weights=[1.0, 2.0], seeds=([0], [int(perm[0])]))
-        m = res[0]
-        assert isinstance(res, GraphMatchings) and len(res) == 1
-        assert np.array_equal(m.query_nodes, np.arange(5, dtype=np.int32)) and np.array_equal(m.target_nodes, perm)
-        assert np.isclose(m.edge_score, 17.5) and np.isclose(m.node_score, 1.0) and np.isclose(m.score, 18.5)
-
-        res_so = faq.match_csr(
-            [a0, a1], [b0, b1], sim, channel_weights=[1.0, 2.0], seeds=([0], [int(perm[0])]), score_only=True
-        )
-        assert (
-            isinstance(res_so, GraphMatchings)
-            and len(res_so) == 1
-            and np.isclose(res_so.scores[0], m.score)
-            and len(res_so[0]) == 0
-        )
-        assert len(faq.match_csr(CSRMatrix.empty(0, 0), CSRMatrix.empty(0, 0))) == 0
-
-    def test_unconstrained_dense_fallback(self) -> None:
-        perm = np.array([3, 1, 4, 0, 2], dtype=np.int32)
-        p_mat = CSRMatrix.from_coo(5, 5, np.arange(5), perm, np.ones(5))
-        a = CSRMatrix.from_coo(5, 5, [0, 1, 2, 3, 0, 1], [1, 2, 3, 4, 2, 4], [1.0, 1.0, 1.0, 1.0, 2.0, 1.5])
-        res = SparseFAQ(max_iter=40, max_cardinality=True).match_csr(
-            a, p_mat.T @ a @ p_mat, similarity=None, seeds=([0], [int(perm[0])])
-        )
-        m = res[0]
-        assert isinstance(res, GraphMatchings) and len(res) == 1
-        assert np.array_equal(m.query_nodes, np.arange(5, dtype=np.int32)) and np.array_equal(m.target_nodes, perm)
-        assert np.isclose(m.edge_score, 10.25)
-
+class TestSparseFAQOptionsAndPersistence:
+    def test_unconstrained_dense_fallback_weighted_and_empty(self) -> None:
         g1 = Graphs.from_coo(4, [0, 1, 2, 0], [1, 2, 3, 2], directed=False, expand_undirected=True)
         g2 = Graphs.from_coo(4, [3, 2, 1, 3], [2, 1, 0, 1], directed=False, expand_undirected=True)
-        assert np.isclose(
-            SparseFAQ(max_iter=30, max_cardinality=True).match_pairs(g1, g2, node_mask=0).edge_scores[0], 4.0
-        )
+        assert np.isclose(SparseFAQ(max_iter=30, max_cardinality=True)(g1, g2, node_mask=0).edge_scores[0], 4.0)
+
+        w_et = Edge.WEIGHT.pack_array(np.array([5, 5], dtype=np.uint32))
+        gw1 = Graphs.from_coo(3, [0, 1], [1, 2], w_et, node_types=[1, 2, 3], directed=False, expand_undirected=True)
+        gw2 = Graphs.from_coo(3, [0, 1], [1, 2], w_et, node_types=[1, 2, 3], directed=False, expand_undirected=True)
+        res_w = SparseFAQ(weighted=True)(gw1, gw2)
+        res_u = SparseFAQ(weighted=False)(gw1, gw2)
+        assert np.isclose(res_u.edge_scores[0], 2.0) and res_w.edge_scores[0] > res_u.edge_scores[0]
+        assert len(SparseFAQ()(Graphs.empty())) == 0
 
     def test_end_to_end_pipeline_to_csr_leiden_bacz_and_arrow(self, tmp_path: Path) -> None:
         batch = Graphs.concat(
@@ -221,7 +186,7 @@ class TestSparseFAQCtrAndPersistence:
         ).cluster_ids
         assert cids[0] == cids[1] and cids[2] == cids[3] and cids[0] != cids[2]
 
-        so = SparseFAQ(node_weight=1.0, edge_weight=2.0).match_pairs(batch, score_only=True)
+        so = SparseFAQ(node_weight=1.0, edge_weight=2.0)(batch, score_only=True)
         np.testing.assert_allclose(so.scores, matchings.scores)
         assert len(so.query_nodes) == 0 and GraphMatchings.from_arrow(matchings) == matchings
 

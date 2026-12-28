@@ -2,7 +2,7 @@
 
 use crate::hash::index::{srol, srol1};
 use crate::seq::kmers::{BlSeedsResult, HASHER_SEQ, mix_int};
-use crate::soa::buf::{BlBuf, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlRaggedView, slice_or_empty};
 use crate::soa::pool::{num_threads, parallel_map_init};
 
 #[derive(Copy, Clone)]
@@ -174,13 +174,10 @@ fn dfs_enumerate_window(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_profile_extract_seeds(
-    n_profiles: usize,
-    log_odds_ptr: *const f32,
-    total_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
+    log_odds: BlRaggedView,
     n_syms: usize,
     score_scale: f64,
     k: usize,
@@ -198,13 +195,15 @@ pub unsafe extern "C" fn bl_profile_extract_seeds(
     if out.is_null() {
         return;
     }
+    let n_profiles = log_odds.n_records;
+    let total_len = log_odds.data_len;
     if n_profiles == 0
         || k == 0
         || n_syms == 0
         || max_kmer_per_pos == 0
-        || log_odds_ptr.is_null()
-        || offsets_ptr.is_null()
-        || lengths_ptr.is_null()
+        || log_odds.data.is_null()
+        || log_odds.offsets.is_null()
+        || log_odds.lengths.is_null()
     {
         unsafe {
             *out = BlSeedsResult {
@@ -220,11 +219,22 @@ pub unsafe extern "C" fn bl_profile_extract_seeds(
         return;
     }
     let Some(total_lo_elems) = total_len.checked_mul(n_syms) else {
+        unsafe {
+            *out = BlSeedsResult {
+                n_seqs: n_profiles,
+                total_seeds: 0,
+                hashes: BlBuf::empty::<u64>(),
+                positions: BlBuf::empty::<u32>(),
+                strands: BlBuf::empty::<i8>(),
+                offsets: BlBuf::from_vec(vec![0i32; n_profiles]),
+                lengths: BlBuf::from_vec(vec![0i32; n_profiles]),
+            };
+        }
         return;
     };
-    let log_odds = unsafe { slice_or_empty(log_odds_ptr, total_lo_elems) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n_profiles) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n_profiles) };
+    let offsets = unsafe { log_odds.offsets_slice() };
+    let lengths = unsafe { log_odds.lengths_slice() };
+    let log_odds = unsafe { slice_or_empty(log_odds.data as *const f32, total_lo_elems) };
     let comp_sym_idx =
         unsafe { slice_or_empty(comp_sym_idx_ptr, if canonical != 0 { n_syms } else { 0 }) };
     let sym_seeds = unsafe {

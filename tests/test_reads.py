@@ -45,6 +45,7 @@ def test_reads_metadata_rc_select_templates_and_bacz_store(tmp_path: Path) -> No
     assert not single.is_paired and single.run_name == b"ont_r10"
     r1 = _reads([b"f0/1", b"f1/1", b"f2/1"], [b"ATGCGCTA", b"GCTAGCTA", b"TTTTCCCC"], [b"ABCDEFGH", i8, i8])
     r2 = _reads([b"f0/2", b"f1/2", b"f2/2"], [b"TAGCGCAT", b"TAGCTAGC", b"GGGGAAAA"], [i8, b"########", i8])
+    assert float(r2.mean_quals()[0]) == 40.0 and float(r2.expected_errors()[1]) > float(r2.expected_errors()[0])
     pe = Reads.from_paired(r1, r2, orientation=PairOrientation.FR, chemistry=ill, run_name=b"lane1")
     assert len(pe) == 6 and pe.n_pairs == 3 and pe.n_templates == 3 and pe[0].is_paired and not pe[0].info.is_long
     assert pe[0].info.mate is ReadMate.R1 and pe[1].info.mate is ReadMate.R2
@@ -128,7 +129,7 @@ def test_interleaved_auto_writer_and_bioio_reads(tmp_path: Path) -> None:
         with FastqReader.from_file(p) as rdr:
             chunks = list(rdr.iter_batches(batch_size=2))
         assert [len(c) for c in chunks] == [2, 2] and Reads.concat(chunks).n_pairs == 2
-        assert BioIO.read_reads(p).n_pairs == 2
+        assert BioIO.read(p, Reads).n_pairs == 2
 
     with PeekableReader(BytesIO(sra)) as pr:
         streamed = Reads.concat(BioIO.iter_batches(pr, Reads, batch_size=2))
@@ -161,7 +162,7 @@ def test_interleaved_auto_writer_and_bioio_reads(tmp_path: Path) -> None:
     sd11 = ks.MinimizerSeeder(alphabet=_DNA, hasher=NtHash2, k=11, w=1, canonical=True)
     bf = BloomFilter.from_hashes(sd11(Seqs.from_parts([b"t"], [s1])).hashes, fpr=1e-3)
     ill = ReadChemistry.ILLUMINA
-    paired = BioIO.read_reads(p1, p2, chemistry=ill, run_name=b"lane1", bloom=bf, k=11, pair_mode="any")
+    paired = BioIO.read(p1, Reads, r2=p2, chemistry=ill, run_name=b"lane1", bloom=bf, k=11, pair_mode="any")
     assert len(paired) == 2 and paired.n_pairs == 1 and paired.run_names.tolist() == [b"lane1"]
     assert int(paired.chemistries[0]) == int(ill) and paired[0].seq.tobytes() == s1
     assert len(BioIO.read(p1, Reads, bloom=bf, k=11)) == 1 and BioIO.read(p1, r2=p2).n_pairs == 2
@@ -172,15 +173,15 @@ def test_interleaved_auto_writer_and_bioio_reads(tmp_path: Path) -> None:
         assert isinstance(rdr_pe, FastqReader) and rdr_pe.is_paired is True and rdr_pe.load().n_pairs == 2
 
     bacz_reads, fa_bytes = BioIO.to_bytes(paired, fmt="bacz"), b">c1\nATGTCACTTTCG\n"
-    promoted = BioIO.read_reads(fa_bytes, default_qual=30, chemistry=ReadChemistry.ONT)
-    assert BioIO.read_reads(bacz_reads) == paired and len(promoted) == 1 and int(promoted[0].qual[0]) == 30
+    promoted = BioIO.read(fa_bytes, Reads, default_qual=30, chemistry=ReadChemistry.ONT)
+    assert BioIO.read(bacz_reads, Reads) == paired and len(promoted) == 1 and int(promoted[0].qual[0]) == 30
     assert bool(promoted.is_long_mask[0])
     bad_p = (_fq((b"p0/1", s1, q)), _fq((b"w/2", s2, q)))
     for err, pat, fn in (
         (ValueError, "interleaved", lambda: FastqReader.from_bytes(sra, interleaved=cast(Any, "bad"))),
         (ValueError, "mate mismatch", lambda: FastqReader.from_paired(*bad_p).load()),
-        (TypeError, "FASTQ-only", lambda: BioIO.read_reads(fa_bytes, bloom=bf)),
-        (TypeError, "FASTQ-only", lambda: BioIO.read_reads(bacz_reads, bloom=bf)),
+        (TypeError, "FASTQ-only", lambda: BioIO.read(fa_bytes, Reads, bloom=bf)),
+        (TypeError, "FASTQ-only", lambda: BioIO.read(bacz_reads, Reads, bloom=bf)),
         (TypeError, "FASTQ-only", lambda: list(BioIO.iter_batches(fa_bytes, Reads, bloom=bf))),
         (ValueError, "BioFormat.FASTQ", lambda: list(BioIO.iter_batches(p1, Reads, r2=p2, fmt="fasta"))),
         (ValueError, "expected Reads or Seqs", lambda: list(BioIO.iter_batches(p1, Features, r2=p2))),

@@ -403,6 +403,123 @@ impl BlCsrView {
     }
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BlGraphsView {
+    pub node_offsets: *const u32,
+    pub n_graphs: usize,
+    pub node_types: *const u32,
+    pub total_nodes: usize,
+    pub edge_indptr: *const u32,
+    pub edge_targets: *const u32,
+    pub edge_types: *const u32,
+    pub total_edges: usize,
+}
+
+unsafe impl Sync for BlGraphsView {}
+unsafe impl Send for BlGraphsView {}
+
+impl BlGraphsView {
+    #[inline]
+    pub unsafe fn node_offsets_slice<'a>(&self) -> &'a [u32] {
+        if self.node_offsets.is_null() {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.node_offsets, self.n_graphs + 1) }
+        }
+    }
+
+    #[inline]
+    pub unsafe fn node_types_slice<'a>(&self) -> &'a [u32] {
+        unsafe { slice_or_empty(self.node_types, self.total_nodes) }
+    }
+
+    #[inline]
+    pub unsafe fn edge_indptr_slice<'a>(&self) -> &'a [u32] {
+        if self.edge_indptr.is_null() {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.edge_indptr, self.total_nodes + 1) }
+        }
+    }
+
+    #[inline]
+    pub unsafe fn edge_targets_slice<'a>(&self) -> &'a [u32] {
+        unsafe { slice_or_empty(self.edge_targets, self.total_edges) }
+    }
+
+    #[inline]
+    pub unsafe fn edge_types_slice<'a>(&self) -> &'a [u32] {
+        unsafe { slice_or_empty(self.edge_types, self.total_edges) }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct BlGraphsResult {
+    pub node_offsets: BlBuf,
+    pub node_types: BlBuf,
+    pub edge_indptr: BlBuf,
+    pub edge_targets: BlBuf,
+    pub edge_types: BlBuf,
+}
+
+impl BlGraphsResult {
+    #[inline]
+    pub fn empty() -> Self {
+        Self::from_vecs(vec![0u32], Vec::new(), vec![0u32], Vec::new(), Vec::new())
+    }
+
+    #[inline]
+    pub fn from_vecs(
+        node_offsets: Vec<u32>,
+        node_types: Vec<u32>,
+        edge_indptr: Vec<u32>,
+        edge_targets: Vec<u32>,
+        edge_types: Vec<u32>,
+    ) -> Self {
+        Self {
+            node_offsets: BlBuf::from_vec(node_offsets),
+            node_types: BlBuf::from_vec(node_types),
+            edge_indptr: BlBuf::from_vec(edge_indptr),
+            edge_targets: BlBuf::from_vec(edge_targets),
+            edge_types: BlBuf::from_vec(edge_types),
+        }
+    }
+}
+
+/// Counting-sort `n_items` into `n_buckets` CSR buckets (`indptr` length `n_buckets + 1`, `order` length `<= n_items`).
+#[inline]
+pub fn csr_bucket_order<F: Fn(usize) -> Option<usize>>(
+    n_items: usize,
+    n_buckets: usize,
+    bucket_of: F,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut deg = vec![0usize; n_buckets];
+    for i in 0..n_items {
+        if let Some(b) = bucket_of(i)
+            && b < n_buckets
+        {
+            deg[b] += 1;
+        }
+    }
+    let mut indptr = vec![0usize; n_buckets + 1];
+    for b in 0..n_buckets {
+        indptr[b + 1] = indptr[b] + deg[b];
+    }
+    let mut heads = indptr[..n_buckets].to_vec();
+    let mut order = vec![0usize; indptr[n_buckets]];
+    for i in 0..n_items {
+        if let Some(b) = bucket_of(i)
+            && b < n_buckets
+        {
+            order[heads[b]] = i;
+            heads[b] += 1;
+        }
+    }
+    (indptr, order)
+}
+
 #[inline]
 pub unsafe fn slice_or_empty<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     if len == 0 || ptr.is_null() {

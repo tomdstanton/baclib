@@ -1,7 +1,7 @@
 r"""Typed zero-copy Rust `SIMD` wrappers (`NativeAlign`) for anchors, CIGARs, pairwise/profile alignment, and motifs."""
 
 import ctypes
-from typing import Any, ClassVar, Never, final
+from typing import Any, final
 
 import numpy as np
 
@@ -13,6 +13,7 @@ from baclib._native.loader import (
     BlRaggedView,
     BlSeqsView,
     Native,
+    _NativeNamespace,
 )
 from baclib._native.seq import BlSeedsResult
 from baclib.types import Types
@@ -77,13 +78,8 @@ class BlMotifScanResult(ctypes.Structure):
 
 
 @final
-class NativeAlign:
+class NativeAlign(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` alignment, CIGAR, profile, and motif entry points."""
-
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeAlign is a static namespace class and cannot be instantiated.")
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
@@ -92,7 +88,7 @@ class NativeAlign:
         p_buf, p_cig = ctypes.POINTER(BlBuf), ctypes.POINTER(BlCigarsResult)
         p_prof, p_seeds = ctypes.POINTER(BlProfilesResult), ctypes.POINTER(BlSeedsResult)
         p_aln, p_mot = ctypes.POINTER(BlAlignmentsResult), ctypes.POINTER(BlMotifScanResult)
-        prof_head = [sz, vp, vp, sz, vp, sz, sz, vp, vp, BlSeqsView, sz, vp, vp, f64, i8, sz, u8, u8]
+        prof_head = [BlRaggedView, vp, sz, vp, sz, BlSeqsView, sz, vp, vp, f64, i8, sz, u8, u8]
         prof_args = [*prof_head, *[vp] * 4, *[i32] * 6, u8, u8, i8, p_aln]
         s_head = [sz, vp, vp, sz, vp, vp, sz, *[vp] * 3, sz, *[vp] * 3, sz]
         s_tail = [i32, u16, i32, i32, f64, u8, sz, i32, u8, BlSeqsView, BlSeqsView, vp, vp, i8, u8, u8]
@@ -100,38 +96,10 @@ class NativeAlign:
         return (
             ("bl_cigar_parse_spans", [vp, sz, vp, vp, sz, p_cig], u8),
             ("bl_cigar_format_bytes", [BlRaggedView, p_buf, p_buf, p_buf], None),
-            ("bl_cigar_span_lengths", [BlRaggedView, *[vp] * 4], None),
-            ("bl_cigar_op_stats", [BlRaggedView, vp, vp], None),
+            ("bl_cigar_span_lengths", [BlRaggedView, vp, vp, vp], None),
+            ("bl_cigar_op_stats", [BlRaggedView, vp], None),
             ("bl_cigar_reverse", [BlRaggedView, u8, p_buf, p_buf], None),
-            ("bl_cigar_normalize", [BlRaggedView, u8, u8, p_cig], None),
-            (
-                "bl_cigar_left_normalize",
-                [BlSeqsView, BlSeqsView, BlRaggedView, vp, vp, BlIntervalsView, BlIntervalsView, vp, p_cig],
-                None,
-            ),
             ("bl_score_diagonals", [BlSeqsView, BlSeqsView, vp, vp, vp, sz, i32, sz, vp, vp, vp], None),
-            (
-                "bl_score_cigars",
-                [
-                    BlSeqsView,
-                    BlSeqsView,
-                    BlRaggedView,
-                    vp,
-                    vp,
-                    BlIntervalsView,
-                    BlIntervalsView,
-                    vp,
-                    vp,
-                    *[i32] * 4,
-                    *[vp] * 4,
-                ],
-                None,
-            ),
-            (
-                "bl_refine_cigars",
-                [BlSeqsView, BlSeqsView, BlRaggedView, vp, vp, BlIntervalsView, BlIntervalsView, vp, vp, p_cig],
-                None,
-            ),
             ("bl_search_seeds", search_args, None),
             (
                 "bl_chain_anchors",
@@ -154,24 +122,34 @@ class NativeAlign:
             ("bl_profile_from_msas", [BlSeqsView, sz, vp, sz, *[vp] * 3, f64, i32, f64, f64, u8, u8, p_prof], None),
             (
                 "bl_profile_from_alignments",
-                [BlSeqsView, BlSeqsView, sz, *[vp] * 8, sz, vp, vp, sz, *[vp] * 4, f64, i32, f64, u8, p_prof],
+                [
+                    BlSeqsView,
+                    BlSeqsView,
+                    vp,
+                    vp,
+                    BlIntervalsView,
+                    BlIntervalsView,
+                    BlRaggedView,
+                    sz,
+                    *[vp] * 4,
+                    f64,
+                    i32,
+                    f64,
+                    u8,
+                    p_prof,
+                ],
                 None,
             ),
             (
                 "bl_profile_extract_seeds",
-                [sz, vp, sz, vp, vp, sz, f64, sz, f64, sz, *[u8] * 3, *[vp] * 3, u8, p_seeds],
+                [BlRaggedView, sz, f64, sz, f64, sz, *[u8] * 3, *[vp] * 3, u8, p_seeds],
                 None,
             ),
             ("bl_profile_align_batched", prof_args, None),
-            ("bl_motifs_score_thresholds", [vp, sz, vp, vp, sz, sz, vp, vp, vp], None),
-            ("bl_motifs_pvalues", [vp, sz, vp, vp, sz, sz, vp, vp, vp, sz, vp], None),
-            ("bl_motif_scan", [BlSeqsView, vp, vp, sz, vp, vp, sz, vp, sz, *[vp] * 3, u8, p_mot], None),
+            ("bl_motifs_score_thresholds", [BlRaggedView, sz, vp, vp, vp], None),
+            ("bl_motifs_pvalues", [BlRaggedView, sz, vp, vp, vp, sz, vp], None),
+            ("bl_motif_scan", [BlSeqsView, BlRaggedView, vp, vp, sz, *[vp] * 3, u8, p_mot], None),
         )
-
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     # 1. Scoring, Seed Search, Chaining, & Batched Alignment -----------------------------------------------------------
     @classmethod
@@ -196,79 +174,6 @@ class NativeAlign:
             Native.seqs_view(queries), Native.seqs_view(targets), *args, p(out_sc), p(out_off)
         )
         return out_sc, out_off
-
-    @classmethod
-    def score_cigars(
-        cls,
-        queries: Any,
-        targets: Any,
-        cigars: Any,
-        q_idx: Types.UInt32Array,
-        t_idx: Types.UInt32Array,
-        q_intervals: Any,
-        t_intervals: Any,
-        lut: Types.Int8Array[int, int],
-        comp_lut: Types.UInt8Array,
-        gap_open: int,
-        gap_extend: int,
-        gap_open2: int,
-        gap_extend2: int,
-    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
-        n = len(cigars)
-        if n == 0:
-            return Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32
-        out_sc, out_m = np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int32)
-        out_mm, out_g = np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int32)
-        p = Native.ptr
-        cls._lib().bl_score_cigars(
-            Native.seqs_view(queries),
-            Native.seqs_view(targets),
-            Native.ragged_view(cigars),
-            p(q_idx),
-            p(t_idx),
-            Native.intervals_view(q_intervals),
-            Native.intervals_view(t_intervals),
-            p(lut),
-            p(comp_lut),
-            int(gap_open),
-            int(gap_extend),
-            int(gap_open2),
-            int(gap_extend2),
-            p(out_sc),
-            p(out_m),
-            p(out_mm),
-            p(out_g),
-        )
-        return out_sc, out_m, out_mm, out_g
-
-    @classmethod
-    def refine_cigars(
-        cls,
-        queries: Any,
-        targets: Any,
-        cigars: Any,
-        q_idx: Types.UInt32Array,
-        t_idx: Types.UInt32Array,
-        q_intervals: Any,
-        t_intervals: Any,
-        lut: Types.Int8Array[int, int],
-        comp_lut: Types.UInt8Array,
-    ) -> Any:
-        res = BlCigarsResult()
-        p = Native.ptr
-        cls._lib().bl_refine_cigars(
-            Native.seqs_view(queries),
-            Native.seqs_view(targets),
-            Native.ragged_view(cigars),
-            p(q_idx),
-            p(t_idx),
-            Native.intervals_view(q_intervals),
-            Native.intervals_view(t_intervals),
-            p(lut),
-            p(comp_lut),
-            ctypes.byref(res),
-        )
-        return Native.take_struct(res, type(cigars))
 
     @classmethod
     def search_seeds(
@@ -548,28 +453,22 @@ class NativeAlign:
         return t(b_buf, np.uint8), t(o_buf, np.int32), t(l_buf, np.int32)
 
     @classmethod
-    def cigar_span_lengths(
-        cls, cigars: Any
-    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
+    def cigar_span_lengths(cls, cigars: Any) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array]:
         n = len(cigars)
         if n == 0:
-            return Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32
+            return Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32
         ql, tl, al = np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int32)
-        ov = np.full(n, -1, dtype=np.int32)
-        cls._lib().bl_cigar_span_lengths(
-            Native.ragged_view(cigars), Native.ptr(ql), Native.ptr(tl), Native.ptr(al), Native.ptr(ov)
-        )
-        return ql, tl, al, ov
+        cls._lib().bl_cigar_span_lengths(Native.ragged_view(cigars), Native.ptr(ql), Native.ptr(tl), Native.ptr(al))
+        return ql, tl, al
 
     @classmethod
-    def cigar_op_stats(cls, cigars: Any) -> tuple[Types.Int32Array[int, int], Types.Int32Array]:
+    def cigar_op_stats(cls, cigars: Any) -> Types.Int32Array[int, int]:
         n = len(cigars)
         counts = np.zeros((n, 9), dtype=np.int32)
         if n == 0:
-            return counts, Types.EMPTY_I32
-        gap_opens = np.zeros(n, dtype=np.int32)
-        cls._lib().bl_cigar_op_stats(Native.ragged_view(cigars), Native.ptr(counts), Native.ptr(gap_opens))
-        return counts, gap_opens
+            return counts
+        cls._lib().bl_cigar_op_stats(Native.ragged_view(cigars), Native.ptr(counts))
+        return counts
 
     @classmethod
     def cigar_reverse(cls, cigars: Any, swap_indels: bool) -> Any:
@@ -582,40 +481,6 @@ class NativeAlign:
             offsets=Native.take_array(o_offs, np.int32),
             lengths=cigars.lengths,
         )
-
-    @classmethod
-    def cigar_normalize(cls, cigars: Any, collapse_eqx: bool, strip_clip: bool) -> Any:
-        res = BlCigarsResult()
-        cls._lib().bl_cigar_normalize(
-            Native.ragged_view(cigars), int(bool(collapse_eqx)), int(bool(strip_clip)), ctypes.byref(res)
-        )
-        return Native.take_struct(res, type(cigars))
-
-    @classmethod
-    def cigar_left_normalize(
-        cls,
-        queries: Any,
-        targets: Any,
-        cigars: Any,
-        q_idx: Types.UInt32Array,
-        t_idx: Types.UInt32Array,
-        q_intervals: Any,
-        t_intervals: Any,
-        comp_lut: Types.UInt8Array,
-    ) -> Any:
-        res = BlCigarsResult()
-        cls._lib().bl_cigar_left_normalize(
-            Native.seqs_view(queries),
-            Native.seqs_view(targets),
-            Native.ragged_view(cigars),
-            Native.ptr(q_idx),
-            Native.ptr(t_idx),
-            Native.intervals_view(q_intervals),
-            Native.intervals_view(t_intervals),
-            Native.ptr(comp_lut),
-            ctypes.byref(res),
-        )
-        return Native.take_struct(res, type(cigars))
 
     # 3. Sequence Profiles, Neighborhood Seeding & Profile Alignment ---------------------------------------------------
     @staticmethod
@@ -700,13 +565,24 @@ class NativeAlign:
         c_ptr = Native.ptr(alph.complement_lut) if alph.supports_canonical else 0
         res = BlProfilesResult()
         p = Native.ptr
-        qi, ti, cig = alns.query_intervals, alns.target_intervals, alns.cigars
-        a1 = (len(alns), p(alns.query_indices), p(alns.target_indices), p(qi.starts), p(qi.ends))
-        a2 = (p(qi.strands), p(ti.starts), p(ti.ends), p(cig.ops), len(cig.ops), p(cig.offsets))
-        c1 = (p(cig.lengths), len(alph), p(alph.kmer_lut), c_ptr, p(bg), p(cond))
-        cfg = (float(matrix.lambda_), int(base_gap_open), float(pseudocount_beta), int(bool(comp_bias)))
         cls._lib().bl_profile_from_alignments(
-            Native.seqs_view(queries), Native.seqs_view(targets), *a1, *a2, *c1, *cfg, ctypes.byref(res)
+            Native.seqs_view(queries),
+            Native.seqs_view(targets),
+            p(alns.query_indices),
+            p(alns.target_indices),
+            Native.intervals_view(alns.query_intervals),
+            Native.intervals_view(alns.target_intervals),
+            Native.ragged_view(alns.cigars),
+            len(alph),
+            p(alph.kmer_lut),
+            c_ptr,
+            p(bg),
+            p(cond),
+            float(matrix.lambda_),
+            int(base_gap_open),
+            float(pseudocount_beta),
+            int(bool(comp_bias)),
+            ctypes.byref(res),
         )
         return cls._unpack_profiles(res)
 
@@ -733,17 +609,14 @@ class NativeAlign:
         tot_len, n_syms = log_odds.shape
         res = BlSeedsResult()
         p = Native.ptr
-        in_a = (
-            len(offsets),
-            p(log_odds),
-            tot_len,
-            p(offsets),
-            p(lengths),
-            n_syms,
-            float(score_scale),
-            int(k),
-            float(min_score),
+        lo_view = BlRaggedView(
+            data=p(log_odds),
+            data_len=tot_len,
+            offsets=p(offsets),
+            lengths=p(lengths),
+            n_records=len(offsets),
         )
+        in_a = (lo_view, n_syms, float(score_scale), int(k), float(min_score))
         in_b = (int(max_kmer_per_pos), int(hasher_kind), int(bool(canonical)), int(bits_per_char))
         in_c = (
             0 if comp_sym_idx is None else p(comp_sym_idx),
@@ -784,15 +657,11 @@ class NativeAlign:
         gi_p = 0 if q_gi is None or len(q_gi) == 0 else p(q_gi)
         c_p = 0 if comp_lut is None or len(comp_lut) == 0 else p(comp_lut)
         p_head = (
-            len(queries.offsets),
-            p(queries.log_odds),
+            Native.ragged_view(queries, queries.log_odds),
             gd_p,
             0 if q_gd is None else len(q_gd),
             gi_p,
             0 if q_gi is None else len(q_gi),
-            len(queries.log_odds),
-            p(queries.offsets),
-            p(queries.lengths),
         )
         p_mid = (Native.seqs_view(targets), len(queries.symbols), p(queries.symbols), c_p, float(score_scale))
         p_idx = (
@@ -822,11 +691,7 @@ class NativeAlign:
         pv_c = np.ascontiguousarray(pvalues, dtype=np.float32).ravel()
         p = Native.ptr
         cls._lib().bl_motifs_score_thresholds(
-            p(motifs.log_odds),
-            len(motifs.log_odds),
-            p(motifs.offsets),
-            p(motifs.lengths),
-            n_m,
+            Native.ragged_view(motifs, motifs.log_odds),
             len(motifs.symbols),
             p(motifs.background),
             p(pv_c),
@@ -847,15 +712,15 @@ class NativeAlign:
         sc_c = np.ascontiguousarray(scores, dtype=np.float32).ravel()
         mi_c = np.ascontiguousarray(motif_indices, dtype=np.uint32).ravel()
         p = Native.ptr
-        in_a = (
-            p(motifs.log_odds),
-            len(motifs.log_odds),
-            p(motifs.offsets),
-            p(motifs.lengths),
-            len(motifs.offsets),
+        cls._lib().bl_motifs_pvalues(
+            Native.ragged_view(motifs, motifs.log_odds),
             len(motifs.symbols),
+            p(motifs.background),
+            p(sc_c),
+            p(mi_c),
+            n_q,
+            p(out),
         )
-        cls._lib().bl_motifs_pvalues(*in_a, p(motifs.background), p(sc_c), p(mi_c), n_q, p(out))
         return out
 
     @classmethod
@@ -871,20 +736,13 @@ class NativeAlign:
         th_c = np.ascontiguousarray(thresholds, dtype=np.float32).ravel()
         res = BlMotifScanResult()
         p = Native.ptr
-        m_in = (
-            p(motifs.probs),
+        cls._lib().bl_motif_scan(
+            Native.seqs_view(seqs),
+            Native.ragged_view(motifs, motifs.probs),
             p(motifs.log_odds),
-            len(motifs.probs),
-            p(motifs.offsets),
-            p(motifs.lengths),
-            len(motifs.offsets),
             p(motifs.symbols),
             len(motifs.symbols),
             p(motifs.background),
-        )
-        cls._lib().bl_motif_scan(
-            Native.seqs_view(seqs),
-            *m_in,
             p(th_c),
             0 if comp_lut is None else p(comp_lut),
             int(bool(both_strands)),

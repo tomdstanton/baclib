@@ -66,6 +66,7 @@ class TestPartitionComparisons:
         assert len(restored) == 2 and restored.split_joins.tolist() == [0, 2]
 
         ref = Clusters.from_labels([0, 0, 1, 1, 2])
+        assert ref.n_items == 5
         pred_exact = Clusters.from_labels([10, 10, 20, 20, 30])
         pred_merged = Clusters.from_labels([0, 0, 0, 0, 0])
         single = ref.compare(pred_exact)
@@ -183,7 +184,7 @@ class TestDedupAndSequenceClusterers:
         sc = SeederClusterer(
             seeder=MinimizerSeeder(alphabet=Alphabet.DNA, k=9, w=1, canonical=False),
             metric="max_containment",
-            min_shared_seeds=1,
+            min_shared=1,
             min_similarity=0.1,
             min_coverage=0.5,
         )
@@ -210,14 +211,14 @@ class TestDedupAndSequenceClusterers:
         assert km_self.shape == (4, 4) and np.allclose(km_self.diagonal(), np.ones(4))
         assert km_cross.shape == (2, 2) and km_cross.to_dense()[0, 0] == pytest.approx(1.0)
 
-        a = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, rng=11)[0].seq.tobytes()
-        b = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, rng=22)[0].seq.tobytes()
+        a = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, seed=11)[0].seq.tobytes()
+        b = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, seed=22)[0].seq.tobytes()
         a_mut, b_mut = bytearray(a), bytearray(b)
         a_mut[100] = ord("C") if a_mut[100] != ord("C") else ord("G")
         b_mut[200] = ord("T") if b_mut[200] != ord("T") else ord("A")
         seqs = Seqs.from_parts([b"a1", b"a2", b"b1", b"b2"], [a, bytes(a_mut), b, bytes(b_mut)])
         for cl in (
-            SeederClusterer(seeder=MinimizerSeeder(k=11, w=3), min_shared_seeds=3),
+            SeederClusterer(seeder=MinimizerSeeder(k=11, w=3), min_shared=3),
             SketcherClusterer(greedy=True, min_similarity=0.5),
             AlignerClusterer(min_identity=0.9, greedy=False),
             AlignerClusterer(min_identity=0.9, graph_clusterer=MarkovClusterer(inflation=2.0)),
@@ -228,8 +229,8 @@ class TestDedupAndSequenceClusterers:
             assert cids[0] == cids[1] and cids[2] == cids[3] and cids[0] != cids[2]
 
     def test_dna_default_matrix_and_reverse_strand_seeder_and_aligner_clustering(self) -> None:
-        a = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, rng=31)[0].seq.tobytes()
-        b = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, rng=41)[0].seq.tobytes()
+        a = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, seed=31)[0].seq.tobytes()
+        b = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, seed=41)[0].seq.tobytes()
         a_mut = bytearray(a)
         a_mut[150] = ord("C") if a_mut[150] != ord("C") else ord("G")
         a_rc = Seqs.from_parts([b"a_rc"], [bytes(a_mut)]).reverse_complement()[0].seq.tobytes()
@@ -240,7 +241,7 @@ class TestDedupAndSequenceClusterers:
         sc_ungapped = SeederClusterer(
             seeder=MinimizerSeeder(alphabet=Alphabet.DNA, k=11, w=3, canonical=True),
             metric="ungapped_score",
-            min_shared_seeds=3,
+            min_shared=3,
             min_similarity=100.0,
         )
         mat_u = sc_ungapped.build_matrix(seqs, include_diagonal=True)
@@ -255,7 +256,7 @@ class TestDedupAndSequenceClusterers:
         sc_noncanon = SeederClusterer(
             seeder=MinimizerSeeder(alphabet=Alphabet.DNA, k=11, w=3, canonical=False),
             anchor_finder=AnchorFinder(k=11, min_score=3, matrix=SubstitutionMatrix.DNA, both_strands=True),
-            min_shared_seeds=3,
+            min_shared=3,
             min_similarity=0.3,
         )
         cl_nc = sc_noncanon(seqs)

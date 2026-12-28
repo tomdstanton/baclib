@@ -17,7 +17,7 @@ from baclib.seq.reads.models import Reads
 
 
 def test_map_index_randstrobe_dna_and_seeded_nthash2_roundtrip(tmp_path: Path) -> None:
-    refs = Seqs.random(Alphabet.DNA, n_seqs=2, length=900, rng=np.random.default_rng(811))
+    refs = Seqs.random(Alphabet.DNA, n_seqs=2, length=900, seed=811)
     r0, r1 = refs[0].seq.tobytes(), refs[1].seq.tobytes()
     rc_q = Seqs.from_parts([b"rc"], [r1[200:360]]).reverse_complement()[0].seq.tobytes()
     queries = Seqs.from_parts([b"q_fwd", b"q_rev"], [r0[150:310], rc_q])
@@ -59,8 +59,7 @@ def test_map_index_randstrobe_dna_and_seeded_nthash2_roundtrip(tmp_path: Path) -
     ],
 )
 def test_map_index_bloom_filter_seeded_and_dense_full_recall(tmp_path: Path, tag: str, seeder: SeederBase) -> None:
-    rng = np.random.default_rng(822)
-    refs = Seqs.random(Alphabet.DNA, n_seqs=2, length=1000, rng=rng)
+    refs = Seqs.random(Alphabet.DNA, n_seqs=2, length=1000, seed=822)
     fwd_reads = [refs[0].seq.tobytes()[100 + i * 120 : 280 + i * 120] for i in range(4)]
     rev_reads = [
         Seqs.from_parts([b"r"], [refs[1].seq.tobytes()[100 + i * 120 : 280 + i * 120]])
@@ -68,7 +67,7 @@ def test_map_index_bloom_filter_seeded_and_dense_full_recall(tmp_path: Path, tag
         .seq.tobytes()
         for i in range(4)
     ]
-    decoys = [d.seq.tobytes() for d in Seqs.random(Alphabet.DNA, n_seqs=4, length=180, rng=rng)]
+    decoys = [d.seq.tobytes() for d in Seqs.random(Alphabet.DNA, n_seqs=4, length=180, seed=823)]
     expected_hits = [f"fwd_{i}".encode() for i in range(4)] + [f"rev_{i}".encode() for i in range(4)]
     all_ids = expected_hits + [f"dec_{i}".encode() for i in range(4)]
     batch = Reads.from_seqs(Seqs.from_parts(all_ids, fwd_reads + rev_reads + decoys), default_qual=40)
@@ -91,7 +90,7 @@ def test_map_index_bloom_filter_seeded_and_dense_full_recall(tmp_path: Path, tag
 
 
 def test_map_index_direct_construction_backfills_sorted_hashes() -> None:
-    refs = Seqs.random(Alphabet.DNA, n_seqs=2, length=400, rng=np.random.default_rng(833))
+    refs = Seqs.random(Alphabet.DNA, n_seqs=2, length=400, seed=833)
     c_seeds = ColoredSeeds.from_seeds(MinimizerSeeder(alphabet=Alphabet.DNA, k=15, w=5, canonical=True)(refs))
     direct = MapIndex(targets=refs, seeds=c_seeds)
     n_tot = c_seeds.total_elements

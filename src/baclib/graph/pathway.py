@@ -143,7 +143,7 @@ class MetaboliteNode(Node, total_bits=32):
     ) -> Self:
         """Construct a 32-bit packed `MetaboliteNode` from a raw word or biochemical attributes."""
         if val is not None and mol_id is None and kind is None and role is None and is_branch_point is None:
-            return super().__new__(cls, int(val) & cls._type_mask)
+            return super().__new__(cls, int(val) & 0xFFFFFFFF)
         eff_mol = int(mol_id) if mol_id is not None else (int(val) if val is not None else 0)
         eff_kind = MetaboliteKind.SMALL_MOLECULE if kind is None else kind
         eff_role = MetaboliteRole.INTERMEDIATE if role is None else role
@@ -743,7 +743,7 @@ class Pathway(Graph["Pathways"]):
 
     @property
     def coords_2d(self) -> Types.Float32Array[int, int]:
-        """Zero-copy `(num_nodes, 2)` array of 2D diagram coordinates for this pathway."""
+        """Zero-copy `(n_nodes, 2)` array of 2D diagram coordinates for this pathway."""
         return self._node_slice(self._batch.coords_2d)
 
     @property
@@ -865,20 +865,6 @@ class Pathways(Graphs[Pathway], KeyedBase):
             object.__setattr__(self, "_compound_index", cached)
         return cached
 
-    def resolve_compound(self, key: bytes | int | np.integer[Any], default: int = -1) -> int:
-        r"""Resolve an ASCII compound code (for example, `b"C00022"`) or integer index into a valid `MOL_ID`.
-
-        Args:
-            key: Compound byte identifier or integer index.
-            default: Fallback integer returned when `key` is not found or out of range.
-
-        Returns:
-            Index in $[0, \text{len(compound\_codes)})$, or `default` if absent.
-        """
-        if isinstance(key, (int, np.integer)):
-            return idx if 0 <= (idx := int(key)) < len(self.compound_codes) else default
-        return pos if (pos := self.compound_index().get(bytes(key))) >= 0 else default
-
     @classmethod
     def concat(cls, batches: Iterable[Self], *, _copy_single: bool = False) -> Self:
         r"""Concatenate `Pathways` batches while unifying shared compound and reaction vocabularies.
@@ -951,19 +937,6 @@ class Pathways(Graphs[Pathway], KeyedBase):
                 m |= 1 << ri
         return np.uint32(m)
 
-    def evaluate_catalysts(self, catalysts: Iterable[bytes | int] = ()) -> Types.BoolArray:
-        r"""Evaluate `self.reactions` against `catalysts` and return the per-reaction activity mask.
-
-        Args:
-            catalysts: Iterable of present catalyst codes (such as
-                [KEGG](https://www.genome.jp/kegg/) KO IDs) or integer indices into
-                `self.reactions.catalyst_codes`.
-
-        Returns:
-            Boolean mask of length `len(self.reactions)`.
-        """
-        return self.reactions(catalysts)
-
     def completeness(
         self,
         catalysts: Iterable[bytes | int] = (),
@@ -992,10 +965,8 @@ class Pathways(Graphs[Pathway], KeyedBase):
         """
         if len(self) == 0:
             return Types.EMPTY_F32
-        act, rm = self.evaluate_catalysts(catalysts), self._build_role_bitmask(active_roles)
-        return NativeGraph.pathways_completeness(
-            self.node_offsets, self.edge_indptr, self.edge_types, act, int(rm), bool(main_only)
-        )
+        act, rm = self.reactions(catalysts), self._build_role_bitmask(active_roles)
+        return NativeGraph.pathways_completeness(self, act, int(rm), bool(main_only))
 
     def scope(
         self,
@@ -1066,13 +1037,6 @@ class Pathways(Graphs[Pathway], KeyedBase):
                 init_reach |= m_roles == int(MetaboliteRole.COFACTOR)
 
         enforce_cat = catalysts is not None or active_roles is not None
-        active_rxns = (
-            self.evaluate_catalysts(catalysts or ()) if enforce_cat else np.ones(len(self.reactions), dtype=np.bool_)
-        )
-        e_s, e_e = int(self.edge_indptr[n_s]), int(self.edge_indptr[n_e])
-        no_loc, ip_loc = self.node_offsets - np.uint32(n_s), self.edge_indptr[n_s : n_e + 1] - np.uint32(e_s)
-        tg_loc, et_loc = self.edge_targets[e_s:e_e] - np.uint32(n_s), self.edge_types[e_s:e_e]
+        active_rxns = self.reactions(catalysts or ()) if enforce_cat else np.ones(len(self.reactions), dtype=np.bool_)
         rm = self._build_role_bitmask(active_roles)
-        return NativeGraph.pathways_scope(
-            no_loc, ip_loc, tg_loc, et_loc, init_reach, active_rxns, enforce_cat, int(rm), bool(ignore_cofactors)
-        )
+        return NativeGraph.pathways_scope(self, init_reach, active_rxns, enforce_cat, int(rm), bool(ignore_cofactors))

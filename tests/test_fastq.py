@@ -15,6 +15,7 @@ from baclib.hashing import BloomFilter, SplitMix64
 from baclib.io.auto import BioIO
 from baclib.io.fastq import FastqReader, FastqWriter
 from baclib.io.zstd import SeekableZstdFile
+from baclib.math.decomposition import Deconvolver
 from baclib.seq.align.mapper import MapIndexer
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
@@ -72,11 +73,10 @@ class TestBloomSievingAndStreaming:
     def test_seeded_sieve_matches_explicit_seeder_exact(
         self, tmp_path: Path, tag: str, seeder: ks.SeederBase, min_hits: int
     ) -> None:
-        rng = np.random.default_rng(700)
-        targets = Seqs.random(_DNA, n_seqs=2, length=400, rng=rng)
+        targets = Seqs.random(_DNA, n_seqs=2, length=400, seed=700)
         bf = seeder(targets).bloom_filter(fpr=1e-5)
         t0, t1_rc = targets[0].seq.tobytes(), targets.reverse_complement()[1].seq.tobytes()
-        decoys = [d.seq.tobytes() for d in Seqs.random(_DNA, n_seqs=4, length=200, rng=rng)]
+        decoys = [d.seq.tobytes() for d in Seqs.random(_DNA, n_seqs=4, length=200, seed=701)]
         seqs = [t0[20:220], t1_rc[30:230], t0[10:28], t0[:60] + b"NNN" + t0[63:180], *decoys]
         batch = _reads([f"r{i}".encode() for i in range(8)], seqs)
         exp = _kept_ids(batch, seeder, bf, min_hits)
@@ -92,9 +92,9 @@ class TestBloomSievingAndStreaming:
 
     def test_dense_union_paired_map_index_and_streaming_deconvolve(self, tmp_path: Path) -> None:
         dense_sd = ks.MinimizerSeeder(alphabet=_DNA, hasher=NtHash2, k=11, w=1, canonical=True)
-        kl = Seqs.random(_DNA, n_seqs=1, length=80, rng=11)
-        ocl = Seqs.random(_DNA, n_seqs=1, length=80, rng=22)
-        bg = Seqs.random(_DNA, n_seqs=2, length=80, rng=33)
+        kl = Seqs.random(_DNA, n_seqs=1, length=80, seed=11)
+        ocl = Seqs.random(_DNA, n_seqs=1, length=80, seed=22)
+        bg = Seqs.random(_DNA, n_seqs=2, length=80, seed=33)
         h_kl, h_ocl = dense_sd(kl).hashes, dense_sd(ocl).hashes
         bf_kl = BloomFilter.from_hashes(h_kl, fpr=1e-3, expected_items=200)
         bf_ocl = BloomFilter.from_hashes(h_ocl, fpr=1e-3, expected_items=200)
@@ -109,11 +109,12 @@ class TestBloomSievingAndStreaming:
         r1_fq = _fq((b"p0/1", s_kl, q1), (b"p1 1:N:0:ATCG", s_bg0, q1), (b"p2/1", s_bg1, q1))
         r2_fq = _fq((b"p0/2", s_bg0, q2), (b"p1 2:N:0:ATCG", s_ocl, q2), (b"p2/2", s_bg1, q2))
         full = FastqReader.from_paired(r1_fq, r2_fq, chemistry=ReadChemistry.ILLUMINA, run_name=b"runA").load()
+        assert np.allclose(full.mean_quals(), [40.0, 39.0] * 3) and bool((full.expected_errors() > 0).all())
         dkw: dict[str, Any] = {"bloom": bf_arrs, "seeder": None, "hasher": NtHash2.DNA, "k": 11}
         for ext in (".fq", ".fq.gz", ".fq.zst"):
             p1, p2 = tmp_path / f"s_R1{ext}", tmp_path / f"s_R2{ext}"
             FastqWriter.to_paired_files(full, p1, p2)
-            assert FastqReader.from_paired(p1, p2, pair_mode="any", **dkw).load().r1.ids.tolist() == [b"p0", b"p1"]
+            assert BioIO.read(p1, Reads, r2=p2, pair_mode="any", **dkw).r1.ids.tolist() == [b"p0", b"p1"]
             assert len(FastqReader.from_paired(p1, p2, pair_mode="both", **dkw).load()) == 0
             with FastqReader.from_paired(p1, p2, chunk_size=128, **dkw) as r_st:
                 chunks = list(r_st.iter_batches(batch_size=1))
@@ -129,10 +130,9 @@ class TestBloomSievingAndStreaming:
         assert ReadInfo.PAIR_TAG.extract_array(rw.infos).tolist() == [1, 1]
 
         # MapIndexer(SyncmerSeeder) seeder=idx.seeder + invalid seeder guard
-        rng = np.random.default_rng(702)
-        refs = Seqs.random(_DNA, n_seqs=2, length=600, rng=rng)
+        refs = Seqs.random(_DNA, n_seqs=2, length=600, seed=702)
         idx = MapIndexer(seeder=ks.SyncmerSeeder(alphabet=_DNA, hasher=NtHash2, k=15, s=7, canonical=True))(refs)
-        bf_idx, decoy = idx.bloom_filter(fpr=1e-5), Seqs.random(_DNA, n_seqs=1, length=200, rng=rng)[0].seq.tobytes()
+        bf_idx, decoy = idx.bloom_filter(fpr=1e-5), Seqs.random(_DNA, n_seqs=1, length=200, seed=703)[0].seq.tobytes()
         sync_fq = tmp_path / "sync.fq"
         FastqWriter.to_file(sync_fq, _reads([b"hit", b"miss"], [refs[0].seq.tobytes()[100:300], decoy]))
         got_sync = FastqReader.from_file(sync_fq, bloom=bf_idx, seeder=idx.seeder, min_hits=2).load()
@@ -141,7 +141,7 @@ class TestBloomSievingAndStreaming:
             FastqReader.from_file(sync_fq, bloom=bf_idx, seeder=cast(Any, "not_a_seeder"))
 
         # Seeded paired/wrapped sieve + streaming seeder=seeder Pseudoaligner EM deconvolution (70% KL1, 30% KL2)
-        ps = [bytes(p.seq) for p in Seqs.random(_DNA, n_seqs=5, length=400, rng=77)]
+        ps = [bytes(p.seq) for p in Seqs.random(_DNA, n_seqs=5, length=400, seed=77)]
         rmla, w1s, w2s, w3s, bg_s = ps[0], ps[1][:300], ps[2][:300], ps[3][:300], ps[4]
         loci = Seqs.from_parts([b"KL1", b"KL2", b"KL107"], [rmla + w1s, rmla + w2s, rmla + w3s])
         seeder = ks.MinimizerSeeder(alphabet=_DNA, hasher=NtHash2, k=15, w=3, canonical=True)
@@ -157,7 +157,7 @@ class TestBloomSievingAndStreaming:
         pipe = seeder | ks.Pseudoaligner(min_fraction=0.8, pair_mode="intersect").bind_targets(index)
         with FastqReader.from_paired(p_r1, p_r2, bloom=bf_loci, seeder=seeder, chunk_size=2048) as rdr:
             merged = EquivalenceClasses.merge(pipe.stream(rdr, batch_size=32))
-        res = merged.deconvolve(bic_prune=True)
+        res = merged.deconvolve(Deconvolver(bic_prune=True))
         assert merged.n_queries == 100 and merged.n_mapped == 100 and res.n_active == 2
         assert np.allclose(res.proportions, [0.7, 0.3, 0.0], atol=0.02)
         sb = FastqReader.from_paired(p_r1, p_r2, bloom=bf_loci, seeder=seeder, min_hits=2, pair_mode="both").load()
@@ -167,11 +167,10 @@ class TestBloomSievingAndStreaming:
         assert got_w.ids.tolist() == [b"w0/1"]
 
     def test_long_read_compression_formats_and_stateful_limits(self, tmp_path: Path) -> None:
-        rng = np.random.default_rng(703)
-        target = Seqs.random(_DNA, n_seqs=1, length=4_000, rng=rng)[0].seq.tobytes()
+        target = Seqs.random(_DNA, n_seqs=1, length=4_000, seed=704)[0].seq.tobytes()
         seeder = ks.MinimizerSeeder(alphabet=_DNA, hasher=NtHash2, k=15, w=9, canonical=True)
         bf = seeder(Seqs.from_parts([b"t"], [target])).bloom_filter(fpr=1e-5)
-        raw_l = [Seqs.random(_DNA, n_seqs=1, length=25_000 + i * 500, rng=rng)[0].seq.tobytes() for i in range(12)]
+        raw_l = [Seqs.random(_DNA, n_seqs=1, length=25_000 + i * 500, seed=710 + i)[0].seq.tobytes() for i in range(12)]
         seqs_l = [s[:10_000] + target[:1_500] + s[11_500:] if i % 3 == 0 else s for i, s in enumerate(raw_l)]
         all_reads = _reads([f"ont_{i}".encode() for i in range(12)], seqs_l)
         raw_fq = FastqWriter.to_bytes(all_reads)

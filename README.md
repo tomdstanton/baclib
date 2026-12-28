@@ -189,10 +189,11 @@ from baclib.io.auto import BioIO
 from baclib.seq.align.mapper import MapIndexer, ReadMapper
 from baclib.seq.assembly import Assembler, WalkSpeller
 from baclib.seq.models import Seqs
+from baclib.seq.reads.models import Reads
 from baclib.seq.reads.qc import ReadTrimmer
 from baclib.seq.variants import Polisher, Variants
 
-reads = BioIO.read_reads("sample_R1.fq.gz", r2="sample_R2.fq.gz")
+reads = BioIO.read("sample_R1.fq.gz", Reads, r2="sample_R2.fq.gz")
 clean_reads = ReadTrimmer(min_mean_qual=20.0)(reads)
 
 # Index a reference genome, map paired reads, and call variants
@@ -207,7 +208,7 @@ polished = Polisher(rounds=2)(clean_reads, draft)
 
 ### Fast genome similarity (ANI), strain mixtures, and evolutionary trees
 
-Estimate pairwise [Average Nucleotide Identity](https://en.wikipedia.org/wiki/Average_nucleotide_identity) ([sourmash](https://sourmash.readthedocs.io/)-style FracMinHash or Mash-style [MinHash](https://en.wikipedia.org/wiki/MinHash)), quantify mixed-strain abundances with `Pseudoaligner` and `DirichletModel`, or pipe straight from raw sequences to a phylogenetic tree with [Neighbor-Joining](https://en.wikipedia.org/wiki/Neighbor_joining) or [UPGMA](https://en.wikipedia.org/wiki/UPGMA) (with optional replicate branch support via `PhyloSupport`):
+Estimate pairwise [Average Nucleotide Identity](https://en.wikipedia.org/wiki/Average_nucleotide_identity) ([sourmash](https://sourmash.readthedocs.io/)-style FracMinHash or Mash-style [MinHash](https://en.wikipedia.org/wiki/MinHash)), quantify mixed-strain abundances with `Pseudoaligner` and `Deconvolver`, or pipe straight from raw sequences to a phylogenetic tree with [Neighbor-Joining](https://en.wikipedia.org/wiki/Neighbor_joining) or [UPGMA](https://en.wikipedia.org/wiki/UPGMA) (with optional replicate branch support via `PhyloSupport`):
 
 ```python
 from baclib.io.auto import BioIO
@@ -244,7 +245,7 @@ hmm_hits = HmmAligner(max_evalue=1e-5)(hmms, proteins)
 domains = hmm_hits.to_domains(len(proteins))
 
 # Scan contigs on both strands for binding-site motifs
-motif_hits = MotifScanner(pvalue=1e-4, both_strands=True)(contigs, motifs)
+motif_hits = MotifScanner(max_pvalue=1e-4, both_strands=True)(motifs, contigs)
 ```
 
 ### Gene and protein clustering

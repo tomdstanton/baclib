@@ -4,11 +4,9 @@ site_name = "baclib docs"
 site_description = "High-performance Python library for microbial genomics"
 site_author = "Tom Stanton"
 copyright = "Copyright &copy; 2026 Tom Stanton, baclib"
-
 repo_url = "https://github.com/tomdstanton/baclib"
 repo_name = "tomdstanton/baclib"
 edit_uri = "edit/main/docs/"
-
 nav = [
   { "Overview" = [
     { "Home" = "index.md" },
@@ -28,7 +26,6 @@ nav = [
     "releases.md",
   ] },
 ]
-
 extra_css = [
   "https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css",
 ]
@@ -41,6 +38,7 @@ extra_javascript = [
 
 [project.theme]
 custom_dir = "docs/overrides"
+logo = "assets/favicon.svg"
 favicon = "assets/favicon.svg"
 language = "en"
 features = [
@@ -145,7 +143,7 @@ exclude = ["index.md", "reference/**"]
 
 [project.plugins.llmstxt]
 enabled = true
-markdown_description = "baclib: High-performance zero-copy Structure-of-Arrays (SoA) and Rust SIMD Python library for microbial genomics, gene prediction, sequence alignment, Profile-HMMs, motif scanning, assembly graphs, pathways, phylogenetics, and async repository clients."
+markdown_description = "baclib: High-performance zero-copy Structure-of-Arrays (SoA) and Rust SIMD Python library for microbial genomics, gene prediction, sequence alignment, Profile-HMMs, motif scanning, assembly graphs, pathways, phylogenetics, and biological repository clients."
 full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]

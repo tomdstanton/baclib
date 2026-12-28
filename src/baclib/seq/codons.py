@@ -66,7 +66,7 @@ Examples:
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import field, replace
+from dataclasses import field
 from enum import IntFlag
 from typing import Any, ClassVar, Self
 
@@ -76,6 +76,7 @@ from baclib._native.codons import NativeCodons
 from baclib.arrow import Arrow
 from baclib.hashing import KeyedBase
 from baclib.math.sparse import PairHitsBase
+from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.models import Seqs
@@ -248,8 +249,7 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
     """
 
     _ragged_fields: ClassVar[tuple[str, ...]] = ("payload",)
-    _shared_fields: ClassVar[tuple[str, ...]] = ("keyframes",)
-    _preserve_on_replace: ClassVar[tuple[str, ...]] = ("_genetic_code",)
+    _shared_fields: ClassVar[tuple[str, ...]] = ("keyframes", "genetic_code")
 
     ids: Types.BytesArray
     keyframe_ids: Types.UInt32Array
@@ -260,12 +260,27 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
     offsets: Types.Int32Array
     lengths: Types.Int32Array
     keyframes: Seqs[Any] = field(default_factory=Seqs.empty)
-    _genetic_code: GeneticCode = field(default=GeneticCode.BACTERIAL, init=False, repr=False, compare=False, hash=False)
+    genetic_code: GeneticCode = field(default=GeneticCode.BACTERIAL, kw_only=True)
 
-    @property
-    def genetic_code(self) -> GeneticCode:
-        r"""Genetic code used for translation and Nei-Gojobori $d_N / d_S$ scoring."""
-        return self._genetic_code
+    @classmethod
+    def empty(cls) -> Self:
+        r"""Return an empty 0-record `CodonDeltas` batch bound to `GeneticCode.BACTERIAL`."""
+        return cls(
+            ids=Types.EMPTY_BYTES,
+            keyframe_ids=Types.EMPTY_U32,
+            seq_lengths=Types.EMPTY_I32,
+            n_subs=Types.EMPTY_U32,
+            flags=Types.EMPTY_U8,
+            payload=Types.EMPTY_U8,
+            offsets=Types.EMPTY_I32,
+            lengths=Types.EMPTY_I32,
+        )
+
+    @classmethod
+    def from_row(cls, **scalars: Any) -> Self:
+        r"""Construct a 1-record `CodonDeltas` batch from scalar fields, defaulting `genetic_code` to `GeneticCode.BACTERIAL`."""
+        scalars.setdefault("genetic_code", GeneticCode.BACTERIAL)
+        return super().from_row(**scalars)
 
     def with_genetic_code(self, code: GeneticCode) -> Self:
         r"""Return a shallow copy of this `CodonDeltas` batch bound to `code`.
@@ -277,21 +292,15 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
         Returns:
             Shallow copy of `self` bound to `code` (or `self` unchanged if `code is self.genetic_code`).
         """
-        if code is self._genetic_code:
-            return self
-        out = replace(self)
-        object.__setattr__(out, "_genetic_code", code)
-        return out
+        return self if code is self.genetic_code else self.replace(genetic_code=code)
 
     def _container_eq(self, other: object) -> bool:
-        if not super()._container_eq(other):
+        if type(self) is not type(other):
             return False
         assert isinstance(other, CodonDeltas)
-        a_gc, b_gc = self._genetic_code, other._genetic_code
-        return a_gc is b_gc or (np.array_equal(a_gc.codons, b_gc.codons) and np.array_equal(a_gc.starts, b_gc.starts))
-
-    def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
-        return super()._get_slice(item).with_genetic_code(self._genetic_code)
+        return self.genetic_code.same_as(other.genetic_code) and super()._container_eq(
+            other.with_genetic_code(self.genetic_code)
+        )
 
     @classmethod
     def concat(cls, batches: Iterable[Self]) -> Self:
@@ -309,14 +318,12 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
         """
         all_b = list(batches)
         if not (non_empty := [b for b in all_b if len(b) > 0]):
-            return (
-                all_b[0]._empty_preserving_shared().with_genetic_code(all_b[0]._genetic_code) if all_b else cls.empty()
-            )
+            return all_b[0]._empty_preserving_shared() if all_b else cls.empty()
         if len(non_empty) == 1:
             return non_empty[0]
         first = non_empty[0]
         if all(b.keyframes is first.keyframes or b.keyframes == first.keyframes for b in non_empty[1:]):
-            return super().concat(non_empty).with_genetic_code(first._genetic_code)
+            return super().concat(non_empty)
 
         merged_kf = first.keyframes
         remapped: list[Self] = [first]
@@ -324,60 +331,59 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
             merged_kf, inv, _ = b.keyframes.deduplicate(base=merged_kf)
             remapped.append(b.replace(keyframe_ids=inv[b.keyframe_ids]))
         remapped[0] = first.replace(keyframes=merged_kf)
-        return super().concat(remapped).with_genetic_code(first._genetic_code)
+        return super().concat(remapped)
 
     def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
-        cols = Arrow._ragged_to_columns(self, prefix=prefix)
-        n_rec = len(self)
-        cols[f"{prefix}_code_codons"] = Arrow.wrap_shared_column(n_rec, self._genetic_code.codons)
-        cols[f"{prefix}_code_starts"] = Arrow.wrap_shared_column(n_rec, self._genetic_code.starts)
-        cols[f"{prefix}_code_table_id"] = Arrow.wrap_shared_column(
-            n_rec, np.array([self._genetic_code.table_id], dtype=np.int32)
+        s, e = self.active_bounds
+        norm_offs = (
+            np.ascontiguousarray(self.offsets - s, dtype=np.int32) if len(self.offsets) > 0 and s != 0 else self.offsets
         )
+        n_rec = len(self)
+        cols: dict[str, Any] = {f"{prefix}{f}": getattr(self, f) for f in self._record_fields}
+        cols[f"{prefix}payload"] = Arrow.Column(norm_offs, self.lengths, self.payload[s:e], binary=True)
+        for ck, cv in Arrow.to_columns(self.keyframes).items():
+            cols[f"{prefix}keyframes.{ck}"] = Arrow.wrap_shared_column(n_rec, cv)
+        cols.update(self.genetic_code.pack_arrow_columns(n_rec, prefix=prefix))
         return cols
 
     @classmethod
     def _from_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> Self:
-        out: Self = Arrow._ragged_from_columns(cls, cols, prefix=prefix)
-        tid_k = f"{prefix}_code_table_id"
-        cod_k = f"{prefix}_code_codons"
-        st_k = f"{prefix}_code_starts"
-        if tid_k not in cols:
-            return out
-        raw_tid = cols[tid_k]
-        tid_arr = Arrow.coerce_column(
-            raw_tid.values if isinstance(raw_tid, Arrow.Column) and not raw_tid.binary else raw_tid,
-            np.dtype(np.int32),
-        )
-        if len(tid_arr) == 0:
-            return out
-        tid = int(tid_arr[0])
-        cod_arr = (
-            Arrow.coerce_column(
-                cols[cod_k].values if isinstance(cols[cod_k], Arrow.Column) and not cols[cod_k].binary else cols[cod_k],
-                np.dtype(np.uint8),
+        kwargs: dict[str, Any] = {}
+        for f in cls._record_fields:
+            key = f"{prefix}{f}"
+            if key not in cols:
+                raise KeyError(f"Missing required Arrow record column {key!r} for {cls.__name__}")
+            kwargs[f] = Arrow.coerce_column(cols[key], cls._field_dtypes[f])
+        p_key = f"{prefix}payload"
+        if p_key not in cols:
+            raise KeyError(f"Missing required Arrow ragged column {p_key!r} for {cls.__name__}")
+        raw_p = cols[p_key]
+        if isinstance(raw_p, Arrow.Column):
+            kwargs["offsets"] = raw_p.offsets
+            kwargs["lengths"] = raw_p.lengths
+            kwargs["payload"] = raw_p.values if raw_p.binary else Arrow.coerce_column(raw_p.values, np.dtype(np.uint8))
+        else:
+            kwargs["offsets"] = (
+                Arrow.coerce_column(cols[f"{prefix}offsets"], np.dtype(np.int32))
+                if f"{prefix}offsets" in cols
+                else Types.EMPTY_I32
             )
-            if cod_k in cols
-            else None
-        )
-        st_arr = (
-            Arrow.coerce_column(
-                cols[st_k].values if isinstance(cols[st_k], Arrow.Column) and not cols[st_k].binary else cols[st_k],
-                np.dtype(np.uint8),
+            kwargs["lengths"] = (
+                Arrow.coerce_column(cols[f"{prefix}lengths"], np.dtype(np.int32))
+                if f"{prefix}lengths" in cols
+                else Types.EMPTY_I32
             )
-            if st_k in cols
-            else None
-        )
-        if tid in (1, 4, 11):
-            canon = GeneticCode.from_table(tid)
-            if cod_arr is None or (
-                np.array_equal(cod_arr, canon.codons) and (st_arr is None or np.array_equal(st_arr, canon.starts))
-            ):
-                return out.with_genetic_code(canon)
-        if cod_arr is not None and len(cod_arr) > 0:
-            starts = st_arr if (st_arr is not None and len(st_arr) > 0) else GeneticCode.DEFAULT_START_CODONS
-            return out.with_genetic_code(GeneticCode(codons=cod_arr, starts=starts, table_id=tid))
-        return out
+            kwargs["payload"] = Arrow.coerce_column(raw_p, np.dtype(np.uint8))
+        kf_pfx = f"{prefix}keyframes."
+        kf_cols = {
+            ck[len(kf_pfx) :]: (cv.values if isinstance(cv, Arrow.Column) and not cv.binary else cv)
+            for ck, cv in cols.items()
+            if ck.startswith(kf_pfx)
+        }
+        kwargs["keyframes"] = Arrow.from_columns(Seqs, kf_cols) if kf_cols else Seqs.empty()
+        if (code := GeneticCode.unpack_arrow_columns(cols, prefix=prefix)) is not None:
+            kwargs["genetic_code"] = code
+        return cls(**kwargs)
 
     @staticmethod
     def _validate_hints(keyframe_hints: Types.Int32Array | Sequence[int] | None, n_new: int) -> Types.Int32Array | None:
@@ -447,7 +453,8 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
             offsets=offsets,
             lengths=lengths,
             keyframes=keyframes,
-        ).with_genetic_code(genetic_code)
+            genetic_code=genetic_code,
+        )
 
     def append(
         self,
@@ -484,7 +491,7 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
             return type(self).from_seqs(
                 new_seqs,
                 keyframe_hints=keyframe_hints,
-                genetic_code=self._genetic_code,
+                genetic_code=self.genetic_code,
                 min_aa_identity=min_aa_identity,
             )
         hints_arr = self._validate_hints(keyframe_hints, len(new_seqs))
@@ -495,7 +502,7 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
             new_seqs,
             hints_arr,
             Alphabet.DNA.kmer_lut,
-            self._genetic_code.codon_map,
+            self.genetic_code.codon_map,
             SubstitutionMatrix.BLOSUM62.lut,
             float(min_aa_identity),
         )
@@ -510,7 +517,8 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
             offsets=new_offsets,
             lengths=new_lengths,
             keyframes=merged_kfs,
-        ).with_genetic_code(self._genetic_code)
+            genetic_code=self.genetic_code,
+        )
         if len(self) == 0:
             return new_batch
         return type(self).concat((self.replace(keyframes=merged_kfs), new_batch))
@@ -577,7 +585,7 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
             raise ValueError(f"default kappa must be a finite positive float; got {default}.")
         if len(self) == 0:
             return float(default)
-        return NativeCodons.estimate_kappa(self, self._genetic_code.codon_map, float(default))
+        return NativeCodons.estimate_kappa(self, self.genetic_code.codon_map, float(default))
 
     def pairwise_divergence(
         self,
@@ -649,7 +657,7 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
             if not (math.isfinite(eff_kappa) and eff_kappa > 0.0):
                 raise ValueError(f"kappa must be a finite positive float or None; got {kappa}.")
         n = len(self)
-        q_arr, t_arr = SubstitutionMatrix.validate_pairs(query_indices, target_indices, n, n)
+        q_arr, t_arr = Cigars.validate_pairs(query_indices, target_indices, n, n)
         if len(q_arr) == 0:
             return CodonDivergence.empty()
         return NativeCodons.divergence(
@@ -657,7 +665,7 @@ class CodonDeltas(RaggedBatch[CodonDelta], KeyedBase):
             q_arr,
             t_arr,
             Alphabet.DNA.kmer_lut,
-            self._genetic_code.codon_map,
+            self.genetic_code.codon_map,
             SubstitutionMatrix.BLOSUM62.lut,
             eff_kappa,
             bool(jukes_cantor),

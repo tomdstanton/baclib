@@ -12,8 +12,9 @@ from baclib.seq.align.anchors import AnchorFinder
 from baclib.seq.align.chaining import Chainer
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.hmm import Domain, Domains, HmmAligner, HmmHit, HmmHits, HmmProfile, HmmProfiles
-from baclib.seq.align.pairwise import PairwiseAligner
-from baclib.seq.align.profile import ProfileAligner
+from baclib.seq.align.pairwise import PairwiseAligner, PairwiseAlignment
+from baclib.seq.align.pileup import Pileups
+from baclib.seq.align.profile import ProfileAligner, ProfileSearcher
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.kmers.seeds import MinimizerSeeder
@@ -65,14 +66,15 @@ def test_block_aligner_and_wfa_modes_with_cigar_scoring() -> None:
 def test_protein_block_and_profile_aligner_iterative_search() -> None:
     p0 = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
     p1 = b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPDLRQQTEWQSGQRWELALGRFWEFLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"
-    decoy = Seqs.random(Alphabet.AMINO, n_seqs=6, length=90, rng=55)
+    decoy = Seqs.random(Alphabet.AMINO, n_seqs=6, length=90, seed=55)
     db = Seqs.concat([Seqs.from_parts([b"homolog_0", b"homolog_1"], [p0, p1]), decoy])
     q_seq = Seqs.from_parts([b"query"], [p0])
 
     pw = PairwiseAligner(matrix=SubstitutionMatrix.BLOSUM62, mode="block", emit_cigar=True)(q_seq, db[:1])
     assert float(pw.fidents[0]) == 1.0
     assert float(pw.bitscores(SubstitutionMatrix.BLOSUM62)[0]) > 100.0
-    assert len(pw.pileup(q_seq, db[:1])) == 1
+    assert len(Pileups.from_alignments(q_seq, db[:1], pw, alphabet=Alphabet.AMINO)) == 1
+    assert PairwiseAlignment(0, 1, 10, 5, 0, 0, Interval(0, 5), Interval(0, 5)).target_index == 1
     scales = SubstitutionMatrix.BLOSUM62.to_scales(k=3)
     assert len(scales) == 3 and len(scales[0]) == 20
 
@@ -81,7 +83,7 @@ def test_protein_block_and_profile_aligner_iterative_search() -> None:
     p_aln = ProfileAligner(emit_cigar=True)(prof, db[:2], query_indices=[0, 0], target_indices=[0, 1])
     assert len(p_aln) == 2 and p_aln[0].score > p_aln[1].score > 100
 
-    hits = ProfileAligner(emit_cigar=True).search(q_seq, db, num_iterations=2, max_evalue=1e-5)
+    hits = ProfileSearcher(aligner=ProfileAligner(emit_cigar=True), num_iterations=2, max_evalue=1e-5)(q_seq, db)
     hit_targets = set(hits.target_indices.tolist())
     assert 0 in hit_targets and 1 in hit_targets
 
@@ -95,8 +97,8 @@ def test_hmmer34_search_guided_pairs_lossless_io_and_legacy_compat() -> None:
     mut_dom = bytearray(dom)
     mut_dom[15] = ord("A")
     mut_dom[42] = ord("Y")
-    flank = Seqs.random(Alphabet.AMINO, n_seqs=1, length=40, rng=9)[0].seq.tobytes()
-    decoys = Seqs.random(Alphabet.AMINO, n_seqs=8, length=150, rng=77)
+    flank = Seqs.random(Alphabet.AMINO, n_seqs=1, length=40, seed=9)[0].seq.tobytes()
+    decoys = Seqs.random(Alphabet.AMINO, n_seqs=8, length=150, seed=77)
     targets = Seqs.concat(
         [Seqs.from_parts([b"hit_exact", b"hit_flanked"], [dom, flank + bytes(mut_dom) + flank]), decoys]
     )
@@ -109,7 +111,7 @@ def test_hmmer34_search_guided_pairs_lossless_io_and_legacy_compat() -> None:
     raw_hmm = HmmWriter.to_bytes(hmms)
     rt_hmms = HmmReader.parse_bytes(raw_hmm)
     assert rt_hmms == HmmProfiles.from_p7hmm(raw_hmm)
-    assert len(hmms.to_profiles()) == 1 and len(hmms.consensus()[0]) == len(dom)
+    assert len(hmms.consensus()[0]) == len(dom)
     np.testing.assert_allclose(rt_hmms.compo, hmms.compo, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(rt_hmms.insert_emissions, hmms.insert_emissions, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(rt_hmms.stats[:, [0, 1, 8, 9, 10, 11]], hmms.stats[:, [0, 1, 8, 9, 10, 11]], rtol=1e-4)
@@ -131,25 +133,27 @@ def test_hmmer34_search_guided_pairs_lossless_io_and_legacy_compat() -> None:
     assert HmmProfiles.from_arrow(hmms) == hmms
 
     aligner = HmmAligner(max_evalue=1e-4, emit_cigar=True)
-    full_hits = aligner.search(hmms, targets)
+    full_hits = aligner(hmms, targets)
     pair_hits = aligner(hmms, targets, query_indices=[0, 0, 0], target_indices=[0, 1, 0], db_size=len(targets))
 
     assert set(full_hits.target_indices.tolist()) == {0, 1}
     assert len(pair_hits) == 2  # duplicate `(0, 0)` pair deduplicated
-    assert full_hits[0].bit_score > 100.0 and full_hits[0].evalue < 1e-20
+    assert full_hits[0].bitscore > 100.0 and full_hits[0].evalue < 1e-20
     assert full_hits[0].c_evalue <= full_hits[0].evalue
     assert full_hits[0].envelope_interval.start <= full_hits[0].target_interval.start
     assert full_hits[0].envelope_interval.end >= full_hits[0].target_interval.end
-    assert len(full_hits[0].cigar) > 0 and len(full_hits.to_alignments()) == len(full_hits)
+    assert len(full_hits[0].cigar) > 0
 
     # Two-tier sequence vs domain cutoff check on synthetic HmmHits + Arrow round-trip
     iv_q, iv_t = Interval(0, 50), Interval(10, 60)
     synth = HmmHits.from_list(
         [
-            HmmHit(0, 0, 22.0, 1e-6, 1e-5, iv_q, iv_t, envelope_interval=Interval(8, 63), seq_bit_score=24.0),
-            HmmHit(0, 1, 22.0, 1e-6, 1e-5, iv_q, iv_t, envelope_interval=Interval(5, 65), seq_bit_score=30.0),
+            HmmHit(0, 0, 22.0, 1e-6, 1e-5, iv_q, iv_t, envelope_interval=Interval(8, 63), seq_bitscore=24.0),
+            HmmHit(0, 1, 22.0, 1e-6, 1e-5, iv_q, iv_t, envelope_interval=Interval(5, 65), seq_bitscore=30.0),
         ]
     )
+    np.testing.assert_array_equal(synth.scores, synth.bitscores)
+    assert len(synth.top_hits(min_score=20.0)) == 1 and len(synth.top_hits(min_score=25.0)) == 0
     ga_hmm = legacy_hmms.replace(
         stats=np.array(
             [[0.7, -3.5, 25.0, 20.0, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan]],
@@ -173,12 +177,7 @@ def test_hmmer34_search_guided_pairs_lossless_io_and_legacy_compat() -> None:
     assert cigs.to_bytes_list() == [b"5=1X4=2I1D4=", b"3M2M", b"*"]
     assert cigs.matches.tolist() == [13, 0, 0] and cigs.mismatches.tolist() == [1, 0, 0]
     assert cigs.insertions.tolist() == [2, 0, 0] and cigs.deletions.tolist() == [1, 0, 0]
-    assert cigs.gaps.tolist() == [3, 0, 0] and cigs.coalesce().to_bytes_list()[1] == b"5M"
-
-    norm_q = Seqs.from_parts([b"q"], [b"ACAAAAT"])
-    norm_t = Seqs.from_parts([b"t"], [b"ACAAAT"])
-    lnorm = Cigars.parse([b"4=1I2="]).left_normalize(norm_q, norm_t, query_indices=[0], target_indices=[0])
-    assert lnorm.to_bytes_list() == [b"2=1I4="]
+    assert cigs.gaps.tolist() == [3, 0, 0]
 
 
 def test_multidomain_repeats_short_profile_and_domains_container(tmp_path: Path) -> None:
@@ -198,13 +197,13 @@ def test_multidomain_repeats_short_profile_and_domains_container(tmp_path: Path)
         [linker + (dom_seq + linker) * 4, b"AA" + mbth_seq + b"GG", linker * 2],
     )
 
-    aligner = HmmAligner(max_evalue=1e-2, min_bit_score=10.0)
-    hits_multi = aligner.search(hmms, targets, multi_domain=True)
+    aligner = HmmAligner(max_evalue=1e-2, min_bitscore=10.0)
+    hits_multi = aligner(hmms, targets, multi_domain=True)
     assert len(hits_multi[(hits_multi.query_indices == 0) & (hits_multi.target_indices == 0)]) == 4
     assert len(hits_multi[(hits_multi.query_indices == 1) & (hits_multi.target_indices == 1)]) == 1
 
     # Single-domain mode returns at most 1 hit per `(query, target)`
-    hits_single = aligner.search(hmms, targets, multi_domain=False)
+    hits_single = aligner(hmms, targets, multi_domain=False)
     assert int(np.sum((hits_single.query_indices == 0) & (hits_single.target_indices == 0))) == 1
 
     # Cutoff filtering (`GA`/`TC`/`NC` + fallback_bits on NaN-cutoff decoy)
@@ -216,7 +215,8 @@ def test_multidomain_repeats_short_profile_and_domains_container(tmp_path: Path)
     domains = hits_multi.to_domains(len(targets), max_overlap=18)
     assert len(domains) == 3
     d0: Domain = domains[0]
-    assert len(d0) == 4 and d0.query_indices.tolist() == [0, 0, 0, 0] and len(d0.query_intervals) == 4
+    assert len(d0) == 4 and len(d0.bitscores) == 4 and d0.query_indices.tolist() == [0, 0, 0, 0]
+    assert len(d0.query_intervals) == 4
     assert np.all(d0.target_intervals.starts[1:] >= d0.target_intervals.ends[:-1])
     assert domains[1].query_indices.tolist() == [1] and len(domains[2]) == 0
 
@@ -235,8 +235,8 @@ def test_multidomain_repeats_short_profile_and_domains_container(tmp_path: Path)
 
     # 3,264-aa megasynthase search recovers exact domain alignment, envelope, and score
     flank = b"ARNDCEQGHILKMFPSTWYV" * 80
-    h_full = aligner.search(p_dom.to_batch(), Seqs.from_parts([b"mega"], [flank + dom_seq + flank]))
+    h_full = aligner(p_dom.to_batch(), Seqs.from_parts([b"mega"], [flank + dom_seq + flank]))
     assert len(h_full) == 1
     assert int(h_full.envelope_intervals.starts[0]) <= int(h_full.target_intervals.starts[0])
     assert int(h_full.envelope_intervals.ends[0]) >= int(h_full.target_intervals.ends[0])
-    assert float(h_full.seq_bit_scores[0]) >= float(h_full.bit_scores[0]) - 0.5
+    assert float(h_full.seq_bitscores[0]) >= float(h_full.bitscores[0]) - 0.5

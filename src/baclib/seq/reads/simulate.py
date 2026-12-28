@@ -22,7 +22,7 @@ Examples:
     from baclib.seq.reads.models import ReadChemistry
     from baclib.seq.reads.simulate import ReadSimulator
 
-    plasmid = AnnotatedSeqs.from_parts(Seqs.random(n_seqs=1, length=5000, rng=7), circular=True)
+    plasmid = AnnotatedSeqs.from_parts(Seqs.random(n_seqs=1, length=5000, seed=7), circular=True)
     pe = ReadSimulator(error_model=ErrorModel.ILLUMINA, coverage=10.0, seed=11)(plasmid)
     assert pe.n_pairs > 0 and pe[0].info.chemistry is ReadChemistry.ILLUMINA
 
@@ -33,7 +33,7 @@ Examples:
 
 import math
 from collections.abc import Sequence
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
 
@@ -250,12 +250,7 @@ class ReadSimulator(Tool[Seqs | AnnotatedSeqs | Assemblies, Reads]):
         if int(frag_offsets[-1]) == 0:
             return Reads.empty().replace(run_names=rn), (PairwiseAlignments.empty() if want_truth else None)
 
-        if self.adapters is None:
-            ad5, ad3 = b"", b""
-        else:
-            raw5, raw3 = self.adapters
-            ad5 = raw5.encode("ascii") if isinstance(raw5, str) else bytes(raw5)
-            ad3 = raw3.encode("ascii") if isinstance(raw3, str) else bytes(raw3)
+        ad5, ad3 = (b"", b"") if self.adapters is None else cast(tuple[bytes, bytes], self.adapters)
         ids, out_seqs, out_quals, out_offs, out_lens, out_infos, raw_truth = NativeReads.reads_simulate(
             seqs,
             circ_bool.astype(np.uint8),

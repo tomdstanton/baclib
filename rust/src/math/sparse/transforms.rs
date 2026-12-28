@@ -1,23 +1,11 @@
-//! C-ABI CSR structural transforms, row normalization, pruning, and `MaxPlus` DAG longest-path DP.
+//! C-ABI CSR structural transforms, row normalization, pruning, and block matrices.
 
 use crate::math::sparse::ops::*;
 use crate::math::sparse::spmm::{BlCsrResult, CsrOut};
-use crate::soa::buf::{BlBuf, BlCsrView, slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlCsrView, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 
 // C-ABI CSR Structural Entry Points -----------------------------------------------------------------------------------
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_csr_has_entry(a: BlCsrView, row: usize, col: i32) -> u8 {
-    if row >= a.n_rows || a.nnz == 0 {
-        return 0;
-    }
-    let ip = unsafe { a.indptr_slice() };
-    let ix = unsafe { a.indices_slice() };
-    let s = ip[row].max(0) as usize;
-    let e = ip[row + 1].max(0) as usize;
-    u8::from(s < e && e <= ix.len() && csr_has_entry(&ix[s..e], col))
-}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_csr_from_coo(
@@ -157,31 +145,6 @@ pub unsafe extern "C" fn bl_csr_with_diagonal(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_csr_normalize_rows(a: BlCsrView, out_vl_ptr: *mut f64) {
-    if a.n_rows == 0 {
-        return;
-    }
-    let ip = unsafe { a.indptr_slice() };
-    let vl = unsafe { a.values_slice() };
-    let out = unsafe { slice_mut_or_empty(out_vl_ptr, a.nnz) };
-    out.fill(0.0);
-    for i in 0..a.n_rows {
-        let s = ip[i].max(0) as usize;
-        let e = ip[i + 1].max(0) as usize;
-        let mut tot = 0.0f64;
-        for &v in &vl[s..e] {
-            tot += v;
-        }
-        if tot != 0.0 {
-            let inv = 1.0 / tot;
-            for p in s..e {
-                out[p] = vl[p] * inv;
-            }
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_csr_prune(
     a: BlCsrView,
     threshold: f64,
@@ -255,141 +218,6 @@ pub unsafe extern "C" fn bl_csr_connected_components(
     let vl = unsafe { a.values_slice() };
     let labels = unsafe { slice_mut_or_empty(labels_out_ptr, a.n_rows) };
     csr_connected_components_weighted_core(a.n_rows, ip, ix, vl, min_weight, labels)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_maxplus_dag_longest_path(
-    dag: BlCsrView,
-    node_weights_ptr: *const f64,
-    nw_len: usize,
-    source: i32,
-    sink: i32,
-    out_path_buf: *mut BlBuf,
-    out_best: *mut f64,
-) {
-    if out_path_buf.is_null() || out_best.is_null() {
-        return;
-    }
-    let n_rows = dag.n_rows;
-    if n_rows == 0
-        || source < 0
-        || (source as usize) >= n_rows
-        || sink < 0
-        || (sink as usize) >= n_rows
-        || nw_len < n_rows
-    {
-        unsafe {
-            *out_path_buf = BlBuf::empty::<i32>();
-            *out_best = f64::NEG_INFINITY;
-        }
-        return;
-    }
-    let nw = unsafe { slice_or_empty(node_weights_ptr, nw_len) };
-    let src = source as usize;
-    let snk = sink as usize;
-    if src == snk {
-        unsafe {
-            *out_path_buf = BlBuf::from_vec(vec![source]);
-            *out_best = nw[src];
-        }
-        return;
-    }
-    let ip = unsafe { dag.indptr_slice() };
-    let ix = unsafe { dag.indices_slice() };
-    let vl = unsafe { dag.values_slice() };
-
-    let mut in_deg = vec![0i32; n_rows];
-    for u in 0..n_rows {
-        let s = ip[u].max(0) as usize;
-        let e = ip[u + 1].max(0) as usize;
-        for &v_i32 in &ix[s..e] {
-            if v_i32 >= 0 && (v_i32 as usize) < n_rows {
-                in_deg[v_i32 as usize] += 1;
-            }
-        }
-    }
-    let mut queue = Vec::with_capacity(n_rows);
-    for (u, &d) in in_deg.iter().enumerate() {
-        if d == 0 {
-            queue.push(u as i32);
-        }
-    }
-    let mut qh = 0usize;
-    while qh < queue.len() {
-        let u = queue[qh] as usize;
-        qh += 1;
-        let s = ip[u].max(0) as usize;
-        let e = ip[u + 1].max(0) as usize;
-        for &v_i32 in &ix[s..e] {
-            if v_i32 >= 0 && (v_i32 as usize) < n_rows {
-                let v = v_i32 as usize;
-                in_deg[v] -= 1;
-                if in_deg[v] == 0 {
-                    queue.push(v_i32);
-                }
-            }
-        }
-    }
-
-    let order: Vec<i32> = if queue.len() == n_rows {
-        queue
-    } else {
-        (0..n_rows as i32).collect()
-    };
-
-    let mut dist = vec![f64::NEG_INFINITY; n_rows];
-    let mut parent = vec![-1i32; n_rows];
-    dist[src] = nw[src];
-    for &u_i32 in &order {
-        let u = u_i32 as usize;
-        let du = dist[u];
-        if du == f64::NEG_INFINITY {
-            continue;
-        }
-        let s = ip[u].max(0) as usize;
-        let e = ip[u + 1].max(0) as usize;
-        for p in s..e {
-            let v_i32 = ix[p];
-            if v_i32 >= 0 && (v_i32 as usize) < n_rows {
-                let v = v_i32 as usize;
-                let cand = du + vl[p] + nw[v];
-                if cand > dist[v] {
-                    dist[v] = cand;
-                    parent[v] = u_i32;
-                }
-            }
-        }
-    }
-
-    let best = dist[snk];
-    if best == f64::NEG_INFINITY {
-        unsafe {
-            *out_path_buf = BlBuf::empty::<i32>();
-            *out_best = f64::NEG_INFINITY;
-        }
-        return;
-    }
-    let mut rev = Vec::with_capacity(n_rows);
-    let mut cur = sink;
-    while cur >= 0 && rev.len() < n_rows {
-        rev.push(cur);
-        if cur == source {
-            break;
-        }
-        cur = parent[cur as usize];
-    }
-    if rev.last().copied() != Some(source) {
-        unsafe {
-            *out_path_buf = BlBuf::empty::<i32>();
-            *out_best = f64::NEG_INFINITY;
-        }
-        return;
-    }
-    rev.reverse();
-    unsafe {
-        *out_path_buf = BlBuf::from_vec(rev);
-        *out_best = best;
-    }
 }
 
 #[unsafe(no_mangle)]

@@ -1,9 +1,8 @@
 r"""Multi-alignment pileup columns (`Pileup`, `Pileups`) and canonical left-normalized `Indel` / `Indels` containers.
 
 Implements alphabet-general, base-resolution alignment pileup accumulation
-([`Pileups.from_alignments`][baclib.seq.align.pileup.Pileups.from_alignments] and
-[`AlignedBase.pileup`][baclib.seq.align.base.AlignedBase.pileup]) alongside ragged containers for
-dense per-position base counts ([`Pileup`][baclib.seq.align.pileup.Pileup],
+([`Pileups.from_alignments`][baclib.seq.align.pileup.Pileups.from_alignments]) alongside ragged
+containers for dense per-position base counts ([`Pileup`][baclib.seq.align.pileup.Pileup],
 [`Pileups`][baclib.seq.align.pileup.Pileups]) and deduplicated, left-aligned indel alleles
 ([`Indel`][baclib.seq.align.pileup.Indel], [`Indels`][baclib.seq.align.pileup.Indels]).
 
@@ -34,6 +33,7 @@ Examples:
     import numpy as np
     from baclib.interval import Interval
     from baclib.seq.align.pairwise import PairwiseAligner
+    from baclib.seq.align.pileup import Pileups
     from baclib.seq.align.score import SubstitutionMatrix
     from baclib.seq.models import Seqs
 
@@ -46,7 +46,7 @@ Examples:
     alns = PairwiseAligner(matrix=SubstitutionMatrix.DNA, gap_open=4, gap_extend=2, emit_cigar=True)(
         reads, targets, query_indices=[0, 1, 2, 3], target_indices=[0, 0, 0, 0]
     )
-    pile = alns.pileup(reads, targets)
+    pile = Pileups.from_alignments(reads, targets, alns)
     tot = (pile[0].counts_fwd + pile[0].counts_rev).astype(np.float64)
     p = tot[9] / tot[9].sum()
     entropy = float(-np.sum(p[p > 0] * np.log2(p[p > 0])))
@@ -66,15 +66,13 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
+import baclib.seq.align.base
 from baclib._native.loader import Native
 from baclib._native.variants import NativeVariants
 from baclib.arrow import Arrow
 from baclib.interval import Interval, Intervals, LocusBase, Strand
-from baclib.seq.align.cigar import Cigars
-from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs
-from baclib.seq.reads.models import Reads
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
@@ -165,7 +163,6 @@ class Indels(RaggedBatch[Indel], LocusBase):
         ])
         assert batch.counts.tolist() == [9, 5]
         assert batch.is_deletion.tolist() == [True, False]
-        assert batch.is_insertion.tolist() == [False, True]
         ```
     """
 
@@ -193,11 +190,6 @@ class Indels(RaggedBatch[Indel], LocusBase):
     def counts(self) -> Types.UInt32Array:
         r"""Total fragment support (`counts_fwd + counts_rev`) per indel."""
         return self.counts_fwd + self.counts_rev
-
-    @property
-    def is_insertion(self) -> Types.BoolArray:
-        r"""Mask indicating pure insertions (`ref_lengths == 0` and `lengths > 0`)."""
-        return (self.ref_lengths == 0) & (self.lengths > 0)
 
     @property
     def is_deletion(self) -> Types.BoolArray:
@@ -246,6 +238,35 @@ class IntervalCoverages(Batch[IntervalCoverage], LocusBase):
     mean_depths: Types.Float32Array
     breadths: Types.Float32Array
     min_depths: Types.Float32Array
+
+    @staticmethod
+    def _resolve_intervals(
+        target_lengths: Types.Int32Array,
+        intervals: Intervals | LocusBase | None,
+        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None,
+    ) -> tuple[Intervals, Types.UInt32Array]:
+        if intervals is None:
+            n_t = len(target_lengths)
+            ivs = Intervals(
+                starts=np.zeros(n_t, dtype=np.int32),
+                ends=target_lengths,
+                strands=np.full(n_t, int(Strand.FORWARD), dtype=np.int8),
+            )
+            return ivs, np.arange(n_t, dtype=np.uint32)
+        if isinstance(intervals, LocusBase):
+            ivs = intervals.intervals
+            eff_t = intervals.locus_seq_indices if target_indices is None else target_indices
+        else:
+            ivs = intervals
+            eff_t = target_indices
+        if eff_t is None:
+            return ivs, np.zeros(len(ivs), dtype=np.uint32)
+        raw_t = np.ascontiguousarray(eff_t).ravel()
+        if len(raw_t) != len(ivs):
+            raise ValueError(f"target_indices length ({len(raw_t)}) must match len(intervals) ({len(ivs)}).")
+        if len(raw_t) > 0 and np.any(raw_t < 0):
+            raise ValueError("target_indices must be non-negative.")
+        return ivs, np.ascontiguousarray(raw_t, dtype=np.uint32)
 
 
 # Pileup Containers ----------------------------------------------------------------------------------------------------
@@ -392,6 +413,7 @@ class Pileups(RaggedBatch[Pileup]):
         "del_rev",
         "span_depths",
     )
+    _shared_fields: ClassVar[tuple[str, ...]] = ("indels",)
 
     counts_fwd: Types.UInt32Array[int, int]
     counts_rev: Types.UInt32Array[int, int]
@@ -466,40 +488,15 @@ class Pileups(RaggedBatch[Pileup]):
         return int(self.counts_fwd.shape[1]) if self.counts_fwd.ndim == 2 else 4
 
     def _get_slice(self, item: slice | np.ndarray[Any, Any] | list[Any]) -> Self:
-        n_syms = self.n_syms
         if isinstance(item, slice) and item.step in (None, 1):
             start, stop, _ = item.indices(len(self))
             if stop <= start:
-                return self.empty(n_syms)
-            return type(self)(
-                offsets=self.offsets[start:stop],
-                lengths=self.lengths[start:stop],
-                indels=self._slice_indels_contig(start, stop),
-                **{f: getattr(self, f) for f in self._ragged_array_fields},
-            )
-
+                return self.empty(self.n_syms)
+            return super()._get_slice(item).replace(indels=self._slice_indels_contig(start, stop))
         indices = self._normalize_indices(item)
         if len(indices) == 0:
-            return self.empty(n_syms)
-        new_lengths = self.lengths[indices].astype(np.int32, copy=False)
-        new_offsets = self.lengths_to_offsets(new_lengths)
-        total_len = int(new_offsets[-1] + new_lengths[-1])
-        if total_len == 0:
-            ragged_data = {
-                f: np.empty((0, *getattr(self, f).shape[1:]), dtype=self._field_dtypes[f])
-                for f in self._ragged_array_fields
-            }
-        else:
-            ragged_data = {
-                f: Native.ragged_gather(getattr(self, f), self.offsets, new_offsets, new_lengths, indices, total_len)
-                for f in self._ragged_array_fields
-            }
-        return type(self)(
-            offsets=new_offsets,
-            lengths=new_lengths,
-            indels=self._slice_indels_gather(indices),
-            **ragged_data,
-        )
+            return self.empty(self.n_syms)
+        return super()._get_slice(indices).replace(indels=self._slice_indels_gather(indices))
 
     @classmethod
     def concat(cls, batches: Iterable[Self]) -> Self:
@@ -526,16 +523,6 @@ class Pileups(RaggedBatch[Pileup]):
                 raise ValueError(f"Cannot concatenate Pileups with mismatched symbol widths: {first_k} vs {b.n_syms}.")
         if len(batches_list) == 1:
             return batches_list[0]
-        all_lengths = np.concatenate([b.lengths for b in batches_list]).astype(np.int32, copy=False)
-        kwargs: dict[str, Any] = {"offsets": cls.lengths_to_offsets(all_lengths), "lengths": all_lengths}
-        spans = [(int(b.offsets[0]), int(b.offsets[-1]) + int(b.lengths[-1])) for b in batches_list]
-        for f in cls._ragged_array_fields:
-            parts = [getattr(b, f)[s:e] for b, (s, e) in zip(batches_list, spans, strict=True) if e > s]
-            kwargs[f] = (
-                np.concatenate(parts, axis=0)
-                if parts
-                else np.empty((0, *getattr(batches_list[0], f).shape[1:]), dtype=cls._field_dtypes[f])
-            )
         indel_parts: list[Indels] = []
         t_base = 0
         for b in batches_list:
@@ -546,8 +533,9 @@ class Pileups(RaggedBatch[Pileup]):
                     else b.indels.replace(target_indices=b.indels.target_indices + np.uint32(t_base))
                 )
             t_base += len(b)
-        kwargs["indels"] = Indels.concat(indel_parts) if indel_parts else Indels.empty()
-        return cls(**kwargs)
+        return (
+            super().concat(batches_list).replace(indels=Indels.concat(indel_parts) if indel_parts else Indels.empty())
+        )
 
     def _to_arrow_columns(self, prefix: str = "") -> dict[str, Any]:
         s, e = self.active_bounds
@@ -611,14 +599,9 @@ class Pileups(RaggedBatch[Pileup]):
         cls,
         queries: Seqs[Any],
         targets: Seqs[Any],
-        cigars: Cigars,
-        query_intervals: Intervals,
-        target_intervals: Intervals,
+        alignments: baclib.seq.align.base.AlignedBase,
         *,
-        query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
         pair_ids: Types.Int32Array | Sequence[int] | None = None,
-        mapq: Types.UInt8Array | Sequence[int] | None = None,
         weights: Types.Float32Array | Types.Float64Array | Sequence[float] | None = None,
         alphabet: Alphabet = Alphabet.DNA,
         min_mapq: int = 0,
@@ -637,24 +620,21 @@ class Pileups(RaggedBatch[Pileup]):
         base call), and left-aligning insertions and deletions (Tan et al., 2015). When `queries` is
         a [`Reads`][baclib.seq.reads.models.Reads] batch, per-base
         [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) qualities are used; otherwise
-        `default_qual` is applied uniformly.
+        `default_qual` is applied uniformly. When `alignments` carries `pair_ids`, `mapq`, or
+        posterior `weights` (such as [`ReadMappings`][baclib.seq.align.mapper.ReadMappings]), they
+        are extracted automatically unless explicitly overridden.
 
         Args:
             queries: Aligned query [`Seqs`][baclib.seq.models.Seqs] or
                 [`Reads`][baclib.seq.reads.models.Reads] batch.
             targets: Reference target [`Seqs`][baclib.seq.models.Seqs] batch.
-            cigars: [`Cigars`][baclib.seq.align.cigar.Cigars] batch describing each alignment.
-            query_intervals: Stranded aligned query [`Intervals`][baclib.interval.Intervals].
-            target_intervals: Aligned target [`Intervals`][baclib.interval.Intervals].
-            query_indices: Query indices; 0 to `len(cigars) - 1` when `None`.
-            target_indices: Target indices; 0 to `len(cigars) - 1` when `None`.
-            pair_ids: Fragment identifiers aligned with `cigars`; alignments sharing a non-negative
-                `pair_id` on the same target are overlap-reconciled.
-            mapq: Mapping qualities aligned with `cigars`, filtered by `min_mapq`.
-            weights: Non-negative alignment observation weights aligned with `cigars` (such as
-                `ReadMappings.weights`). When supplied, counts and Phred quality sums accumulate in
-                double precision before final integer rounding, and base qualities are not
-                double-penalized when `mapq == 0`.
+            alignments: [`AlignedBase`][baclib.seq.align.base.AlignedBase] batch
+                (`PairwiseAlignments`, `ReadMappings`, or `HmmHits`) carrying aligned intervals,
+                indices, and `cigars`.
+            pair_ids: Fragment identifiers aligned with `alignments`; inherits `alignments.pair_ids`
+                when `None` and available.
+            weights: Non-negative alignment observation weights aligned with `alignments`; inherits
+                `alignments.weights` when `None` and available.
             alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] defining the $K$
                 pileup symbol columns and complement mapping.
             min_mapq: Minimum alignment `mapq` required to enter the pileup.
@@ -668,32 +648,41 @@ class Pileups(RaggedBatch[Pileup]):
             target-sorted, left-normalized [`Indels`][baclib.seq.align.pileup.Indels].
 
         Raises:
-            ValueError: If `min_fident` lies outside [0, 1], index, `pair_ids`, or `mapq` lengths
-                mismatch `len(cigars)`, indices are out of bounds, or reverse-strand alignments use
-                a non-complementable alphabet.
+            ValueError: If `min_fident` lies outside [0, 1], `pair_ids` or `weights` lengths
+                mismatch `len(alignments)`, or reverse-strand alignments use a non-complementable
+                alphabet.
 
         References:
             - Tan, A., Abecasis, G. R., & Kang, H. M. (2015). Unified representation of genetic
               variants. *Bioinformatics*, 31(13), 2202-2204.
 
         Examples:
-            Build a pileup from explicit CIGAR alignments with paired-end overlap deduplication:
+            Build a pileup from `PairwiseAlignments` with paired-end overlap deduplication:
 
             ```python
             import numpy as np
             from baclib.interval import Intervals, Strand
             from baclib.seq.align.cigar import Cigars
+            from baclib.seq.align.pairwise import PairwiseAlignments
             from baclib.seq.align.pileup import Pileups
             from baclib.seq.models import Seqs
 
             target = Seqs.from_parts([b"t0"], [b"ACGTACGTACGT"])
             reads = Seqs.from_parts([b"mate1", b"mate2"], [b"ACGTACGTACGT", b"ACGTACGTACGT"])
             ivs = Intervals(np.array([0, 0]), np.array([12, 12]), np.array([Strand.FORWARD, Strand.FORWARD], dtype=np.int8))
-            pile = Pileups.from_alignments(
-                reads, target, Cigars.parse([b"12=", b"12="]), ivs, ivs,
-                query_indices=[0, 1], target_indices=[0, 0], pair_ids=[7, 7],
+            alns = PairwiseAlignments(
+                query_indices=np.array([0, 1], dtype=np.uint32),
+                target_indices=np.array([0, 0], dtype=np.uint32),
+                scores=np.array([24, 24], dtype=np.int32),
+                matches=np.array([12, 12], dtype=np.int32),
+                mismatches=np.zeros(2, dtype=np.int32),
+                gaps=np.zeros(2, dtype=np.int32),
+                query_intervals=ivs,
+                target_intervals=ivs,
+                cigars=Cigars.parse([b"12=", b"12="]),
             )
-            assert int(pile.depths[0]) == 1  # overlapping mates share pair_id=7 -> counted once
+            pile = Pileups.from_alignments(reads, target, alns, pair_ids=[7, 7])
+            assert int(pile.depths[0]) == 1
             ```
         """
         if not (0.0 <= float(min_fident) <= 1.0):
@@ -702,29 +691,18 @@ class Pileups(RaggedBatch[Pileup]):
         k = len(alphabet.symbols)
         if n_t == 0:
             return cls.empty(k)
-        n_aln = len(cigars)
-        q_idx, t_idx = SubstitutionMatrix.validate_pairs(
-            query_indices, target_indices, len(queries), n_t, expected_len=n_aln
-        )
-        quals = queries.quals if isinstance(queries, Reads) else None
         return NativeVariants.pileup_build(
             queries,
-            quals,
             targets,
-            cigars,
-            q_idx,
-            t_idx,
-            query_intervals,
-            target_intervals,
+            alignments,
             pair_ids,
-            mapq,
             weights,
             alphabet,
-            min_mapq,
-            min_baseq,
+            int(min_mapq),
+            int(min_baseq),
             float(min_fident),
-            edge_trim,
-            default_qual,
+            int(edge_trim),
+            int(default_qual),
             cls,
             Indels,
         )
@@ -777,30 +755,7 @@ class Pileups(RaggedBatch[Pileup]):
             assert float(cov.min_depths[0]) == 0.0
             ```
         """
-        if intervals is None:
-            n_t = len(self)
-            iv_t = np.arange(n_t, dtype=np.uint32)
-            ivs = Intervals(
-                starts=np.zeros(n_t, dtype=np.int32),
-                ends=self.lengths,
-                strands=np.full(n_t, int(Strand.FORWARD), dtype=np.int8),
-            )
-        else:
-            if isinstance(intervals, LocusBase):
-                ivs = intervals.intervals
-                eff_t = intervals.locus_seq_indices if target_indices is None else target_indices
-            else:
-                ivs = intervals
-                eff_t = target_indices
-            if eff_t is None:
-                iv_t = np.zeros(len(ivs), dtype=np.uint32)
-            else:
-                raw_t = np.ascontiguousarray(eff_t).ravel()
-                if len(raw_t) != len(ivs):
-                    raise ValueError(f"target_indices length ({len(raw_t)}) must match len(intervals) ({len(ivs)}).")
-                if len(raw_t) > 0 and np.any(raw_t < 0):
-                    raise ValueError("target_indices must be non-negative.")
-                iv_t = np.ascontiguousarray(raw_t, dtype=np.uint32)
+        ivs, iv_t = IntervalCoverages._resolve_intervals(self.lengths, intervals, target_indices)
         return NativeVariants.pileup_interval_coverage(
             self.counts_fwd,
             self.counts_rev,

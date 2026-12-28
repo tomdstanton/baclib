@@ -2,11 +2,19 @@ r"""Typed zero-copy Rust `SIMD` wrappers (`NativeVariants`) for `Pileups`, CIGAR
 
 import ctypes
 from collections.abc import Sequence
-from typing import Any, ClassVar, Never, final
+from typing import Any, final
 
 import numpy as np
 
-from baclib._native.loader import BlAllelesResult, BlBuf, BlIntervalsView, BlRaggedView, BlSeqsView, Native
+from baclib._native.loader import (
+    BlAllelesResult,
+    BlBuf,
+    BlIntervalsView,
+    BlRaggedView,
+    BlSeqsView,
+    Native,
+    _NativeNamespace,
+)
 from baclib._native.reads import BlErrorModelView, NativeReads
 from baclib.types import Types
 
@@ -145,13 +153,8 @@ class BlVariantsApplyResult(ctypes.Structure):
 
 
 @final
-class NativeVariants:
+class NativeVariants(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` pileup, variant extraction, and `csq` entry points."""
-
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeVariants is a static namespace class and cannot be instantiated.")
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
@@ -235,23 +238,12 @@ class NativeVariants:
             ),
         )
 
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
-
     @staticmethod
     def _prepare_aln_input(
         queries: Any,
-        quals: Types.UInt8Array | None,
         targets: Any,
-        cigars: Any,
-        q_idx: Types.UInt32Array,
-        t_idx: Types.UInt32Array,
-        q_intervals: Any,
-        t_intervals: Any,
+        alignments: Any,
         pair_ids: Any,
-        mapq: Any,
         weights: Any,
         alphabet: Any,
         min_mapq: int,
@@ -260,10 +252,20 @@ class NativeVariants:
         edge_trim: int,
         default_qual: int,
         *,
-        q_infos: Types.UInt32Array | None = None,
         op_name: str,
         len_label: str,
     ) -> tuple[BlAlnInputView, tuple[Any, ...]]:
+        quals = getattr(queries, "quals", None)
+        q_infos = getattr(queries, "infos", None)
+        cigars = alignments.cigars
+        q_idx = alignments.query_indices
+        t_idx = alignments.target_indices
+        q_intervals = alignments.query_intervals
+        t_intervals = alignments.target_intervals
+        eff_pair_ids = getattr(alignments, "pair_ids", None) if pair_ids is None else pair_ids
+        mapq = getattr(alignments, "mapq", None)
+        eff_weights = getattr(alignments, "weights", None) if weights is None else weights
+
         n_aln = len(cigars)
         if n_aln > 0 and np.any(q_intervals.strands < 0) and not alphabet.supports_canonical:
             raise ValueError(f"Reverse-strand {op_name} requires a complement-capable alphabet, got {alphabet}.")
@@ -275,8 +277,8 @@ class NativeVariants:
 
         p_arr = Types.EMPTY_I32
         has_p = False
-        if pair_ids is not None:
-            p_arr = np.ascontiguousarray(pair_ids, dtype=np.int32).ravel()
+        if eff_pair_ids is not None:
+            p_arr = np.ascontiguousarray(eff_pair_ids, dtype=np.int32).ravel()
             if len(p_arr) != n_aln:
                 raise ValueError(f"pair_ids length must match {len_label}.")
             has_p = len(p_arr) > 0
@@ -291,8 +293,8 @@ class NativeVariants:
 
         w_arr = Types.EMPTY_F32
         has_w = False
-        if weights is not None:
-            w_arr = np.ascontiguousarray(weights, dtype=np.float32).ravel()
+        if eff_weights is not None:
+            w_arr = np.ascontiguousarray(eff_weights, dtype=np.float32).ravel()
             if len(w_arr) != n_aln:
                 raise ValueError(f"weights length must match {len_label}.")
             if n_aln > 0 and (not bool(np.all(np.isfinite(w_arr))) or bool(np.any(w_arr < 0.0))):
@@ -327,6 +329,7 @@ class NativeVariants:
         keepalive = (
             queries,
             targets,
+            alignments,
             cigars,
             q_idx,
             t_idx,
@@ -346,15 +349,9 @@ class NativeVariants:
     def pileup_build(
         cls,
         queries: Any,
-        quals: Types.UInt8Array | None,
         targets: Any,
-        cigars: Any,
-        q_idx: Types.UInt32Array,
-        t_idx: Types.UInt32Array,
-        q_intervals: Any,
-        t_intervals: Any,
+        alignments: Any,
         pair_ids: Any,
-        mapq: Any,
         weights: Any,
         alphabet: Any,
         min_mapq: int,
@@ -367,15 +364,9 @@ class NativeVariants:
     ) -> Any:
         aln_view, _keep = cls._prepare_aln_input(
             queries,
-            quals,
             targets,
-            cigars,
-            q_idx,
-            t_idx,
-            q_intervals,
-            t_intervals,
+            alignments,
             pair_ids,
-            mapq,
             weights,
             alphabet,
             min_mapq,
@@ -384,7 +375,7 @@ class NativeVariants:
             edge_trim,
             default_qual,
             op_name="pileup",
-            len_label="len(cigars)",
+            len_label="len(alignments)",
         )
         res = BlPileupsResult()
         cls._lib().bl_pileup_build(ctypes.byref(aln_view), ctypes.byref(res))
@@ -482,7 +473,7 @@ class NativeVariants:
         intervals: Any,
         min_depth: float,
         min_mapq: int,
-        use_weights: bool,
+        weighted: bool,
         out_cls: type[Any],
     ) -> Any:
         m = len(intervals)
@@ -493,7 +484,7 @@ class NativeVariants:
             p = Native.ptr
             has_p = pair_ids is not None and len(pair_ids) == len(target_indices)
             has_m = mapq is not None and len(mapq) == len(target_indices)
-            has_w = use_weights and weights is not None and len(weights) == len(target_indices)
+            has_w = weighted and weights is not None and len(weights) == len(target_indices)
             cls._lib().bl_mappings_interval_coverage(
                 len(target_lengths),
                 p(target_lengths),
@@ -527,11 +518,9 @@ class NativeVariants:
     def variants_from_alignments(
         cls,
         queries: Any,
-        quals: Types.UInt8Array | None,
         targets: Any,
         alignments: Any,
         pair_ids: Any,
-        mapq: Any,
         weights: Any,
         alphabet: Any,
         min_mapq: int,
@@ -548,20 +537,13 @@ class NativeVariants:
         phase_window: int,
         out_cls: type[Any],
         *,
-        q_infos: Types.UInt32Array | None = None,
         error_models: Sequence[Any] | None = None,
     ) -> Any:
         aln_view, _keep = cls._prepare_aln_input(
             queries,
-            quals,
             targets,
-            alignments.cigars,
-            alignments.query_indices,
-            alignments.target_indices,
-            alignments.query_intervals,
-            alignments.target_intervals,
+            alignments,
             pair_ids,
-            mapq,
             weights,
             alphabet,
             min_mapq,
@@ -569,7 +551,6 @@ class NativeVariants:
             min_fident,
             edge_trim,
             default_qual,
-            q_infos=q_infos,
             op_name="variant extraction",
             len_label="len(alignments)",
         )
@@ -605,11 +586,9 @@ class NativeVariants:
     def error_model_fit(
         cls,
         queries: Any,
-        quals: Types.UInt8Array | None,
         targets: Any,
         alignments: Any,
         pair_ids: Any,
-        mapq: Any,
         weights: Any,
         alphabet: Any,
         *,
@@ -642,15 +621,9 @@ class NativeVariants:
     ]:
         aln_view, _keep = cls._prepare_aln_input(
             queries,
-            quals,
             targets,
-            alignments.cigars,
-            alignments.query_indices,
-            alignments.target_indices,
-            alignments.query_intervals,
-            alignments.target_intervals,
+            alignments,
             pair_ids,
-            mapq,
             weights,
             alphabet,
             min_mapq,

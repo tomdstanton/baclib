@@ -16,8 +16,8 @@ skipped in $O(1)$ before hit enumeration, with optional
 [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) pre-screening and
 [MMseqs2](https://github.com/soedinglab/MMseqs2)-style ungapped diagonal prefiltering (Steinegger &
 Söding, 2017; [Minimap2](https://github.com/lh3/minimap2), Li, 2018). In aggregate and top modes,
-hits within diagonal tolerance `MODAL_DIAG_TOL` (16) are clustered to select the modal or
-highest-scoring ungapped diagonal.
+hits within diagonal tolerance ($\pm 16$) are clustered to select the modal or highest-scoring
+ungapped diagonal.
 
 References:
     - Steinegger, M., & Söding, J. (2017). MMseqs2 enables sensitive protein sequence searching for
@@ -37,7 +37,7 @@ Examples:
     from baclib.seq.kmers.seeds import MinimizerSeeder
     from baclib.seq.models import Seqs
 
-    target = Seqs.random(Alphabet.DNA, n_seqs=1, length=80, rng=13)
+    target = Seqs.random(Alphabet.DNA, n_seqs=1, length=80, seed=13)
     queries = Seqs.concat([target, target.reverse_complement()])
 
     seeder = MinimizerSeeder(k=9, w=3, canonical=True)
@@ -70,7 +70,7 @@ from baclib.types import Types
 
 
 # Containers -----------------------------------------------------------------------------------------------------------
-class Anchor(View):
+class Anchor(View["Anchors"]):
     r"""Immutable zero-copy cursor for a single alignment anchor between a query and target sequence.
 
     Backed by a parent [`Anchors`][baclib.seq.align.anchors.Anchors] batch, exposing scalar
@@ -303,8 +303,6 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
     (`min_ungapped_score`), and local diagonal refinement (`window`).
 
     Attributes:
-        MODAL_DIAG_TOL: Diagonal clustering half-width ($\Delta_{\mathrm{tol}} = 16$) used when
-            accumulating modal diagonal votes in aggregate and top modes.
         k: Seed $k$-mer span length recorded on emitted anchors and used for reverse-strand
             coordinate orientation ($q_{\mathrm{ori}} = L_q - (p_q + k)$).
         min_score: Minimum seed vote count required to emit an anchor.
@@ -318,7 +316,9 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             single top hit per query, or every unaggregated seed hit (use `mode="all"` before
             [`Chainer`][baclib.seq.align.chaining.Chainer]).
         matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] used for ungapped
-            diagonal prefiltering and [`refine`][baclib.seq.align.anchors.AnchorFinder.refine].
+            diagonal prefiltering and local diagonal refinement.
+        alphabet: Optional [`Alphabet`][baclib.seq.alphabet.Alphabet] override onto which `matrix`
+            is projected for complementation and strand semantics.
         window: Local diagonal refinement half-width applied automatically after search when
             `window > 0`, `queries` and `targets` are supplied, and `mode != "all"`.
         max_occurrences: Repeat-masking threshold; target hashes occurring more than
@@ -347,7 +347,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         from baclib.seq.kmers.seeds import MinimizerSeeder
         from baclib.seq.models import Seqs
 
-        core = Seqs.random(Alphabet.DNA, n_seqs=1, length=60, rng=29)[0].seq.tobytes()
+        core = Seqs.random(Alphabet.DNA, n_seqs=1, length=60, seed=29)[0].seq.tobytes()
         seqs = Seqs.from_parts([b"contig_a", b"contig_b"], [core, b"GG" + core])
         seeds = MinimizerSeeder(k=9, w=2)(seqs)
         finder = AnchorFinder(
@@ -360,7 +360,6 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
     """
 
     streamable: ClassVar[bool] = True
-    MODAL_DIAG_TOL: ClassVar[int] = 16
 
     k: int = 10
     type Mode = Literal["aggregate", "top", "all"]
@@ -372,6 +371,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
     upper_triangle: bool = False
     mode: Mode = "aggregate"
     matrix: SubstitutionMatrix = SubstitutionMatrix.BLOSUM62
+    alphabet: Alphabet | None = None
     window: int = 0
     max_occurrences: int = 0
     min_self_shift: int = 0
@@ -406,6 +406,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         t_seeds: Seeds,
         q_seqs_eff: Seqs[Any] | None,
         t_seqs_eff: Seqs[Any] | None,
+        eff_mat: SubstitutionMatrix,
         mode_id: int,
         strand_val: int,
         is_self: bool,
@@ -442,7 +443,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         else:
             match_starts, match_ends = Native.find_sorted_ranges_u64(q_slice, t_hashes)
 
-        alph = self.matrix.alphabet
+        alph = eff_mat.alphabet
         comp_lut = alph.complement_lut if (canonical_both and alph.supports_canonical) else Types.EMPTY_U8
         anchors = NativeAlign.search_seeds(
             n_queries,
@@ -468,7 +469,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             has_seqs,
             q_seqs_eff,
             t_seqs_eff,
-            self.matrix.lut,
+            eff_mat.lut,
             comp_lut,
             int(strand_val),
             canonical_both,
@@ -477,7 +478,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         )
         if len(anchors) > 0 and self.window > 0 and has_seqs and mode_id != 2:
             assert q_seqs_eff is not None and t_seqs_eff is not None
-            return self.refine(anchors, q_seqs_eff, t_seqs_eff, _already_oriented=already_oriented)
+            return self._refine(anchors, q_seqs_eff, t_seqs_eff, eff_mat, already_oriented=already_oriented)
         return anchors
 
     def __call__(
@@ -508,7 +509,7 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
                 ungapped scoring and refinement.
             rc_query_seeds: Precomputed reverse-complement query seeds to avoid re-seeding across
                 repeated calls (for example, in
-                [`ProfileAligner.search`][baclib.seq.align.profile.ProfileAligner.search]).
+                [`ProfileSearcher`][baclib.seq.align.profile.ProfileSearcher]).
 
         Returns:
             [`Anchors`][baclib.seq.align.anchors.Anchors] batch sorted by
@@ -541,17 +542,30 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         t_seeds = query_seeds if target_seeds is None else target_seeds
         if query_seeds.is_canonical != t_seeds.is_canonical:
             raise ValueError("query_seeds and target_seeds must have matching is_canonical flags.")
-        eff_finder = self
-        alph = eff_finder.matrix.alphabet
-        search_rc = eff_finder.both_strands or rc_query_seeds is not None
-        if search_rc and not alph.supports_canonical:
-            if eff_finder.min_ungapped_score <= 0 and eff_finder.matrix is SubstitutionMatrix.BLOSUM62:
-                eff_finder = eff_finder.replace(matrix=SubstitutionMatrix.DNA)
+        eff_mat = self.matrix if self.alphabet is None else self.matrix.for_alphabet(self.alphabet)
+        alph = eff_mat.alphabet
+        search_rc = self.both_strands or rc_query_seeds is not None
+        if not alph.supports_canonical:
+            if search_rc:
+                if (
+                    self.alphabet is None
+                    and self.min_ungapped_score <= 0
+                    and self.matrix is SubstitutionMatrix.BLOSUM62
+                ):
+                    eff_mat = SubstitutionMatrix.DNA
+                    alph = Alphabet.DNA
+                else:
+                    raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {alph}.")
+            elif (
+                query_seeds.is_canonical
+                and self.alphabet is None
+                and self.min_ungapped_score <= 0
+                and self.matrix is SubstitutionMatrix.BLOSUM62
+            ):
+                eff_mat = SubstitutionMatrix.DNA
                 alph = Alphabet.DNA
-            else:
-                raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {alph}.")
 
-        mode_id = self._resolve_mode(eff_finder.mode)
+        mode_id = self._resolve_mode(self.mode)
         q_seqs_eff = queries if queries is not None else (targets if target_seeds is None else None)
         t_seqs_eff = targets if targets is not None else (queries if target_seeds is None else None)
         is_self = (
@@ -560,8 +574,8 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
         fwd_strand = int(Strand.FORWARD if alph.supports_canonical else Strand.UNSTRANDED)
 
         if not search_rc:
-            return eff_finder._run_search(
-                query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_id, fwd_strand, is_self, False, False, True
+            return self._run_search(
+                query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, eff_mat, mode_id, fwd_strand, is_self, False, False, True
             )
 
         if rc_query_seeds is None and not t_seeds.is_canonical:
@@ -572,17 +586,27 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
 
         # Single-pass canonical strand resolution directly inside `bl_search_seeds`!
         if rc_query_seeds is None and query_seeds.is_canonical and t_seeds.is_canonical:
-            return eff_finder._run_search(
-                query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_id, fwd_strand, is_self, True, True, False
+            return self._run_search(
+                query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, eff_mat, mode_id, fwd_strand, is_self, True, True, False
             )
 
-        fwd_anchors = eff_finder._run_search(
-            query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, mode_id, fwd_strand, is_self, True, False, True
+        fwd_anchors = self._run_search(
+            query_seeds, t_seeds, q_seqs_eff, t_seqs_eff, eff_mat, mode_id, fwd_strand, is_self, True, False, True
         )
         rc_q_seqs = q_seqs_eff.reverse_complement(alph) if q_seqs_eff is not None else None
         assert rc_query_seeds is not None
-        rc_anchors = eff_finder._run_search(
-            rc_query_seeds, t_seeds, rc_q_seqs, t_seqs_eff, mode_id, int(Strand.REVERSE), is_self, True, False, True
+        rc_anchors = self._run_search(
+            rc_query_seeds,
+            t_seeds,
+            rc_q_seqs,
+            t_seqs_eff,
+            eff_mat,
+            mode_id,
+            int(Strand.REVERSE),
+            is_self,
+            True,
+            False,
+            True,
         )
         if len(rc_anchors) == 0:
             return fwd_anchors
@@ -590,69 +614,23 @@ class AnchorFinder(Tool[Seeds | tuple[Seeds, Seeds], Anchors]):
             return rc_anchors
         merged = Anchors.concat((fwd_anchors, rc_anchors))
         if mode_id == 0:
-            return merged.top_hits(min_score=max(eff_finder.min_score, 0))
+            return merged.top_hits(min_score=max(self.min_score, 0))
         order = np.lexsort((merged.q_pos, merged.t_pos, -merged.strands, merged.target_indices, merged.query_indices))
         return merged[order]
 
-    def refine(
+    def _refine(
         self,
         anchors: Anchors,
         queries: Seqs[Any],
         targets: Seqs[Any],
+        eff_mat: SubstitutionMatrix,
         *,
-        window: int | None = None,
-        matrix: SubstitutionMatrix | None = None,
-        _already_oriented: bool = False,
+        already_oriented: bool = False,
     ) -> Anchors:
-        r"""Refine anchor diagonal `offsets` by local ungapped scanning around each seed diagonal.
-
-        Evaluates diagonals in $[\mathrm{offset} - w, \mathrm{offset} + w]$ via
-        [`SubstitutionMatrix.score_diagonals`][baclib.seq.align.score.SubstitutionMatrix.score_diagonals]
-        (reverse-complementing `queries` for reverse-strand anchors) and replaces each anchor's
-        `offset` with the highest-scoring neighboring diagonal.
-
-        Args:
-            anchors: Input [`Anchors`][baclib.seq.align.anchors.Anchors] batch to refine.
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
-            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            window: Half-width $w$ of neighboring diagonals to test; uses `self.window` when
-                positive or `MODAL_DIAG_TOL` (16) when `None`. Non-positive values return `anchors`
-                unchanged.
-            matrix: [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix] override;
-                uses `self.matrix` when `None`.
-            _already_oriented: Internal flag indicating `queries` is already reverse-complemented
-                for reverse-strand anchors.
-
-        Returns:
-            New [`Anchors`][baclib.seq.align.anchors.Anchors] batch carrying the refined diagonal
-            `offsets`.
-
-        Examples:
-            Correct a perturbed anchor offset by scanning a $\pm 3$ diagonal window:
-
-            ```python
-            import numpy as np
-            from baclib.seq.align.anchors import AnchorFinder, Anchors
-            from baclib.seq.align.score import SubstitutionMatrix
-            from baclib.seq.models import Seqs
-
-            q = Seqs.from_parts([b"q"], [b"ATGCTAGCTAGCGATCGATC"])
-            t = Seqs.from_parts([b"t"], [b"AAAATGCTAGCTAGCGATCGATC"])
-            raw = Anchors(
-                query_indices=np.array([0], dtype=np.uint32),
-                target_indices=np.array([0], dtype=np.uint32),
-                scores=np.array([5], dtype=np.uint32),
-                offsets=np.array([-1], dtype=np.int32),
-            )
-            refined = AnchorFinder(matrix=SubstitutionMatrix.DNA).refine(raw, q, t, window=4)
-            assert int(refined.offsets[0]) == -3
-            ```
-        """
-        eff_win = (self.window if self.window > 0 else self.MODAL_DIAG_TOL) if window is None else int(window)
+        eff_win = int(self.window)
         if len(anchors) == 0 or eff_win <= 0:
             return anchors
-        eff_mat = self.matrix if matrix is None else matrix
-        if _already_oriented or not np.any(anchors.strands < 0):
+        if already_oriented or not np.any(anchors.strands < 0):
             _, refined_offsets = eff_mat.score_diagonals(
                 queries,
                 targets,

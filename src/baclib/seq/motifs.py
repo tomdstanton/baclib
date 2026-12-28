@@ -295,14 +295,6 @@ class Motifs[T: Motif[Any] = Motif](RaggedBatch[T], KeyedBase):
         ic = np.sum(p * np.log2(p / bg), axis=1)
         return np.maximum(ic, 0.0).astype(np.float32)
 
-    @property
-    def logo_heights(self) -> Types.Float32Array[int, int]:
-        r"""Active [sequence logo](https://en.wikipedia.org/wiki/Sequence_logo) residue heights $p_{i,a} \cdot D_{\mathrm{KL}}(p_i \parallel f)$ in bits."""
-        s, e = self.active_bounds
-        if s >= e:
-            return np.empty((0, len(self.symbols)), dtype=np.float32)
-        return (self.probs[s:e] * self.information_content[:, None]).astype(np.float32)
-
     def consensus(self) -> Seqs:
         r"""Materialize maximum-probability consensus sequences as a [`Seqs`][baclib.seq.models.Seqs] batch.
 

@@ -189,26 +189,23 @@ fn alloc_zeroed_training() -> Box<CTraining> {
     unsafe { Box::from_raw(ptr) }
 }
 
+unsafe fn alloc_zeroed_box<T>(n: usize) -> Box<[T]> {
+    let layout = Layout::array::<T>(n).expect("array layout overflow");
+    assert!(layout.size() > 0);
+    let ptr = unsafe { alloc_zeroed(layout).cast::<T>() };
+    if ptr.is_null() {
+        handle_alloc_error(layout);
+    }
+    unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, n)) }
+}
+
 fn get_meta_bins() -> &'static MetaBinsStore {
     META_BINS.get_or_init(|| {
         assert_eq!(size_of::<CTraining>(), unsafe {
             prodigal_training_sizeof()
         });
-        let models_layout = Layout::array::<CTraining>(NUM_META).expect("CTraining array layout");
-        let models_ptr = unsafe { alloc_zeroed(models_layout).cast::<CTraining>() };
-        if models_ptr.is_null() {
-            handle_alloc_error(models_layout);
-        }
-        let mut models =
-            unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(models_ptr, NUM_META)) };
-
-        let bins_layout =
-            Layout::array::<CMetagenomicBin>(NUM_META).expect("CMetagenomicBin array layout");
-        let bins_ptr = unsafe { alloc_zeroed(bins_layout).cast::<CMetagenomicBin>() };
-        if bins_ptr.is_null() {
-            handle_alloc_error(bins_layout);
-        }
-        let mut bins = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(bins_ptr, NUM_META)) };
+        let mut models: Box<[CTraining]> = unsafe { alloc_zeroed_box(NUM_META) };
+        let mut bins: Box<[CMetagenomicBin]> = unsafe { alloc_zeroed_box(NUM_META) };
 
         unsafe {
             prodigal_init_meta_bins(bins.as_mut_ptr(), models.as_mut_ptr());
@@ -635,6 +632,172 @@ enum PredictModel {
 unsafe impl Sync for CTraining {}
 unsafe impl Send for CTraining {}
 
+struct PredictCtx<'a> {
+    seqs: BlSeqsView,
+    circ_slice: &'a [u8],
+    model: &'a PredictModel,
+    cfg: CProdigalCfg,
+    is_closed: bool,
+    do_mask: bool,
+    max_overlap: usize,
+    simd_mode: c_int,
+}
+
+#[derive(Default)]
+struct ContigScratch {
+    seq_bm: Vec<u8>,
+    rseq_bm: Vec<u8>,
+    masks: Vec<CMask>,
+    circ_buf: Vec<u8>,
+}
+
+fn predict_one_contig(
+    ctx: &PredictCtx<'_>,
+    si: usize,
+    ws: Option<&mut WorkspaceGuard>,
+    sc: &mut ContigScratch,
+) -> Vec<RawPredictedGene> {
+    let s_raw = unsafe { ctx.seqs.seq_slice(si) };
+    if s_raw.len() < 3 || s_raw.len() > c_int::MAX as usize {
+        return Vec::new();
+    }
+    let (pred_slice, left_pad, gc_override) =
+        prepare_contig_slice(s_raw, ctx.circ_slice, si, &mut sc.circ_buf);
+    let used_circ = gc_override.is_some();
+    let eff_closed = if used_circ {
+        0
+    } else {
+        c_int::from(ctx.is_closed)
+    };
+    let raw_gc = encode_prodigal_bitmaps(
+        pred_slice,
+        ctx.do_mask,
+        ctx.cfg.min_mask as usize,
+        &mut sc.seq_bm,
+        &mut sc.rseq_bm,
+        &mut sc.masks,
+    );
+    let gc = gc_override.unwrap_or(raw_gc);
+
+    let owned_raw: Vec<CProdigalGeneOut>;
+    let raw_genes: &[CProdigalGeneOut] = match (ctx.model, ws) {
+        (PredictModel::Meta(store), None) => {
+            let low = (0.88495 * gc - 0.0102337).min(0.65);
+            let high = (0.86596 * gc + 0.1131991).max(0.35);
+            let eligible: Vec<usize> = (0..NUM_META)
+                .filter(|&bi| {
+                    let bin_gc = unsafe { (*store.bins[bi].tinf).gc };
+                    bin_gc >= low && bin_gc <= high
+                })
+                .collect();
+            if eligible.is_empty() {
+                return Vec::new();
+            }
+            let m_ptr_val = if sc.masks.is_empty() {
+                0usize
+            } else {
+                sc.masks.as_ptr() as usize
+            };
+            let seq_bm = sc.seq_bm.as_slice();
+            let rseq_bm = sc.rseq_bm.as_slice();
+            let masks_len = sc.masks.len() as c_int;
+            let bin_results = parallel_map_init(
+                eligible.len(),
+                || WorkspaceGuard::new(ctx.simd_mode),
+                |bws, ei| {
+                    let bi = eligible[ei];
+                    let mut path_sc = -1000.0f64;
+                    let ng = unsafe {
+                        prodigal_predict_meta_bin(
+                            &raw mut bws.0,
+                            seq_bm.as_ptr(),
+                            rseq_bm.as_ptr(),
+                            pred_slice.len() as c_int,
+                            eff_closed,
+                            m_ptr_val as *const CMask,
+                            masks_len,
+                            &raw const ctx.cfg,
+                            store.bins[bi].tinf,
+                            &raw mut path_sc,
+                        )
+                    };
+                    if ng > 0 && path_sc > -100.0 {
+                        let slice = unsafe { slice_or_empty(bws.0.out_genes, ng as usize) };
+                        (path_sc, slice.to_vec())
+                    } else {
+                        (-1000.0, Vec::new())
+                    }
+                },
+            );
+            let mut best_sc = -100.0f64;
+            let mut best_raw: Vec<CProdigalGeneOut> = Vec::new();
+            for (sc_val, cands) in bin_results {
+                if sc_val > best_sc {
+                    best_sc = sc_val;
+                    best_raw = cands;
+                }
+            }
+            owned_raw = best_raw;
+            &owned_raw
+        }
+        (model, Some(ws)) => {
+            let m_ptr = if sc.masks.is_empty() {
+                ptr::null()
+            } else {
+                sc.masks.as_ptr()
+            };
+            let ng = match model {
+                PredictModel::Single(tinf) => unsafe {
+                    prodigal_predict_single(
+                        &raw mut ws.0,
+                        sc.seq_bm.as_ptr(),
+                        sc.rseq_bm.as_ptr(),
+                        pred_slice.len() as c_int,
+                        eff_closed,
+                        m_ptr,
+                        sc.masks.len() as c_int,
+                        &raw const ctx.cfg,
+                        &raw const **tinf,
+                    )
+                },
+                PredictModel::Meta(store) => unsafe {
+                    prodigal_predict_meta(
+                        &raw mut ws.0,
+                        sc.seq_bm.as_ptr(),
+                        sc.rseq_bm.as_ptr(),
+                        pred_slice.len() as c_int,
+                        gc,
+                        eff_closed,
+                        m_ptr,
+                        sc.masks.len() as c_int,
+                        &raw const ctx.cfg,
+                        store.bins.as_ptr(),
+                    )
+                },
+            };
+            if ng <= 0 {
+                return Vec::new();
+            }
+            unsafe { slice_or_empty(ws.0.out_genes, ng as usize) }
+        }
+        (PredictModel::Single(_), None) => unreachable!(),
+    };
+
+    if used_circ {
+        unpack_circular_prodigal_genes(
+            raw_genes,
+            si as u32,
+            s_raw.len(),
+            left_pad,
+            pred_slice.len(),
+            ctx.do_mask,
+            ctx.max_overlap,
+        )
+    } else {
+        unpack_prodigal_genes(raw_genes, si as u32, s_raw.len())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_gene_find_prodigal(
@@ -723,184 +886,29 @@ pub unsafe extern "C" fn bl_gene_find_prodigal(
         PredictModel::Single(trained)
     };
 
-    let all_vecs: Vec<Vec<RawPredictedGene>> = if let PredictModel::Meta(store) = &model
-        && n_seqs <= 4
-    {
-        let mut out_vecs = Vec::with_capacity(n_seqs);
-        let mut circ_buf = Vec::new();
-        for si in 0..n_seqs {
-            let s_raw = unsafe { seqs.seq_slice(si) };
-            if s_raw.len() < 3 || s_raw.len() > c_int::MAX as usize {
-                continue;
-            }
-            let (pred_slice, left_pad, gc_override) =
-                prepare_contig_slice(s_raw, circ_slice, si, &mut circ_buf);
-            let used_circ = gc_override.is_some();
-            let eff_closed = if used_circ { 0 } else { c_int::from(is_closed) };
-            let mut seq_bm = Vec::new();
-            let mut rseq_bm = Vec::new();
-            let mut masks = Vec::new();
-            let raw_gc = encode_prodigal_bitmaps(
-                pred_slice,
-                do_mask,
-                cfg.min_mask as usize,
-                &mut seq_bm,
-                &mut rseq_bm,
-                &mut masks,
-            );
-            let gc = gc_override.unwrap_or(raw_gc);
-            let low = (0.88495 * gc - 0.0102337).min(0.65);
-            let high = (0.86596 * gc + 0.1131991).max(0.35);
-            let eligible: Vec<usize> = (0..NUM_META)
-                .filter(|&bi| {
-                    let bin_gc = unsafe { (*store.bins[bi].tinf).gc };
-                    bin_gc >= low && bin_gc <= high
-                })
-                .collect();
-            if eligible.is_empty() {
-                continue;
-            }
-            let m_ptr_val = if masks.is_empty() {
-                0usize
-            } else {
-                masks.as_ptr() as usize
-            };
-            let bin_results = parallel_map_init(
-                eligible.len(),
-                || WorkspaceGuard::new(simd_mode),
-                |ws, ei| {
-                    let bi = eligible[ei];
-                    let mut path_sc = -1000.0f64;
-                    let ng = unsafe {
-                        prodigal_predict_meta_bin(
-                            &raw mut ws.0,
-                            seq_bm.as_ptr(),
-                            rseq_bm.as_ptr(),
-                            pred_slice.len() as c_int,
-                            eff_closed,
-                            m_ptr_val as *const CMask,
-                            masks.len() as c_int,
-                            &raw const cfg,
-                            store.bins[bi].tinf,
-                            &raw mut path_sc,
-                        )
-                    };
-                    if ng > 0 && path_sc > -100.0 {
-                        let slice = unsafe { slice_or_empty(ws.0.out_genes, ng as usize) };
-                        (path_sc, slice.to_vec())
-                    } else {
-                        (-1000.0, Vec::new())
-                    }
-                },
-            );
-            let mut best_sc = -100.0f64;
-            let mut best_raw: Vec<CProdigalGeneOut> = Vec::new();
-            for (sc, cands) in bin_results {
-                if sc > best_sc {
-                    best_sc = sc;
-                    best_raw = cands;
-                }
-            }
-            let unpacked = if used_circ {
-                unpack_circular_prodigal_genes(
-                    &best_raw,
-                    si as u32,
-                    s_raw.len(),
-                    left_pad,
-                    pred_slice.len(),
-                    do_mask,
-                    max_overlap,
-                )
-            } else {
-                unpack_prodigal_genes(&best_raw, si as u32, s_raw.len())
-            };
-            out_vecs.push(unpacked);
-        }
-        out_vecs
-    } else {
-        parallel_map_init(
-            n_seqs,
-            || {
-                (
-                    WorkspaceGuard::new(simd_mode),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                )
-            },
-            |(ws, seq_bm, rseq_bm, masks, circ_buf), si| {
-                let s_raw = unsafe { seqs.seq_slice(si) };
-                if s_raw.len() < 3 || s_raw.len() > c_int::MAX as usize {
-                    return Vec::new();
-                }
-                let (pred_slice, left_pad, gc_override) =
-                    prepare_contig_slice(s_raw, circ_slice, si, circ_buf);
-                let used_circ = gc_override.is_some();
-                let eff_closed = if used_circ { 0 } else { c_int::from(is_closed) };
-                let raw_gc = encode_prodigal_bitmaps(
-                    pred_slice,
-                    do_mask,
-                    cfg.min_mask as usize,
-                    seq_bm,
-                    rseq_bm,
-                    masks,
-                );
-                let gc = gc_override.unwrap_or(raw_gc);
-                let m_ptr = if masks.is_empty() {
-                    ptr::null()
-                } else {
-                    masks.as_ptr()
-                };
-                let ng = match &model {
-                    PredictModel::Single(tinf) => unsafe {
-                        prodigal_predict_single(
-                            &raw mut ws.0,
-                            seq_bm.as_ptr(),
-                            rseq_bm.as_ptr(),
-                            pred_slice.len() as c_int,
-                            eff_closed,
-                            m_ptr,
-                            masks.len() as c_int,
-                            &raw const cfg,
-                            &raw const **tinf,
-                        )
-                    },
-                    PredictModel::Meta(store) => unsafe {
-                        prodigal_predict_meta(
-                            &raw mut ws.0,
-                            seq_bm.as_ptr(),
-                            rseq_bm.as_ptr(),
-                            pred_slice.len() as c_int,
-                            gc,
-                            eff_closed,
-                            m_ptr,
-                            masks.len() as c_int,
-                            &raw const cfg,
-                            store.bins.as_ptr(),
-                        )
-                    },
-                };
-                if ng <= 0 {
-                    return Vec::new();
-                }
-                let raw_genes = unsafe { slice_or_empty(ws.0.out_genes, ng as usize) };
-                if used_circ {
-                    unpack_circular_prodigal_genes(
-                        raw_genes,
-                        si as u32,
-                        s_raw.len(),
-                        left_pad,
-                        pred_slice.len(),
-                        do_mask,
-                        max_overlap,
-                    )
-                } else {
-                    unpack_prodigal_genes(raw_genes, si as u32, s_raw.len())
-                }
-            },
-        )
+    let pctx = PredictCtx {
+        seqs,
+        circ_slice,
+        model: &model,
+        cfg,
+        is_closed,
+        do_mask,
+        max_overlap,
+        simd_mode,
     };
+    let all_vecs: Vec<Vec<RawPredictedGene>> =
+        if matches!(model, PredictModel::Meta(_)) && n_seqs <= 4 {
+            let mut sc = ContigScratch::default();
+            (0..n_seqs)
+                .map(|si| predict_one_contig(&pctx, si, None, &mut sc))
+                .collect()
+        } else {
+            parallel_map_init(
+                n_seqs,
+                || (WorkspaceGuard::new(simd_mode), ContigScratch::default()),
+                |(ws, sc), si| predict_one_contig(&pctx, si, Some(ws), sc),
+            )
+        };
 
     let total_genes: usize = all_vecs.iter().map(Vec::len).sum();
     if total_genes == 0 {

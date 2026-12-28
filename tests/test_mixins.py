@@ -23,10 +23,11 @@ from baclib.seq.align.anchors import Anchors
 from baclib.seq.align.base import AlignedBase, MappedBase, PairMatchBase
 from baclib.seq.align.chaining import Chain, Chains
 from baclib.seq.align.cigar import Cigars
+from baclib.seq.align.hmm import HmmHit, HmmHits
 from baclib.seq.align.mapper import Breakpoint, Breakpoints
 from baclib.seq.align.motif import MotifHit, MotifHits
 from baclib.seq.align.pairwise import PairwiseAligner, PairwiseAlignment, PairwiseAlignments
-from baclib.seq.align.pileup import Indel, Indels, IntervalCoverage, IntervalCoverages
+from baclib.seq.align.pileup import Indel, Indels, IntervalCoverage, IntervalCoverages, Pileups
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.assembly import Assemblies
@@ -79,12 +80,9 @@ def test_locus_base_multi_contig_overlaps_filter_and_extraction() -> None:
         ]
     )
     assert isinstance(genes, LocusBase) and isinstance(variants, LocusBase)
-    assert genes.starts.tolist() == [4, 4]
-    assert genes.ends.tolist() == [19, 16]
+    assert genes.starts.tolist() == [4, 4] and genes.ends.tolist() == [19, 16]
     assert genes.strands.tolist() == [int(Strand.FORWARD), int(Strand.REVERSE)]
-    assert genes[:1].intervals == Intervals(
-        np.array([4], dtype=np.int32), np.array([19], dtype=np.int32), np.array([1], dtype=np.int8)
-    )
+    assert genes[:1].intervals == Intervals(np.array([4], np.int32), np.array([19], np.int32), np.array([1], np.int8))
 
     v_idx, g_idx = variants.overlaps(genes)
     assert v_idx.tolist() == [0, 2] and g_idx.tolist() == [0, 1]
@@ -114,26 +112,13 @@ def test_locus_base_multi_contig_overlaps_filter_and_extraction() -> None:
 
 def test_locus_base_synthesized_indels_breakpoints_scheduling_and_assembly() -> None:
     fwd, rev = Strand.FORWARD, Strand.REVERSE
-    orfs = Orfs(
-        intervals=Intervals.unstranded([10, 50], [40, 80]),
-        contig_indices=np.array([0, 1], dtype=np.uint32),
-    )
-    indels = Indels.from_list(
-        [
-            Indel(0, 20, 0, b"AT", 4, 3),
-            Indel(0, 45, 2, b"", 2, 2),
-            Indel(1, 60, 0, b"G", 5, 5),
-        ]
-    )
+    orfs = Orfs(intervals=Intervals.unstranded([10, 50], [40, 80]), contig_indices=np.array([0, 1], np.uint32))
+    indels = Indels.from_list([Indel(0, 20, 0, b"AT", 4, 3), Indel(0, 45, 2, b"", 2, 2), Indel(1, 60, 0, b"G", 5, 5)])
     assert indels.overlapping(orfs).positions.tolist() == [20, 60]
-    assert indels.overlapping(orfs, invert=True).positions.tolist() == [45]
-    assert indels.lengths.tolist() == [2, 0, 1]
+    assert indels.overlapping(orfs, invert=True).positions.tolist() == [45] and indels.lengths.tolist() == [2, 0, 1]
 
     bps = Breakpoints.from_list(
-        [
-            Breakpoint(0, 25, 3, 0, 1, 20.0, 4.0, 0.2),
-            Breakpoint(0, 90, 0, 4, 0, 18.0, 3.5, 0.2),
-        ]
+        [Breakpoint(0, 25, 3, 0, 1, 20.0, 4.0, 0.2), Breakpoint(0, 90, 0, 4, 0, 18.0, 3.5, 0.2)]
     )
     assert bps.overlapping(orfs).positions.tolist() == [25]
 
@@ -159,10 +144,7 @@ def test_locus_base_synthesized_indels_breakpoints_scheduling_and_assembly() -> 
         cigars=Cigars.from_exact_matches([15]),
     )
     two_hits = MotifHits.from_list(
-        [
-            MotifHit(0, 0, Interval(10, 30, fwd), score=12.0),
-            MotifHit(1, 0, Interval(20, 40, fwd), score=14.0),
-        ]
+        [MotifHit(0, 0, Interval(10, 30, fwd), score=12.0), MotifHit(1, 0, Interval(20, 40, fwd), score=14.0)]
     )
     g_from_motifs = asm.to_genomes(two_hits)
     assert len(g_from_motifs) == 1 and g_from_motifs.total_nodes == 2
@@ -330,19 +312,24 @@ def test_pair_hits_pair_match_mapped_and_aligned_mixins() -> None:
         q, refs, query_indices=[0, 1], target_indices=[0, 1]
     )
     assert isinstance(alns, AlignedBase) and alns.has_cigars
+    assert not hasattr(alns, "pileup") and not hasattr(alns, "left_normalize")
     np.testing.assert_allclose(alns.fidents, np.array([1.0, 1.0], dtype=np.float32))
     np.testing.assert_array_equal(alns.edit_distances, np.array([0, 0], dtype=np.int32))
+    pile = Pileups.from_alignments(q, refs, alns)
+    assert len(pile) == 2 and int(pile[0].counts_fwd.sum()) == 12
 
     mixed = PairwiseAlignments.from_list(
         [
-            PairwiseAlignment(16, 8, 1, 1, Interval(0, 10, Strand.FORWARD), Interval(0, 10, Strand.FORWARD)),
-            PairwiseAlignment(0, 0, 0, 0, Interval(0, 0, Strand.FORWARD), Interval(0, 0, Strand.FORWARD)),
+            PairwiseAlignment(0, 0, 16, 8, 1, 1, Interval(0, 10, Strand.FORWARD), Interval(0, 10, Strand.FORWARD)),
+            PairwiseAlignment(0, 1, 0, 0, 0, 0, Interval(0, 0, Strand.FORWARD), Interval(0, 0, Strand.FORWARD)),
         ]
     )
     np.testing.assert_allclose(mixed.fidents, np.array([0.8, 0.0], dtype=np.float32))
     assert np.all((mixed.fidents >= 0.0) & (mixed.fidents <= 1.0))
     np.testing.assert_array_equal(mixed.edit_distances, np.array([2, 0], dtype=np.int32))
+    hh = HmmHits.from_list([HmmHit(0, 0, 22.0, 1e-6, 1e-5, iv12, iv12, seq_bitscore=30.0)])
+    assert isinstance(hh, AlignedBase) and hh[0].bitscore == 22.0 and hh[0].seq_bitscore == 30.0
 
     loci = Orfs(intervals=Intervals.unstranded([0, 4], [12, 16]), contig_indices=np.array([0, 1], dtype=np.uint32))
-    locus_cov = alns.interval_coverage(refs, loci)
+    locus_cov = alns.interval_coverage(refs, loci, weighted=True)
     assert locus_cov.target_indices.tolist() == [0, 1] and np.allclose(locus_cov.breadths, [1.0, 1.0])

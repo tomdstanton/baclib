@@ -56,7 +56,7 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer, Iterator, Sequence
+from collections.abc import Buffer, Sequence
 from io import BufferedIOBase, RawIOBase
 from typing import IO, Any, ClassVar
 
@@ -73,14 +73,7 @@ from baclib.struct import Batch
 from baclib.types import Types
 
 
-class _BasePaf:
-    r"""Shared [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) format constants."""
-
-    _FORMAT: ClassVar[BioFormat | None] = BioFormat.PAF
-    __slots__ = ()
-
-
-class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
+class PafReader(BaseReader[PairwiseAlignment, PairwiseAlignments]):
     r"""Streaming and batch [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) ([Minimap2](https://github.com/lh3/minimap2)) reader producing `PairwiseAlignments`.
 
     Parses 12-column PAF records and optional `cg:Z:`, `NM:i:`, and `AS:i:` tags into
@@ -109,7 +102,9 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         ```
     """
 
-    __slots__ = ("_queries", "_targets")
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.PAF
+
+    __slots__ = ("_queries", "_targets", "_q_map", "_t_map")
 
     def __init__(
         self,
@@ -131,6 +126,8 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         """
         self._queries = queries
         self._targets = targets
+        self._q_map: dict[bytes, int] | None = {} if queries is None else None
+        self._t_map: dict[bytes, int] | None = {} if targets is None else None
         super().__init__(handle, chunk_size=chunk_size)
 
     @classmethod
@@ -468,36 +465,24 @@ class PafReader(_BasePaf, BaseReader[PairwiseAlignment, PairwiseAlignments]):
         """
         return cls.parse_with_names(raw, queries=queries, targets=targets, limit=limit)[0]
 
-    def _iter_records(self) -> Iterator[PairwiseAlignment]:
-        q_map: dict[bytes, int] | None = {} if self._queries is None else None
-        t_map: dict[bytes, int] | None = {} if self._targets is None else None
-        for block in self._iter_line_chunks():
-            yield from self._parse_with_maps(
+    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> PairwiseAlignments:
+        return self.parse_bytes(raw, queries=self._queries, targets=self._targets, limit=limit)
+
+    def _pull_chunk_batch(self) -> PairwiseAlignments | None:
+        while (block := self._pull_line_chunk_bytes()) is not None:
+            batch = self._parse_with_maps(
                 block,
                 queries=self._queries,
                 targets=self._targets,
-                q_map=q_map,
-                t_map=t_map,
+                q_map=self._q_map,
+                t_map=self._t_map,
             )[0]
-
-    def load(self, limit: int | None = None) -> PairwiseAlignments:
-        r"""Load the [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) stream into a contiguous `PairwiseAlignments` batch.
-
-        Args:
-            limit: Maximum number of alignment records to load (`None` loads all records).
-
-        Returns:
-            Contiguous [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments]
-            batch.
-        """
-        if limit is not None and limit <= 0:
-            return PairwiseAlignments.empty()
-        if limit is None and not self._stream_started:
-            return self.parse_bytes(self._read_all_bytes(), queries=self._queries, targets=self._targets)
-        return super().load(limit=limit)
+            if len(batch) > 0:
+                return batch
+        return None
 
 
-class PafWriter(_BasePaf, TsvWriter[Any, Batch[Any]]):
+class PafWriter(TsvWriter[Any, Batch[Any]]):
     r"""[Rust](https://www.rust-lang.org/)-accelerated [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) writer subclassing `TsvWriter` for `PairMatchBase` mappings and alignments.
 
     Accepts [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments],
@@ -525,6 +510,8 @@ class PafWriter(_BasePaf, TsvWriter[Any, Batch[Any]]):
         from baclib.seq.align.pairwise import PairwiseAlignment
 
         aln = PairwiseAlignment(
+            query_index=0,
+            target_index=0,
             score=20,
             matches=10,
             mismatches=0,
@@ -545,6 +532,7 @@ class PafWriter(_BasePaf, TsvWriter[Any, Batch[Any]]):
         ```
     """
 
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.PAF
     CORE_COLUMNS: ClassVar[tuple[str, ...]] = (
         "qname",
         "qlen",

@@ -75,14 +75,7 @@ from baclib.seq.reads.models import PairOrientation, Read, ReadChemistry, ReadIn
 from baclib.types import Types
 
 
-class _BaseFastqIO:
-    """Shared `BioFormat.FASTQ` format binding for [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) readers and writers."""
-
-    _FORMAT: ClassVar[BioFormat | None] = BioFormat.FASTQ
-    __slots__ = ()
-
-
-class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
+class FastqReader(BaseReader[Read, Reads]):
     r"""Streaming single-end, interleaved, and paired-end [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) reader with [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter) sieving.
 
     Parses standard 4-line FASTQ records into contiguous [`Reads`][baclib.seq.reads.models.Reads]
@@ -120,6 +113,8 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         ```
     """
 
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.FASTQ
+
     type PairSieveMode = Literal["any", "both"]
     type InterleavedMode = bool | Literal["auto"]
 
@@ -151,7 +146,6 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         "_eof",
         "_eof2",
         "_consumed_any",
-        "_rem",
         "_pair_counter",
         "_wrap_r1",
         "_wrap_r2",
@@ -282,11 +276,19 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         self._eof = False
         self._eof2 = handle_r2 is None
         self._consumed_any = False
-        self._rem: Reads | None = None
         self._pair_counter = 0
         self._wrap_r1: tuple[list[bytes], list[bytes], list[bytes]] = ([], [], [])
         self._wrap_r2: tuple[list[bytes], list[bytes], list[bytes]] = ([], [], [])
         super().__init__(handle, chunk_size=chunk_size)
+
+    @classmethod
+    def parse_bytes(cls, raw: Buffer, *, limit: int | None = None, **kwargs: Any) -> Reads:
+        """Parse an in-memory [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) byte buffer into a `Reads` batch."""
+        with cls.from_bytes(raw, **kwargs) as reader:
+            return reader.load(limit=limit)
+
+    def _empty_batch(self) -> Reads:
+        return Reads.empty().replace(run_names=self._run_names)
 
     def _resolve_interleaved(self) -> bool:
         if self._interleaved is None:
@@ -448,7 +450,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         cls, src: str | Path | Buffer | IO[bytes] | BufferedIOBase | RawIOBase
     ) -> tuple[IO[bytes] | BufferedIOBase | RawIOBase, Path | None]:
         if isinstance(src, (str, Path)):
-            return cls._open_path(src, mode="rb"), cls._is_native_gz_or_plain_path(src)
+            return cls._open_path(src), cls._is_native_gz_or_plain_path(src)
         if isinstance(src, Buffer):
             mv = memoryview(src)
             hdr = bytes(mv[:6])
@@ -880,13 +882,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         del w2[0][:n_pairs], w2[1][:n_pairs], w2[2][:n_pairs]
         return self._build_wrapped_paired(rh1, sq1, ql1, rh2, sq2, ql2)
 
-    # One-Shot Byte Parsing & Chunked Streaming ------------------------------------------------------------------------
-    @classmethod
-    def parse_bytes(cls, raw: Buffer, *, limit: int | None = None, **kwargs: Any) -> Reads:
-        r"""Parse an in-memory [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) byte buffer into a contiguous [`Reads`][baclib.seq.reads.models.Reads] batch."""
-        with cls.from_bytes(raw, **kwargs) as reader:
-            return reader.load(limit=limit)
-
+    # Chunked Streaming ------------------------------------------------------------------------------------------------
     def _refill(self, *, r2: bool = False) -> bool:
         if r2:
             if self._eof2 or self._handle_r2 is None:
@@ -1010,22 +1006,15 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
                     return None
                 self._refill()
 
-    def _set_rem(self, rem: Reads | None) -> None:
-        self._rem = rem
-
-    def iter_batches(self, batch_size: int = 4096) -> Iterator[Reads]:
+    def iter_batches(self, batch_size: int | None = 4096) -> Iterator[Reads]:
         r"""Stream contiguous [`Reads`][baclib.seq.reads.models.Reads] batches of up to `batch_size` records (pair-aligned in paired mode)."""
+        if batch_size is None:
+            yield from super().iter_batches(batch_size=None)
+            return
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
         target = ((int(batch_size) + 1) & ~1) if self.is_paired else int(batch_size)
-        yield from self._iter_rechunked(self._pull_chunk_batch, target, Reads.concat, self._set_rem)
-
-    def _iter_records(self) -> Iterator[Read]:
-        while (batch := self._pull_chunk_batch()) is not None:
-            n = len(batch)
-            for i in range(n):
-                self._rem = batch[i + 1 :] if i + 1 < n else None
-                yield batch[i]
+        yield from super().iter_batches(batch_size=target)
 
     def load(self, limit: int | None = None, *, max_bases: int | None = None) -> Reads:
         r"""Load reads from the stream into a contiguous [`Reads`][baclib.seq.reads.models.Reads] batch with optional `limit` and `max_bases` caps."""
@@ -1120,7 +1109,7 @@ class FastqReader(_BaseFastqIO, BaseReader[Read, Reads]):
         return batches[0] if len(batches) == 1 else Reads.concat(batches)
 
 
-class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
+class FastqWriter(BaseWriter[Seq[Any], Seqs[Any]]):
     r"""Parallel [Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [FASTQ](https://en.wikipedia.org/wiki/FASTQ_format) 4-line stream writer and single/paired-file batch serializer.
 
     Serializes both [`Reads`][baclib.seq.reads.models.Reads] (encoding per-base
@@ -1131,6 +1120,7 @@ class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
     `Reads` batch into synchronized R1, R2, and optional unpaired FASTQ outputs.
     """
 
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.FASTQ
     __slots__ = ("_phred_offset", "_default_qual", "_use_indices", "_record_index")
 
     def __init__(
@@ -1161,21 +1151,7 @@ class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
         self._use_indices = bool(use_indices)
         self._record_index = 0
 
-    def _format_scalar(self, item: Seq[Any]) -> bytes:
-        if self._use_indices:
-            hdr = b"%d" % self._record_index
-            self._record_index += 1
-        else:
-            hdr = bytes(item.id)
-        seq_b = item.seq.tobytes()
-        if isinstance(item, Read):
-            q_arr = np.minimum(item.qual.astype(np.uint16) + np.uint16(self._phred_offset), 126).astype(np.uint8)
-            qual_b = q_arr.tobytes()
-        else:
-            qual_b = bytes([min(126, self._default_qual + self._phred_offset)]) * len(seq_b)
-        return b"@%s\n%s\n+\n%s\n" % (hdr, seq_b, qual_b)
-
-    def _format_batch_impl(self, batch: Seqs[Any], *, as_buffer: bool) -> Buffer:
+    def _format_batch_buffer(self, batch: Seqs[Any]) -> Buffer:
         n = len(batch)
         if n == 0:
             return b""
@@ -1199,15 +1175,8 @@ class FastqWriter(_BaseFastqIO, BaseWriter[Seq[Any], Seqs[Any]]):
             self._phred_offset,
             is_reads,
             min(126, self._default_qual + self._phred_offset),
-            as_buffer=as_buffer,
+            as_buffer=True,
         )
-
-    def _format_batch(self, batch: Seqs[Any]) -> bytes:
-        out = self._format_batch_impl(batch, as_buffer=False)
-        return out if isinstance(out, bytes) else bytes(out)
-
-    def _format_batch_buffer(self, batch: Seqs[Any]) -> Buffer:
-        return self._format_batch_impl(batch, as_buffer=True)
 
     @classmethod
     def to_paired_files(

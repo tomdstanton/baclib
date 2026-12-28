@@ -1,14 +1,14 @@
 //! Plan7 Profile-HMM `.hmm` I/O, BLOSUM62 single-sequence builder, calibration, and SIMD
 //! multi-domain search/alignment backed by vendored Easel-free HMMER 3.4 (`BSD-3-Clause`).
 
-use std::sync::{Once, OnceLock};
+use std::sync::Once;
 
-use crate::soa::buf::BlBuf;
+use crate::soa::buf::{BlBuf, slice_or_empty};
 
 pub mod codec;
 pub mod search;
 
-pub use {codec::*, search::*};
+pub use codec::*;
 
 pub enum HmmerBank {}
 pub(super) enum HmmerWs {}
@@ -118,70 +118,6 @@ pub(super) const DEFAULT_ENTRY_TRANS: [f32; 7] = [0.96, 0.60, 0.02, 1.0, 0.40, 0
 pub(super) const DEFAULT_COL_TRANS: [f32; 7] = [0.96, 0.60, 0.02, 0.60, 0.40, 0.02, 0.40];
 pub(super) const DEFAULT_END_TRANS: [f32; 7] = [0.98, 0.60, 0.02, 1.0, 0.40, 0.0, 0.0];
 
-// Standard BLOSUM62 integer matrix in `ACDEFGHIKLMNPQRSTVWY` (alphabetical 0..20) order.
-const BLOSUM62_ALPHA: [[i8; 20]; 20] = [
-    [
-        4, 0, -2, -1, -2, 0, -2, -1, -1, -1, -1, -2, -1, -1, -1, 1, 0, 0, -3, -2,
-    ], // A
-    [
-        0, 9, -3, -4, -2, -3, -3, -1, -3, -1, -1, -3, -3, -3, -3, -1, -1, -1, -2, -2,
-    ], // C
-    [
-        -2, -3, 6, 2, -3, -1, -1, -3, -1, -4, -3, 1, -1, 0, -2, 0, -1, -3, -4, -3,
-    ], // D
-    [
-        -1, -4, 2, 5, -3, -2, 0, -3, 1, -3, -2, 0, -1, 2, 0, 0, -1, -2, -3, -2,
-    ], // E
-    [
-        -2, -2, -3, -3, 6, -3, -1, 0, -3, 0, 0, -3, -4, -3, -3, -2, -2, -1, 1, 3,
-    ], // F
-    [
-        0, -3, -1, -2, -3, 6, -2, -4, -2, -4, -3, 0, -2, -2, -2, 0, -2, -3, -2, -3,
-    ], // G
-    [
-        -2, -3, -1, 0, -1, -2, 8, -3, -1, -3, -2, 1, -2, 0, 0, -1, -2, -3, -2, 2,
-    ], // H
-    [
-        -1, -1, -3, -3, 0, -4, -3, 4, -3, 2, 1, -3, -3, -3, -3, -2, -1, 3, -3, -1,
-    ], // I
-    [
-        -1, -3, -1, 1, -3, -2, -1, -3, 5, -2, -1, 0, -1, 1, 2, 0, -1, -2, -3, -2,
-    ], // K
-    [
-        -1, -1, -4, -3, 0, -4, -3, 2, -2, 4, 2, -3, -3, -2, -2, -2, -1, 1, -2, -1,
-    ], // L
-    [
-        -1, -1, -3, -2, 0, -3, -2, 1, -1, 2, 5, -2, -2, 0, -1, -1, -1, 1, -1, -1,
-    ], // M
-    [
-        -2, -3, 1, 0, -3, 0, 1, -3, 0, -3, -2, 6, -2, 0, 0, 1, 0, -3, -4, -2,
-    ], // N
-    [
-        -1, -3, -1, -1, -4, -2, -2, -3, -1, -3, -2, -2, 7, -1, -2, -1, -1, -2, -4, -3,
-    ], // P
-    [
-        -1, -3, 0, 2, -3, -2, 0, -3, 1, -2, 0, 0, -1, 5, 1, 0, -1, -2, -2, -1,
-    ], // Q
-    [
-        -1, -3, -2, 0, -3, -2, 0, -3, 2, -2, -1, 0, -2, 1, 5, -1, -1, -3, -3, -2,
-    ], // R
-    [
-        1, -1, 0, 0, -2, 0, -1, -2, 0, -2, -1, 1, -1, 0, -1, 4, 1, -2, -3, -2,
-    ], // S
-    [
-        0, -1, -1, -1, -2, -2, -2, -1, -1, -1, -1, 0, -1, -1, -1, 1, 5, 0, -2, -2,
-    ], // T
-    [
-        0, -1, -3, -2, -1, -3, -3, 3, -2, 1, 1, -3, -2, -2, -3, -2, 0, 4, -3, -1,
-    ], // V
-    [
-        -3, -2, -4, -3, 1, -2, -2, -3, -3, -2, -1, -4, -4, -2, -3, -3, -2, -3, 11, 2,
-    ], // W
-    [
-        -2, -2, -3, -2, 3, -3, 2, -1, -2, -1, -1, -2, -3, -1, -2, -2, -2, -1, 2, 7,
-    ], // Y
-];
-
 // Easel `eslAMINO` (`K=20, Kp=29`) residue encoding: `"ACDEFGHIKLMNPQRSTVWY-BJZOUX*~"`.
 pub(super) const AMINO_DIGITAL_LUT: [u8; 256] = {
     const SYM: &[u8; 28] = b"ACDEFGHIKLMNPQRSTVWY-BJZOUX*";
@@ -198,44 +134,90 @@ pub(super) const AMINO_DIGITAL_LUT: [u8; 256] = {
     table
 };
 
-pub(super) fn blosum62_conditional() -> &'static [[f32; 20]; 20] {
-    static COND: OnceLock<[[f32; 20]; 20]> = OnceLock::new();
-    COND.get_or_init(|| {
-        // Solve sum_{a,b} f_a f_b exp(lambda * S_{a,b}) = 1 (`esl_scorematrix_ProbifyGivenBG`).
-        let mut lo = 0.05f64;
-        let mut hi = 1.0f64;
-        for _ in 0..64 {
-            let mid = 0.5 * (lo + hi);
-            let mut sum = 0.0f64;
-            for a in 0..20 {
-                let fa = f64::from(AMINO_BG[a]);
-                for b in 0..20 {
-                    let fb = f64::from(AMINO_BG[b]);
-                    sum += fa * fb * (mid * f64::from(BLOSUM62_ALPHA[a][b])).exp();
-                }
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BlHmmProfilesView {
+    pub n_models: usize,
+    pub total_len: usize,
+    pub offsets: *const i32,
+    pub lengths: *const i32,
+    pub match_emissions: *const f32,
+    pub insert_emissions: *const f32,
+    pub transitions: *const f32,
+    pub entry_insert_emissions: *const f32,
+    pub entry_transitions: *const f32,
+    pub compo: *const f32,
+    pub stats: *const f32,
+}
+
+unsafe impl Sync for BlHmmProfilesView {}
+unsafe impl Send for BlHmmProfilesView {}
+
+pub(super) struct HmmCoreSlices<'a> {
+    pub offsets: &'a [i32],
+    pub lengths: &'a [i32],
+    pub match_em: &'a [f32],
+    pub ins_em: &'a [f32],
+    pub trans: &'a [f32],
+    pub entry_ins: &'a [f32],
+    pub entry_trans: &'a [f32],
+}
+
+impl BlHmmProfilesView {
+    pub(super) unsafe fn core_slices<'a>(&self) -> Option<HmmCoreSlices<'a>> {
+        if self.offsets.is_null()
+            || self.lengths.is_null()
+            || self.entry_insert_emissions.is_null()
+            || self.entry_transitions.is_null()
+            || (self.total_len > 0
+                && (self.match_emissions.is_null()
+                    || self.insert_emissions.is_null()
+                    || self.transitions.is_null()))
+        {
+            return None;
+        }
+        Some(HmmCoreSlices {
+            offsets: unsafe { slice_or_empty(self.offsets, self.n_models) },
+            lengths: unsafe { slice_or_empty(self.lengths, self.n_models) },
+            match_em: unsafe {
+                slice_or_empty(self.match_emissions, self.total_len.saturating_mul(20))
+            },
+            ins_em: unsafe {
+                slice_or_empty(self.insert_emissions, self.total_len.saturating_mul(20))
+            },
+            trans: unsafe { slice_or_empty(self.transitions, self.total_len.saturating_mul(7)) },
+            entry_ins: unsafe {
+                slice_or_empty(
+                    self.entry_insert_emissions,
+                    self.n_models.saturating_mul(20),
+                )
+            },
+            entry_trans: unsafe {
+                slice_or_empty(self.entry_transitions, self.n_models.saturating_mul(7))
+            },
+        })
+    }
+
+    pub(super) unsafe fn validated_slices<'a>(
+        &self,
+    ) -> Option<(HmmCoreSlices<'a>, &'a [f32], &'a [f32])> {
+        if self.compo.is_null() || self.stats.is_null() {
+            return None;
+        }
+        let core = unsafe { self.core_slices() }?;
+        for (&off, &len) in core.offsets.iter().zip(core.lengths.iter()) {
+            if len < 0 || off < 0 {
+                return None;
             }
-            if sum > 1.0 {
-                hi = mid;
-            } else {
-                lo = mid;
+            let end = (off as usize).saturating_add(len as usize);
+            if end > self.total_len {
+                return None;
             }
         }
-        let lambda = 0.5 * (lo + hi);
-        let mut out = [[0.0f32; 20]; 20];
-        for a in 0..20 {
-            let mut row = [0.0f64; 20];
-            let mut rsum = 0.0f64;
-            for b in 0..20 {
-                let p = f64::from(AMINO_BG[b]) * (lambda * f64::from(BLOSUM62_ALPHA[a][b])).exp();
-                row[b] = p;
-                rsum += p;
-            }
-            for b in 0..20 {
-                out[a][b] = (row[b] / rsum) as f32;
-            }
-        }
-        out
-    })
+        let compo = unsafe { slice_or_empty(self.compo, self.n_models.saturating_mul(20)) };
+        let stats = unsafe { slice_or_empty(self.stats, self.n_models.saturating_mul(12)) };
+        Some((core, compo, stats))
+    }
 }
 
 #[repr(C)]
@@ -291,15 +273,14 @@ pub struct BlHmmHitsResult {
     pub n_hits: usize,
     pub query_indices: BlBuf,
     pub target_indices: BlBuf,
-    pub bit_scores: BlBuf,
+    pub bitscores: BlBuf,
     pub null2_bits: BlBuf,
-    pub seq_bit_scores: BlBuf,
+    pub seq_bitscores: BlBuf,
     pub pvalues: BlBuf,
     pub evalues: BlBuf,
     pub seq_evalues: BlBuf,
     pub c_evalues: BlBuf,
     pub mean_posteriors: BlBuf,
-    pub scores: BlBuf,
     pub matches: BlBuf,
     pub mismatches: BlBuf,
     pub gaps: BlBuf,
@@ -316,15 +297,14 @@ impl BlHmmHitsResult {
             n_hits: 0,
             query_indices: BlBuf::empty::<u32>(),
             target_indices: BlBuf::empty::<u32>(),
-            bit_scores: BlBuf::empty::<f32>(),
+            bitscores: BlBuf::empty::<f32>(),
             null2_bits: BlBuf::empty::<f32>(),
-            seq_bit_scores: BlBuf::empty::<f32>(),
+            seq_bitscores: BlBuf::empty::<f32>(),
             pvalues: BlBuf::empty::<f64>(),
             evalues: BlBuf::empty::<f64>(),
             seq_evalues: BlBuf::empty::<f64>(),
             c_evalues: BlBuf::empty::<f64>(),
             mean_posteriors: BlBuf::empty::<f32>(),
-            scores: BlBuf::empty::<i32>(),
             matches: BlBuf::empty::<i32>(),
             mismatches: BlBuf::empty::<i32>(),
             gaps: BlBuf::empty::<i32>(),

@@ -178,12 +178,11 @@ rule:
     - pattern: Native.ragged_view($$$)
     - pattern: Native.intervals_view($$$)
     - pattern: Native.csr_view($$$)
+    - pattern: Native.graphs_view($$$)
     - pattern: Native.take_array($$$)
     - pattern: Native.take_buffer($$$)
     - pattern: Native.take_bytes($$$)
     - pattern: Native.take_struct($$$)
-    - pattern: Native.take_csr($$$)
-    - pattern: Native.take_clusters($$$)
     - pattern: Native.take_pairs($$$)
     - kind: identifier
       regex: "^Bl([A-Z][A-Za-z0-9_]*(Result|View|Cfg)|Buf)$"

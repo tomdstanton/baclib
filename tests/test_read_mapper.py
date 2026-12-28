@@ -7,6 +7,7 @@ import numpy as np
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.fastq import FastqReader, FastqWriter
 from baclib.io.paf import PafReader, PafWriter
+from baclib.math.decomposition import Deconvolver
 from baclib.pipeline import Pipeline
 from baclib.seq.align.anchors import AnchorFinder
 from baclib.seq.align.base import AlignedBase, MappedBase, PairMatchBase
@@ -14,6 +15,7 @@ from baclib.seq.align.chaining import Chainer
 from baclib.seq.align.hmm import HmmAligner, HmmProfiles
 from baclib.seq.align.mapper import MapIndex, MapIndexer, MappingInfo, ReadMapper, ReadMapping, ReadMappings
 from baclib.seq.align.pairwise import PairwiseAligner
+from baclib.seq.align.pileup import Pileups
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
@@ -24,8 +26,7 @@ from baclib.seq.variants import Variants
 
 
 def test_orthogonal_mixins_paf_and_variants_parity() -> None:
-    rng = np.random.default_rng(101)
-    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=rng)
+    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=101)
     mut = bytearray(ref[0].seq.tobytes()[100:260])
     mut[80] = ord("T") if mut[80] != ord("T") else ord("A")
     reads = Reads.from_seqs(Seqs.from_parts([b"r0", b"r1", b"r2"], [bytes(mut)] * 3), default_qual=40)
@@ -71,15 +72,15 @@ def test_orthogonal_mixins_paf_and_variants_parity() -> None:
 
     parsed = PafReader.parse_bytes(PafWriter.to_bytes(maps.primary(), queries=reads, targets=ref))
     assert len(parsed) == 3 and parsed.has_cigars
-    assert int(maps.pileup(reads, idx.targets).depths[180]) == 3
+    assert int(Pileups.from_alignments(reads, idx.targets, maps).depths[180]) == 3
     var = Variants.from_alignments(reads, idx.targets, maps, min_alt_count=2)
     assert len(var) == 1 and int(var.positions[0]) == 180
 
 
 def test_map_index_bacz_slice_concat_bloom_and_pseudoalign(tmp_path: Path) -> None:
-    refs = Seqs.random(Alphabet.DNA, n_seqs=3, length=800, rng=np.random.default_rng(202))
+    refs = Seqs.random(Alphabet.DNA, n_seqs=3, length=800, seed=202)
     read_seq = refs[1].seq.tobytes()[120:270]
-    decoy_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=150, rng=np.random.default_rng(999))[0].seq.tobytes()
+    decoy_seq = Seqs.random(Alphabet.DNA, n_seqs=1, length=150, seed=999)[0].seq.tobytes()
     fq_path = tmp_path / "reads.fq"
     FastqWriter.to_file(
         fq_path, Reads.from_seqs(Seqs.from_parts([b"hit", b"miss"], [read_seq, decoy_seq]), default_qual=40)
@@ -123,7 +124,7 @@ def test_map_index_bacz_slice_concat_bloom_and_pseudoalign(tmp_path: Path) -> No
 
 
 def test_single_end_strands_strobe_and_mapping_only_mode() -> None:
-    refs = Seqs.random(Alphabet.DNA, n_seqs=2, length=1500, rng=np.random.default_rng(303))
+    refs = Seqs.random(Alphabet.DNA, n_seqs=2, length=1500, seed=303)
     r0, r1 = refs[0].seq.tobytes(), refs[1].seq.tobytes()
     rev_read = Seqs.from_parts([b"tmp"], [r1[500:650]]).reverse_complement()[0].seq.tobytes()
     clipped_read = b"GGGGCCCCAAAATTTTGGGG" + r0[900:1030]
@@ -141,7 +142,7 @@ def test_single_end_strands_strobe_and_mapping_only_mode() -> None:
         assert maps.strands.tolist() == [int(Strand.FORWARD), int(Strand.REVERSE), int(Strand.FORWARD)]
         assert abs(int(maps.target_intervals.starts[0]) - 200) <= 2
         assert abs(int(maps.target_intervals.starts[1]) - 500) <= 2
-        assert int(maps.clip_lefts[2]) >= 15 and b"S" in maps.sam_cigars().to_bytes_list()[2]
+        assert int(maps.clip_lefts[2]) >= 15 and maps.has_cigars and len(maps[2].cigar) > 0
 
     # Pure chain-level coordinate mapping (aligner=None) skips base-level DP completely.
     coord_mapper = ReadMapper(chainer=ch, aligner=None)
@@ -151,7 +152,7 @@ def test_single_end_strands_strobe_and_mapping_only_mode() -> None:
 
 
 def test_paired_end_concordance_mate_rescue_and_streaming(tmp_path: Path) -> None:
-    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=2000, rng=np.random.default_rng(404))
+    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=2000, seed=404)
     seq = ref[0].seq.tobytes()
     idx = MapIndexer()(ref)
 
@@ -195,10 +196,9 @@ def test_paired_end_concordance_mate_rescue_and_streaming(tmp_path: Path) -> Non
 
 def test_multimapper_em_deconvolve_and_weighted_interval_coverage() -> None:
     # Unequal-length KL1 (2400 bp = 600 bp rmlA + 1800 bp core) vs KL2 (1200 bp = 600 bp rmlA + 600 bp core).
-    rng = np.random.default_rng(707)
-    conserved = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=rng)[0].seq.tobytes()
-    kl1_core = Seqs.random(Alphabet.DNA, n_seqs=1, length=1800, rng=rng)[0].seq.tobytes()
-    kl2_core = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=rng)[0].seq.tobytes()
+    conserved = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=707)[0].seq.tobytes()
+    kl1_core = Seqs.random(Alphabet.DNA, n_seqs=1, length=1800, seed=708)[0].seq.tobytes()
+    kl2_core = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=709)[0].seq.tobytes()
     refs = Seqs.from_parts([b"KL1", b"KL2"], [conserved + kl1_core, conserved + kl2_core])
     idx = MapIndexer()(refs)
     s0, s1 = refs[0].seq.tobytes(), refs[1].seq.tobytes()
@@ -215,7 +215,8 @@ def test_multimapper_em_deconvolve_and_weighted_interval_coverage() -> None:
     rmla_q0 = raw_kl1[raw_kl1.query_indices == 0]
     assert len(rmla_q0) == 2 and np.allclose(rmla_q0.weights, [0.5, 0.5], atol=0.05)
 
-    reweighted, em = raw_kl1.deconvolve(len(refs), target_lengths=refs.lengths, bic_prune=True)
+    deconv = Deconvolver(bic_prune=True)
+    reweighted, em = raw_kl1.deconvolve(len(refs), deconv, target_lengths=refs.lengths)
     assert float(em.proportions[0]) > 0.99 and float(em.proportions[1]) < 0.01
     assert float(em.rates[0]) > 0.01 and float(em.rates[1]) == 0.0
 
@@ -235,7 +236,7 @@ def test_multimapper_em_deconvolve_and_weighted_interval_coverage() -> None:
         + [s1[630 + i * 55 : 760 + i * 55] for i in range(8)]
     )
     _, mix_em = mapper(Seqs.from_parts(mix_ids, mix_seqs), idx).deconvolve(
-        len(refs), target_lengths=refs.lengths, bic_prune=True
+        len(refs), deconv, target_lengths=refs.lengths
     )
     assert mix_em.n_active == 2 and np.allclose(mix_em.proportions, [0.5, 0.5], atol=0.12)
     assert np.isclose(mix_em.rates[0] / mix_em.rates[1], 1.0, atol=0.35)
@@ -255,10 +256,12 @@ def test_multimapper_em_deconvolve_and_weighted_interval_coverage() -> None:
     assert np.isclose(float(ov_cov.mean_depths[0]), 0.8, atol=1e-5)
     assert np.isclose(float(ov_cov.min_depths[0]), 0.8, atol=1e-5)
     assert np.isclose(float(ov_cov.breadths[1]), 1.0, atol=1e-5)
+    ov_unw = ov_maps.interval_coverage([100], ov_ivs, target_indices=[0, 0], min_depth=0.5, weighted=False)
+    assert np.isclose(float(ov_unw.mean_depths[0]), 1.0, atol=1e-5)
 
 
 def test_junction_support_single_reads_and_concordant_pairs() -> None:
-    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=2000, rng=np.random.default_rng(606))
+    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=2000, seed=606)
     seq = ref[0].seq.tobytes()
 
     # Adjacent genes galF=[200, 600) and wzy=[600, 1000) vs unbridged control [1400, 1800).
@@ -284,9 +287,9 @@ def test_junction_support_single_reads_and_concordant_pairs() -> None:
 
 
 def test_soft_clip_and_split_read_breakpoints_pinpoint_insertion() -> None:
-    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=2000, rng=np.random.default_rng(707))
+    ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=2000, seed=707)
     seq = ref[0].seq.tobytes()
-    is_elem = Seqs.random(Alphabet.DNA, n_seqs=1, length=200, rng=np.random.default_rng(708))[0].seq.tobytes()
+    is_elem = Seqs.random(Alphabet.DNA, n_seqs=1, length=200, seed=708)[0].seq.tobytes()
 
     # IS-element insertion at pos 1000: 4 right-clipped, 4 left-clipped, and 2 chimeric split reads.
     q_ids = [f"rc_{i}".encode() for i in range(4)] + [f"lc_{i}".encode() for i in range(4)] + [b"split_0", b"split_1"]

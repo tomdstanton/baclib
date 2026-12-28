@@ -49,7 +49,7 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer, Iterator, Sequence
+from collections.abc import Buffer, Sequence
 from io import BufferedIOBase, RawIOBase
 from typing import IO, Any, ClassVar
 
@@ -65,7 +65,6 @@ from baclib.types import Types
 class _BaseVcf:
     r"""Shared [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) v4.2/v4.3 header definitions and allele left-normalization."""
 
-    _FORMAT: ClassVar[BioFormat | None] = BioFormat.VCF
     DEFAULT_HEADER: ClassVar[bytes] = (
         b"##fileformat=VCFv4.3\n"
         b'##INFO=<ID=DP,Number=1,Type=Integer,Description="Total read depth">\n'
@@ -173,7 +172,9 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
         ```
     """
 
-    __slots__ = ("_seqs", "_pass_only", "_default_qual")
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.VCF
+
+    __slots__ = ("_seqs", "_pass_only", "_default_qual", "_contig_map")
 
     def __init__(
         self,
@@ -198,6 +199,7 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
         self._seqs = seqs
         self._pass_only = bool(pass_only)
         self._default_qual = float(default_qual)
+        self._contig_map: dict[bytes, int] | None = {} if seqs is None else None
         super().__init__(handle, chunk_size=chunk_size)
 
     @classmethod
@@ -482,36 +484,27 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
         """
         return cls.parse_with_chroms(raw, seqs=seqs, pass_only=pass_only, default_qual=default_qual, limit=limit)[0]
 
-    def _iter_records(self) -> Iterator[Variant]:
-        contig_map: dict[bytes, int] | None = {} if self._seqs is None else None
-        for block in self._iter_line_chunks():
-            yield from self._parse_with_map(
+    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> Variants:
+        return self.parse_bytes(
+            raw,
+            seqs=self._seqs,
+            pass_only=self._pass_only,
+            default_qual=self._default_qual,
+            limit=limit,
+        )
+
+    def _pull_chunk_batch(self) -> Variants | None:
+        while (block := self._pull_line_chunk_bytes()) is not None:
+            batch = self._parse_with_map(
                 block,
                 seqs=self._seqs,
                 pass_only=self._pass_only,
                 default_qual=self._default_qual,
-                contig_map=contig_map,
+                contig_map=self._contig_map,
             )[0]
-
-    def load(self, limit: int | None = None) -> Variants:
-        r"""Load the [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) stream into a contiguous `Variants` batch.
-
-        Args:
-            limit: Maximum number of variant records to load (`None` loads all remaining rows).
-
-        Returns:
-            Contiguous [`Variants`][baclib.seq.variants.Variants] batch.
-        """
-        if limit is not None and limit <= 0:
-            return Variants.empty()
-        if limit is None and not self._stream_started:
-            return self.parse_bytes(
-                self._read_all_bytes(),
-                seqs=self._seqs,
-                pass_only=self._pass_only,
-                default_qual=self._default_qual,
-            )
-        return super().load(limit=limit)
+            if len(batch) > 0:
+                return batch
+        return None
 
 
 class VcfWriter(_BaseVcf, TsvWriter[Variant, Variants]):
@@ -541,6 +534,7 @@ class VcfWriter(_BaseVcf, TsvWriter[Variant, Variants]):
         ```
     """
 
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.VCF
     COLUMNS: ClassVar[tuple[str, ...]] = ("#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO")
 
     __slots__ = ("_seqs", "_contig_ids")
@@ -551,7 +545,7 @@ class VcfWriter(_BaseVcf, TsvWriter[Variant, Variants]):
         seqs: Seqs[Any] | None = None,
         *,
         contig_ids: Sequence[bytes | str] | Types.BytesArray | None = None,
-        include_header: bool = True,
+        header: bool = True,
         columns: Sequence[str] | None = None,
         sep: bytes | str = b"\t",
         na_rep: bytes | str = b".",
@@ -566,7 +560,7 @@ class VcfWriter(_BaseVcf, TsvWriter[Variant, Variants]):
                 bases for indels.
             contig_ids: Fallback sequence of contig names used when `seqs` is `None`
                 (`contig_1`, `contig_2`, ... are synthesized if neither is provided).
-            include_header: Emit VCF v4.3 meta-headers and the `#CHROM` header row once before
+            header: Emit VCF v4.3 meta-headers and the `#CHROM` header row once before
                 the first record.
             columns: Ordered subset of VCF column names to emit.
             sep: Column delimiter.
@@ -582,14 +576,14 @@ class VcfWriter(_BaseVcf, TsvWriter[Variant, Variants]):
         super().__init__(
             handle,
             columns=columns,
-            header=include_header,
+            header=header,
             sep=sep,
             na_rep=na_rep,
             float_precision=float_precision,
         )
 
     def _preamble(self) -> bytes:
-        if not self._include_header:
+        if not self._with_header:
             return b""
         meta_lines = self.DEFAULT_HEADER.splitlines(keepends=True)[:-1]
         if self._seqs is None or len(self._seqs) == 0:

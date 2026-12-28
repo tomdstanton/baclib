@@ -7,7 +7,7 @@ mod postman;
 mod safe;
 
 use crate::graph::ops::extract_edge_weight;
-use crate::soa::buf::{BlBuf, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlGraphsView, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 use std::collections::HashSet;
 
@@ -121,16 +121,16 @@ impl StateGraph {
         edge_indptr: &[u32],
         edge_targets: &[u32],
         edge_types: &[u32],
-        all_node_weights: &[i64],
+        graph_node_weights: &[i64],
         cfg: &BlWalkCfg,
     ) -> Self {
         let n_nodes = n_e.saturating_sub(n_s);
         let bidir = cfg.bidir_mode != 0;
         let n_states = if bidir { n_nodes * 2 } else { n_nodes };
         let use_w = cfg.use_weights != 0;
-        let has_nw = cfg.has_node_weights != 0 && all_node_weights.len() >= n_e;
+        let has_nw = cfg.has_node_weights != 0 && graph_node_weights.len() >= n_nodes;
         let node_weights = if has_nw {
-            all_node_weights[n_s..n_e].to_vec()
+            graph_node_weights[..n_nodes].to_vec()
         } else {
             vec![1i64; n_nodes]
         };
@@ -500,16 +500,19 @@ fn run_single_graph(
     edge_indptr: &[u32],
     edge_targets: &[u32],
     edge_types: &[u32],
-    all_node_weights: &[i64],
+    graph_node_weights: &[i64],
     cfg: &BlWalkCfg,
 ) -> Vec<(Vec<i32>, Vec<i8>, bool)> {
+    if n_e <= n_s || n_e >= edge_indptr.len() {
+        return Vec::new();
+    }
     let sg = StateGraph::build(
         n_s,
         n_e,
         edge_indptr,
         edge_targets,
         edge_types,
-        all_node_weights,
+        graph_node_weights,
         cfg,
     );
     if sg.n_nodes == 0 {
@@ -545,18 +548,32 @@ fn run_single_graph(
         .collect()
 }
 
+#[inline]
+fn nw_slice_for(
+    node_weights: &[i64],
+    has_nw: bool,
+    base_node: usize,
+    end_node: usize,
+    active_nodes: usize,
+    n_s: usize,
+    n_e: usize,
+) -> &[i64] {
+    if !has_nw || n_e <= n_s {
+        &[]
+    } else if node_weights.len() >= end_node {
+        &node_weights[n_s..n_e]
+    } else if node_weights.len() == active_nodes {
+        &node_weights[n_s - base_node..n_e - base_node]
+    } else {
+        &[]
+    }
+}
+
 // C-ABI Entry Point ---------------------------------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_graphs_walk(
-    node_offsets_ptr: *const u32,
-    n_graphs: usize,
-    edge_indptr_ptr: *const u32,
-    ip_len: usize,
-    edge_targets_ptr: *const u32,
-    edge_types_ptr: *const u32,
-    n_edges: usize,
+    graphs: BlGraphsView,
     node_weights_ptr: *const i64,
     nw_len: usize,
     cfg_ptr: *const BlWalkCfg,
@@ -565,47 +582,56 @@ pub unsafe extern "C" fn bl_graphs_walk(
     if out.is_null() {
         return;
     }
-    if n_graphs == 0 || node_offsets_ptr.is_null() || cfg_ptr.is_null() {
+    let n_graphs = graphs.n_graphs;
+    if n_graphs == 0 || graphs.node_offsets.is_null() || cfg_ptr.is_null() {
         unsafe {
             *out = BlWalksResult::empty();
         }
         return;
     }
     let cfg = unsafe { *cfg_ptr };
-    let node_offsets = unsafe { slice_or_empty(node_offsets_ptr, n_graphs + 1) };
-    let edge_indptr = unsafe { slice_or_empty(edge_indptr_ptr, ip_len) };
-    let edge_targets = unsafe { slice_or_empty(edge_targets_ptr, n_edges) };
-    let edge_types = unsafe { slice_or_empty(edge_types_ptr, n_edges) };
+    let node_offsets = unsafe { graphs.node_offsets_slice() };
+    let edge_indptr = unsafe { graphs.edge_indptr_slice() };
+    let edge_targets = unsafe { graphs.edge_targets_slice() };
+    let edge_types = unsafe { graphs.edge_types_slice() };
     let node_weights = unsafe { slice_or_empty(node_weights_ptr, nw_len) };
+    let base_node = node_offsets[0] as usize;
+    let end_node = node_offsets[n_graphs] as usize;
+    let active_nodes = end_node.saturating_sub(base_node);
+    let has_nw = cfg.has_node_weights != 0;
 
     let mut per_graph: Vec<Vec<(Vec<i32>, Vec<i8>, bool)>> = vec![Vec::new(); n_graphs];
     if n_graphs == 1 {
         let n_s = node_offsets[0] as usize;
         let n_e = node_offsets[1] as usize;
-        per_graph[0] = run_single_graph(
+        let g_nw = nw_slice_for(
+            node_weights,
+            has_nw,
+            base_node,
+            end_node,
+            active_nodes,
             n_s,
             n_e,
-            edge_indptr,
-            edge_targets,
-            edge_types,
-            node_weights,
-            &cfg,
         );
+        per_graph[0] =
+            run_single_graph(n_s, n_e, edge_indptr, edge_targets, edge_types, g_nw, &cfg);
     } else {
         let pg_ptr = SendMutPtr(per_graph.as_mut_ptr());
         parallel_for(n_graphs, 1, |start, end| {
             for g in start..end {
                 let n_s = node_offsets[g] as usize;
                 let n_e = node_offsets[g + 1] as usize;
-                let res = run_single_graph(
+                let g_nw = nw_slice_for(
+                    node_weights,
+                    has_nw,
+                    base_node,
+                    end_node,
+                    active_nodes,
                     n_s,
                     n_e,
-                    edge_indptr,
-                    edge_targets,
-                    edge_types,
-                    node_weights,
-                    &cfg,
                 );
+                let res =
+                    run_single_graph(n_s, n_e, edge_indptr, edge_targets, edge_types, g_nw, &cfg);
                 unsafe {
                     *pg_ptr.ptr().add(g) = res;
                 }

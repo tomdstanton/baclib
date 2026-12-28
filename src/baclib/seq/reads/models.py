@@ -1048,16 +1048,23 @@ class Reads(Seqs[Read]):
             run_names=self.run_names,
         )
 
-    @property
     def mean_quals(self) -> Types.Float32Array:
-        r"""Per-read arithmetic mean [Phred quality score](https://en.wikipedia.org/wiki/Phred_quality_score) $\frac{1}{L_i}\sum_{j=0}^{L_i-1} Q_{i,j}$."""
+        r"""Compute per-read arithmetic mean [Phred quality scores](https://en.wikipedia.org/wiki/Phred_quality_score) $\frac{1}{L_i}\sum_{j=0}^{L_i-1} Q_{i,j}$."""
         return NativeReads.reads_qc_stats(
             self.quals, self.offsets, self.lengths, self.PHRED_ERR_LUT, want_means=True, want_ees=False
         )[0]
 
-    @property
-    def expected_errors(self) -> Types.Float32Array:
-        r"""Per-read expected base-call error count $E_i = \sum_{j=0}^{L_i-1} 10^{-Q_{i,j} / 10}$."""
-        return NativeReads.reads_qc_stats(
-            self.quals, self.offsets, self.lengths, self.PHRED_ERR_LUT, want_means=False, want_ees=True
-        )[1]
+    def expected_errors(self, error_model: Any | None = None) -> Types.Float32Array:
+        r"""Compute per-read expected base-call error counts $E_i = \sum_{j=0}^{L_i-1} \epsilon(Q_{i,j})$.
+
+        Args:
+            error_model: Optional [`ErrorModel`][baclib.seq.reads.error.ErrorModel] supplying a
+                calibrated `phred_err_lut` (`None` uses canonical $10^{-Q / 10}$ Phred probabilities).
+
+        Returns:
+            Float32 array of length `len(self)` holding expected errors per read.
+        """
+        lut = self.PHRED_ERR_LUT if error_model is None else error_model.phred_err_lut
+        return NativeReads.reads_qc_stats(self.quals, self.offsets, self.lengths, lut, want_means=False, want_ees=True)[
+            1
+        ]

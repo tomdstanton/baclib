@@ -64,7 +64,7 @@ def _make_sample_genomes(n: int, *, with_features: bool = False) -> Genomes:
             seqs = Seqs.from_parts(s_ids, [b"ATG" + b"GCT" * (98 + j) + b"TAA" for j in range(k)])
             orfs = Orfs(intervals=ivs, seqs=seqs)
             parts.append(
-                orfs.to_genomes(names=nm, ids=ids, contig_lengths=clen, circular=(i % 2 == 0), per_contig=True)
+                orfs.to_genomes(names=nm, ids=ids, contig_lengths=clen, circular=(i % 2 == 0), per_record=True)
             )
     return Genomes.concat(parts)
 
@@ -90,7 +90,7 @@ def test_batch_store_multi_row_group_seqs_and_from_bytes(tmp_path: Path) -> None
     assert Seqs.load(store_path) == expected and Struct.load(store_path) == expected
 
     with BatchStore.open(store_path, Seqs) as store:
-        assert isinstance(store, Struct) and store.n_row_groups >= 4 and len(store) == len(expected)
+        assert not isinstance(store, Struct) and store.n_row_groups >= 4 and len(store) == len(expected)
         np.testing.assert_array_equal(store.read_column("lengths"), expected.lengths)
         np.testing.assert_array_equal(store.read_column("offsets"), expected.offsets.astype(np.int64))
         assert store[0] == expected[0] and store[19] == expected[19] and store[-1] == expected[-1]
@@ -103,8 +103,9 @@ def test_batch_store_multi_row_group_seqs_and_from_bytes(tmp_path: Path) -> None
         assert store.to_batch() == expected
 
     saved_path = tmp_path / "from_struct_save.bacz"
-    expected.save(saved_path)
+    expected.save(saved_path, row_group_size=12, frame_size=1024)
     with BatchStore.open(saved_path, Seqs) as s2, BatchStore.from_bytes(expected.to_bytes(), Seqs) as s_mem:
+        assert not isinstance(s2, Struct) and s2.n_row_groups > 1 and s2.to_batch() == expected
         assert s2[10:25] == expected[10:25] and s_mem[long_id] == expected[long_id]
 
 
@@ -172,7 +173,7 @@ def test_batch_store_flat_nested_ragged_shared_and_custom_key(tmp_path: Path) ->
 def test_batch_store_graphs_and_genomes(tmp_path: Path) -> None:
     empty_g = Graphs(Types.EMPTY_U32, np.zeros(2, np.uint32), Types.ZERO_INDPTR_U32, Types.EMPTY_U32, Types.EMPTY_U32)
     iso_g = Graphs.from_coo(3, [], [], node_types=[1, 2, 3])
-    all_g = Graphs.concat([empty_g, iso_g, Graphs.random(8, n_nodes=(3, 7), p=0.4, directed=True, rng=11)])
+    all_g = Graphs.concat([empty_g, iso_g, Graphs.random(8, n_nodes=(3, 7), p=0.4, directed=True, seed=11)])
 
     g_path = tmp_path / "graphs.bacz"
     with BaczWriter(g_path, Graphs, row_group_size=3, frame_size=1024) as bw:
@@ -250,7 +251,7 @@ def test_batch_store_all_graph_subclasses(tmp_path: Path) -> None:
     regs = Regulons.concat([r1.to_batch(), r2.to_batch()])
     with BatchStore.from_batch(tmp_path / "regs.bacz", regs, row_group_size=1, frame_size=1024) as r_st:
         assert r_st[b"net_b"] == regs[1] and r_st[[1, 0, 1]] == regs[[1, 0, 1]] and r_st.to_batch() == regs
-    q_graphs = Graphs.random(4, n_nodes=5, p=0.4, rng=7).quotient()
+    q_graphs = Graphs.random(4, n_nodes=5, p=0.4, seed=7).quotient()
     with BatchStore.from_batch(tmp_path / "quot.bacz", q_graphs) as q_st:
         assert q_st.to_batch() == q_graphs
 
@@ -279,7 +280,7 @@ def test_batch_store_error_guards_and_seeds_canonical_roundtrip(tmp_path: Path) 
     with pytest.raises(ValueError, match="closed"):
         store.read_column("starts")
 
-    dna = Seqs.random(Alphabet.DNA, n_seqs=3, length=180, rng=23)
+    dna = Seqs.random(Alphabet.DNA, n_seqs=3, length=180, seed=23)
     for canonical in (True, False):
         seeds = MinimizerSeeder(k=13, w=6, canonical=canonical)(dna)
         assert seeds.is_canonical is canonical

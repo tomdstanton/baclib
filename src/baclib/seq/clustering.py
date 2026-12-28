@@ -151,10 +151,6 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
     max_neighbors: int = 0
     weight_scale: float = 1000.0
 
-    def __post_init__(self) -> None:
-        if self.max_neighbors < 0:
-            raise ValueError(f"max_neighbors must be >= 0; got {self.max_neighbors}.")
-
     @classmethod
     def _resolve_coverage_mode(cls, mode: str) -> int:
         if not isinstance(mode, str) or (cov_id := cls._COVERAGE_OPCODES.get(mode)) is None:
@@ -207,7 +203,7 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
         if len(sketches) <= 1 or sketches.total_elements == 0:
             return Types.EMPTY_U32, Types.EMPTY_U32, Types.EMPTY_U32
         u_idx, v_idx, sims = sketches.filter_pairs(
-            min_containment=min_similarity,
+            min_similarity=min_similarity,
             min_shared=min_shared,
             metric=metric,
             k=sketcher.resolve_params()[0],
@@ -326,7 +322,7 @@ class SeqClusterer(Pipeline[Seqs, Clusters], ABC):
             return self._cluster_greedy(seqs)
         graph = self.build_graph(seqs)
         if self.max_neighbors > 0 and graph.total_nnz > 0:
-            pruned = graph.to_csr(use_weights=True).prune(0.0, int(self.max_neighbors), True)
+            pruned = graph.to_csr(weighted=True).prune(0.0, int(self.max_neighbors), True)
             graph = Graphs.from_csr(pruned, node_types=graph.node_types, directed=True)
         return self.graph_clusterer(graph)
 
@@ -336,7 +332,7 @@ class SeederClusterer(SeqClusterer):
     r"""Positional seed-based sequence clusterer over minimizers, syncmers, or randstrobes.
 
     Extracts positional seeds with `seeder`, discovers diagonal-aggregated candidate pairs via
-    [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder], filters by `min_shared_seeds`,
+    [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder], filters by `min_shared`,
     `min_similarity`, and length-ratio coverage, and clusters the resulting sparse graph
     without running full gapped dynamic programming. Useful for fast pre-clustering of
     redundant bacterial CDSs, contigs, or long reads.
@@ -357,7 +353,7 @@ class SeederClusterer(SeqClusterer):
               $\min(1,\, c / (|S_u| + |S_v| - c))$.
             - `"ungapped_score"`: Maximum diagonal ungapped substitution score evaluated via
               `AnchorFinder.matrix.score_diagonals`.
-        min_shared_seeds: Minimum co-linear shared seeds required per candidate pair ($\ge 1$).
+        min_shared: Minimum co-linear shared seeds required per candidate pair ($\ge 1$).
         min_similarity: Minimum metric value required to retain an edge ($\ge 0$).
         min_coverage: Minimum sequence length-ratio coverage in [0, 1].
         coverage_mode: Length-ratio test mode (`SeqClusterer.CoverageMode`).
@@ -371,13 +367,13 @@ class SeederClusterer(SeqClusterer):
         from baclib.seq.kmers.seeds import MinimizerSeeder
         from baclib.seq.models import Seqs
 
-        a = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, rng=1)[0].seq.tobytes()
-        b = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, rng=2)[0].seq.tobytes()
+        a = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, seed=1)[0].seq.tobytes()
+        b = Seqs.random(Alphabet.DNA, n_seqs=1, length=400, seed=2)[0].seq.tobytes()
         seqs = Seqs.from_parts([b"a1", b"a2", b"b1"], [a, a[:200] + b"G" + a[201:], b])
         clust = SeederClusterer(
             seeder=MinimizerSeeder(k=13, w=5, canonical=True),
             metric="max_containment",
-            min_shared_seeds=5,
+            min_shared=5,
             min_similarity=0.5,
             greedy=True,
         )
@@ -397,7 +393,7 @@ class SeederClusterer(SeqClusterer):
     seeder: SeederBase = MinimizerSeeder()
     anchor_finder: AnchorFinder | None = None
     metric: Metric = "max_containment"
-    min_shared_seeds: int = 1
+    min_shared: int = 1
     min_similarity: float = 0.0
     min_coverage: float = 0.8
     coverage_mode: SeqClusterer.CoverageMode = "bidirectional"
@@ -411,8 +407,8 @@ class SeederClusterer(SeqClusterer):
         return metric_id
 
     def __post_init__(self) -> None:
-        if self.min_shared_seeds < 1:
-            raise ValueError(f"min_shared_seeds must be >= 1; got {self.min_shared_seeds}.")
+        if self.min_shared < 1:
+            raise ValueError(f"min_shared must be >= 1; got {self.min_shared}.")
         if self.min_similarity < 0.0:
             raise ValueError(f"min_similarity must be >= 0.0; got {self.min_similarity}.")
         self._validate_base(self.min_coverage, self.coverage_mode)
@@ -422,7 +418,7 @@ class SeederClusterer(SeqClusterer):
         bidir_cov = float(self.min_coverage) if self.coverage_mode == "bidirectional" else 0.0
         if self.anchor_finder is not None:
             return self.anchor_finder.replace(
-                min_score=self.min_shared_seeds,
+                min_score=self.min_shared,
                 min_coverage=bidir_cov,
                 upper_triangle=upper_triangle,
                 mode="aggregate",
@@ -434,7 +430,7 @@ class SeederClusterer(SeqClusterer):
         )
         return AnchorFinder(
             k=self.seeder.k,
-            min_score=self.min_shared_seeds,
+            min_score=self.min_shared,
             min_coverage=bidir_cov,
             upper_triangle=upper_triangle,
             mode="aggregate",
@@ -538,7 +534,7 @@ class SeederClusterer(SeqClusterer):
             seeds.lengths,
             seqs.lengths,
             metric_id,
-            int(self.min_shared_seeds),
+            int(self.min_shared),
             float(self.min_similarity),
             float(self.min_coverage),
             cov_id,
@@ -633,7 +629,7 @@ class SeederClusterer(SeqClusterer):
             t_seeds.lengths,
             eff_targets.lengths,
             metric_id,
-            int(self.min_shared_seeds),
+            int(self.min_shared),
             float(self.min_similarity),
             float(self.min_coverage),
             cov_id,
@@ -674,11 +670,11 @@ class SketcherClusterer(SeqClusterer):
         from baclib.seq.kmers.sketches import FracMinHashSketcher
         from baclib.seq.models import Seqs
 
-        ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, rng=7)[0].seq.tobytes()
+        ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, seed=7)[0].seq.tobytes()
         var = bytearray(ref)
         for pos in range(100, 2400, 120):
             var[pos] = ord("A") if var[pos] != ord("A") else ord("T")
-        out = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, rng=8)[0].seq.tobytes()
+        out = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, seed=8)[0].seq.tobytes()
         seqs = Seqs.from_parts([b"K12_a", b"K12_b", b"Z2491"], [ref, bytes(var), out])
 
         clust = SketcherClusterer(
@@ -768,7 +764,7 @@ class SketcherClusterer(SeqClusterer):
             )
         u_idx, v_idx, sims = q_sk.filter_pairs(
             None if is_self else t_sk,
-            min_containment=self.min_similarity,
+            min_similarity=self.min_similarity,
             min_shared=self.min_shared,
             metric=self.metric,
             k=self.sketcher.resolve_params()[0],
@@ -818,7 +814,7 @@ class AlignerClusterer(SeqClusterer):
         seeder: Positional [`SeederBase`][baclib.seq.kmers.seeds.SeederBase] prefilter.
         anchor_finder: [`AnchorFinder`][baclib.seq.align.anchors.AnchorFinder] prefilter.
         chainer: [`Chainer`][baclib.seq.align.chaining.Chainer] for chain-guided alignment
-            (`PairwiseAligner.align_chains`).
+            (`PairwiseAligner(..., guide=chains)`).
         aligner: Pairwise DP [`PairwiseAligner`][baclib.seq.align.pairwise.PairwiseAligner]
             scoring candidate pairs.
         metric: Edge-weight metric (`AlignerClusterer.Metric`):
@@ -981,7 +977,7 @@ class AlignerClusterer(SeqClusterer):
             return Types.EMPTY_U32, Types.EMPTY_U32
         u_idx, v_idx, sims = q_sk.filter_pairs(
             t_sk,
-            min_containment=self.min_prefilter_similarity,
+            min_similarity=self.min_prefilter_similarity,
             min_shared=self.min_prefilter_shared,
             metric="max_containment",
             k=self.sketcher.resolve_params()[0],
@@ -1055,7 +1051,7 @@ class AlignerClusterer(SeqClusterer):
             if self.chainer is not None:
                 if len(chains := self.chainer(anchors, queries=queries, primary_only=True).top_hits()) == 0:
                     return PairwiseAlignments.empty()
-                return self.aligner.align_chains(queries, eff_targets, chains, emit_cigar=False)
+                return self.aligner(queries, eff_targets, guide=chains, emit_cigar=False)
             return self.aligner(queries, eff_targets, guide=anchors, emit_cigar=False)
 
         cov_id = self._resolve_coverage_mode(cov_mode)
@@ -1229,7 +1225,7 @@ class AlignerClusterer(SeqClusterer):
                 n, anchors.query_indices, anchors.target_indices, anchors.offsets, anchors.strands, seqs.lengths
             )
 
-        mode_id = PairwiseAligner.resolve_mode(self.aligner.mode)
+        mode_id = PairwiseAligner._resolve_mode(self.aligner.mode)
         comp_lut = alph.complement_lut if alph.supports_canonical else Alphabet.DNA.complement_lut
 
         return NativeSeq.align_greedy_cluster(

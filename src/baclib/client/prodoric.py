@@ -245,8 +245,7 @@ class ProdoricCatalog(Batch[ProdoricEntry], KeyedBase):
                 strain_b = Client.clean_bytes(raw.get("strain_name") or raw.get("strain") or org_val)
                 tax_raw = raw.get("taxid") or raw.get("ncbi_taxid") or raw.get("taxon_id")
 
-            tax_str = str(tax_raw or "").strip()
-            tax_id = int(tax_str) if tax_str.isdigit() else 0
+            tax_id = max(0, Client.clean_int(tax_raw, 0))
 
             acc_list.append(acc_b)
             name_list.append(name_b)
@@ -324,9 +323,9 @@ class RegulonNode(Node, total_bits=32):
             Immutable [`RegulonNode`][baclib.client.prodoric.RegulonNode] word.
         """
         if raw and val is not None:
-            return super().__new__(cls, int(val) & cls._type_mask)
+            return super().__new__(cls, int(val) & 0xFFFFFFFF)
         if val is not None and gene_id is None and is_regulator is None:
-            return super().__new__(cls, int(val) & cls._type_mask)
+            return super().__new__(cls, int(val) & 0xFFFFFFFF)
         eff_gene_id = int(gene_id) if gene_id is not None else int(val or 0)
         eff_reg = bool(is_regulator) if is_regulator is not None else False
         return super().__new__(cls, cls.pack(gene_id=eff_gene_id, is_regulator=eff_reg))
@@ -403,7 +402,7 @@ class RegulonEdge(Edge, total_bits=64):
         if src < 0 or tgt < 0:
             raise ValueError(f"{cls.__name__} endpoints must be non-negative, got ({src}, {tgt}).")
         if edge_type is not None:
-            payload = int(edge_type) & cls._type_mask
+            payload = int(edge_type) & 0xFFFFFFFF
         else:
             w_clamped = min(max(int(weight), 0), cls.WEIGHT.max_val)
             payload = (
@@ -598,30 +597,15 @@ class ProdoricClient(Client):
     """
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://www.prodoric.de/api"
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-prodoric-client/0.1"
+    DEFAULT_POLITE_DELAY: ClassVar[float] = 0.34
+    DEFAULT_HEADERS: ClassVar[dict[str, str]] = {"Accept": "application/json"}
     REGULATOR_ROLES: ClassVar[frozenset[str]] = frozenset(
         {"tf", "regulator", "sigma", "transcription_factor", "activator", "repressor"}
     )
 
-    def __init__(
-        self,
-        *,
-        base_url: str | bytes = DEFAULT_BASE_URL,
-        timeout: float = 30.0,
-        max_concurrency: int = 5,
-        polite_delay: float = 0.34,
-        recorder: Any | None = None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(
-            base_url=base_url,
-            user_agent="baclib-prodoric-client/0.1",
-            timeout=timeout,
-            max_concurrency=max_concurrency,
-            polite_delay=polite_delay,
-            recorder=recorder,
-            headers={"Accept": "application/json"},
-            **kwargs,
-        )
+    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+        super().__init__(base_url=base_url, **kwargs)
 
     @classmethod
     def _format_matrix_accession(cls, accession: bytes | str) -> str:
@@ -800,10 +784,12 @@ class ProdoricClient(Client):
             payload.setdefault("accession", acc_str)
             return payload
 
-        fetched = self.map_concurrent(_fetch_one, acc_list)
-        missing = [acc for acc, p in zip(acc_list, fetched, strict=True) if p is None]
-        self._check_missing(missing, label="PRODORIC matrix", allow_missing=allow_missing)
-        valid = [p for p in fetched if p is not None]
+        valid = [
+            p
+            for _, p in self._fetch_optional_items(
+                acc_list, _fetch_one, label="PRODORIC matrix", allow_missing=allow_missing
+            )
+        ]
         if not valid:
             return Motifs.empty(alphabet=Alphabet.DNA)
         return self.parse_motif_dicts(valid, pseudocount=pseudocount, background=background)
@@ -951,11 +937,7 @@ class ProdoricClient(Client):
                     continue
                 mode_raw = e.get("mode") if "mode" in e else (e.get("type") or e.get("effect") or e.get("regulation"))
                 mode = RegulationMode.from_token(mode_raw)
-                w_raw = e.get("weight", 1)
-                try:
-                    weight = max(1, int(w_raw))
-                except ValueError, TypeError:
-                    weight = 1
+                weight = max(1, cls.clean_int(e.get("weight", 1), 1))
                 directed = bool(e.get("directed", True))
                 edges_packed.append(RegulonEdge(u_idx, v_idx, mode=mode, directed=directed, weight=weight))
 
@@ -1014,12 +996,9 @@ class ProdoricClient(Client):
         if not id_list:
             return Regulons.empty()
 
-        def _fetch_one(clean_id: str) -> tuple[str, Mapping[str, Any] | None]:
+        def _fetch_one(clean_id: str) -> Mapping[str, Any] | None:
             data = self.get_json(f"prodonet/{urllib.parse.quote(clean_id)}", allow_404=True)
-            return clean_id, (data if isinstance(data, Mapping) else None)
+            return data if isinstance(data, Mapping) else None
 
-        fetched = self.map_concurrent(_fetch_one, id_list)
-        missing = [cid for cid, data in fetched if data is None]
-        self._check_missing(missing, label="PRODORIC regulon", allow_missing=allow_missing)
-        valid = [(cid, data) for cid, data in fetched if data is not None]
+        valid = self._fetch_optional_items(id_list, _fetch_one, label="PRODORIC regulon", allow_missing=allow_missing)
         return self.parse_regulon_dicts(valid) if valid else Regulons.empty()

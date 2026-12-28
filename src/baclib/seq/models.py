@@ -42,7 +42,7 @@ Examples:
         [b"IIIIIIII", b"########"],  # Phred+33: Q=40 vs Q=2
         phred_offset=33,
     )
-    assert reads.expected_errors[0] < 0.01 and reads.expected_errors[1] > 4.0
+    assert reads.expected_errors()[0] < 0.01 and reads.expected_errors()[1] > 4.0
     passed = ReadTrimmer(mode="none", min_mean_qual=20.0, max_expected_errors=0.5)(reads)
     assert len(passed) == 1 and bytes(passed[0].id) == b"r1"
     ```
@@ -446,7 +446,8 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
 
     def translate(
         self,
-        code: GeneticCode = GeneticCode.BACTERIAL,
+        code: GeneticCode | None = GeneticCode.BACTERIAL,
+        *,
         frames: Types.Int8Array | None = None,
         to_stop: bool = False,
     ) -> Seqs[Seq[Any]]:
@@ -457,7 +458,8 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         table) in $O(\sum_i L_i / P)$ time.
 
         Args:
-            code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] translation table.
+            code: [`GeneticCode`][baclib.seq.alphabet.GeneticCode] translation table (`None` uses
+                `GeneticCode.BACTERIAL`).
             frames: Per-sequence reading-frame offsets (0, 1, or 2; `None` uses frame 0 for all
                 sequences).
             to_stop: If `True`, terminate translation before the first stop codon (*).
@@ -468,14 +470,15 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         """
         if len(self) == 0:
             return Seqs.empty()
+        eff_code = GeneticCode.BACTERIAL if code is None else code
         out_seqs, offsets, lengths = NativeSeq.seqs_translate(
             self.seqs,
             self.offsets,
             self.lengths,
             frames,
             Alphabet.DNA.kmer_lut,
-            code.codon_map,
-            int(code.STOP_BYTE),
+            eff_code.codon_map,
+            int(eff_code.STOP_BYTE),
             bool(to_stop),
         )
         return Seqs(self.ids, out_seqs, offsets, lengths)
@@ -606,7 +609,7 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         alphabet: Alphabet = Alphabet.DNA,
         n_seqs: int = 10,
         length: int | tuple[int, int] = (50, 250),
-        rng: np.random.Generator | int | None = None,
+        seed: int = 0,
     ) -> Self:
         r"""Generate a batch of uniformly sampled random sequences over `alphabet`.
 
@@ -616,7 +619,7 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
             n_seqs: Number of sequences to generate (non-negative).
             length: Fixed non-negative length or inclusive `(min_len, max_len)` range sampled
                 uniformly per sequence.
-            rng: Random generator, integer seed, or `None` passed to `np.random.default_rng`.
+            seed: Integer random seed passed to `np.random.default_rng`.
 
         Returns:
             Newly generated [`Seqs`][baclib.seq.models.Seqs] batch with IDs `b"0"`, `b"1"`, ...
@@ -629,7 +632,7 @@ class Seqs[T: Seq[Any] = Seq](RaggedBatch[T], KeyedBase):
         if n_seqs == 0:
             return cls.empty()
 
-        gen = np.random.default_rng(rng)
+        gen = np.random.default_rng(int(seed))
         if isinstance(length, (int, np.integer)):
             if int(length) < 0:
                 raise ValueError(f"length must be >= 0; got {length}.")

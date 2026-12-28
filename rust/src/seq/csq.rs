@@ -281,6 +281,101 @@ fn translate_nt_to_stop_into(
     written < rem
 }
 
+#[derive(Default)]
+struct CsqBuilder {
+    want_prots: bool,
+    f_idx: Vec<i32>,
+    hap: Vec<i32>,
+    kind: Vec<u32>,
+    aa_pos: Vec<i32>,
+    wt_len: Vec<i32>,
+    mut_len: Vec<i32>,
+    ret_frac: Vec<f32>,
+    ref_aa: Vec<u8>,
+    ref_aa_offs: Vec<i32>,
+    ref_aa_lens: Vec<i32>,
+    alt_aa: Vec<u8>,
+    alt_aa_offs: Vec<i32>,
+    alt_aa_lens: Vec<i32>,
+    v_idx: Vec<i32>,
+    v_offs: Vec<i32>,
+    v_lens: Vec<i32>,
+    prot_seqs: Vec<u8>,
+    prot_offs: Vec<i32>,
+    prot_lens: Vec<i32>,
+}
+
+impl CsqBuilder {
+    fn new(want_prots: bool) -> Self {
+        Self {
+            want_prots,
+            ..Default::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        f_idx: i32,
+        hap: i32,
+        kind: u32,
+        aa_pos: i32,
+        wt_len: i32,
+        mut_len: i32,
+        ret_frac: f32,
+        ref_aa: &[u8],
+        alt_aa: &[u8],
+        vars: impl IntoIterator<Item = i32>,
+        mut_prot: &[u8],
+    ) {
+        self.f_idx.push(f_idx);
+        self.hap.push(hap);
+        self.kind.push(kind);
+        self.aa_pos.push(aa_pos);
+        self.wt_len.push(wt_len);
+        self.mut_len.push(mut_len);
+        self.ret_frac.push(ret_frac);
+        self.ref_aa_offs.push(self.ref_aa.len() as i32);
+        self.ref_aa_lens.push(ref_aa.len() as i32);
+        self.ref_aa.extend_from_slice(ref_aa);
+        self.alt_aa_offs.push(self.alt_aa.len() as i32);
+        self.alt_aa_lens.push(alt_aa.len() as i32);
+        self.alt_aa.extend_from_slice(alt_aa);
+        let v_start = self.v_idx.len();
+        self.v_idx.extend(vars);
+        self.v_offs.push(v_start as i32);
+        self.v_lens.push((self.v_idx.len() - v_start) as i32);
+        if self.want_prots {
+            self.prot_offs.push(self.prot_seqs.len() as i32);
+            self.prot_lens.push(mut_prot.len() as i32);
+            self.prot_seqs.extend_from_slice(mut_prot);
+        }
+    }
+
+    fn into_result(self) -> BlCsqResult {
+        BlCsqResult {
+            n_records: self.f_idx.len(),
+            csq: BlConsequencesResult {
+                feature_indices: BlBuf::from_vec(self.f_idx),
+                haplotype_ids: BlBuf::from_vec(self.hap),
+                kinds: BlBuf::from_vec(self.kind),
+                aa_positions: BlBuf::from_vec(self.aa_pos),
+                wt_lengths_aa: BlBuf::from_vec(self.wt_len),
+                mut_lengths_aa: BlBuf::from_vec(self.mut_len),
+                retained_fractions: BlBuf::from_vec(self.ret_frac),
+                ref_aa: BlAllelesResult::from_vecs(self.ref_aa, self.ref_aa_offs, self.ref_aa_lens),
+                alt_aa: BlAllelesResult::from_vecs(self.alt_aa, self.alt_aa_offs, self.alt_aa_lens),
+                variant_indices: BlBuf::from_vec(self.v_idx),
+                offsets: BlBuf::from_vec(self.v_offs),
+                lengths: BlBuf::from_vec(self.v_lens),
+            },
+            mut_prot_seqs: BlBuf::from_vec(self.prot_seqs),
+            mut_prot_offsets: BlBuf::from_vec(self.prot_offs),
+            mut_prot_lengths: BlBuf::from_vec(self.prot_lens),
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_variants_csq(
     contigs: BlSeqsView,
@@ -434,27 +529,7 @@ pub unsafe extern "C" fn bl_variants_csq(
         }
     }
 
-    let mut out_f_idx: Vec<i32> = Vec::new();
-    let mut out_hap: Vec<i32> = Vec::new();
-    let mut out_kind: Vec<u32> = Vec::new();
-    let mut out_aa_pos: Vec<i32> = Vec::new();
-    let mut out_wt_len: Vec<i32> = Vec::new();
-    let mut out_mut_len: Vec<i32> = Vec::new();
-    let mut out_ret_frac: Vec<f32> = Vec::new();
-    let mut out_ref_aa: Vec<u8> = Vec::new();
-    let mut out_ref_aa_offs: Vec<i32> = Vec::new();
-    let mut out_ref_aa_lens: Vec<i32> = Vec::new();
-    let mut out_alt_aa: Vec<u8> = Vec::new();
-    let mut out_alt_aa_offs: Vec<i32> = Vec::new();
-    let mut out_alt_aa_lens: Vec<i32> = Vec::new();
-    let mut out_v_idx: Vec<i32> = Vec::new();
-    let mut out_v_offs: Vec<i32> = Vec::new();
-    let mut out_v_lens: Vec<i32> = Vec::new();
-    let mut out_prot_seqs: Vec<u8> = Vec::new();
-    let mut out_prot_offs: Vec<i32> = Vec::new();
-    let mut out_prot_lens: Vec<i32> = Vec::new();
-
-    let want_prots = emit_proteins != 0;
+    let mut builder = CsqBuilder::new(emit_proteins != 0);
     let mut wt_tx: Vec<u8> = Vec::new();
     let mut mut_tx: Vec<u8> = Vec::new();
     let mut wt_aa: Vec<u8> = Vec::new();
@@ -471,24 +546,19 @@ pub unsafe extern "C" fn bl_variants_csq(
         }
         if f_key[fi] != cds_feature_key {
             for &(vi, _) in &feat_vars[fi] {
-                out_f_idx.push(fi as i32);
-                out_hap.push(v_haps[vi]);
-                out_kind.push(CSQ_NON_CODING);
-                out_aa_pos.push(-1);
-                out_wt_len.push(0);
-                out_mut_len.push(0);
-                out_ret_frac.push(1.0);
-                out_ref_aa_offs.push(out_ref_aa.len() as i32);
-                out_ref_aa_lens.push(0);
-                out_alt_aa_offs.push(out_alt_aa.len() as i32);
-                out_alt_aa_lens.push(0);
-                out_v_offs.push(out_v_idx.len() as i32);
-                out_v_lens.push(1);
-                out_v_idx.push(vi as i32);
-                if want_prots {
-                    out_prot_offs.push(out_prot_seqs.len() as i32);
-                    out_prot_lens.push(0);
-                }
+                builder.push(
+                    fi as i32,
+                    v_haps[vi],
+                    CSQ_NON_CODING,
+                    -1,
+                    0,
+                    0,
+                    1.0,
+                    &[],
+                    &[],
+                    [vi as i32],
+                    &[],
+                );
             }
             continue;
         }
@@ -549,27 +619,19 @@ pub unsafe extern "C" fn bl_variants_csq(
                 rl > 0 && eff_p <= fs && (eff_p + rl) >= fe
             });
             if ablated {
-                out_f_idx.push(fi as i32);
-                out_hap.push(hap_id);
-                out_kind.push(CSQ_FEATURE_ABLATION);
-                out_aa_pos.push(0);
-                out_wt_len.push(wt_len_aa as i32);
-                out_mut_len.push(0);
-                out_ret_frac.push(0.0);
-                out_ref_aa_offs.push(out_ref_aa.len() as i32);
-                out_ref_aa_lens.push(wt_len_aa as i32);
-                out_ref_aa.extend_from_slice(&wt_aa);
-                out_alt_aa_offs.push(out_alt_aa.len() as i32);
-                out_alt_aa_lens.push(0);
-                out_v_offs.push(out_v_idx.len() as i32);
-                out_v_lens.push(v_group.len() as i32);
-                for &(vi, _) in &v_group {
-                    out_v_idx.push(vi as i32);
-                }
-                if want_prots {
-                    out_prot_offs.push(out_prot_seqs.len() as i32);
-                    out_prot_lens.push(0);
-                }
+                builder.push(
+                    fi as i32,
+                    hap_id,
+                    CSQ_FEATURE_ABLATION,
+                    0,
+                    wt_len_aa as i32,
+                    0,
+                    0.0,
+                    &wt_aa,
+                    &[],
+                    v_group.iter().map(|&(vi, _)| vi as i32),
+                    &[],
+                );
                 continue;
             }
 
@@ -754,75 +816,40 @@ pub unsafe extern "C" fn bl_variants_csq(
                 pref as i32
             };
 
-            out_f_idx.push(fi as i32);
-            out_hap.push(hap_id);
-            out_kind.push(kind);
-            out_aa_pos.push(aa_pos_out);
-            out_wt_len.push(wt_len_aa as i32);
-            out_mut_len.push(mut_len_aa as i32);
-            out_ret_frac.push(retained_frac);
-            out_ref_aa_offs.push(out_ref_aa.len() as i32);
-            out_ref_aa_lens.push(ref_span.len() as i32);
-            out_ref_aa.extend_from_slice(ref_span);
-            out_alt_aa_offs.push(out_alt_aa.len() as i32);
-            out_alt_aa_lens.push(alt_span.len() as i32);
-            out_alt_aa.extend_from_slice(alt_span);
             applied_vars.sort_unstable();
-            out_v_offs.push(out_v_idx.len() as i32);
-            out_v_lens.push(applied_vars.len() as i32);
-            out_v_idx.extend_from_slice(&applied_vars);
-            if want_prots {
-                out_prot_offs.push(out_prot_seqs.len() as i32);
-                out_prot_lens.push(eff_mut_aa.len() as i32);
-                out_prot_seqs.extend_from_slice(eff_mut_aa);
-            }
+            builder.push(
+                fi as i32,
+                hap_id,
+                kind,
+                aa_pos_out,
+                wt_len_aa as i32,
+                mut_len_aa as i32,
+                retained_frac,
+                ref_span,
+                alt_span,
+                applied_vars.iter().copied(),
+                eff_mut_aa,
+            );
         }
     }
 
     for vi in 0..n_vars {
         if !var_has_feat[vi] {
-            out_f_idx.push(-1);
-            out_hap.push(v_haps[vi]);
-            out_kind.push(CSQ_INTERGENIC);
-            out_aa_pos.push(-1);
-            out_wt_len.push(0);
-            out_mut_len.push(0);
-            out_ret_frac.push(1.0);
-            out_ref_aa_offs.push(out_ref_aa.len() as i32);
-            out_ref_aa_lens.push(0);
-            out_alt_aa_offs.push(out_alt_aa.len() as i32);
-            out_alt_aa_lens.push(0);
-            out_v_offs.push(out_v_idx.len() as i32);
-            out_v_lens.push(1);
-            out_v_idx.push(vi as i32);
-            if want_prots {
-                out_prot_offs.push(out_prot_seqs.len() as i32);
-                out_prot_lens.push(0);
-            }
+            builder.push(
+                -1,
+                v_haps[vi],
+                CSQ_INTERGENIC,
+                -1,
+                0,
+                0,
+                1.0,
+                &[],
+                &[],
+                [vi as i32],
+                &[],
+            );
         }
     }
 
-    let n_rec = out_f_idx.len();
-    unsafe {
-        *out = BlCsqResult {
-            n_records: n_rec,
-            csq: BlConsequencesResult {
-                feature_indices: BlBuf::from_vec(out_f_idx),
-                haplotype_ids: BlBuf::from_vec(out_hap),
-                kinds: BlBuf::from_vec(out_kind),
-                aa_positions: BlBuf::from_vec(out_aa_pos),
-                wt_lengths_aa: BlBuf::from_vec(out_wt_len),
-                mut_lengths_aa: BlBuf::from_vec(out_mut_len),
-                retained_fractions: BlBuf::from_vec(out_ret_frac),
-                ref_aa: BlAllelesResult::from_vecs(out_ref_aa, out_ref_aa_offs, out_ref_aa_lens),
-                alt_aa: BlAllelesResult::from_vecs(out_alt_aa, out_alt_aa_offs, out_alt_aa_lens),
-                variant_indices: BlBuf::from_vec(out_v_idx),
-                offsets: BlBuf::from_vec(out_v_offs),
-                lengths: BlBuf::from_vec(out_v_lens),
-            },
-            mut_prot_seqs: BlBuf::from_vec(out_prot_seqs),
-            mut_prot_offsets: BlBuf::from_vec(out_prot_offs),
-            mut_prot_lengths: BlBuf::from_vec(out_prot_lens),
-        };
-    }
+    unsafe { *out = builder.into_result() };
 }

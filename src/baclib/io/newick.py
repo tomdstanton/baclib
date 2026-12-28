@@ -43,14 +43,14 @@ Examples:
     out = NewickWriter.to_bytes(trees, taxa=taxa)
     rt_trees, _ = NewickReader.parse_with_taxa(out, taxa=taxa)
     np.testing.assert_allclose(
-        rt_trees.patristic_distances(tips_only=True),
-        trees.patristic_distances(tips_only=True),
+        rt_trees.patristic_distances(tips_only=True).to_dense(0),
+        trees.patristic_distances(tips_only=True).to_dense(0),
         atol=1e-2,
     )
     ```
 """
 
-from collections.abc import Buffer, Iterator, Sequence
+from collections.abc import Buffer, Sequence
 from io import BufferedIOBase, RawIOBase
 from typing import IO, ClassVar
 
@@ -69,7 +69,6 @@ class _BaseNewick:
         NEEDS_QUOTE: Byte values requiring single-quote wrapping on serialization.
     """
 
-    _FORMAT: ClassVar[BioFormat | None] = BioFormat.NEWICK
     DELIMS: ClassVar[frozenset[int]] = frozenset(b"(),:;[] \t\r\n")
     NEEDS_QUOTE: ClassVar[frozenset[int]] = frozenset(b"(),:;[]' \t\r\n")
 
@@ -160,6 +159,8 @@ class NewickReader(_BaseNewick, BaseReader[PhyloTree, PhyloTrees]):
         assert taxa.tolist() == [b"Z2491", b"B5055"]
         ```
     """
+
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.NEWICK
 
     __slots__ = ("_taxa",)
 
@@ -499,23 +500,8 @@ class NewickReader(_BaseNewick, BaseReader[PhyloTree, PhyloTrees]):
         """
         return cls.parse_with_taxa(raw, taxa=taxa, limit=limit)[0]
 
-    def _iter_records(self) -> Iterator[PhyloTree]:
-        yield from self.parse_bytes(self._read_all_bytes(), taxa=self._taxa)
-
-    def load(self, limit: int | None = None) -> PhyloTrees:
-        r"""Load the [Newick](https://en.wikipedia.org/wiki/Newick_format) stream into a `PhyloTrees` batch.
-
-        Args:
-            limit: Maximum number of trees to load (`None` loads all trees).
-
-        Returns:
-            Contiguous [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batch.
-        """
-        if limit is not None and limit <= 0:
-            return PhyloTrees.empty()
-        if limit is None and not self._stream_started:
-            return self.parse_bytes(self._read_all_bytes(), taxa=self._taxa)
-        return super().load(limit=limit)
+    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> PhyloTrees:
+        return self.parse_bytes(raw, taxa=self._taxa, limit=limit)
 
 
 class NewickWriter(_BaseNewick, BaseWriter[PhyloTree, PhyloTrees]):
@@ -538,6 +524,8 @@ class NewickWriter(_BaseNewick, BaseWriter[PhyloTree, PhyloTrees]):
         assert topology == b"('strain 1',strain_2)90;\n"
         ```
     """
+
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.NEWICK
 
     __slots__ = ("_taxa", "_include_branch_lengths", "_include_support", "_precision")
 
@@ -640,11 +628,8 @@ class NewickWriter(_BaseNewick, BaseWriter[PhyloTree, PhyloTrees]):
 
         return sub_strs[root] + b";\n"
 
-    def _format_batch(self, batch: PhyloTrees) -> bytes:
+    def _format_batch_buffer(self, batch: PhyloTrees) -> Buffer:
         n_g = len(batch)
         if n_g == 0:
             return b""
         return b"".join(self._format_single_tree(batch, g) for g in range(n_g))
-
-    def _format_scalar(self, item: PhyloTree) -> bytes:
-        return self._format_batch(item.to_batch())

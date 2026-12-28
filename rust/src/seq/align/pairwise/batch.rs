@@ -1,6 +1,6 @@
 //! Parallel batched pairwise sequence alignment (`BlAlignmentsResult`, `bl_align_batched`).
 
-use crate::seq::align::cigar::{left_normalize_cigar_into, lengths_to_offsets};
+use crate::seq::align::cigar::lengths_to_offsets;
 use crate::soa::buf::{BlBuf, BlCigarsResult, BlIntervalsResult, BlSeqsView, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, num_threads, parallel_map_init};
 use crate::soa::simd::{ExactMatchLut, reverse_complement_into};
@@ -285,7 +285,6 @@ pub unsafe extern "C" fn bl_align_batched(
                     unsafe { *ptrs.qst.ptr().add(idx) = st };
                     continue;
                 };
-                let len1 = seq1.len() as i32;
                 let diag_off = if is_seeded { diag_offsets[idx] } else { 0 };
 
                 pair_cigar.clear();
@@ -342,36 +341,15 @@ pub unsafe extern "C" fn bl_align_batched(
                     sc.rc_cigar = rc_cig;
                 }
 
-                let (mut qs, mut qe) = (res.qs, res.qe);
-                if st < 0 && qe > qs {
-                    qs = len1 - qe;
-                    qe = len1 - res.qs;
-                }
+                let (qs, qe) = sc.finalize_pair_cigar(
+                    seq1, seq2, res.qs, res.qe, res.ts, res.te, st, comp_lut, emit_cigar,
+                    pair_cigar,
+                );
                 res.qs = qs;
                 res.qe = qe;
-                if emit_cigar && !pair_cigar.is_empty() && qe > qs && res.te > res.ts {
-                    let mut norm_stack = core::mem::take(&mut sc.norm_stack);
-                    let mut norm_cig = core::mem::take(&mut sc.norm_cigar);
-                    left_normalize_cigar_into(
-                        seq1,
-                        qs as usize,
-                        qe as usize,
-                        st,
-                        seq2,
-                        res.ts as usize,
-                        res.te as usize,
-                        comp_lut,
-                        pair_cigar,
-                        &mut norm_stack,
-                        &mut norm_cig,
-                    );
-                    core::mem::swap(pair_cigar, &mut norm_cig);
-                    sc.norm_stack = norm_stack;
-                    sc.norm_cigar = norm_cig;
-                }
 
                 unsafe {
-                    ptrs.write_row(idx, res, st, pair_cigar, emit_cigar, local_cigar);
+                    ptrs.write_row(idx, res, st, &sc.norm_cigar, emit_cigar, local_cigar);
                 }
             }
         },

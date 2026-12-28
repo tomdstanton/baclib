@@ -517,10 +517,7 @@ class Arrow:
             if len(non_empty_c) == 1:
                 return non_empty_c[0]
             lengths = np.concatenate([c.lengths for c in non_empty_c]).astype(np.int32, copy=False)
-            offsets = np.empty(len(lengths), dtype=np.int32)
-            offsets[0] = 0
-            if len(lengths) > 1:
-                np.cumsum(lengths[:-1], dtype=np.int32, out=offsets[1:])
+            offsets = np.cumulative_sum(lengths, dtype=np.int32, include_initial=True)[:-1]
             offsets.flags.writeable = False
             lengths.flags.writeable = False
             if first.binary:

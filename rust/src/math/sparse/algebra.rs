@@ -3,8 +3,8 @@
 
 use crate::math::sparse::ops::prune_sorted_row_in_place;
 use crate::math::sparse::spmm::{BlCsrResult, CsrOut, TileChunk, merge_tile_chunks};
-use crate::soa::buf::{BlCsrView, slice_mut_or_empty, slice_or_empty};
-use crate::soa::pool::{SendMutPtr, num_threads, parallel_for, parallel_map};
+use crate::soa::buf::{BlCsrView, slice_or_empty};
+use crate::soa::pool::{num_threads, parallel_map};
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_csr_scale(
@@ -227,68 +227,6 @@ pub unsafe extern "C" fn bl_csr_normalize_similarity(
     unsafe {
         *out = BlCsrResult::from_out(n_rows, n_cols, res);
     }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_csr_row_pair_overlaps(
-    a: BlCsrView,
-    rows_a_ptr: *const i32,
-    rows_b_ptr: *const i32,
-    n_pairs: usize,
-    weighted: u8,
-    out_ptr: *mut f64,
-) {
-    if n_pairs == 0 || out_ptr.is_null() {
-        return;
-    }
-    let out = unsafe { slice_mut_or_empty(out_ptr, n_pairs) };
-    if a.n_rows == 0 || a.nnz == 0 || rows_a_ptr.is_null() || rows_b_ptr.is_null() {
-        out.fill(0.0);
-        return;
-    }
-    let n_rows = a.n_rows;
-    let ip = unsafe { a.indptr_slice() };
-    let ix = unsafe { a.indices_slice() };
-    let vl = unsafe { a.values_slice() };
-    let rows_a = unsafe { slice_or_empty(rows_a_ptr, n_pairs) };
-    let rows_b = unsafe { slice_or_empty(rows_b_ptr, n_pairs) };
-    let use_w = weighted != 0;
-
-    let out_send = SendMutPtr(out.as_mut_ptr());
-    let grain = if n_pairs >= 2_048 { 512 } else { n_pairs };
-    parallel_for(n_pairs, grain, |p_lo, p_hi| {
-        for p in p_lo..p_hi {
-            let ra = rows_a[p];
-            let rb = rows_b[p];
-            let mut acc = 0.0f64;
-            if ra >= 0 && rb >= 0 && (ra as usize) < n_rows && (rb as usize) < n_rows {
-                let mut ia = ip[ra as usize].max(0) as usize;
-                let ea = ip[ra as usize + 1].max(0) as usize;
-                let mut ib = ip[rb as usize].max(0) as usize;
-                let eb = ip[rb as usize + 1].max(0) as usize;
-                while ia < ea && ib < eb {
-                    let ca = ix[ia];
-                    let cb = ix[ib];
-                    match ca.cmp(&cb) {
-                        std::cmp::Ordering::Less => ia += 1,
-                        std::cmp::Ordering::Greater => ib += 1,
-                        std::cmp::Ordering::Equal => {
-                            let va = vl[ia];
-                            let vb = vl[ib];
-                            if va != 0.0 && vb != 0.0 {
-                                acc += if use_w { va * vb } else { 1.0 };
-                            }
-                            ia += 1;
-                            ib += 1;
-                        }
-                    }
-                }
-            }
-            unsafe {
-                *out_send.ptr().add(p) = acc;
-            }
-        }
-    });
 }
 
 #[unsafe(no_mangle)]

@@ -263,13 +263,6 @@ struct HapProfile {
     w_by_q: Vec<[f64; PHRED_BINS]>,
 }
 
-struct PatAgg {
-    obs: u64,
-    cov: u64,
-    weight: f64,
-    w_by_q: Vec<[f64; PHRED_BINS]>,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn resolve_micro_window(
     cands: &[CandAllele],
@@ -302,7 +295,7 @@ fn resolve_micro_window(
     }
     events.sort_unstable_by_key(|&(tid, m, _, _)| (tid, m));
 
-    let mut patterns: Vec<PatAgg> = Vec::new();
+    let mut patterns: Vec<HapProfile> = Vec::new();
     let mut ei = 0usize;
     while ei < events.len() {
         let tid = events[ei].0;
@@ -330,7 +323,7 @@ fn resolve_micro_window(
             existing.weight += tpl_w;
             existing
         } else {
-            patterns.push(PatAgg {
+            patterns.push(HapProfile {
                 obs: obs_mask,
                 cov: cov_mask,
                 weight: tpl_w,
@@ -400,12 +393,7 @@ fn resolve_micro_window(
                 }
             }
         } else {
-            profiles.push(HapProfile {
-                obs: pat.obs,
-                cov: pat.cov,
-                weight: pat.weight,
-                w_by_q: pat.w_by_q,
-            });
+            profiles.push(pat);
         }
     }
 

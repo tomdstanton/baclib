@@ -254,7 +254,7 @@ class GraphWalker(Tool[Graphs, Walks], ABC):
         cover_nodes: bool = False,
         close_tips: bool = True,
         deduplicate_twins: bool = True,
-        use_weights: bool = False,
+        weighted: bool = False,
         break_cost: int = 0,
         max_hops: int = 0,
         node_weights: Types.Int32Array | Types.Int64Array | None = None,
@@ -268,38 +268,22 @@ class GraphWalker(Tool[Graphs, Walks], ABC):
                 raise ValueError(
                     f"node_weights length ({len(nw_arr)}) must match graphs.total_nodes ({graphs.total_nodes})."
                 )
-            n_s = int(graphs.node_offsets[0])
-            if n_s > 0:
-                padded = np.zeros(int(graphs.node_offsets[-1]), dtype=np.int64)
-                padded[n_s:] = nw_arr
-                nw_arr = padded
-        w_shift, w_max = graphs._edge_weight_spec(use_weights=use_weights)
+        w_shift, w_max = graphs._edge_weight_spec(weighted=weighted)
         bidir_mode = int(graphs._edge_cls._bidir_mode)
-        ids, nodes, strands, offsets, lengths, graph_indices, is_circular = NativeGraph.graphs_walk(
-            graphs.node_offsets,
-            graphs.edge_indptr,
-            graphs.edge_targets,
-            graphs.edge_types,
+        return NativeGraph.graphs_walk(
+            graphs,
             algo=algo,
             bidir_mode=bidir_mode,
             cover_nodes=cover_nodes,
             close_tips=close_tips,
             deduplicate_twins=deduplicate_twins,
-            use_weights=use_weights,
+            weighted=weighted,
             weight_shift=w_shift,
             weight_max=w_max,
             break_cost=break_cost,
             max_hops=max_hops,
             node_weights=nw_arr,
-        )
-        return Walks(
-            ids=ids,
-            nodes=nodes,
-            strands=strands,
-            offsets=offsets,
-            lengths=lengths,
-            graph_indices=graph_indices,
-            is_circular=is_circular,
+            out_cls=Walks,
         )
 
     @abstractmethod
@@ -505,7 +489,7 @@ class PostmanWalker(GraphWalker):
             `Graphs`, or to the assembly overlap `k - 1` inside
             [`WalkSpeller`][baclib.seq.assembly.WalkSpeller], when `None`).
         max_hops: Maximum hop depth explored per bounded Dijkstra search from each deficit pole.
-        use_weights: When `True`, unpack integer `Edge.WEIGHT` costs under `cover="edges"`; when
+        weighted: When `True`, unpack integer `Edge.WEIGHT` costs under `cover="edges"`; when
             `False`, use unit edge cost 1.
         deduplicate_twins: Maintain skew-symmetric multiplicities and deduplicate
             reverse-complement twin walks on bidirected graphs.
@@ -529,7 +513,7 @@ class PostmanWalker(GraphWalker):
     cover: GraphWalker.Cover = "edges"
     break_cost: int | None = None
     max_hops: int = 64
-    use_weights: bool = True
+    weighted: bool = True
     deduplicate_twins: bool = True
 
     def __call__(
@@ -573,7 +557,7 @@ class PostmanWalker(GraphWalker):
             algo=3,
             cover_nodes=cover_nodes,
             deduplicate_twins=bool(self.deduplicate_twins),
-            use_weights=bool(self.use_weights),
+            weighted=bool(self.weighted),
             break_cost=bc,
             max_hops=mh,
             node_weights=node_weights,

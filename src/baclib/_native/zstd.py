@@ -2,118 +2,90 @@ r"""Typed zero-copy Rust/C FFI bindings (`NativeZstd`) for `zeekstd` Seekable Zs
 
 import ctypes
 import weakref
-from collections.abc import Buffer
+from collections.abc import Buffer, Callable
 from pathlib import Path
-from typing import Any, ClassVar, Never, final
+from typing import Any, final
 
 import numpy as np
 
-from baclib._native.loader import BlBuf, Native
+from baclib._native.loader import BlBuf, Native, _NativeNamespace
 from baclib.types import Types
 
 
+class _NativeHandle:
+    r"""RAII owner base class releasing an opaque Rust handle via `weakref.finalize`."""
+
+    __slots__ = ("ptr", "_finalizer", "__weakref__")
+
+    def __init__(self, ptr: int, free_fn: Callable[[int], None]) -> None:
+        self.ptr: int = int(ptr)
+        self._finalizer = weakref.finalize(self, free_fn, self.ptr) if self.ptr else None
+
+    def close_raw(self) -> None:
+        if self._finalizer is not None and self._finalizer.alive:
+            self._finalizer()
+        self.ptr = 0
+
+
 @final
-class ZstdEncoderHandle:
+class ZstdEncoderHandle(_NativeHandle):
     r"""RAII owner for a streaming `zeekstd` `ZstdEncoderHandle` in `baclib-core`."""
 
-    __slots__ = ("ptr", "_finalizer", "__weakref__")
+    __slots__ = ()
 
     def __init__(self, ptr: int) -> None:
-        self.ptr: int = int(ptr)
-        self._finalizer = weakref.finalize(self, NativeZstd._encoder_free_raw, self.ptr) if self.ptr else None
-
-    def close_raw(self) -> None:
-        if self._finalizer is not None and self._finalizer.alive:
-            self._finalizer()
-        self.ptr = 0
+        super().__init__(ptr, NativeZstd._encoder_free_raw)
 
 
 @final
-class ZstdReaderHandle:
+class ZstdReaderHandle(_NativeHandle):
     r"""RAII owner for a random-access `zeekstd` `ZstdReaderHandle` in `baclib-core`."""
 
-    __slots__ = ("ptr", "n_frames", "uncomp_size", "_finalizer", "__weakref__")
+    __slots__ = ("n_frames", "uncomp_size")
 
     def __init__(self, ptr: int, n_frames: int, uncomp_size: int) -> None:
-        self.ptr: int = int(ptr)
+        super().__init__(ptr, NativeZstd._reader_free_raw)
         self.n_frames: int = int(n_frames)
         self.uncomp_size: int = int(uncomp_size)
-        self._finalizer = weakref.finalize(self, NativeZstd._reader_free_raw, self.ptr) if self.ptr else None
-
-    def close_raw(self) -> None:
-        if self._finalizer is not None and self._finalizer.alive:
-            self._finalizer()
-        self.ptr = 0
 
 
 @final
-class NpyWriterHandle:
+class NpyWriterHandle(_NativeHandle):
     r"""RAII owner for a single-pass streaming `.npy(.zst)` `NpyWriterHandle` in `baclib-core`."""
 
-    __slots__ = ("ptr", "_finalizer", "__weakref__")
+    __slots__ = ()
 
     def __init__(self, ptr: int) -> None:
-        self.ptr: int = int(ptr)
-        self._finalizer = weakref.finalize(self, NativeZstd._npy_writer_free_raw, self.ptr) if self.ptr else None
-
-    def close_raw(self) -> None:
-        if self._finalizer is not None and self._finalizer.alive:
-            self._finalizer()
-        self.ptr = 0
+        super().__init__(ptr, NativeZstd._npy_writer_free_raw)
 
 
 @final
-class NpyReaderHandle:
+class NpyReaderHandle(_NativeHandle):
     r"""RAII owner for a random-access `.npy(.zst)` `NpyReaderHandle` in `baclib-core`."""
 
-    __slots__ = (
-        "ptr",
-        "n_rows",
-        "elem_size",
-        "row_stride",
-        "is_compressed",
-        "descr",
-        "inner_shape",
-        "_finalizer",
-        "__weakref__",
-    )
+    __slots__ = ("n_rows", "is_compressed", "descr", "inner_shape")
 
     def __init__(
         self,
         ptr: int,
         n_rows: int,
-        elem_size: int,
-        row_stride: int,
         is_compressed: bool,
         descr: str,
         inner_shape: tuple[int, ...],
     ) -> None:
-        self.ptr: int = int(ptr)
+        super().__init__(ptr, NativeZstd._npy_reader_free_raw)
         self.n_rows: int = int(n_rows)
-        self.elem_size: int = int(elem_size)
-        self.row_stride: int = int(row_stride)
         self.is_compressed: bool = bool(is_compressed)
         self.descr: str = descr
         self.inner_shape: tuple[int, ...] = inner_shape
-        self._finalizer = weakref.finalize(self, NativeZstd._npy_reader_free_raw, self.ptr) if self.ptr else None
-
-    def close_raw(self) -> None:
-        if self._finalizer is not None and self._finalizer.alive:
-            self._finalizer()
-        self.ptr = 0
 
 
 @final
-class NativeZstd:
+class NativeZstd(_NativeNamespace):
     r"""Static FFI namespace wrapping `zeekstd` Seekable Zstandard and `.npy(.zst)` kernels in `baclib-core`."""
 
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeZstd is a static namespace class and cannot be instantiated.")
-
-    @staticmethod
-    def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
+    @classmethod
+    def _specs(cls) -> tuple[tuple[str, list[Any], Any], ...]:
         vp, sz, u8, i32, u32, u64 = (
             ctypes.c_void_p,
             ctypes.c_size_t,
@@ -137,8 +109,8 @@ class NativeZstd:
             ("bl_zstd_encoder_flush_frame", [vp, p_buf], u8),
             ("bl_zstd_encoder_finish", [vp, p_buf], u8),
             ("bl_zstd_encoder_free", [vp], None),
-            ("bl_zstd_reader_open_path", [vp, sz, p_u32, p_u64, p_u64], vp),
-            ("bl_zstd_reader_open_bytes", [vp, sz, p_u32, p_u64, p_u64], vp),
+            ("bl_zstd_reader_open_path", [vp, sz, p_u32, p_u64], vp),
+            ("bl_zstd_reader_open_bytes", [vp, sz, p_u32, p_u64], vp),
             ("bl_zstd_reader_read_at", [vp, u64, vp, sz, p_sz], u8),
             ("bl_zstd_reader_gather_ranges", [vp, vp, vp, sz, p_buf], u8),
             ("bl_zstd_reader_read_all", [vp, p_buf], u8),
@@ -147,16 +119,11 @@ class NativeZstd:
             ("bl_npy_writer_append", [vp, vp, sz, u64], u8),
             ("bl_npy_writer_finish", [vp], u8),
             ("bl_npy_writer_free", [vp], None),
-            ("bl_npy_reader_open", [vp, sz, p_u64, p_sz, p_sz, p_u8, p_buf, p_buf], vp),
+            ("bl_npy_reader_open", [vp, sz, p_u64, p_u8, p_buf, p_buf], vp),
             ("bl_npy_reader_read_slice", [vp, u64, u64, p_buf], u8),
             ("bl_npy_reader_gather_rows", [vp, vp, sz, p_buf], u8),
             ("bl_npy_reader_free", [vp], None),
         )
-
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     @staticmethod
     def _buf_view(data: Buffer) -> tuple[np.ndarray[Any, Any], int, int]:
@@ -185,14 +152,7 @@ class NativeZstd:
 
     @classmethod
     def decompress_bytes(cls, data: Buffer) -> bytes:
-        lib = cls._lib()
-        arr, ptr, n = cls._buf_view(data)
-        out = BlBuf()
-        ok = int(lib.bl_zstd_decompress_bytes(ptr, n, ctypes.byref(out)))
-        del arr
-        if not ok:
-            raise ValueError("Invalid or truncated Zstandard stream.")
-        return Native.take_bytes(out)
+        return bytes(cls.decompress_buffer(data))
 
     @classmethod
     def decompress_buffer(cls, data: Buffer) -> Buffer:
@@ -281,8 +241,7 @@ class NativeZstd:
         arr, ptr, n = cls._path_bytes(path)
         nf = ctypes.c_uint32(0)
         d_len = ctypes.c_uint64(0)
-        c_len = ctypes.c_uint64(0)
-        h = lib.bl_zstd_reader_open_path(ptr, n, ctypes.byref(nf), ctypes.byref(d_len), ctypes.byref(c_len))
+        h = lib.bl_zstd_reader_open_path(ptr, n, ctypes.byref(nf), ctypes.byref(d_len))
         del arr
         if not h:
             return None
@@ -294,8 +253,7 @@ class NativeZstd:
         arr, ptr, n = cls._buf_view(data)
         nf = ctypes.c_uint32(0)
         d_len = ctypes.c_uint64(0)
-        c_len = ctypes.c_uint64(0)
-        h = lib.bl_zstd_reader_open_bytes(ptr, n, ctypes.byref(nf), ctypes.byref(d_len), ctypes.byref(c_len))
+        h = lib.bl_zstd_reader_open_bytes(ptr, n, ctypes.byref(nf), ctypes.byref(d_len))
         del arr
         if not h:
             return None
@@ -423,8 +381,6 @@ class NativeZstd:
         lib = cls._lib()
         p_arr, p_ptr, p_len = cls._path_bytes(path)
         n_rows = ctypes.c_uint64(0)
-        elem_sz = ctypes.c_size_t(0)
-        row_stride = ctypes.c_size_t(0)
         is_comp = ctypes.c_uint8(0)
         descr_buf = BlBuf()
         dims_buf = BlBuf()
@@ -432,8 +388,6 @@ class NativeZstd:
             p_ptr,
             p_len,
             ctypes.byref(n_rows),
-            ctypes.byref(elem_sz),
-            ctypes.byref(row_stride),
             ctypes.byref(is_comp),
             ctypes.byref(descr_buf),
             ctypes.byref(dims_buf),
@@ -449,8 +403,6 @@ class NativeZstd:
         return NpyReaderHandle(
             int(h),
             int(n_rows.value),
-            int(elem_sz.value),
-            int(row_stride.value),
             bool(is_comp.value),
             descr_str,
             inner_shape,

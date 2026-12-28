@@ -4,7 +4,7 @@
 use std::ptr;
 
 use crate::math::prng::splitmix64;
-use crate::soa::buf::{BlBuf, BlSeqsView, slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlSeqsView, slice_mut_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 
 #[repr(C)]
@@ -231,23 +231,21 @@ pub unsafe extern "C" fn bl_seqs_deduplicate(
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_seqs_self_scores(
+pub(crate) unsafe fn compute_seqs_self_scores(
     seqs: BlSeqsView,
-    lut_ptr: *const i8,
-    out_ptr: *mut i32,
+    lut: &[i8; 65536],
+    out: &mut [i32],
 ) {
-    if seqs.n_seqs == 0 || lut_ptr.is_null() || out_ptr.is_null() {
+    let n = seqs.n_seqs.min(out.len());
+    if n == 0 {
         return;
     }
-    let lut = unsafe { slice_or_empty(lut_ptr, 65536) };
     let mut diag = [0i32; 256];
     for b in 0..256 {
         diag[b] = i32::from(lut[b * 256 + b]);
     }
-    let out = unsafe { slice_mut_or_empty(out_ptr, seqs.n_seqs) };
     let out_mp = SendMutPtr(out.as_mut_ptr());
-    parallel_for(seqs.n_seqs, 256, |s, e| {
+    parallel_for(n, 256, |s, e| {
         for i in s..e {
             let sl = unsafe { seqs.seq_slice(i) };
             let mut acc = 0i32;
@@ -257,4 +255,18 @@ pub unsafe extern "C" fn bl_seqs_self_scores(
             unsafe { *out_mp.ptr().add(i) = acc };
         }
     });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_seqs_self_scores(
+    seqs: BlSeqsView,
+    lut_ptr: *const i8,
+    out_ptr: *mut i32,
+) {
+    if seqs.n_seqs == 0 || lut_ptr.is_null() || out_ptr.is_null() {
+        return;
+    }
+    let lut: &[i8; 65536] = unsafe { &*(lut_ptr as *const [i8; 65536]) };
+    let out = unsafe { slice_mut_or_empty(out_ptr, seqs.n_seqs) };
+    unsafe { compute_seqs_self_scores(seqs, lut, out) };
 }

@@ -1,7 +1,7 @@
 """HTTP/1.1 keep-alive client built on Python standard-library transport primitives.
 
-Provides [`Client`][baclib.client.base.Client], [`AsyncClientProxy`][baclib.client.base.AsyncClientProxy],
-and [`HttpStreamReader`][baclib.client.base.HttpStreamReader] as the shared transport layer for
+Provides [`Client`][baclib.client.base.Client] and
+[`HttpStreamReader`][baclib.client.base.HttpStreamReader] as the shared transport layer for
 every microbial genomics client in `baclib.client`. Uses only Python's standard library
 (`http.client`, `urllib`, `ssl`, `compression.zlib`, and `asyncio`).
 
@@ -14,8 +14,7 @@ Key transport mechanisms:
   Transient transport errors and retryable HTTP status codes advance the global cooldown horizon
   exponentially (`retry_backoff * 2**attempt`).
 - **Streaming binary I/O**: [`Client.stream_reader`][baclib.client.base.Client.stream_reader]
-  exposes a [`RawIOBase`][io.RawIOBase] stream with lazy gzip header detection and
-  [`ProgressReporter`][baclib.client.progress.ProgressReporter] integration that feeds directly
+  exposes a [`RawIOBase`][io.RawIOBase] stream with lazy gzip header detection that feeds directly
   into [`FastaReader`][baclib.io.fasta.FastaReader] or [`BaseReader`][baclib.io.base.BaseReader].
 - **Bounded concurrency**: [`Client.map_batches`][baclib.client.base.Client.map_batches],
   [`Client.map_concurrent`][baclib.client.base.Client.map_concurrent], and
@@ -53,13 +52,13 @@ Examples:
 """
 
 import asyncio
-import functools
-import hashlib
 import inspect
+import math
+import os
 import ssl
 import threading
 import time
-from collections.abc import Buffer, Callable, Iterable, Mapping, Sequence
+from collections.abc import Buffer, Callable, Collection, Iterable, Mapping, Sequence
 from compression import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.client import (
@@ -83,7 +82,6 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import numpy as np
 
-from baclib.client.progress import ProgressReporter
 from baclib.io.base import BaseReader
 from baclib.types import Types
 
@@ -92,9 +90,7 @@ class HttpStreamReader(RawIOBase):
     r"""Readable binary `RawIOBase` stream wrapping a pooled `http.client.HTTPResponse`.
 
     Inspects the first chunk for the gzip magic header (`b"\x1f\x8b"`) and decompresses on the
-    fly when `decompress=True`. Reports byte-level progress to the active
-    [`ProgressReporter`][baclib.client.progress.ProgressReporter] when the server sends a positive
-    `Content-Length` header, and returns the keep-alive socket to the
+    fly when `decompress=True`, returning the keep-alive socket to the
     [`Client`][baclib.client.base.Client] pool after reaching EOF cleanly.
 
     Construct via [`Client.stream_reader`][baclib.client.base.Client.stream_reader] and manage
@@ -103,16 +99,12 @@ class HttpStreamReader(RawIOBase):
 
     __slots__ = (
         "_client",
-        "_endpoint",
         "_chunk_size",
         "_allow_404",
         "_decompress",
         "_pool_key",
         "_conn",
         "_resp",
-        "_total_bytes",
-        "_received",
-        "_t_req",
         "_checked_magic",
         "_decompressor",
         "_pending",
@@ -123,8 +115,7 @@ class HttpStreamReader(RawIOBase):
     def __init__(
         self,
         client: Client,
-        opener: Callable[[], tuple[Client.PoolKey, HTTPConnection, HTTPResponse, float]],
-        endpoint: str,
+        opener: Callable[[], tuple[Client.PoolKey, HTTPConnection, HTTPResponse]],
         *,
         chunk_size: int = 65536,
         allow_404: bool = False,
@@ -132,16 +123,12 @@ class HttpStreamReader(RawIOBase):
     ) -> None:
         super().__init__()
         self._client = client
-        self._endpoint = endpoint
         self._chunk_size = max(4096, int(chunk_size))
         self._allow_404 = bool(allow_404)
         self._decompress = bool(decompress)
         self._pool_key: Client.PoolKey | None = None
         self._conn: HTTPConnection | None = None
         self._resp: HTTPResponse | None = None
-        self._total_bytes: int | None = None
-        self._received: int = 0
-        self._t_req: float = time.perf_counter()
         self._checked_magic: bool = False
         self._decompressor: Any = None
         self._pending: bytes = b""
@@ -149,18 +136,12 @@ class HttpStreamReader(RawIOBase):
         self._closed_flag: bool = False
         self._open(opener)
 
-    def _open(self, opener: Callable[[], tuple[Client.PoolKey, HTTPConnection, HTTPResponse, float]]) -> None:
+    def _open(self, opener: Callable[[], tuple[Client.PoolKey, HTTPConnection, HTTPResponse]]) -> None:
         try:
-            key, conn, resp, t_req = opener()
+            key, conn, resp = opener()
             self._pool_key = key
             self._conn = conn
             self._resp = resp
-            self._t_req = t_req
-            self._total_bytes = (
-                n
-                if (raw_len := resp.getheader("Content-Length")) and raw_len.isdigit() and (n := int(raw_len)) > 0
-                else None
-            )
         except HTTPError as exc:
             if self._allow_404 and exc.code == 404:
                 self._eof = True
@@ -176,13 +157,10 @@ class HttpStreamReader(RawIOBase):
             self._pool_key = None
             self._resp = None
             can_reuse = bool(reusable and key is not None and resp is not None and not resp.will_close)
-            try:
-                if can_reuse and key is not None:
-                    self._client._release_connection(key, conn, reusable=True)
-                else:
-                    conn.close()
-            finally:
-                self._client.polite_sleep(self._t_req)
+            if can_reuse and key is not None:
+                self._client._release_connection(key, conn, reusable=True)
+            else:
+                conn.close()
 
     def readable(self) -> bool:
         """Return `True`, indicating that this stream supports binary reads.
@@ -192,24 +170,10 @@ class HttpStreamReader(RawIOBase):
         """
         return True
 
-    def _report_stream_progress(self, prog: Any | None = None) -> None:
-        if self._total_bytes is None:
-            return
-        rep = ProgressReporter.current() if prog is None else prog
-        if rep.is_active:
-            rep.report(
-                min(1.0, self._received / self._total_bytes),
-                detail=f"Streaming {self._endpoint} ({self._received:,} / {self._total_bytes:,} B)",
-            )
-
     def _pull_next_decoded_chunk(self, amount: int) -> bytes:
         if self._eof or self._resp is None:
             return b""
-        prog = ProgressReporter.current()
         while chunk := self._resp.read(max(self._chunk_size, amount)):
-            self._received += len(chunk)
-            self._report_stream_progress(prog)
-
             if not self._checked_magic:
                 self._checked_magic = True
                 if self._decompress and chunk.startswith(BaseReader.MAGIC_GZIP):
@@ -260,8 +224,6 @@ class HttpStreamReader(RawIOBase):
                 self._eof = True
                 self._close_transport(reusable=True)
                 return 0
-            self._received += n
-            self._report_stream_progress()
             return n
 
         data = self.read(target_len)
@@ -337,66 +299,6 @@ class HttpStreamReader(RawIOBase):
         super().close()
 
 
-class AsyncClientProxy[C: Client]:
-    """Asynchronous proxy dispatching [`Client`][baclib.client.base.Client] methods over `asyncio`.
-
-    Attribute lookups prefer a native coroutine named `a<method>` (such as `aget_bytes` or
-    `aget_json`) on the wrapped client so rate pacing and retries remain non-blocking; other
-    synchronous callables are offloaded via [`asyncio.to_thread`][asyncio.to_thread].
-
-    Obtain an instance via [`Client.as_async`][baclib.client.base.Client.as_async] or by
-    entering `async with client:`.
-    """
-
-    __slots__ = ("_client",)
-
-    def __init__(self, client: C) -> None:
-        self._client = client
-
-    @property
-    def sync_client(self) -> C:
-        """Underlying synchronous [`Client`][baclib.client.base.Client] instance."""
-        return self._client
-
-    def __repr__(self) -> str:
-        return f"AsyncClientProxy({self._client!r})"
-
-    def __cache_fingerprint__(self) -> tuple[str, str, str]:
-        return self._client.__cache_fingerprint__()
-
-    async def aclose(self) -> None:
-        """Close all pooled connections held by the wrapped synchronous client."""
-        self._client.close()
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        await self.aclose()
-
-    def __getattr__(self, name: str) -> Any:
-        # Prefer native async transport methods (`aget_bytes`, `arequest_bytes`, etc.) when present
-        async_alt = getattr(self._client, f"a{name}", None)
-        if callable(async_alt) and inspect.iscoroutinefunction(async_alt):
-            return async_alt
-
-        attr = getattr(self._client, name)
-        if not callable(attr) or inspect.iscoroutinefunction(attr):
-            return attr
-
-        @functools.wraps(attr)
-        async def _async_method(*args: Any, **kwargs: Any) -> Any:
-            return await asyncio.to_thread(attr, *args, **kwargs)
-
-        _async_method.__dict__["__self__"] = self._client
-        return _async_method
-
-
 class Client:
     """HTTP/1.1 keep-alive client built on standard-library `http.client`, `urllib`, and `asyncio`.
 
@@ -404,8 +306,9 @@ class Client:
     [`get_bytes`][baclib.client.base.Client.get_bytes], [`post_bytes`][baclib.client.base.Client.post_bytes]),
     JSON helpers ([`request_json`][baclib.client.base.Client.request_json],
     [`get_json`][baclib.client.base.Client.get_json], [`post_json`][baclib.client.base.Client.post_json]),
-    native `asyncio` counterparts (`arequest_bytes`, `aget_bytes`, `amap_concurrent`), and a
-    context-managed binary [`HttpStreamReader`][baclib.client.base.HttpStreamReader]
+    native `asyncio` counterparts (`arequest_bytes`, `aget_bytes`, `arequest_json`, `aget_json`,
+    `amap_concurrent`), and a context-managed binary
+    [`HttpStreamReader`][baclib.client.base.HttpStreamReader]
     ([`stream_reader`][baclib.client.base.Client.stream_reader]) for
     [`BaseReader`][baclib.io.base.BaseReader] and [`FastaReader`][baclib.io.fasta.FastaReader].
 
@@ -414,6 +317,17 @@ class Client:
     Cross-host HTTP redirects strip `api_key_header` automatically to prevent credential leakage.
 
     Attributes:
+        DEFAULT_BASE_URL: Default base URL resolved when `base_url` is `None`.
+        DEFAULT_USER_AGENT: Default `User-Agent` header sent when `user_agent` is `None`.
+        DEFAULT_TIMEOUT: Default socket timeout in seconds when `timeout` is `None`.
+        DEFAULT_MAX_CONCURRENCY: Default concurrency cap when `max_concurrency` is `None`.
+        DEFAULT_POLITE_DELAY: Default global inter-request spacing in seconds.
+        DEFAULT_MAX_RETRIES: Default maximum retry attempts after retryable failures.
+        DEFAULT_RETRY_BACKOFF: Default base exponential backoff duration in seconds.
+        DEFAULT_RETRY_STATUSES: Default HTTP status codes triggering retry backoff.
+        DEFAULT_HEADERS: Default HTTP headers merged beneath caller-supplied `headers`.
+        API_KEY_HEADER: Default HTTP header carrying `api_key`, or `None`.
+        API_KEY_ENV_VARS: Ordered environment variable names checked when `api_key` is `None`.
         REDIRECT_STATUSES: HTTP status codes followed automatically when `follow_redirects=True`.
         MAX_REDIRECTS: Maximum redirect hops allowed per request before raising `HTTPError`.
         TRANSIENT_CONN_ERRORS: Socket and HTTP protocol exception types retried automatically.
@@ -429,20 +343,17 @@ class Client:
         max_retries: Maximum retry attempts after an initial retryable failure.
         retry_backoff: Base cooldown duration in seconds for exponential backoff.
         retry_statuses: HTTP status codes that trigger exponential retry backoff.
-        recorder: HTTP cassette recorder hook used in replay tests, or `None`.
         headers: Default HTTP headers merged into every outbound request.
 
     Examples:
-        Construct a client and inspect its async proxy and deterministic cache fingerprint offline:
+        Construct a client offline and inspect its resolved configuration:
 
         ```python
         from baclib.client.base import Client
 
-        client = Client("https://rest.kegg.jp", polite_delay=0.35, max_concurrency=3)
-        proxy = client.as_async()
-        assert proxy.sync_client is client
-        assert client.__cache_fingerprint__()[1] == "https://rest.kegg.jp"
-        client.close()
+        with Client("https://rest.kegg.jp", polite_delay=0.35, max_concurrency=3) as client:
+            assert client.base_url == "https://rest.kegg.jp"
+            assert client.max_concurrency == 3
         ```
 
         Fetch a remote [KEGG](https://www.genome.jp/kegg/) payload with automatic gzip handling:
@@ -462,6 +373,18 @@ class Client:
     type IdInput = IdLike | Sequence[IdLike]
     type IntIdInput = int | np.integer | Sequence[int | np.integer]
 
+    DEFAULT_BASE_URL: ClassVar[str] = ""
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-client/0.1"
+    DEFAULT_TIMEOUT: ClassVar[float] = 30.0
+    DEFAULT_MAX_CONCURRENCY: ClassVar[int] = 5
+    DEFAULT_POLITE_DELAY: ClassVar[float] = 0.0
+    DEFAULT_MAX_RETRIES: ClassVar[int] = 3
+    DEFAULT_RETRY_BACKOFF: ClassVar[float] = 1.0
+    DEFAULT_RETRY_STATUSES: ClassVar[frozenset[int]] = frozenset((429, 502, 503, 504))
+    DEFAULT_HEADERS: ClassVar[dict[str, str]] = {}
+    API_KEY_HEADER: ClassVar[str | None] = None
+    API_KEY_ENV_VARS: ClassVar[tuple[str, ...]] = ()
+
     REDIRECT_STATUSES: ClassVar[frozenset[int]] = frozenset((301, 302, 303, 307, 308))
     MAX_REDIRECTS: ClassVar[int] = 10
     TRANSIENT_CONN_ERRORS: ClassVar[tuple[type[BaseException], ...]] = (
@@ -477,34 +400,39 @@ class Client:
 
     def __init__(
         self,
-        base_url: str | bytes,
+        base_url: str | bytes | None = None,
         api_key_header: str | bytes | None = None,
         api_key: str | bytes | None = None,
-        user_agent: str | bytes = "baclib-client/0.1",
-        timeout: float = 30.0,
+        user_agent: str | bytes | None = None,
+        timeout: float | None = None,
         *,
-        max_concurrency: int = 5,
-        polite_delay: float = 0.0,
-        max_retries: int = 3,
-        retry_backoff: float = 1.0,
-        retry_statuses: Iterable[int] = (429, 502, 503, 504),
+        max_concurrency: int | None = None,
+        polite_delay: float | None = None,
+        max_retries: int | None = None,
+        retry_backoff: float | None = None,
+        retry_statuses: Iterable[int] | None = None,
         follow_redirects: bool = True,
-        recorder: Any | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> None:
-        clean_base = self.to_str(base_url).rstrip("/")
-        self.base_url: str = clean_base
-        self.api_key_header: str | None = self.to_str(api_key_header) if api_key_header is not None else None
-        self._api_key: str | None = self.to_str(api_key) if api_key is not None else None
-        self.user_agent: str = self.to_str(user_agent)
-        self.timeout = float(timeout)
-        self.follow_redirects = bool(follow_redirects)
-        self.max_concurrency = max(1, int(max_concurrency))
-        self.polite_delay = float(polite_delay)
-        self.max_retries = max(0, int(max_retries))
-        self.retry_backoff = max(0.0, float(retry_backoff))
-        self.retry_statuses: frozenset[int] = frozenset(int(s) for s in retry_statuses)
-        self.recorder = recorder
+        cls = type(self)
+        eff_base = cls.DEFAULT_BASE_URL if base_url is None else self.to_str(base_url)
+        self.base_url: str = eff_base.rstrip("/")
+        self.api_key_header: str | None = cls.API_KEY_HEADER if api_key_header is None else self.to_str(api_key_header)
+        self._api_key: str | None = self._resolve_api_key(api_key)
+        self.user_agent: str = cls.DEFAULT_USER_AGENT if user_agent is None else self.to_str(user_agent)
+        self.timeout: float = float(cls.DEFAULT_TIMEOUT if timeout is None else timeout)
+        self.follow_redirects: bool = bool(follow_redirects)
+        self.max_concurrency: int = max(
+            1, int(cls.DEFAULT_MAX_CONCURRENCY if max_concurrency is None else max_concurrency)
+        )
+        self.polite_delay: float = float(cls.DEFAULT_POLITE_DELAY if polite_delay is None else polite_delay)
+        self.max_retries: int = max(0, int(cls.DEFAULT_MAX_RETRIES if max_retries is None else max_retries))
+        self.retry_backoff: float = max(
+            0.0, float(cls.DEFAULT_RETRY_BACKOFF if retry_backoff is None else retry_backoff)
+        )
+        self.retry_statuses: frozenset[int] = (
+            cls.DEFAULT_RETRY_STATUSES if retry_statuses is None else frozenset(int(s) for s in retry_statuses)
+        )
         self._rate_lock = threading.Lock()
         self._next_request_ts: float = 0.0
         self._pool_lock = threading.Lock()
@@ -516,12 +444,22 @@ class Client:
             "Accept": "*/*",
             "Connection": "keep-alive",
         }
-        req_headers = dict(self._base_headers)
+        req_headers = self._base_headers | cls.DEFAULT_HEADERS
         if self.api_key_header and self._api_key:
             req_headers[self.api_key_header] = self._api_key
         if headers:
             req_headers.update(headers)
         self.headers: dict[str, str] = req_headers
+
+    @classmethod
+    def _resolve_api_key(cls, api_key: str | bytes | None = None) -> str | None:
+        """Resolve an explicit API key or fall back to the first populated env var in `API_KEY_ENV_VARS`."""
+        if api_key is not None:
+            return clean if (clean := cls.to_str(api_key).strip()) else None
+        for env_var in cls.API_KEY_ENV_VARS:
+            if val := os.environ.get(env_var, "").strip():
+                return val
+        return None
 
     @staticmethod
     def to_str(val: str | bytes | np.bytes_) -> str:
@@ -538,17 +476,72 @@ class Client:
         return bytes(val)
 
     @staticmethod
-    def clean_bytes(val: Any, *, collapse_whitespace: bool = False) -> bytes:
+    def clean_bytes(
+        val: Any,
+        *,
+        collapse_whitespace: bool = False,
+        ignore_values: Collection[str] | None = None,
+        ignore_prefixes: tuple[str, ...] = (),
+    ) -> bytes:
         """Normalize an optional JSON scalar (`str` or `bytes`, excluding `None`/`bool`) to stripped UTF-8 `bytes`."""
         if val is None or isinstance(val, bool):
             return b""
-        if isinstance(val, bytes):
-            raw = val.strip()
-            return b" ".join(raw.split()) if collapse_whitespace else raw
-        s = str(val).strip()
-        if collapse_whitespace:
-            s = " ".join(s.split())
-        return s.encode("utf-8")
+        if isinstance(val, (bytes, bytearray, np.bytes_)):
+            raw = bytes(val).strip()
+            out = b" ".join(raw.split()) if collapse_whitespace else raw
+        else:
+            s = str(val).strip()
+            if collapse_whitespace:
+                s = " ".join(s.split())
+            out = s.encode("utf-8")
+        if out and (ignore_values or ignore_prefixes):
+            low = out.decode("utf-8", errors="ignore").lower()
+            if (ignore_values and low in ignore_values) or (ignore_prefixes and low.startswith(ignore_prefixes)):
+                return b""
+        return out
+
+    @staticmethod
+    def clean_int(val: Any, default: int = 0) -> int:
+        """Coerce an optional scalar (`int`, `float`, `str`, or `bytes`, excluding `None`/`bool`) to `int`."""
+        if val is None or isinstance(val, bool):
+            return default
+        if isinstance(val, (int, np.integer)):
+            return int(val)
+        if isinstance(val, (float, np.floating)):
+            return default if (math.isnan(val) or math.isinf(val)) else int(val)
+        if isinstance(val, (bytes, bytearray, np.bytes_)):
+            s = bytes(val).decode("utf-8", errors="ignore").strip()
+        else:
+            s = str(val).strip()
+        if not s:
+            return default
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                f = float(s)
+                return default if (math.isnan(f) or math.isinf(f)) else int(f)
+            except ValueError:
+                return default
+
+    @staticmethod
+    def clean_float(val: Any, default: float = float("nan")) -> float:
+        """Coerce an optional scalar (`int`, `float`, `str`, or `bytes`, excluding `None`/`bool`) to `float`."""
+        if val is None or isinstance(val, bool):
+            return default
+        if isinstance(val, (bytes, bytearray, np.bytes_)):
+            val = bytes(val).decode("utf-8", errors="ignore").strip()
+            if not val:
+                return default
+        elif isinstance(val, str):
+            val = val.strip()
+            if not val:
+                return default
+        try:
+            out = float(val)
+            return default if math.isnan(out) else out
+        except TypeError, ValueError:
+            return default
 
     @classmethod
     def _normalize_tokens(cls, values: IdInput | Types.BytesArray, *, deduplicate: bool = True) -> list[str]:
@@ -594,6 +587,106 @@ class Client:
         if missing and not allow_missing:
             raise KeyError(f"{label} identifier(s) not found: {', '.join(missing)}")
 
+    @staticmethod
+    def _expand_key_aliases(
+        raw: Any,
+        *,
+        split_pipe: bool = False,
+        strip_prefix_sep: str | None = None,
+        strip_version: bool = False,
+        strip_isoform: bool = False,
+    ) -> list[str]:
+        """Expand a key token into lowercase canonical matching aliases."""
+        tok = (
+            (raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray, np.bytes_)) else str(raw))
+            .strip()
+            .lower()
+        )
+        if not tok:
+            return []
+        parts = [p for p in tok.split("|") if p] if split_pipe else [tok]
+        aliases: list[str] = []
+        for part in parts:
+            aliases.append(part)
+            if strip_prefix_sep and strip_prefix_sep in part:
+                _, _, tail = part.partition(strip_prefix_sep)
+                if tail := tail.strip():
+                    aliases.append(tail)
+            if strip_version and "." in part:
+                if base := part.partition(".")[0]:
+                    aliases.append(base)
+            if strip_isoform and "-" in part:
+                if base := part.partition("-")[0]:
+                    aliases.append(base)
+        return aliases
+
+    @classmethod
+    def _verify_fetched_keys(
+        cls,
+        requested: Iterable[Any],
+        returned: Iterable[Any],
+        *,
+        label: str,
+        allow_missing: bool = False,
+        split_pipe: bool = False,
+        strip_prefix_sep: str | None = None,
+        strip_version: bool = False,
+        strip_isoform: bool = False,
+    ) -> list[str]:
+        """Return requested keys absent from `returned`, raising `KeyError` unless `allow_missing=True`."""
+        found: set[str] = set()
+        for item in returned:
+            found.update(
+                cls._expand_key_aliases(
+                    item,
+                    split_pipe=split_pipe,
+                    strip_prefix_sep=strip_prefix_sep,
+                    strip_version=strip_version,
+                    strip_isoform=strip_isoform,
+                )
+            )
+        missing: list[str] = []
+        for req in requested:
+            display = (
+                req.decode("utf-8", errors="ignore").strip()
+                if isinstance(req, (bytes, bytearray, np.bytes_))
+                else str(req).strip()
+            )
+            cands = cls._expand_key_aliases(
+                display,
+                split_pipe=False,
+                strip_prefix_sep=strip_prefix_sep,
+                strip_version=strip_version,
+                strip_isoform=strip_isoform,
+            )
+            if cands and not any(c in found for c in cands):
+                missing.append(display)
+        cls._check_missing(missing, label=label, allow_missing=allow_missing)
+        return missing
+
+    def _fetch_optional_items[K, R](
+        self,
+        keys: Sequence[K],
+        fetch_one: Callable[[K], R | None],
+        *,
+        label: str,
+        allow_missing: bool = False,
+        format_key: Callable[[K], str] = str,
+    ) -> list[tuple[K, R]]:
+        """Concurrently fetch one optional result per key, validating missing entries."""
+        if not keys:
+            return []
+        fetched: list[R | None] = self.map_concurrent(fetch_one, keys)
+        missing: list[str] = []
+        valid: list[tuple[K, R]] = []
+        for key, item in zip(keys, fetched, strict=True):
+            if item is None:
+                missing.append(format_key(key))
+            else:
+                valid.append((key, item))
+        self._check_missing(missing, label=label, allow_missing=allow_missing)
+        return valid
+
     @property
     def api_key(self) -> str | None:
         """Configured API key string, or `None` if unauthenticated."""
@@ -602,11 +695,6 @@ class Client:
     def __repr__(self) -> str:
         key_repr = "'**********'" if self._api_key else "None"
         return f"{self.__class__.__name__}(base_url='{self.base_url}', api_key={key_repr})"
-
-    def __cache_fingerprint__(self) -> tuple[str, str, str]:
-        """Return a deterministic, credential-safe fingerprint tuple for content-addressable caches."""
-        key_digest = hashlib.sha256((self._api_key or "").encode("utf-8")).hexdigest()[:16] if self._api_key else ""
-        return (type(self).__qualname__, self.base_url, key_digest)
 
     # Connection Pool Lifecycle ----------------------------------------------------------------------------------------
     def _create_connection(self, key: PoolKey) -> HTTPConnection:
@@ -672,21 +760,6 @@ class Client:
     ) -> None:
         self.close()
 
-    def as_async(self) -> AsyncClientProxy[Self]:
-        """Return an [`AsyncClientProxy`][baclib.client.base.AsyncClientProxy] wrapping this client."""
-        return AsyncClientProxy(self)
-
-    async def __aenter__(self) -> AsyncClientProxy[Self]:
-        return AsyncClientProxy(self)
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
-
     # Rate Pacing & Cooldowns ------------------------------------------------------------------------------------------
     def _reserve_rate_wait(self) -> float:
         """Compute and reserve the next dispatch slot under `_rate_lock`, returning required wait seconds."""
@@ -695,7 +768,7 @@ class Client:
         with self._rate_lock:
             now = time.perf_counter()
             target = max(now, self._next_request_ts)
-            if self.polite_delay > 0.0 and self.recorder is None:
+            if self.polite_delay > 0.0:
                 self._next_request_ts = target + self.polite_delay
             return max(0.0, target - now)
 
@@ -716,27 +789,6 @@ class Client:
         with self._rate_lock:
             now = time.perf_counter()
             self._next_request_ts = max(self._next_request_ts, now + delay)
-
-    def polite_sleep(self, t_req: float, delay: float | None = None) -> None:
-        """Sleep politely after a live network request when an explicit delay or recorder is active.
-
-        Skips sleeping for fast local cassette replays (under 0.25 s when `recorder` is attached)
-        and for near-instant calls (at most 0.02 s).
-
-        Args:
-            t_req: `time.perf_counter()` timestamp recorded immediately before dispatching the
-                HTTP request.
-            delay: Explicit cooldown duration in seconds; uses `self.polite_delay` when `None`.
-        """
-        if delay is None and self.recorder is None:
-            return
-        wait_s = self.polite_delay if delay is None else delay
-        if wait_s <= 0.0:
-            return
-        elapsed = time.perf_counter() - t_req
-        if not (self.recorder is not None and elapsed < 0.25) and elapsed > 0.02:
-            self._apply_rate_cooldown(wait_s)
-            time.sleep(wait_s)
 
     # Request Construction & Low-Level Dispatch ------------------------------------------------------------------------
     def _prepare_request_args(
@@ -866,7 +918,7 @@ class Client:
         *,
         include_default_headers: bool = True,
         **kwargs: Any,
-    ) -> tuple[PoolKey, HTTPConnection, HTTPResponse, float]:
+    ) -> tuple[PoolKey, HTTPConnection, HTTPResponse]:
         """Open an HTTP response with thread-safe rate pacing and exponential backoff on `retry_statuses`."""
         method_str, full_url, req_headers, body = self._prepare_request_args(
             method,
@@ -876,18 +928,14 @@ class Client:
         )
         for attempt in range(self.max_retries + 1):
             self._acquire_rate_slot()
-            t_req = time.perf_counter()
             try:
-                key, conn, resp = self._dispatch_once(method_str, full_url, req_headers, body)
-                return key, conn, resp, t_req
+                return self._dispatch_once(method_str, full_url, req_headers, body)
             except HTTPError as exc:
-                self.polite_sleep(t_req)
                 if exc.code in self.retry_statuses and attempt < self.max_retries:
                     self._apply_rate_cooldown(self.retry_backoff * (2**attempt))
                     continue
                 raise
             except self.TRANSIENT_CONN_ERRORS:
-                self.polite_sleep(t_req)
                 if attempt < self.max_retries:
                     self._apply_rate_cooldown(self.retry_backoff * (2**attempt))
                     continue
@@ -901,16 +949,13 @@ class Client:
             return zlib.decompress(raw, cls.GZIP_WBITS)
         return raw
 
-    def _read_response_body(self, key: PoolKey, conn: HTTPConnection, resp: HTTPResponse, t_req: float) -> bytes:
+    def _read_response_body(self, key: PoolKey, conn: HTTPConnection, resp: HTTPResponse) -> bytes:
         try:
             raw = resp.read()
         except BaseException:
             conn.close()
             raise
-        else:
-            self._release_connection(key, conn, reusable=not resp.will_close)
-        finally:
-            self.polite_sleep(t_req)
+        self._release_connection(key, conn, reusable=not resp.will_close)
         return raw
 
     def _read_once_sync(
@@ -921,9 +966,8 @@ class Client:
         body: bytes | memoryview | None,
     ) -> bytes:
         """Execute one synchronous request and read its full response body on a worker thread."""
-        t_req = time.perf_counter()
         key, conn, resp = self._dispatch_once(method_str, full_url, req_headers, body)
-        return self._read_response_body(key, conn, resp, t_req)
+        return self._read_response_body(key, conn, resp)
 
     # 1. Binary Transport Methods (Synchronous & Asyncio) --------------------------------------------------------------
     def request_bytes(
@@ -971,13 +1015,13 @@ class Client:
             ```
         """
         try:
-            key, conn, resp, t_req = self._open_with_retry(
+            key, conn, resp = self._open_with_retry(
                 method,
                 endpoint,
                 include_default_headers=include_default_headers,
                 **kwargs,
             )
-            return self._maybe_gunzip(self._read_response_body(key, conn, resp, t_req), decompress)
+            return self._maybe_gunzip(self._read_response_body(key, conn, resp), decompress)
         except HTTPError as exc:
             if allow_404 and exc.code == 404:
                 return b""
@@ -1107,28 +1151,6 @@ class Client:
         """
         return self.request_bytes("POST", endpoint, allow_404=allow_404, decompress=decompress, **kwargs)
 
-    async def apost_bytes(
-        self,
-        endpoint: str | bytes,
-        *,
-        allow_404: bool = False,
-        decompress: bool = False,
-        **kwargs: Any,
-    ) -> bytes:
-        """Perform an asynchronous HTTP POST request and return raw response bytes.
-
-        Args:
-            endpoint: Relative path joined against `base_url`, or an absolute URL.
-            allow_404: If `True`, return `b""` on HTTP 404 instead of raising.
-            decompress: If `True`, gunzip gzip-encoded response payloads.
-            **kwargs: Additional arguments forwarded to
-                [`arequest_bytes`][baclib.client.base.Client.arequest_bytes].
-
-        Returns:
-            Response payload bytes, or `b""` on HTTP 404 when `allow_404=True`.
-        """
-        return await self.arequest_bytes("POST", endpoint, allow_404=allow_404, decompress=decompress, **kwargs)
-
     # 2. JSON Transport Methods (Synchronous & Asyncio) ----------------------------------------------------------------
     def request_json(
         self,
@@ -1230,20 +1252,6 @@ class Client:
         """
         return self.request_json("POST", endpoint, allow_404=allow_404, **kwargs)
 
-    async def apost_json(self, endpoint: str | bytes, *, allow_404: bool = False, **kwargs: Any) -> Any:
-        """Perform an asynchronous HTTP POST request and return parsed JSON.
-
-        Args:
-            endpoint: Relative path joined against `base_url`, or an absolute URL.
-            allow_404: If `True`, return `None` on HTTP 404 instead of raising.
-            **kwargs: Additional arguments forwarded to
-                [`arequest_json`][baclib.client.base.Client.arequest_json].
-
-        Returns:
-            Deserialized JSON payload, or `None` on HTTP 404 when `allow_404=True`.
-        """
-        return await self.arequest_json("POST", endpoint, allow_404=allow_404, **kwargs)
-
     # 3. Streaming Binary I/O ------------------------------------------------------------------------------------------
     def stream_reader(
         self,
@@ -1258,7 +1266,7 @@ class Client:
         """Open a context-managed binary stream for direct consumption by `BaseReader`.
 
         Streams response chunks without buffering the full HTTP body in memory, with lazy gzip
-        decompression and byte-level progress reporting.
+        decompression.
 
         Args:
             method: HTTP verb such as `"GET"` or `"POST"`.
@@ -1292,7 +1300,6 @@ class Client:
         return HttpStreamReader(
             self,
             lambda: self._open_with_retry(method, ep_str, **kwargs),
-            ep_str,
             chunk_size=chunk_size,
             allow_404=allow_404,
             decompress=decompress,
@@ -1304,22 +1311,16 @@ class Client:
         items: Sequence[T],
         batch_size: int,
         fetch_chunk: Callable[[Sequence[T]], Any],
-        *,
-        label: str = "",
-        report_single: bool = False,
     ) -> list[R]:
-        """Split `items` into fixed-size chunks, dispatch `fetch_chunk` concurrently, and report progress.
+        """Split `items` into fixed-size chunks and dispatch `fetch_chunk` concurrently.
 
         Runs up to `max_concurrency` chunk invocations concurrently while preserving input chunk
-        order. Emits batch-level updates to the active
-        [`ProgressReporter`][baclib.client.progress.ProgressReporter] when `label` is non-empty.
+        order.
 
         Args:
             items: Ordered sequence of identifiers or payloads to partition into batches.
             batch_size: Maximum elements per chunk (clamped to at least 1).
             fetch_chunk: Synchronous callable or `async def` coroutine applied to each chunk.
-            label: Prefix shown in progress detail messages.
-            report_single: If `True`, emit progress even when `items` fits into a single batch.
 
         Returns:
             Per-chunk results in input batch order (empty list when `items` is empty).
@@ -1336,26 +1337,7 @@ class Client:
         if not items:
             return []
         chunks = list(batched(items, max(1, int(batch_size)), strict=False))
-        total = len(chunks)
-        prog = ProgressReporter.current()
-        completed = 0
-        lock = threading.Lock()
-        is_coro = inspect.iscoroutinefunction(fetch_chunk)
-
-        async def _run_chunk(chunk: Sequence[T]) -> R:
-            nonlocal completed
-            try:
-                if is_coro:
-                    return await fetch_chunk(chunk)
-                return await asyncio.to_thread(fetch_chunk, chunk)
-            finally:
-                with lock:
-                    completed += 1
-                    done = completed
-                if prog.is_active and label and (total > 1 or report_single):
-                    prog.report(done / total, detail=f"{label}: batch {done}/{total}")
-
-        return self.map_concurrent(_run_chunk, chunks)
+        return self.map_concurrent(fetch_chunk, chunks)
 
     async def amap_concurrent[T, R](self, fn: Callable[[T], Any], items: Iterable[T]) -> list[R]:
         """Execute `fn` concurrently across `items` inside an `asyncio` event loop.

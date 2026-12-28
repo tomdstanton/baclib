@@ -1,11 +1,12 @@
 //! Phylogenetic tree CSR primitives, `O(1)` Euler-tour sparse-table RMQ LCA, and patristic distances.
 
 use crate::graph::edge_is_directed;
-use crate::soa::buf::{BlBuf, slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlGraphsResult, BlGraphsView, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 
 const F16_MAX: f64 = 65504.0;
 pub(crate) const UNANNOTATED_SUPPORT: u8 = 127;
+const DIST_EDGE_TYPE: u32 = 1u32 << 1;
 
 #[inline(always)]
 pub(crate) fn encode_phylo_node(
@@ -82,51 +83,69 @@ pub(crate) fn f64_to_f16_bits(val: f64) -> u16 {
     ((((exp + 15) & 0x1F) as u16) << 10) | ((frac & 0x03FF) as u16)
 }
 
+pub(crate) type TreeVecs = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
+
+pub(crate) fn stitch_phylo_batch(trees: Vec<TreeVecs>) -> BlGraphsResult {
+    if trees.is_empty() {
+        return BlGraphsResult::empty();
+    }
+    let total_nodes: usize = trees.iter().map(|t| t.0.len()).sum();
+    let total_edges: usize = trees.iter().map(|t| t.2.len()).sum();
+    let mut out_no = Vec::with_capacity(trees.len() + 1);
+    let mut out_nt = Vec::with_capacity(total_nodes);
+    let mut out_ip = Vec::with_capacity(total_nodes + 1);
+    let mut out_tg = Vec::with_capacity(total_edges);
+    let mut out_et = Vec::with_capacity(total_edges);
+    out_no.push(0u32);
+    out_ip.push(0u32);
+
+    let mut node_off = 0u32;
+    let mut edge_off = 0u32;
+    for (nt, ip, tg, et) in trees {
+        let nv = nt.len() as u32;
+        let ne = tg.len() as u32;
+        out_nt.extend_from_slice(&nt);
+        if ip.len() > 1 {
+            for &p in &ip[1..] {
+                out_ip.push(edge_off + p);
+            }
+        }
+        for &v in &tg {
+            out_tg.push(node_off + v);
+        }
+        out_et.extend_from_slice(&et);
+        node_off += nv;
+        edge_off += ne;
+        out_no.push(node_off);
+    }
+
+    BlGraphsResult::from_vecs(out_no, out_nt, out_ip, out_tg, out_et)
+}
+
 #[repr(C)]
-pub struct BlPhyloTreeResult {
-    pub n_nodes: usize,
+#[derive(Copy, Clone, Debug)]
+pub struct BlDistMatricesResult {
+    pub node_offsets: BlBuf,
     pub node_types: BlBuf,
     pub edge_indptr: BlBuf,
     pub edge_targets: BlBuf,
     pub edge_types: BlBuf,
+    pub distances: BlBuf,
+    pub selected_nodes: BlBuf,
 }
 
-impl BlPhyloTreeResult {
-    pub(crate) fn empty() -> Self {
+impl BlDistMatricesResult {
+    #[inline]
+    pub fn empty() -> Self {
         Self {
-            n_nodes: 0,
+            node_offsets: BlBuf::from_vec(vec![0u32]),
             node_types: BlBuf::empty::<u32>(),
             edge_indptr: BlBuf::from_vec(vec![0u32]),
             edge_targets: BlBuf::empty::<u32>(),
             edge_types: BlBuf::empty::<u32>(),
+            distances: BlBuf::empty::<f64>(),
+            selected_nodes: BlBuf::empty::<u32>(),
         }
-    }
-
-    pub(crate) fn from_vecs(nt: Vec<u32>, ip: Vec<u32>, tg: Vec<u32>, et: Vec<u32>) -> Self {
-        Self {
-            n_nodes: nt.len(),
-            node_types: BlBuf::from_vec(nt),
-            edge_indptr: BlBuf::from_vec(ip),
-            edge_targets: BlBuf::from_vec(tg),
-            edge_types: BlBuf::from_vec(et),
-        }
-    }
-
-    pub(crate) fn into_vecs(self) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
-        fn take_u32(b: BlBuf) -> Vec<u32> {
-            if b.ptr.is_null() || b.cap == 0 {
-                Vec::new()
-            } else {
-                // SAFETY: `b` was created by `BlBuf::from_vec::<u32>` and ownership is consumed here.
-                unsafe { Vec::from_raw_parts(b.ptr as *mut u32, b.len, b.cap) }
-            }
-        }
-        (
-            take_u32(self.node_types),
-            take_u32(self.edge_indptr),
-            take_u32(self.edge_targets),
-            take_u32(self.edge_types),
-        )
     }
 }
 
@@ -423,14 +442,20 @@ pub unsafe extern "C" fn bl_phylo_build_csr_from_parents(
     supports_ptr: *const u8,
     bl_f16_ptr: *const u16,
     n: usize,
-    out: *mut BlPhyloTreeResult,
+    out: *mut BlGraphsResult,
 ) {
     if out.is_null() {
         return;
     }
     if n == 0 {
         unsafe {
-            *out = BlPhyloTreeResult::empty();
+            *out = BlGraphsResult::from_vecs(
+                vec![0u32, 0u32],
+                Vec::new(),
+                vec![0u32],
+                Vec::new(),
+                Vec::new(),
+            );
         }
         return;
     }
@@ -441,62 +466,75 @@ pub unsafe extern "C" fn bl_phylo_build_csr_from_parents(
     let bl = unsafe { slice_or_empty(bl_f16_ptr, n) };
     let (nt, ip, tg, et) = build_csr_from_parents(parents, tids, ranks, supports, bl);
     unsafe {
-        *out = BlPhyloTreeResult::from_vecs(nt, ip, tg, et);
+        *out = BlGraphsResult::from_vecs(vec![0u32, nt.len() as u32], nt, ip, tg, et);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_euler_tour(
-    n_s: usize,
-    n_e: usize,
-    ip_ptr: *const u32,
-    ip_len: usize,
-    tg_ptr: *const u32,
-    et_ptr: *const u32,
-    edges_len: usize,
+    trees: BlGraphsView,
+    tree_idx: usize,
     out_tin_ptr: *mut i32,
     out_tout_ptr: *mut i32,
     out_depths_ptr: *mut u16,
     out_parents_ptr: *mut i32,
     out_dists_ptr: *mut f64,
 ) {
+    if tree_idx >= trees.n_graphs || trees.node_offsets.is_null() {
+        return;
+    }
+    let no = unsafe { trees.node_offsets_slice() };
+    let n_s = no[tree_idx] as usize;
+    let n_e = no[tree_idx + 1] as usize;
     let n = n_e.saturating_sub(n_s);
     if n == 0 {
         return;
     }
-    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
-    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
-    let et = unsafe { slice_or_empty(et_ptr, edges_len) };
+    let ip = unsafe { trees.edge_indptr_slice() };
+    let tg = unsafe { trees.edge_targets_slice() };
+    let et = unsafe { trees.edge_types_slice() };
     let tour = EulerTourRmq::build(n_s, n_e, ip, tg, et, false);
     unsafe {
-        slice_mut_or_empty(out_tin_ptr, n).copy_from_slice(&tour.tin);
-        slice_mut_or_empty(out_tout_ptr, n).copy_from_slice(&tour.tout);
-        slice_mut_or_empty(out_depths_ptr, n).copy_from_slice(&tour.depths);
-        slice_mut_or_empty(out_parents_ptr, n).copy_from_slice(&tour.parents);
-        slice_mut_or_empty(out_dists_ptr, n).copy_from_slice(&tour.root_dists);
+        if !out_tin_ptr.is_null() {
+            slice_mut_or_empty(out_tin_ptr, n).copy_from_slice(&tour.tin);
+        }
+        if !out_tout_ptr.is_null() {
+            slice_mut_or_empty(out_tout_ptr, n).copy_from_slice(&tour.tout);
+        }
+        if !out_depths_ptr.is_null() {
+            slice_mut_or_empty(out_depths_ptr, n).copy_from_slice(&tour.depths);
+        }
+        if !out_parents_ptr.is_null() {
+            slice_mut_or_empty(out_parents_ptr, n).copy_from_slice(&tour.parents);
+        }
+        if !out_dists_ptr.is_null() {
+            slice_mut_or_empty(out_dists_ptr, n).copy_from_slice(&tour.root_dists);
+        }
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_mrca(
-    n_s: usize,
-    n_e: usize,
-    ip_ptr: *const u32,
-    ip_len: usize,
-    tg_ptr: *const u32,
-    et_ptr: *const u32,
-    edges_len: usize,
+    trees: BlGraphsView,
+    tree_idx: usize,
     query_ptr: *const i32,
     n_q: usize,
 ) -> i32 {
-    let n = n_e.saturating_sub(n_s);
-    if n == 0 || n_q == 0 || query_ptr.is_null() {
+    if tree_idx >= trees.n_graphs || trees.node_offsets.is_null() || n_q == 0 || query_ptr.is_null()
+    {
         return -1;
     }
-    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
-    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
-    let et = unsafe { slice_or_empty(et_ptr, edges_len) };
+    let no = unsafe { trees.node_offsets_slice() };
+    let n_s = no[tree_idx] as usize;
+    let n_e = no[tree_idx + 1] as usize;
+    let n = n_e.saturating_sub(n_s);
+    if n == 0 {
+        return -1;
+    }
+    let ip = unsafe { trees.edge_indptr_slice() };
+    let tg = unsafe { trees.edge_targets_slice() };
+    let et = unsafe { trees.edge_types_slice() };
     let queries = unsafe { slice_or_empty(query_ptr, n_q) };
     let rmq = EulerTourRmq::build(n_s, n_e, ip, tg, et, true);
     let mut curr = queries[0];
@@ -515,62 +553,180 @@ pub unsafe extern "C" fn bl_phylo_mrca(
     curr
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_phylo_patristic_matrix(
-    n_s: usize,
-    n_e: usize,
-    ip_ptr: *const u32,
-    ip_len: usize,
-    tg_ptr: *const u32,
-    et_ptr: *const u32,
-    edges_len: usize,
-    indices_ptr: *const i32,
-    k: usize,
-    out_ptr: *mut f64,
+pub unsafe extern "C" fn bl_phylo_patristic_matrices(
+    trees: BlGraphsView,
+    nodes_ptr: *const i32,
+    nodes_len: usize,
+    tips_only: u8,
+    out: *mut BlDistMatricesResult,
 ) {
-    if k == 0 || out_ptr.is_null() {
+    if out.is_null() {
         return;
     }
-    let out = unsafe { slice_mut_or_empty(out_ptr, k * k) };
-    out.fill(0.0);
-    let n = n_e.saturating_sub(n_s);
-    if n == 0 || indices_ptr.is_null() {
+    let n_trees = trees.n_graphs;
+    if n_trees == 0 || trees.node_offsets.is_null() {
+        unsafe {
+            *out = BlDistMatricesResult::empty();
+        }
         return;
     }
-    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
-    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
-    let et = unsafe { slice_or_empty(et_ptr, edges_len) };
-    let indices = unsafe { slice_or_empty(indices_ptr, k) };
-    let rmq = EulerTourRmq::build(n_s, n_e, ip, tg, et, true);
-    let p_out = SendMutPtr(out.as_mut_ptr());
+    let no = unsafe { trees.node_offsets_slice() };
+    let nt = unsafe { trees.node_types_slice() };
+    let ip = unsafe { trees.edge_indptr_slice() };
+    let tg = unsafe { trees.edge_targets_slice() };
+    let et = unsafe { trees.edge_types_slice() };
+    let explicit_nodes = if !nodes_ptr.is_null() && nodes_len > 0 {
+        Some(unsafe { slice_or_empty(nodes_ptr, nodes_len) })
+    } else {
+        None
+    };
+    let only_tips = tips_only != 0;
 
-    parallel_for(k, 16, |is, ie| {
-        for i in is..ie {
-            let ui = indices[i];
-            if ui < 0 || (ui as usize) >= n {
-                continue;
-            }
-            let u = ui as usize;
-            let du = rmq.root_dists[u];
-            for j in (i + 1)..k {
-                let vj = indices[j];
-                let d = if vj >= 0 && (vj as usize) < n {
-                    let v = vj as usize;
-                    let anc = rmq.lca(u, v);
-                    if anc >= 0 {
-                        (du + rmq.root_dists[v] - 2.0 * rmq.root_dists[anc as usize]).max(0.0)
-                    } else {
-                        f64::INFINITY
-                    }
-                } else {
-                    f64::INFINITY
-                };
-                unsafe {
-                    *p_out.ptr().add(i * k + j) = d;
-                    *p_out.ptr().add(j * k + i) = d;
+    let mut out_no = Vec::with_capacity(n_trees + 1);
+    out_no.push(0u32);
+    let mut out_nt = Vec::new();
+    let mut selected_nodes = Vec::new();
+    let mut out_ip = Vec::new();
+    out_ip.push(0u32);
+    let mut cur_e = 0usize;
+
+    let pack_dm_node = |gu: usize| -> u32 {
+        if gu < nt.len() {
+            let (rk, _, tid) = unpack_phylo_node(nt[gu]);
+            encode_phylo_node(true, false, rk, UNANNOTATED_SUPPORT, tid)
+        } else {
+            encode_phylo_node(true, false, 0, UNANNOTATED_SUPPORT, 0)
+        }
+    };
+
+    for g in 0..n_trees {
+        let n_s = no[g] as usize;
+        let n_e = no[g + 1] as usize;
+        let n = n_e.saturating_sub(n_s);
+        let base_g = selected_nodes.len();
+        if let Some(q_nodes) = explicit_nodes {
+            for &idx in q_nodes {
+                if idx >= 0 && (idx as usize) < n {
+                    let gu = n_s + (idx as usize);
+                    selected_nodes.push(gu as u32);
+                    out_nt.push(pack_dm_node(gu));
                 }
             }
+        } else if only_tips {
+            for u_loc in 0..n {
+                let gu = n_s + u_loc;
+                let is_leaf = if gu < nt.len() {
+                    (nt[gu] & 1) != 0
+                } else if gu + 1 < ip.len() {
+                    ip[gu] == ip[gu + 1]
+                } else {
+                    true
+                };
+                if is_leaf {
+                    selected_nodes.push(gu as u32);
+                    out_nt.push(pack_dm_node(gu));
+                }
+            }
+        } else {
+            for u_loc in 0..n {
+                let gu = n_s + u_loc;
+                selected_nodes.push(gu as u32);
+                out_nt.push(pack_dm_node(gu));
+            }
         }
-    });
+        let k_g = selected_nodes.len() - base_g;
+        out_no.push(selected_nodes.len() as u32);
+        for i in 0..k_g {
+            cur_e += k_g - 1 - i;
+            out_ip.push(cur_e as u32);
+        }
+    }
+
+    let mut out_tg = vec![0u32; cur_e];
+    let out_et = vec![DIST_EDGE_TYPE; cur_e];
+    let mut out_dist = vec![0.0f64; cur_e];
+
+    if cur_e > 0 {
+        let p_tg = SendMutPtr(out_tg.as_mut_ptr());
+        let p_dist = SendMutPtr(out_dist.as_mut_ptr());
+        if n_trees == 1 {
+            let n_s = no[0] as usize;
+            let n_e = no[1] as usize;
+            let k = selected_nodes.len();
+            let rmq = EulerTourRmq::build(n_s, n_e, ip, tg, et, true);
+            let sel = selected_nodes.as_slice();
+            let ip_ref = out_ip.as_slice();
+            parallel_for(k, 16, |is, ie| {
+                for i in is..ie {
+                    let u = (sel[i] as usize) - n_s;
+                    let du = rmq.root_dists[u];
+                    let row_e = ip_ref[i] as usize;
+                    for j in (i + 1)..k {
+                        let v = (sel[j] as usize) - n_s;
+                        let anc = rmq.lca(u, v);
+                        let d = if anc >= 0 {
+                            (du + rmq.root_dists[v] - 2.0 * rmq.root_dists[anc as usize]).max(0.0)
+                        } else {
+                            f64::INFINITY
+                        };
+                        let pos = row_e + (j - i - 1);
+                        unsafe {
+                            *p_tg.ptr().add(pos) = j as u32;
+                            *p_dist.ptr().add(pos) = d;
+                        }
+                    }
+                }
+            });
+        } else {
+            let sel = selected_nodes.as_slice();
+            let no_ref = out_no.as_slice();
+            let ip_ref = out_ip.as_slice();
+            parallel_for(n_trees, 1, |gs, ge| {
+                for g in gs..ge {
+                    let base_g = no_ref[g] as usize;
+                    let end_g = no_ref[g + 1] as usize;
+                    let k_g = end_g - base_g;
+                    if k_g <= 1 {
+                        continue;
+                    }
+                    let n_s = no[g] as usize;
+                    let n_e = no[g + 1] as usize;
+                    let rmq = EulerTourRmq::build(n_s, n_e, ip, tg, et, true);
+                    for i in 0..k_g {
+                        let u = (sel[base_g + i] as usize) - n_s;
+                        let du = rmq.root_dists[u];
+                        let row_e = ip_ref[base_g + i] as usize;
+                        for j in (i + 1)..k_g {
+                            let v = (sel[base_g + j] as usize) - n_s;
+                            let anc = rmq.lca(u, v);
+                            let d = if anc >= 0 {
+                                (du + rmq.root_dists[v] - 2.0 * rmq.root_dists[anc as usize])
+                                    .max(0.0)
+                            } else {
+                                f64::INFINITY
+                            };
+                            let pos = row_e + (j - i - 1);
+                            unsafe {
+                                *p_tg.ptr().add(pos) = (base_g + j) as u32;
+                                *p_dist.ptr().add(pos) = d;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    unsafe {
+        *out = BlDistMatricesResult {
+            node_offsets: BlBuf::from_vec(out_no),
+            node_types: BlBuf::from_vec(out_nt),
+            edge_indptr: BlBuf::from_vec(out_ip),
+            edge_targets: BlBuf::from_vec(out_tg),
+            edge_types: BlBuf::from_vec(out_et),
+            distances: BlBuf::from_vec(out_dist),
+            selected_nodes: BlBuf::from_vec(selected_nodes),
+        };
+    }
 }

@@ -27,7 +27,7 @@ from baclib.phylo.models import DistanceMatrices
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.hmm import HmmAligner, HmmProfiles
 from baclib.seq.align.motif import MotifScanner
-from baclib.seq.align.pairwise import PairwiseAligner
+from baclib.seq.align.pairwise import PairwiseAligner, PairwiseSearcher
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.clustering import AlignerClusterer
@@ -172,8 +172,8 @@ class BenchmarkSuite:
         ),
         BenchmarkCase(
             case_id="pairwise_farrar_search",
-            name="PairwiseAligner.search (Farrar SIMD)",
-            short_name="PairwiseAligner.search (Farrar)",
+            name="PairwiseSearcher (Farrar SIMD)",
+            short_name="PairwiseSearcher (Farrar)",
             category="Alignment & HMM",
             description="Striped SIMD BLOSUM62 database search across 10 x 500 proteins (300 aa, 0.45 Gcells).",
             work_units=0.45,
@@ -543,7 +543,7 @@ class TestBaclibBenchmarks:
     """`pytest-benchmark` regression suite enforcing relative baseline checks and hard ceiling budgets."""
 
     def test_soa_zero_copy_slice(self, benchmark: Any) -> None:
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=2000, length=256, rng=41)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=2000, length=256, seed=41)
 
         def _run() -> int:
             sub = seqs[100:1100]
@@ -552,12 +552,12 @@ class TestBaclibBenchmarks:
         BenchmarkSuite.run_case(benchmark, "soa_zero_copy_slice", _run)
 
     def test_minimizer_seeder(self, benchmark: Any) -> None:
-        replicon = Seqs.random(Alphabet.DNA, n_seqs=5, length=1_000_000, rng=42)
+        replicon = Seqs.random(Alphabet.DNA, n_seqs=5, length=1_000_000, seed=42)
         seeder = MinimizerSeeder(alphabet=Alphabet.DNA, k=15, w=10, canonical=True)
         BenchmarkSuite.run_case(benchmark, "minimizer_seeder", lambda: seeder(replicon))
 
     def test_fracminhash_filter_pairs(self, benchmark: Any) -> None:
-        base = Seqs.random(Alphabet.DNA, n_seqs=32, length=50_000, rng=43)
+        base = Seqs.random(Alphabet.DNA, n_seqs=32, length=50_000, seed=43)
         rng = np.random.default_rng(43)
         mut_buf = base.seqs.copy()
         mut_idx = rng.choice(len(mut_buf), size=len(mut_buf) // 100, replace=False)
@@ -568,12 +568,12 @@ class TestBaclibBenchmarks:
 
         def _run() -> tuple[Any, Any, Any]:
             sk = sketcher(contigs)
-            return sk.filter_pairs(min_containment=0.5, min_shared=2, metric="ani", k=15, upper_triangle=True)
+            return sk.filter_pairs(min_similarity=0.5, min_shared=2, metric="ani", k=15, upper_triangle=True)
 
         BenchmarkSuite.run_case(benchmark, "fracminhash_filter_pairs", _run)
 
     def test_suffix_array_repeats(self, benchmark: Any) -> None:
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=4, length=50_000, rng=44)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=4, length=50_000, seed=44)
 
         def _run() -> Any:
             sa = seqs.suffix_array(both_strands=False)
@@ -582,7 +582,7 @@ class TestBaclibBenchmarks:
         BenchmarkSuite.run_case(benchmark, "suffix_array_repeats", _run)
 
     def test_motif_scanner(self, benchmark: Any) -> None:
-        scan_seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=250_000, rng=45)
+        scan_seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=250_000, seed=45)
         rng = np.random.default_rng(45)
         probs = rng.dirichlet([0.2, 0.2, 0.2, 0.2], size=(120,)).astype(np.float32)
         motifs = Motifs.from_probs(
@@ -592,12 +592,12 @@ class TestBaclibBenchmarks:
             lengths=np.full(10, 12, dtype=np.int32),
             alphabet=Alphabet.DNA,
         )
-        scanner = MotifScanner(pvalue=1e-5, both_strands=True)
-        BenchmarkSuite.run_case(benchmark, "motif_scanner", lambda: scanner(scan_seqs, motifs))
+        scanner = MotifScanner(max_pvalue=1e-5, both_strands=True)
+        BenchmarkSuite.run_case(benchmark, "motif_scanner", lambda: scanner(motifs, scan_seqs))
 
     def test_pairwise_block_aligner(self, benchmark: Any) -> None:
         rng = np.random.default_rng(46)
-        t_seqs = Seqs.random(Alphabet.DNA, n_seqs=100, length=500, rng=46)
+        t_seqs = Seqs.random(Alphabet.DNA, n_seqs=100, length=500, seed=46)
         q_buf = t_seqs.seqs.copy()
         mut_idx = rng.choice(len(q_buf), size=len(q_buf) // 20, replace=False)
         q_buf[mut_idx] = ord("A")
@@ -607,7 +607,7 @@ class TestBaclibBenchmarks:
 
     def test_pairwise_wfa2(self, benchmark: Any) -> None:
         rng = np.random.default_rng(46)
-        t_seqs = Seqs.random(Alphabet.DNA, n_seqs=500, length=500, rng=46)
+        t_seqs = Seqs.random(Alphabet.DNA, n_seqs=500, length=500, seed=46)
         q_buf = t_seqs.seqs.copy()
         mut_idx = rng.choice(len(q_buf), size=len(q_buf) // 20, replace=False)
         q_buf[mut_idx] = ord("A")
@@ -616,23 +616,29 @@ class TestBaclibBenchmarks:
         BenchmarkSuite.run_case(benchmark, "pairwise_wfa2", lambda: aligner(q_seqs, t_seqs))
 
     def test_pairwise_farrar_search(self, benchmark: Any) -> None:
-        sw_q = Seqs.random(Alphabet.AMINO, n_seqs=10, length=300, rng=47)
-        sw_t = Seqs.random(Alphabet.AMINO, n_seqs=500, length=300, rng=48)
-        pw_sw = PairwiseAligner(matrix=SubstitutionMatrix.BLOSUM62, gap_open=11, gap_extend=1)
+        sw_q = Seqs.random(Alphabet.AMINO, n_seqs=10, length=300, seed=47)
+        sw_t = Seqs.random(Alphabet.AMINO, n_seqs=500, length=300, seed=48)
+        searcher = PairwiseSearcher(
+            matrix=SubstitutionMatrix.BLOSUM62,
+            gap_open=11,
+            gap_extend=1,
+            min_bitscore=35.0,
+            max_hits=3,
+        )
         BenchmarkSuite.run_case(
             benchmark,
             "pairwise_farrar_search",
-            lambda: pw_sw.search(sw_q, sw_t, min_bitscore=35.0, max_hits=3),
+            lambda: searcher(sw_q, sw_t),
         )
 
     def test_hmm_aligner_search(self, benchmark: Any) -> None:
-        prot_db = Seqs.random(Alphabet.AMINO, n_seqs=250, length=250, rng=49)
+        prot_db = Seqs.random(Alphabet.AMINO, n_seqs=250, length=250, seed=49)
         hmms = HmmProfiles.from_seqs(prot_db[:4])
         hmm_aln = HmmAligner(max_evalue=1e-3, emit_cigar=False)
-        BenchmarkSuite.run_case(benchmark, "hmm_aligner_search", lambda: hmm_aln.search(hmms, prot_db))
+        BenchmarkSuite.run_case(benchmark, "hmm_aligner_search", lambda: hmm_aln(hmms, prot_db))
 
     def test_gene_finder_meta(self, benchmark: Any) -> None:
-        draft_ctgs = Seqs.random(Alphabet.DNA, n_seqs=4, length=25_000, rng=50)
+        draft_ctgs = Seqs.random(Alphabet.DNA, n_seqs=4, length=25_000, seed=50)
         gfinder = GeneFinder(meta=True)
         BenchmarkSuite.run_case(benchmark, "gene_finder_meta", lambda: gfinder(draft_ctgs))
 
@@ -678,12 +684,12 @@ class TestBaclibBenchmarks:
         )
 
     def test_leiden_clustering(self, benchmark: Any) -> None:
-        graph = Graphs.random(n_graphs=1, n_nodes=2000, p=0.005, directed=False, rng=53)
+        graph = Graphs.random(n_graphs=1, n_nodes=2000, p=0.005, directed=False, seed=53)
         leiden = LeidenClusterer(resolution=1.0, seed=42)
         BenchmarkSuite.run_case(benchmark, "leiden_clustering", lambda: leiden(graph))
 
     def test_mcl_clustering(self, benchmark: Any) -> None:
-        graph = Graphs.random(n_graphs=1, n_nodes=800, p=0.008, directed=False, rng=54)
+        graph = Graphs.random(n_graphs=1, n_nodes=800, p=0.008, directed=False, seed=54)
         mcl = MarkovClusterer(inflation=2.0)
         BenchmarkSuite.run_case(benchmark, "mcl_clustering", lambda: mcl(graph))
 
@@ -696,7 +702,7 @@ class TestBaclibBenchmarks:
         BenchmarkSuite.run_case(benchmark, "upgma_kodama", lambda: upgma(dms))
 
     def test_bacz_seekable_store(self, benchmark: Any, tmp_path: Path) -> None:
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=1000, length=1000, rng=56)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=1000, length=1000, seed=56)
         store_path = tmp_path / "bench_cohort.bacz"
 
         def _run() -> int:
@@ -720,7 +726,7 @@ class TestBaclibBenchmarks:
         for fp in footprints:
             assert fp.is_frozen and fp.has_slots, f"{fp.module_name}.{fp.struct_name} must be frozen & slotted"
             assert fp.arrays_readonly, f"{fp.module_name}.{fp.struct_name} arrays must be C-contiguous & read-only"
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=8, length=64, rng=57)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=8, length=64, seed=57)
         assert np.shares_memory(seqs[0].seq, seqs.seqs)
 
 

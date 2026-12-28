@@ -2,16 +2,14 @@
 //! Potts modularity evaluation, zero-dependency 3-phase `LeidenClusterer`, and sparse `MarkovClusterer` (`MCL`).
 
 use crate::graph::ops::{extract_edge_weight, slice_weighted_csr};
-use crate::math::compact_labels_core;
+use crate::math::metrics::compact_labels_core;
 use crate::math::sparse::ops::csr_row_sums_into;
-use crate::soa::buf::{BlBuf, slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlGraphsView, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 
 pub mod cover;
 pub mod leiden;
 pub mod mcl;
-
-pub use {cover::*, leiden::*, mcl::*};
 
 pub(super) const OBJ_MODULARITY: i32 = 0;
 
@@ -233,15 +231,8 @@ pub(super) fn finalize_batch_clusters(
     clusters_from_assignments_core(&global_cids, reps, sizes)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn run_batch_graph_clusterer<F>(
-    no_ptr: *const u32,
-    n_graphs: usize,
-    ip_ptr: *const u32,
-    ip_len: usize,
-    tg_ptr: *const u32,
-    et_ptr: *const u32,
-    edges_len: usize,
+    graphs: BlGraphsView,
     weight_shift: i32,
     weight_max: u32,
     out: *mut BlGreedyClustersResult,
@@ -252,20 +243,22 @@ pub(super) unsafe fn run_batch_graph_clusterer<F>(
     if out.is_null() {
         return;
     }
-    if n_graphs == 0 || no_ptr.is_null() {
+    let n_graphs = graphs.n_graphs;
+    if n_graphs == 0 || graphs.node_offsets.is_null() {
         unsafe { *out = BlGreedyClustersResult::empty() };
         return;
     }
-    let no = unsafe { slice_or_empty(no_ptr, n_graphs + 1) };
+    let no = unsafe { graphs.node_offsets_slice() };
     let base_node = no[0] as usize;
-    let total_nodes = (no[n_graphs] as usize).saturating_sub(base_node);
-    if total_nodes == 0 {
+    let end_node = no[n_graphs] as usize;
+    let total_nodes = end_node.saturating_sub(base_node);
+    let ip = unsafe { graphs.edge_indptr_slice() };
+    if total_nodes == 0 || end_node >= ip.len() {
         unsafe { *out = BlGreedyClustersResult::empty() };
         return;
     }
-    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
-    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
-    let et = unsafe { slice_or_empty(et_ptr, edges_len) };
+    let tg = unsafe { graphs.edge_targets_slice() };
+    let et = unsafe { graphs.edge_types_slice() };
 
     let mut raw_labels = vec![0i32; total_nodes];
     let mut n_clusters_per_graph = vec![0usize; n_graphs];
@@ -310,13 +303,7 @@ pub(super) unsafe fn run_batch_graph_clusterer<F>(
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_graphs_batch_modularity(
-    no_ptr: *const u32,
-    n_graphs: usize,
-    ip_ptr: *const u32,
-    ip_len: usize,
-    tg_ptr: *const u32,
-    et_ptr: *const u32,
-    edges_len: usize,
+    graphs: BlGraphsView,
     cids_ptr: *const i32,
     cids_len: usize,
     resolution: f64,
@@ -325,15 +312,19 @@ pub unsafe extern "C" fn bl_graphs_batch_modularity(
     weight_max: u32,
     out_scores_ptr: *mut f64,
 ) {
+    let n_graphs = graphs.n_graphs;
     if n_graphs == 0 || out_scores_ptr.is_null() {
         return;
     }
     let scores = unsafe { slice_mut_or_empty(out_scores_ptr, n_graphs) };
     scores.fill(0.0);
-    let no = unsafe { slice_or_empty(no_ptr, n_graphs + 1) };
-    let ip = unsafe { slice_or_empty(ip_ptr, ip_len) };
-    let tg = unsafe { slice_or_empty(tg_ptr, edges_len) };
-    let et = unsafe { slice_or_empty(et_ptr, edges_len) };
+    if graphs.node_offsets.is_null() || graphs.edge_indptr.is_null() {
+        return;
+    }
+    let no = unsafe { graphs.node_offsets_slice() };
+    let ip = unsafe { graphs.edge_indptr_slice() };
+    let tg = unsafe { graphs.edge_targets_slice() };
+    let et = unsafe { graphs.edge_types_slice() };
     let cids = unsafe { slice_or_empty(cids_ptr, cids_len) };
     let base_node = no[0] as usize;
     let p_out = SendMutPtr(scores.as_mut_ptr());
@@ -343,7 +334,7 @@ pub unsafe extern "C" fn bl_graphs_batch_modularity(
             let n_s = no[g] as usize;
             let n_e = no[g + 1] as usize;
             let n_v = n_e.saturating_sub(n_s);
-            if n_v == 0 {
+            if n_v == 0 || n_e >= ip.len() {
                 continue;
             }
             let (csr, self_loops) = slice_weighted_csr(
@@ -407,17 +398,22 @@ mod tests {
         let tg = [1u32, 0, 2, 1, 3, 2];
         let et = [0u32; 6];
 
+        let graphs = BlGraphsView {
+            node_offsets: no.as_ptr(),
+            n_graphs: 1,
+            node_types: core::ptr::null(),
+            total_nodes: 4,
+            edge_indptr: ip.as_ptr(),
+            edge_targets: tg.as_ptr(),
+            edge_types: et.as_ptr(),
+            total_edges: tg.len(),
+        };
+
         let eval = |labels: &[i32]| -> f64 {
             let mut score = [0.0f64; 1];
             unsafe {
                 bl_graphs_batch_modularity(
-                    no.as_ptr(),
-                    1,
-                    ip.as_ptr(),
-                    ip.len(),
-                    tg.as_ptr(),
-                    et.as_ptr(),
-                    tg.len(),
+                    graphs,
                     labels.as_ptr(),
                     labels.len(),
                     1.0,

@@ -61,11 +61,11 @@ Examples:
 """
 
 import math
-from collections.abc import Buffer, Iterable, Mapping, Sequence
+from collections.abc import Buffer, Mapping, Sequence
 from dataclasses import field, fields
 from enum import IntFlag
 from io import BufferedIOBase, RawIOBase
-from typing import IO, Any, ClassVar, cast
+from typing import IO, Any, ClassVar, TypeIs, cast
 
 import numpy as np
 
@@ -132,7 +132,7 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         sep: Column delimiter bytes.
         na_rep: Missing or non-finite value placeholder bytes.
         float_precision: Number of fixed-point decimal places for floating-point columns (0 to 15).
-        include_header: Whether to emit a delimited header row before data rows.
+        header: Whether to emit a delimited header row before data rows.
         columns: Resolved or configured output column names, or `None` before auto-discovery on
             the first batch.
 
@@ -196,7 +196,7 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
     __slots__ = (
         "_requested_columns",
         "_resolved_columns",
-        "_include_header",
+        "_with_header",
         "_sep",
         "_na_rep",
         "_float_precision",
@@ -237,7 +237,7 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         self._sep = sep_b
         self._na_rep = self._norm_bytes(na_rep)
         self._float_precision = prec
-        self._include_header = bool(header)
+        self._with_header = bool(header)
         self._requested_columns: tuple[str, ...] | None = tuple(columns) if columns is not None else None
         self._resolved_columns: tuple[str, ...] | None = None
         if self._requested_columns is not None and (static_cols := self._default_columns(None)):
@@ -260,9 +260,9 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         return self._float_precision
 
     @property
-    def include_header(self) -> bool:
+    def header(self) -> bool:
         r"""Whether a column header line is emitted once before the first data row."""
-        return self._include_header
+        return self._with_header
 
     @property
     def columns(self) -> tuple[str, ...] | None:
@@ -638,7 +638,7 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
 
     def _format_header_bytes(self, names: tuple[str, ...]) -> bytes:
         pre = self._preamble()
-        if not self._include_header or not names:
+        if not self._with_header or not names:
             return pre
         hdr_line = self._sep.join(n.encode("utf-8") for n in names) + b"\n"
         return pre + hdr_line if pre else hdr_line
@@ -670,64 +670,33 @@ class TsvWriter[T: View = View[Any], B: Batch[Any] = Batch[Any]](BaseWriter[T, B
         cols = self._extract_columns(batch, names)
         return self._format_columns_buffer(cols, names)
 
-    def _format_batch(self, batch: B) -> bytes:
-        buf = self._format_batch_buffer(batch)
-        return buf if isinstance(buf, bytes) else bytes(buf)
+    def _is_batch(self, data: object) -> TypeIs[B]:
+        return isinstance(data, Batch)
 
-    def _format_scalar(self, item: T) -> bytes:
-        return self._format_batch(item.to_batch())
+    def _is_scalar(self, data: object) -> TypeIs[T]:
+        return isinstance(data, View)
 
-    def _write_batch(self, batch: Any) -> int:
+    def _write_batch(self, batch: B) -> int:
         written = 0
         names = self._resolve_columns(batch)
         if not self._wrote_header:
             self._wrote_header = True
             if hdr := self._format_header_bytes(names):
-                written += self._handle.write(hdr)
+                written += self._write_raw_buf(hdr)
         if not names or len(batch) == 0:
             return written
         cols = self._extract_columns(batch, names)
         payload = self._format_columns_buffer(cols, names)
-        if memoryview(payload).nbytes > 0:
-            written += self._handle.write(payload)
+        written += self._write_raw_buf(payload)
         return written
 
-    def write(self, data: T | B | Iterable[T | B]) -> int:
-        """Write a `Batch`, scalar `View`, or iterable of `View` or `Batch` items as delimited rows.
+    def _write_scalar(self, item: T) -> int:
+        return self._write_batch(cast(B, item.to_batch()))
 
-        Emits any preamble and column header once on the first call (even when `data` contains zero
-        records), streams iterables of `Batch` chunks in bounded memory, and formats all columns
-        through the [Rayon](https://github.com/rayon-rs/rayon)-parallel
-        [Rust](https://www.rust-lang.org/) formatter into a zero-copy buffer.
-
-        Args:
-            data: [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch`, single
-                `View` cursor, or iterable of `View` cursors or `Batch` chunks.
-
-        Returns:
-            Total number of bytes written to the underlying binary stream.
-        """
-        if self._is_batch(data) or isinstance(data, Batch):
-            return self._write_batch(data)
-        if self._is_scalar(data) or isinstance(data, View):
-            return self._write_batch(data.to_batch())
-
-        it = iter(data)
-        first = next(it, None)
-        if first is None:
-            if not self._wrote_header:
-                self._wrote_header = True
-                names = self._resolve_columns(None)
-                if hdr := self._format_header_bytes(names):
-                    return self._handle.write(hdr)
-            return 0
-        if self._is_batch(first) or isinstance(first, Batch):
-            total = self._write_batch(first)
-            for chunk in it:
-                total += self.write(chunk)
-            return total
-        if isinstance(first, View):
-            items = [first, *(cast(Any, x) for x in it)]
-            batch_cls = type(first.to_batch())
-            return self._write_batch(batch_cls.from_list(items))
-        raise TypeError(f"Unsupported iterable element type for {type(self).__name__}: {type(first).__name__}.")
+    def _write_empty_iterable(self) -> int:
+        if not self._wrote_header:
+            self._wrote_header = True
+            names = self._resolve_columns(None)
+            if hdr := self._format_header_bytes(names):
+                return self._write_raw_buf(hdr)
+        return 0

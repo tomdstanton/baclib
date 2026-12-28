@@ -14,7 +14,6 @@ pub const OP_I: u32 = 1;
 pub const OP_D: u32 = 2;
 pub const OP_N: u32 = 3;
 pub const OP_S: u32 = 4;
-pub const OP_H: u32 = 5;
 pub const OP_EQ: u32 = 7;
 pub const OP_X: u32 = 8;
 
@@ -92,40 +91,6 @@ pub fn push_cigar_usize(vec: &mut Vec<u32>, len: usize, op: u32) {
     }
     let clamped = len.min(MAX_CIGAR_LEN as usize) as u32;
     push_coalesced(vec, clamped, op);
-}
-
-#[inline]
-pub fn push_cigar_slice(
-    buf: &mut [u32],
-    base_off: usize,
-    n_steps: usize,
-    len: usize,
-    op: u32,
-) -> usize {
-    if len == 0 {
-        return n_steps;
-    }
-    let clamped = len.min(MAX_CIGAR_LEN as usize) as u32;
-    if n_steps > 0
-        && let Some(prev_slot) = base_off
-            .checked_add(n_steps - 1)
-            .and_then(|idx| buf.get_mut(idx))
-        && step_op(*prev_slot) == op
-    {
-        let merged = step_len(*prev_slot)
-            .saturating_add(clamped)
-            .min(MAX_CIGAR_LEN);
-        *prev_slot = pack_step(merged, op);
-        return n_steps;
-    }
-    if let Some(slot) = base_off
-        .checked_add(n_steps)
-        .and_then(|idx| buf.get_mut(idx))
-    {
-        *slot = pack_step(clamped, op);
-        return n_steps + 1;
-    }
-    n_steps
 }
 
 #[inline]
@@ -418,15 +383,9 @@ pub unsafe extern "C" fn bl_cigar_span_lengths(
     q_lens_ptr: *mut i32,
     t_lens_ptr: *mut i32,
     aln_lens_ptr: *mut i32,
-    exact_ov_ptr: *mut i32,
 ) {
     let n = cigars.n_records;
-    if n == 0
-        || (q_lens_ptr.is_null()
-            && t_lens_ptr.is_null()
-            && aln_lens_ptr.is_null()
-            && exact_ov_ptr.is_null())
-    {
+    if n == 0 || (q_lens_ptr.is_null() && t_lens_ptr.is_null() && aln_lens_ptr.is_null()) {
         return;
     }
     let ops = unsafe { cigars.data_slice::<u32>() };
@@ -435,7 +394,6 @@ pub unsafe extern "C" fn bl_cigar_span_lengths(
     let qp = SendMutPtr(q_lens_ptr);
     let tp = SendMutPtr(t_lens_ptr);
     let ap = SendMutPtr(aln_lens_ptr);
-    let ep = SendMutPtr(exact_ov_ptr);
 
     parallel_for(n, 512, |is, ie| {
         for i in is..ie {
@@ -450,9 +408,6 @@ pub unsafe extern "C" fn bl_cigar_span_lengths(
                     }
                     if !ap.ptr().is_null() {
                         *ap.ptr().add(i) = 0;
-                    }
-                    if !ep.ptr().is_null() {
-                        *ep.ptr().add(i) = -1;
                     }
                 }
                 continue;
@@ -473,17 +428,6 @@ pub unsafe extern "C" fn bl_cigar_span_lengths(
                     al += ln;
                 }
             }
-            let exact = if span.len() == 1 {
-                let w0 = span[0];
-                let op0 = step_op(w0);
-                if op0 == OP_M || op0 == OP_EQ {
-                    step_len(w0) as i32
-                } else {
-                    -1
-                }
-            } else {
-                -1
-            };
             unsafe {
                 if !qp.ptr().is_null() {
                     *qp.ptr().add(i) = ql;
@@ -494,52 +438,35 @@ pub unsafe extern "C" fn bl_cigar_span_lengths(
                 if !ap.ptr().is_null() {
                     *ap.ptr().add(i) = al;
                 }
-                if !ep.ptr().is_null() {
-                    *ep.ptr().add(i) = exact;
-                }
             }
         }
     });
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_cigar_op_stats(
-    cigars: BlRaggedView,
-    counts_ptr: *mut i32,
-    gap_opens_ptr: *mut i32,
-) {
+pub unsafe extern "C" fn bl_cigar_op_stats(cigars: BlRaggedView, counts_ptr: *mut i32) {
     let n = cigars.n_records;
-    if n == 0 || (counts_ptr.is_null() && gap_opens_ptr.is_null()) {
+    if n == 0 || counts_ptr.is_null() {
         return;
     }
     let ops = unsafe { cigars.data_slice::<u32>() };
     let offsets = unsafe { cigars.offsets_slice() };
     let lengths = unsafe { cigars.lengths_slice() };
     let cp = SendMutPtr(counts_ptr);
-    let gp = SendMutPtr(gap_opens_ptr);
 
     parallel_for(n, 512, |is, ie| {
         for i in is..ie {
             let mut row = [0i32; 9];
-            let mut g_open = 0i32;
             let span = cigar_span(ops, offsets, lengths, i).unwrap_or(&[]);
             for &w in span {
                 let ln = step_len(w) as i32;
                 let op_c = step_op(w) as usize;
                 if op_c < 9 {
                     row[op_c] += ln;
-                    if ln > 0 && (op_c == OP_I as usize || op_c == OP_D as usize) {
-                        g_open += 1;
-                    }
                 }
             }
             unsafe {
-                if !cp.ptr().is_null() {
-                    core::ptr::copy_nonoverlapping(row.as_ptr(), cp.ptr().add(i * 9), 9);
-                }
-                if !gp.ptr().is_null() {
-                    *gp.ptr().add(i) = g_open;
-                }
+                core::ptr::copy_nonoverlapping(row.as_ptr(), cp.ptr().add(i * 9), 9);
             }
         }
     });

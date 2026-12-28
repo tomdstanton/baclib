@@ -69,7 +69,6 @@ import numpy as np
 
 from baclib._native.zstd import NativeZstd, NpyReaderHandle, NpyWriterHandle
 from baclib.io.codec import BaczCodec
-from baclib.struct import Struct
 from baclib.types import Types
 
 
@@ -156,6 +155,44 @@ class NpyWriter:
         self.closed = False
         self._inner_set = inner_shape is not None
         self._handle = None
+
+    @classmethod
+    def open(
+        cls,
+        path: str | Path,
+        *,
+        dtype: np.dtype[Any] | type[Any] | str | None = None,
+        inner_shape: tuple[int, ...] | None = None,
+        compress: bool = True,
+        level: int = 3,
+        frame_size: int = 65_536,
+    ) -> Self:
+        """Open a streaming `.npy` or seekable `.npy.zst` array writer targeting `path`.
+
+        Args:
+            path: Destination file path.
+            dtype: [NumPy](https://numpy.org/) element dtype inferred from the first chunk when
+                `None`.
+            inner_shape: Trailing shape after axis 0, inferred from the first chunk when `None`.
+            compress: If `True`, write
+                [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
+                `.npy.zst`; if `False`, write uncompressed `.npy`.
+            level: [Zstandard](https://facebook.github.io/zstd/) compression level when
+                `compress=True`.
+            frame_size: Uncompressed byte budget per independent Zstandard data frame when
+                `compress=True` (minimum 1,024).
+
+        Returns:
+            Configured [`NpyWriter`][baclib.io.array.NpyWriter] handle ready for `write()` calls.
+        """
+        return cls(
+            path,
+            dtype=dtype,
+            inner_shape=inner_shape,
+            compress=compress,
+            level=level,
+            frame_size=frame_size,
+        )
 
     @staticmethod
     def _normalize_dtype(dt: np.dtype[Any]) -> np.dtype[Any]:
@@ -264,8 +301,9 @@ class NpyWriter:
         self.close()
 
 
-class NpyReader(Struct, init=False):
-    r"""Immutable random-access [`Struct`][baclib.struct.Struct] handle over an on-disk `.npy` or `.npy.zst` array.
+@dataclass(slots=True, init=False)
+class NpyReader:
+    r"""Random-access reader handle over an on-disk `.npy` or `.npy.zst` array.
 
     Opens uncompressed `.npy` files and RFC 8878
     [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
@@ -303,12 +341,12 @@ class NpyReader(Struct, init=False):
         if not p.is_file():
             raise FileNotFoundError(p)
         h = NativeZstd.npy_reader_open(p)
-        object.__setattr__(self, "path", p)
-        object.__setattr__(self, "dtype", np.dtype(h.descr))
-        object.__setattr__(self, "inner_shape", h.inner_shape)
-        object.__setattr__(self, "n_rows", h.n_rows)
-        object.__setattr__(self, "is_compressed", h.is_compressed)
-        object.__setattr__(self, "_handle", h)
+        self.path = p
+        self.dtype = np.dtype(h.descr)
+        self.inner_shape = h.inner_shape
+        self.n_rows = h.n_rows
+        self.is_compressed = h.is_compressed
+        self._handle = h
 
     @classmethod
     def open(cls, path: str | Path) -> Self:

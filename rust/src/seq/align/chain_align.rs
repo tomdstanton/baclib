@@ -2,9 +2,7 @@
 
 use block_aligner::scores::{AAMatrix, Gaps};
 
-use crate::seq::align::cigar::{
-    OP_D, OP_EQ, OP_I, left_normalize_cigar_into, push_cigar_usize, step_len_usize, step_op,
-};
+use crate::seq::align::cigar::{OP_D, OP_EQ, OP_I, push_cigar_usize, step_len_usize, step_op};
 use crate::seq::align::pairwise::{
     AlignScratch, BlAlignmentsResult, PairOutcome, block_ext_pair, block_global_pair,
     build_aa_matrix, make_gaps,
@@ -32,6 +30,192 @@ pub(crate) struct ChainAlnRec {
     pub tst: i8,
     pub cig_off: usize,
     pub cig_len: usize,
+}
+
+impl ChainAlnRec {
+    #[inline]
+    pub(crate) const fn empty(q_idx: u32, t_idx: u32, qst: i8, tst: i8) -> Self {
+        Self {
+            q_idx,
+            t_idx,
+            score: 0,
+            matches: 0,
+            mismatches: 0,
+            gaps: 0,
+            mapq: 0,
+            qs: 0,
+            qe: 0,
+            qst,
+            ts: 0,
+            te: 0,
+            tst,
+            cig_off: 0,
+            cig_len: 0,
+        }
+    }
+}
+
+struct ChainSegState {
+    score: i32,
+    matches: i32,
+    mismatches: i32,
+    gaps: i32,
+    q_start: i32,
+    t_start: i32,
+    cur_q: usize,
+    cur_t: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_chain_segment(
+    seq1: &[u8],
+    seq2: &[u8],
+    q0: usize,
+    t0: usize,
+    aa_mat: &AAMatrix,
+    lut: &[i8; 65536],
+    em: &ExactMatchLut,
+    gaps: Gaps,
+    eff_block: i32,
+    z_drop: i32,
+    emit_cigar: bool,
+    chain_cig: &mut Vec<u32>,
+    sc: &mut AlignScratch,
+) -> ChainSegState {
+    chain_cig.clear();
+    if q0 > 0 && t0 > 0 {
+        let lres = block_ext_pair(
+            &seq1[..q0],
+            &seq2[..t0],
+            true,
+            q0,
+            t0,
+            aa_mat,
+            lut,
+            em,
+            gaps,
+            eff_block,
+            z_drop,
+            emit_cigar,
+            chain_cig,
+            sc,
+        );
+        ChainSegState {
+            score: lres.score,
+            matches: lres.matches,
+            mismatches: lres.mismatches,
+            gaps: lres.gaps,
+            q_start: q0 as i32 - lres.qe,
+            t_start: t0 as i32 - lres.te,
+            cur_q: q0,
+            cur_t: t0,
+        }
+    } else {
+        ChainSegState {
+            score: 0,
+            matches: 0,
+            mismatches: 0,
+            gaps: 0,
+            q_start: q0 as i32,
+            t_start: t0 as i32,
+            cur_q: q0,
+            cur_t: t0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_chain_segment(
+    seg: &mut ChainSegState,
+    q_id_u32: u32,
+    t_id_u32: u32,
+    raw_seq1: &[u8],
+    seq1: &[u8],
+    seq2: &[u8],
+    q_st_raw: i8,
+    q_st_out: i8,
+    t_st_out: i8,
+    base_mq: u8,
+    aa_mat: &AAMatrix,
+    lut: &[i8; 65536],
+    comp_lut: &[u8; 256],
+    em: &ExactMatchLut,
+    gaps: Gaps,
+    eff_block: i32,
+    z_drop: i32,
+    emit_cigar: bool,
+    sc: &mut AlignScratch,
+    chain_cig: &mut Vec<u32>,
+    piece_cig: &mut Vec<u32>,
+    chain_segs: &mut Vec<ChainAlnRec>,
+    chain_cig_pool: &mut Vec<u32>,
+) {
+    let (seg_qe, seg_te) = if seg.cur_q < seq1.len() && seg.cur_t < seq2.len() {
+        piece_cig.clear();
+        let rres = block_ext_pair(
+            &seq1[seg.cur_q..],
+            &seq2[seg.cur_t..],
+            false,
+            0,
+            0,
+            aa_mat,
+            lut,
+            em,
+            gaps,
+            eff_block,
+            z_drop,
+            emit_cigar,
+            piece_cig,
+            sc,
+        );
+        seg.score += rres.score;
+        seg.matches += rres.matches;
+        seg.mismatches += rres.mismatches;
+        seg.gaps += rres.gaps;
+        if emit_cigar {
+            for &w in piece_cig.iter() {
+                push_cigar_usize(chain_cig, step_len_usize(w), step_op(w));
+            }
+        }
+        (seg.cur_q as i32 + rres.qe, seg.cur_t as i32 + rres.te)
+    } else {
+        (seg.cur_q as i32, seg.cur_t as i32)
+    };
+    if seg.score > 0 && seg_qe > seg.q_start && seg_te > seg.t_start {
+        let (f_qs, f_qe) = sc.finalize_pair_cigar(
+            raw_seq1,
+            seq2,
+            seg.q_start,
+            seg_qe,
+            seg.t_start,
+            seg_te,
+            q_st_raw,
+            comp_lut,
+            emit_cigar,
+            chain_cig,
+        );
+        let c_off = chain_cig_pool.len();
+        if emit_cigar {
+            chain_cig_pool.extend_from_slice(&sc.norm_cigar);
+        }
+        chain_segs.push(ChainAlnRec {
+            q_idx: q_id_u32,
+            t_idx: t_id_u32,
+            score: seg.score,
+            matches: seg.matches,
+            mismatches: seg.mismatches,
+            gaps: seg.gaps,
+            mapq: base_mq,
+            qs: f_qs,
+            qe: f_qe,
+            qst: q_st_out,
+            ts: seg.t_start,
+            te: seg_te,
+            tst: t_st_out,
+            cig_off: c_off,
+            cig_len: chain_cig_pool.len() - c_off,
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -81,61 +265,25 @@ pub(crate) fn extend_chain_anchors(
 
     let q0 = (anchor_qp[0].max(0) as usize).min(len1);
     let t0 = (anchor_tp[0].max(0) as usize).min(len2);
-    chain_cig.clear();
-    let (
-        mut total_score,
-        mut total_matches,
-        mut total_mismatches,
-        mut total_gaps,
-        mut q_start,
-        mut t_start,
-    ) = if q0 > 0 && t0 > 0 {
-        let lres = block_ext_pair(
-            &seq1[..q0],
-            &seq2[..t0],
-            true,
-            q0,
-            t0,
-            aa_mat,
-            lut,
-            em,
-            gaps,
-            eff_block,
-            z_drop,
-            emit_cigar,
-            chain_cig,
-            sc,
-        );
-        (
-            lres.score,
-            lres.matches,
-            lres.mismatches,
-            lres.gaps,
-            q0 as i32 - lres.qe,
-            t0 as i32 - lres.te,
-        )
-    } else {
-        (0, 0, 0, 0, q0 as i32, t0 as i32)
-    };
-
-    let mut cur_q = q0;
-    let mut cur_t = t0;
+    let mut seg = start_chain_segment(
+        seq1, seq2, q0, t0, aa_mat, lut, em, gaps, eff_block, z_drop, emit_cigar, chain_cig, sc,
+    );
 
     for a_idx in 0..anchor_qp.len() {
         let a_q = (anchor_qp[a_idx].max(0) as usize).min(len1);
         let a_t = (anchor_tp[a_idx].max(0) as usize).min(len2);
         let a_span = (anchor_sp[a_idx] as usize).min(len1 - a_q).min(len2 - a_t);
 
-        if a_q > cur_q || a_t > cur_t {
+        if a_q > seg.cur_q || a_t > seg.cur_t {
             let mut broke_mid_chain = false;
-            if a_q > cur_q && a_t > cur_t {
+            if a_q > seg.cur_q && a_t > seg.cur_t {
                 piece_cig.clear();
-                let dq = a_q - cur_q;
-                let dt = a_t - cur_t;
+                let dq = a_q - seg.cur_q;
+                let dt = a_t - seg.cur_t;
                 let sres = if dq.max(dt) > 256 && dq.abs_diff(dt) <= 32 {
                     let wres = wfa_align_with_em(
-                        &seq1[cur_q..a_q],
-                        &seq2[cur_t..a_t],
+                        &seq1[seg.cur_q..a_q],
+                        &seq2[seg.cur_t..a_t],
                         lut,
                         em,
                         q_pen,
@@ -160,8 +308,8 @@ pub(crate) fn extend_chain_anchors(
                     } else {
                         piece_cig.clear();
                         block_global_pair(
-                            &seq1[cur_q..a_q],
-                            &seq2[cur_t..a_t],
+                            &seq1[seg.cur_q..a_q],
+                            &seq2[seg.cur_t..a_t],
                             aa_mat,
                             lut,
                             em,
@@ -174,8 +322,8 @@ pub(crate) fn extend_chain_anchors(
                     }
                 } else {
                     block_global_pair(
-                        &seq1[cur_q..a_q],
-                        &seq2[cur_t..a_t],
+                        &seq1[seg.cur_q..a_q],
+                        &seq2[seg.cur_t..a_t],
                         aa_mat,
                         lut,
                         em,
@@ -189,167 +337,93 @@ pub(crate) fn extend_chain_anchors(
 
                 if z_drop > 0
                     && ((sres.score < -z_drop)
-                        || (total_score > z_drop && total_score + sres.score <= 0))
+                        || (seg.score > z_drop && seg.score + sres.score <= 0))
                 {
                     broke_mid_chain = true;
                 } else {
-                    total_score += sres.score;
-                    total_matches += sres.matches;
-                    total_mismatches += sres.mismatches;
-                    total_gaps += sres.gaps;
+                    seg.score += sres.score;
+                    seg.matches += sres.matches;
+                    seg.mismatches += sres.mismatches;
+                    seg.gaps += sres.gaps;
                     if emit_cigar {
                         for &w in piece_cig.iter() {
                             push_cigar_usize(chain_cig, step_len_usize(w), step_op(w));
                         }
                     }
-                    cur_q = a_q;
-                    cur_t = a_t;
+                    seg.cur_q = a_q;
+                    seg.cur_t = a_t;
                 }
             } else {
-                let is_ins = a_q > cur_q;
-                let gap_len = if is_ins { a_q - cur_q } else { a_t - cur_t };
+                let is_ins = a_q > seg.cur_q;
+                let gap_len = if is_ins {
+                    a_q - seg.cur_q
+                } else {
+                    a_t - seg.cur_t
+                };
                 let pen = q_pen + (gap_len as i32) * e_pen;
                 if z_drop > 0
-                    && a_q >= cur_q
-                    && a_t >= cur_t
-                    && total_score > z_drop
-                    && total_score - pen <= 0
+                    && a_q >= seg.cur_q
+                    && a_t >= seg.cur_t
+                    && seg.score > z_drop
+                    && seg.score - pen <= 0
                 {
                     broke_mid_chain = true;
                 } else {
-                    total_gaps += gap_len as i32;
-                    total_score -= pen;
+                    seg.gaps += gap_len as i32;
+                    seg.score -= pen;
                     if emit_cigar {
                         push_cigar_usize(chain_cig, gap_len, if is_ins { OP_I } else { OP_D });
                     }
-                    cur_q = cur_q.max(a_q);
-                    cur_t = cur_t.max(a_t);
+                    seg.cur_q = seg.cur_q.max(a_q);
+                    seg.cur_t = seg.cur_t.max(a_t);
                 }
             }
 
             if broke_mid_chain {
-                let (mut seg_qe, seg_te) = if cur_q < len1 && cur_t < len2 {
-                    piece_cig.clear();
-                    let rres = block_ext_pair(
-                        &seq1[cur_q..],
-                        &seq2[cur_t..],
-                        false,
-                        0,
-                        0,
-                        aa_mat,
-                        lut,
-                        em,
-                        gaps,
-                        eff_block,
-                        z_drop,
-                        emit_cigar,
-                        piece_cig,
-                        sc,
-                    );
-                    total_score += rres.score;
-                    total_matches += rres.matches;
-                    total_mismatches += rres.mismatches;
-                    total_gaps += rres.gaps;
-                    if emit_cigar {
-                        for &w in piece_cig.iter() {
-                            push_cigar_usize(chain_cig, step_len_usize(w), step_op(w));
-                        }
-                    }
-                    (cur_q as i32 + rres.qe, cur_t as i32 + rres.te)
-                } else {
-                    (cur_q as i32, cur_t as i32)
-                };
-                if total_score > 0 && seg_qe > q_start && seg_te > t_start {
-                    let mut f_qs = q_start;
-                    if q_st_raw < 0 {
-                        f_qs = len1 as i32 - seg_qe;
-                        seg_qe = len1 as i32 - q_start;
-                    }
-                    let c_off = chain_cig_pool.len();
-                    if emit_cigar {
-                        left_normalize_cigar_into(
-                            raw_seq1,
-                            f_qs as usize,
-                            seg_qe as usize,
-                            q_st_raw,
-                            seq2,
-                            t_start as usize,
-                            seg_te as usize,
-                            comp_lut,
-                            chain_cig,
-                            &mut sc.norm_stack,
-                            &mut sc.norm_cigar,
-                        );
-                        chain_cig_pool.extend_from_slice(&sc.norm_cigar);
-                    }
-                    chain_segs.push(ChainAlnRec {
-                        q_idx: q_id_u32,
-                        t_idx: t_id_u32,
-                        score: total_score,
-                        matches: total_matches,
-                        mismatches: total_mismatches,
-                        gaps: total_gaps,
-                        mapq: base_mq,
-                        qs: f_qs,
-                        qe: seg_qe,
-                        qst: q_st_out,
-                        ts: t_start,
-                        te: seg_te,
-                        tst: t_st_out,
-                        cig_off: c_off,
-                        cig_len: chain_cig_pool.len() - c_off,
-                    });
-                }
-
-                chain_cig.clear();
-                if a_q > 0 && a_t > 0 {
-                    let lres = block_ext_pair(
-                        &seq1[..a_q],
-                        &seq2[..a_t],
-                        true,
-                        a_q,
-                        a_t,
-                        aa_mat,
-                        lut,
-                        em,
-                        gaps,
-                        eff_block,
-                        z_drop,
-                        emit_cigar,
-                        chain_cig,
-                        sc,
-                    );
-                    total_score = lres.score;
-                    total_matches = lres.matches;
-                    total_mismatches = lres.mismatches;
-                    total_gaps = lres.gaps;
-                    q_start = a_q as i32 - lres.qe;
-                    t_start = a_t as i32 - lres.te;
-                } else {
-                    total_score = 0;
-                    total_matches = 0;
-                    total_mismatches = 0;
-                    total_gaps = 0;
-                    q_start = a_q as i32;
-                    t_start = a_t as i32;
-                }
-                cur_q = a_q;
-                cur_t = a_t;
+                finish_chain_segment(
+                    &mut seg,
+                    q_id_u32,
+                    t_id_u32,
+                    raw_seq1,
+                    seq1,
+                    seq2,
+                    q_st_raw,
+                    q_st_out,
+                    t_st_out,
+                    base_mq,
+                    aa_mat,
+                    lut,
+                    comp_lut,
+                    em,
+                    gaps,
+                    eff_block,
+                    z_drop,
+                    emit_cigar,
+                    sc,
+                    chain_cig,
+                    piece_cig,
+                    chain_segs,
+                    chain_cig_pool,
+                );
+                seg = start_chain_segment(
+                    seq1, seq2, a_q, a_t, aa_mat, lut, em, gaps, eff_block, z_drop, emit_cigar,
+                    chain_cig, sc,
+                );
             }
         }
 
         let end_q = a_q + a_span;
         let end_t = a_t + a_span;
-        if end_q > cur_q && end_t > cur_t {
-            if (end_q - cur_q) == (end_t - cur_t) {
-                let qs_box = &seq1[cur_q..end_q];
-                let ts_box = &seq2[cur_t..end_t];
-                total_score += sum_pair_scores(qs_box, ts_box, lut);
+        if end_q > seg.cur_q && end_t > seg.cur_t {
+            if (end_q - seg.cur_q) == (end_t - seg.cur_t) {
+                let qs_box = &seq1[seg.cur_q..end_q];
+                let ts_box = &seq2[seg.cur_t..end_t];
+                seg.score += sum_pair_scores(qs_box, ts_box, lut);
                 split_match_run_eqx(qs_box, ts_box, em, lut, |rlen, op| {
                     if op == OP_EQ {
-                        total_matches += rlen as i32;
+                        seg.matches += rlen as i32;
                     } else {
-                        total_mismatches += rlen as i32;
+                        seg.mismatches += rlen as i32;
                     }
                     if emit_cigar {
                         push_cigar_usize(chain_cig, rlen, op);
@@ -358,8 +432,8 @@ pub(crate) fn extend_chain_anchors(
             } else {
                 piece_cig.clear();
                 let sres = block_global_pair(
-                    &seq1[cur_q..end_q],
-                    &seq2[cur_t..end_t],
+                    &seq1[seg.cur_q..end_q],
+                    &seq2[seg.cur_t..end_t],
                     aa_mat,
                     lut,
                     em,
@@ -369,94 +443,46 @@ pub(crate) fn extend_chain_anchors(
                     piece_cig,
                     sc,
                 );
-                total_score += sres.score;
-                total_matches += sres.matches;
-                total_mismatches += sres.mismatches;
-                total_gaps += sres.gaps;
+                seg.score += sres.score;
+                seg.matches += sres.matches;
+                seg.mismatches += sres.mismatches;
+                seg.gaps += sres.gaps;
                 if emit_cigar {
                     for &w in piece_cig.iter() {
                         push_cigar_usize(chain_cig, step_len_usize(w), step_op(w));
                     }
                 }
             }
-            cur_q = end_q;
-            cur_t = end_t;
+            seg.cur_q = end_q;
+            seg.cur_t = end_t;
         }
     }
 
-    let (mut q_end, t_end) = if cur_q < len1 && cur_t < len2 {
-        piece_cig.clear();
-        let rres = block_ext_pair(
-            &seq1[cur_q..],
-            &seq2[cur_t..],
-            false,
-            0,
-            0,
-            aa_mat,
-            lut,
-            em,
-            gaps,
-            eff_block,
-            z_drop,
-            emit_cigar,
-            piece_cig,
-            sc,
-        );
-        total_score += rres.score;
-        total_matches += rres.matches;
-        total_mismatches += rres.mismatches;
-        total_gaps += rres.gaps;
-        if emit_cigar {
-            for &w in piece_cig.iter() {
-                push_cigar_usize(chain_cig, step_len_usize(w), step_op(w));
-            }
-        }
-        (cur_q as i32 + rres.qe, cur_t as i32 + rres.te)
-    } else {
-        (cur_q as i32, cur_t as i32)
-    };
-
-    if total_score > 0 && q_end > q_start && t_end > t_start {
-        if q_st_raw < 0 {
-            let old_qs = q_start;
-            q_start = len1 as i32 - q_end;
-            q_end = len1 as i32 - old_qs;
-        }
-        let c_off = chain_cig_pool.len();
-        if emit_cigar {
-            left_normalize_cigar_into(
-                raw_seq1,
-                q_start as usize,
-                q_end as usize,
-                q_st_raw,
-                seq2,
-                t_start as usize,
-                t_end as usize,
-                comp_lut,
-                chain_cig,
-                &mut sc.norm_stack,
-                &mut sc.norm_cigar,
-            );
-            chain_cig_pool.extend_from_slice(&sc.norm_cigar);
-        }
-        chain_segs.push(ChainAlnRec {
-            q_idx: q_id_u32,
-            t_idx: t_id_u32,
-            score: total_score,
-            matches: total_matches,
-            mismatches: total_mismatches,
-            gaps: total_gaps,
-            mapq: base_mq,
-            qs: q_start,
-            qe: q_end,
-            qst: q_st_out,
-            ts: t_start,
-            te: t_end,
-            tst: t_st_out,
-            cig_off: c_off,
-            cig_len: chain_cig_pool.len() - c_off,
-        });
-    }
+    finish_chain_segment(
+        &mut seg,
+        q_id_u32,
+        t_id_u32,
+        raw_seq1,
+        seq1,
+        seq2,
+        q_st_raw,
+        q_st_out,
+        t_st_out,
+        base_mq,
+        aa_mat,
+        lut,
+        comp_lut,
+        em,
+        gaps,
+        eff_block,
+        z_drop,
+        emit_cigar,
+        sc,
+        chain_cig,
+        piece_cig,
+        chain_segs,
+        chain_cig_pool,
+    );
 
     sc.rc_seq = rc_tmp;
 }
@@ -582,46 +608,11 @@ pub unsafe extern "C" fn bl_align_chains(
                     unsafe { queries.seq_slice_checked(q_id) },
                     unsafe { targets.seq_slice_checked(t_id) },
                 ) else {
-                    local_recs.push(ChainAlnRec {
-                        q_idx: q_id_u32,
-                        t_idx: t_id_u32,
-                        score: 0,
-                        matches: 0,
-                        mismatches: 0,
-                        gaps: 0,
-                        mapq: 0,
-                        qs: 0,
-                        qe: 0,
-                        qst: q_st_out,
-                        ts: 0,
-                        te: 0,
-                        tst: t_st_out,
-                        cig_off: 0,
-                        cig_len: 0,
-                    });
+                    local_recs.push(ChainAlnRec::empty(q_id_u32, t_id_u32, q_st_out, t_st_out));
                     continue;
                 };
-                let len1 = raw_seq1.len();
-                let len2 = seq2.len();
-
-                if len1 == 0 || len2 == 0 {
-                    local_recs.push(ChainAlnRec {
-                        q_idx: q_id_u32,
-                        t_idx: t_id_u32,
-                        score: 0,
-                        matches: 0,
-                        mismatches: 0,
-                        gaps: 0,
-                        mapq: 0,
-                        qs: 0,
-                        qe: 0,
-                        qst: q_st_out,
-                        ts: 0,
-                        te: 0,
-                        tst: t_st_out,
-                        cig_off: 0,
-                        cig_len: 0,
-                    });
+                if raw_seq1.is_empty() || seq2.is_empty() {
+                    local_recs.push(ChainAlnRec::empty(q_id_u32, t_id_u32, q_st_out, t_st_out));
                     continue;
                 }
 
@@ -655,23 +646,7 @@ pub unsafe extern "C" fn bl_align_chains(
                 );
 
                 if chain_segs.is_empty() {
-                    local_recs.push(ChainAlnRec {
-                        q_idx: q_id_u32,
-                        t_idx: t_id_u32,
-                        score: 0,
-                        matches: 0,
-                        mismatches: 0,
-                        gaps: 0,
-                        mapq: 0,
-                        qs: 0,
-                        qe: 0,
-                        qst: q_st_out,
-                        ts: 0,
-                        te: 0,
-                        tst: t_st_out,
-                        cig_off: 0,
-                        cig_len: 0,
-                    });
+                    local_recs.push(ChainAlnRec::empty(q_id_u32, t_id_u32, q_st_out, t_st_out));
                 } else if !split_on_zdrop && chain_segs.len() > 1 {
                     let mut best_k = 0usize;
                     for k_i in 1..chain_segs.len() {

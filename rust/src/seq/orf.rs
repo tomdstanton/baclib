@@ -82,6 +82,45 @@ fn scan_oriented_strand(
         });
     };
 
+    let emit_seg = |seg_open: usize,
+                    orf_end: usize,
+                    frame: usize,
+                    starts: &[usize],
+                    p3: u8,
+                    dst: &mut Vec<RawOrf>| {
+        let allow_5p = include_partial && seg_open == frame;
+        if !require_start {
+            if orf_end - seg_open >= min_len {
+                push_orf(seg_open, orf_end, u8::from(allow_5p), p3, dst);
+            }
+        } else if longest_per_stop {
+            let chosen = if let Some(&s0) = starts.first()
+                && orf_end - s0 >= min_len
+            {
+                Some((s0, 0u8))
+            } else if allow_5p && orf_end - seg_open >= min_len {
+                Some((seg_open, 1u8))
+            } else {
+                None
+            };
+            if let Some((s_pos, p5)) = chosen {
+                push_orf(s_pos, orf_end, p5, p3, dst);
+            }
+        } else {
+            if allow_5p
+                && starts.first().copied() != Some(seg_open)
+                && orf_end - seg_open >= min_len
+            {
+                push_orf(seg_open, orf_end, 1, p3, dst);
+            }
+            for &s_pos in starts {
+                if orf_end - s_pos >= min_len {
+                    push_orf(s_pos, orf_end, 0, p3, dst);
+                }
+            }
+        }
+    };
+
     for frame in 0..3usize {
         if frame + 3 > n {
             continue;
@@ -102,50 +141,7 @@ fn scan_oriented_strand(
             };
 
             if idx < 64 && stop_mask[idx] != 0 {
-                let orf_end = pos + 3;
-                if !require_start {
-                    if orf_end - seg_open >= min_len {
-                        push_orf(
-                            seg_open,
-                            orf_end,
-                            u8::from(seg_open == frame && include_partial),
-                            0,
-                            out,
-                        );
-                    }
-                } else {
-                    let allow_5prime_partial = include_partial && seg_open == frame;
-                    if longest_per_stop {
-                        let chosen = if let Some(&s0) = starts_in_seg.first() {
-                            if orf_end - s0 >= min_len {
-                                Some((s0, 0u8))
-                            } else if allow_5prime_partial && orf_end - seg_open >= min_len {
-                                Some((seg_open, 1u8))
-                            } else {
-                                None
-                            }
-                        } else if allow_5prime_partial && orf_end - seg_open >= min_len {
-                            Some((seg_open, 1u8))
-                        } else {
-                            None
-                        };
-                        if let Some((s_pos, part_flag)) = chosen {
-                            push_orf(s_pos, orf_end, part_flag, 0, out);
-                        }
-                    } else {
-                        if allow_5prime_partial
-                            && starts_in_seg.first().copied() != Some(seg_open)
-                            && orf_end - seg_open >= min_len
-                        {
-                            push_orf(seg_open, orf_end, 1, 0, out);
-                        }
-                        for &s_pos in &starts_in_seg {
-                            if orf_end - s_pos >= min_len {
-                                push_orf(s_pos, orf_end, 0, 0, out);
-                            }
-                        }
-                    }
-                }
+                emit_seg(seg_open, pos + 3, frame, &starts_in_seg, 0, out);
                 starts_in_seg.clear();
                 seg_open = pos + 3;
             } else if idx < 64 && start_mask[idx] != 0 {
@@ -155,41 +151,7 @@ fn scan_oriented_strand(
         }
 
         if include_partial && pos > seg_open {
-            let orf_end = pos;
-            if !require_start {
-                if orf_end - seg_open >= min_len {
-                    push_orf(seg_open, orf_end, u8::from(seg_open == frame), 1, out);
-                }
-            } else if longest_per_stop {
-                let chosen = if let Some(&s0) = starts_in_seg.first() {
-                    if orf_end - s0 >= min_len {
-                        Some((s0, 0u8))
-                    } else if seg_open == frame && orf_end - seg_open >= min_len {
-                        Some((seg_open, 1u8))
-                    } else {
-                        None
-                    }
-                } else if seg_open == frame && orf_end - seg_open >= min_len {
-                    Some((seg_open, 1u8))
-                } else {
-                    None
-                };
-                if let Some((s_pos, p5)) = chosen {
-                    push_orf(s_pos, orf_end, p5, 1, out);
-                }
-            } else {
-                if seg_open == frame
-                    && starts_in_seg.first().copied() != Some(seg_open)
-                    && orf_end - seg_open >= min_len
-                {
-                    push_orf(seg_open, orf_end, 1, 1, out);
-                }
-                for &s_pos in &starts_in_seg {
-                    if orf_end - s_pos >= min_len {
-                        push_orf(s_pos, orf_end, 0, 1, out);
-                    }
-                }
-            }
+            emit_seg(seg_open, pos, frame, &starts_in_seg, 1, out);
         }
     }
 }

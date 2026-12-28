@@ -231,7 +231,7 @@ class GraphMatchings(RaggedBatch[GraphMatching], PairHitsBase):
 
 
 class SparseFAQ(Tool[Graphs | tuple[Graphs, Graphs], GraphMatchings]):
-    r"""[Frank-Wolfe](https://en.wikipedia.org/wiki/Frank%E2%80%93Wolfe_algorithm) sparse attributed graph matching engine for `CSRMatrix` channels and `Graphs`.
+    r"""[Frank-Wolfe](https://en.wikipedia.org/wiki/Frank%E2%80%93Wolfe_algorithm) sparse attributed graph matching engine for [`Graphs`][baclib.graph.models.Graphs].
 
     Solves the attributed [Quadratic assignment problem](https://en.wikipedia.org/wiki/Quadratic_assignment_problem)
     (QAP) over sparse candidate vertex correspondences $\Omega \subseteq V_1 \times V_2$,
@@ -254,7 +254,7 @@ class SparseFAQ(Tool[Graphs | tuple[Graphs, Graphs], GraphMatchings]):
             `max_cardinality=False`.
         node_weight: Linear node-similarity weighting coefficient $\lambda_n \ge 0$.
         edge_weight: Quadratic edge-agreement weighting coefficient $\lambda_e \ge 0$.
-        use_edge_weights: When `True`, unpack integer edge weights from `Graphs.edge_types`.
+        weighted: When `True`, unpack integer edge weights from `Graphs.edge_types`.
         ignore_zero_labels: When `True`, treat label 0 as an unlabeled sentinel when
             building sparse candidate sets from node labels; set `False` when 0 is a
             valid 0-based vocabulary index with `label_similarity`.
@@ -267,13 +267,14 @@ class SparseFAQ(Tool[Graphs | tuple[Graphs, Graphs], GraphMatchings]):
         ```python
         import numpy as np
         from baclib.graph.matching import SparseFAQ
+        from baclib.graph.models import Graphs
         from baclib.math.sparse import CSRMatrix
 
         # Align a 3-node directed chain against its vertex permutation (0->2, 1->0, 2->1)
-        a = CSRMatrix.from_coo(3, 3, [0, 1], [1, 2], [1.0, 1.0])
-        b = CSRMatrix.from_coo(3, 3, [2, 0], [0, 1], [1.0, 1.0])
+        q = Graphs.from_coo(3, [0, 1], [1, 2], directed=True)
+        t = Graphs.from_coo(3, [2, 0], [0, 1], directed=True)
         sim = CSRMatrix.from_coo(3, 3, [0, 1, 2], [2, 0, 1], [1.0, 1.0, 1.0])
-        out = SparseFAQ(max_iter=20).match_csr(a, b, similarity=sim)
+        out = SparseFAQ(max_iter=20)(q, t, similarity=sim)
         assert np.array_equal(out[0].query_nodes, [0, 1, 2])
         assert np.array_equal(out[0].target_nodes, [2, 0, 1])
         ```
@@ -287,45 +288,21 @@ class SparseFAQ(Tool[Graphs | tuple[Graphs, Graphs], GraphMatchings]):
     min_gain: float = 0.0
     node_weight: float = 1.0
     edge_weight: float = 1.0
-    use_edge_weights: bool = True
+    weighted: bool = True
     ignore_zero_labels: bool = True
 
     def __post_init__(self) -> None:
-        if int(self.max_iter) < 1:
+        if self.max_iter < 1:
             raise ValueError(f"max_iter must be >= 1, got {self.max_iter}.")
-        if float(self.tol) <= 0.0:
+        if self.tol <= 0.0:
             raise ValueError(f"tol must be > 0.0, got {self.tol}.")
-        if float(self.min_gain) < 0.0:
+        if self.min_gain < 0.0:
             raise ValueError(f"min_gain must be >= 0.0, got {self.min_gain}.")
-        if float(self.node_weight) < 0.0:
+        if self.node_weight < 0.0:
             raise ValueError(f"node_weight must be >= 0.0, got {self.node_weight}.")
-        if float(self.edge_weight) < 0.0:
+        if self.edge_weight < 0.0:
             raise ValueError(f"edge_weight must be >= 0.0, got {self.edge_weight}.")
-        object.__setattr__(self, "max_iter", int(self.max_iter))
-        object.__setattr__(self, "tol", float(self.tol))
-        object.__setattr__(self, "max_cardinality", bool(self.max_cardinality))
-        object.__setattr__(self, "min_gain", float(self.min_gain))
-        object.__setattr__(self, "node_weight", float(self.node_weight))
-        object.__setattr__(self, "edge_weight", float(self.edge_weight))
-        object.__setattr__(self, "use_edge_weights", bool(self.use_edge_weights))
-        object.__setattr__(self, "ignore_zero_labels", bool(self.ignore_zero_labels))
         super().__post_init__()
-
-    @staticmethod
-    def _coerce_channels(mats: CSRMatrix | Sequence[CSRMatrix], name: str) -> list[CSRMatrix]:
-        if isinstance(mats, CSRMatrix):
-            out = [mats]
-        else:
-            out = list(mats)
-        if not out:
-            raise ValueError(f"{name} must contain at least one CSRMatrix channel.")
-        n = out[0].n_rows
-        for m in out:
-            if not isinstance(m, CSRMatrix):
-                raise TypeError(f"{name} channels must be CSRMatrix instances, got {type(m).__name__}.")
-            if m.n_rows != m.n_cols or m.n_rows != n:
-                raise ValueError(f"All {name} channels must be square ({n}, {n}), got {m.shape}.")
-        return out
 
     @staticmethod
     def _coerce_candidates(
@@ -422,96 +399,7 @@ class SparseFAQ(Tool[Graphs | tuple[Graphs, Graphs], GraphMatchings]):
             dup_op="max",
         )
 
-    def match_csr(
-        self,
-        a: CSRMatrix | Sequence[CSRMatrix],
-        b: CSRMatrix | Sequence[CSRMatrix],
-        similarity: CSRMatrix | None = None,
-        *,
-        channel_weights: Types.Float64Array | Sequence[float] | None = None,
-        seeds: tuple[ArrayLike, ArrayLike] | None = None,
-        score_only: bool = False,
-    ) -> GraphMatchings:
-        r"""Match single- or multi-channel [`CSRMatrix`][baclib.math.sparse.CSRMatrix] graphs `(a, b)`.
-
-        Maximizes weighted multi-channel edge agreement plus linear vertex similarity over
-        candidate correspondences in `similarity` (or all pairs when `similarity=None`),
-        holding any 1-to-1 `seeds` fixed throughout optimization.
-
-        Args:
-            a: Square `(N1, N1)` query adjacency `CSRMatrix` or sequence of equally shaped
-                channel matrices.
-            b: Square `(N2, N2)` target adjacency `CSRMatrix` or sequence of matching
-                channel count.
-            similarity: Optional `(N1, N2)` sparse node-similarity matrix $C$ defining
-                both candidate support $\Omega$ and linear vertex affinities.
-            channel_weights: Optional per-channel weights $w_c$ multiplied by
-                `self.edge_weight` (unit weight per channel when `None`).
-            seeds: Optional `(seed_rows, seed_cols)` tuple of 1-to-1 pinned vertex pairs
-                `(u, v)` fixed before optimization.
-            score_only: When `True`, return scores and iteration counts without allocating
-                matched vertex arrays (`query_nodes`/`target_nodes`).
-
-        Returns:
-            1-entry [`GraphMatchings`][baclib.graph.matching.GraphMatchings] batch (or
-            `GraphMatchings.empty()` if either graph has 0 vertices).
-
-        Raises:
-            TypeError: If any channel in `a` or `b` is not a `CSRMatrix`.
-            ValueError: If channel counts, channel shapes, `similarity` shape,
-                `channel_weights` length, or `seeds` injectivity constraints fail.
-            IndexError: If any seed index lies outside $[0, N_1)$ or $[0, N_2)$.
-        """
-        a_ch = self._coerce_channels(a, "a")
-        b_ch = self._coerce_channels(b, "b")
-        if len(a_ch) != len(b_ch):
-            raise ValueError(f"a ({len(a_ch)}) and b ({len(b_ch)}) must have matching channel counts.")
-        n1, n2 = a_ch[0].n_rows, b_ch[0].n_rows
-        if similarity is not None and similarity.shape != (n1, n2):
-            raise ValueError(f"similarity shape {similarity.shape} must match ({n1}, {n2}).")
-        if channel_weights is None:
-            cw = np.full(len(a_ch), self.edge_weight, dtype=np.float64)
-        else:
-            cw = np.ascontiguousarray(channel_weights, dtype=np.float64).ravel()
-            if len(cw) != len(a_ch):
-                raise ValueError(f"channel_weights length ({len(cw)}) must match channels ({len(a_ch)}).")
-            cw = cw * self.edge_weight
-
-        sr: Types.Int32Array | None = None
-        sc: Types.Int32Array | None = None
-        if seeds is not None:
-            raw_r = np.ascontiguousarray(seeds[0], dtype=np.int64).ravel()
-            raw_c = np.ascontiguousarray(seeds[1], dtype=np.int64).ravel()
-            if len(raw_r) != len(raw_c):
-                raise ValueError(f"seeds row ({len(raw_r)}) and col ({len(raw_c)}) lengths must match.")
-            if len(raw_r) > 0:
-                if int(raw_r.min()) < 0 or int(raw_r.max()) >= n1 or int(raw_c.min()) < 0 or int(raw_c.max()) >= n2:
-                    raise IndexError(f"seeds indices out of bounds for shapes ({n1}, {n2}).")
-                if len(np.unique(raw_r)) != len(raw_r) or len(np.unique(raw_c)) != len(raw_c):
-                    raise ValueError("seeds must define a 1-to-1 partial injection (duplicate row or col detected).")
-            sr = raw_r.astype(np.int32, copy=False)
-            sc = raw_c.astype(np.int32, copy=False)
-
-        if n1 == 0 or n2 == 0:
-            return GraphMatchings.empty()
-
-        return NativeGraph.faq_match_csr(
-            a_ch,
-            b_ch,
-            cw,
-            similarity,
-            sr,
-            sc,
-            max_iter=self.max_iter,
-            tol=self.tol,
-            max_cardinality=self.max_cardinality,
-            min_gain=self.min_gain,
-            node_weight=self.node_weight,
-            score_only=bool(score_only),
-            out_cls=GraphMatchings,
-        )
-
-    def match_pairs(
+    def __call__(
         self,
         queries: Graphs[Any],
         targets: Graphs[Any] | None = None,
@@ -592,7 +480,7 @@ class SparseFAQ(Tool[Graphs | tuple[Graphs, Graphs], GraphMatchings]):
             g1 = Graphs.from_coo(3, [0, 1], [1, 2], node_types=[1, 2, 3], directed=True)
             g2 = Graphs.from_coo(3, [0, 1], [1, 2], node_types=[1, 2, 3], directed=True)
             batch = Graphs.concat([g1, g2])
-            res = SparseFAQ().match_pairs(batch)
+            res = SparseFAQ()(batch)
             assert len(res) == 1 and res[0].query_index == 0 and res[0].target_index == 1
             assert np.array_equal(res[0].query_nodes, [0, 1, 2])
             ```
@@ -644,21 +532,13 @@ class SparseFAQ(Tool[Graphs | tuple[Graphs, Graphs], GraphMatchings]):
             return GraphMatchings.empty()
 
         e_mask = int(queries._resolve_edge_mask(edge_mask))
-        q_wsh, q_wmx = queries._edge_weight_spec(use_weights=self.use_edge_weights)
-        t_wsh, t_wmx = eff_targets._edge_weight_spec(use_weights=self.use_edge_weights)
+        q_wsh, q_wmx = queries._edge_weight_spec(weighted=self.weighted)
+        t_wsh, t_wmx = eff_targets._edge_weight_spec(weighted=self.weighted)
 
         return NativeGraph.graphs_faq_match_pairs(
-            queries.node_offsets,
-            queries.node_types,
-            queries.edge_indptr,
-            queries.edge_targets,
-            queries.edge_types,
+            queries,
             ql,
-            eff_targets.node_offsets,
-            eff_targets.node_types,
-            eff_targets.edge_indptr,
-            eff_targets.edge_targets,
-            eff_targets.edge_types,
+            eff_targets,
             tl,
             pq,
             pt,
@@ -682,75 +562,4 @@ class SparseFAQ(Tool[Graphs | tuple[Graphs, Graphs], GraphMatchings]):
             edge_weight=self.edge_weight,
             score_only=bool(score_only),
             out_cls=GraphMatchings,
-        )
-
-    def __call__(
-        self,
-        queries: Graphs[Any],
-        targets: Graphs[Any] | None = None,
-        candidates: CSRMatrix | tuple[ArrayLike, ArrayLike] | None = None,
-        *,
-        query_labels: Types.UInt32Array | Sequence[int] | None = None,
-        target_labels: Types.UInt32Array | Sequence[int] | None = None,
-        similarity: CSRMatrix | None = None,
-        label_similarity: CSRMatrix | None = None,
-        seeds: CSRMatrix | tuple[ArrayLike, ArrayLike] | None = None,
-        query_node_weights: Types.Float64Array | ArrayLike | None = None,
-        target_node_weights: Types.Float64Array | ArrayLike | None = None,
-        node_mask: int | None = None,
-        edge_mask: int | None = None,
-        score_only: bool = False,
-    ) -> GraphMatchings:
-        r"""Match candidate graph pairs in `(queries, targets)` via [`match_pairs`][baclib.graph.matching.SparseFAQ.match_pairs].
-
-        Executes parallel [Frank-Wolfe](https://en.wikipedia.org/wiki/Frank%E2%80%93Wolfe_algorithm)
-        sparse attributed graph matching across all pairs specified by `candidates` (or
-        all-vs-all / upper-triangular pairs when `candidates=None`).
-
-        Args:
-            queries: Query [`Graphs`][baclib.graph.models.Graphs] batch.
-            targets: Optional target [`Graphs`][baclib.graph.models.Graphs] batch (`None`
-                compares `queries` against itself).
-            candidates: Optional `(N_q, N_t)` `CSRMatrix` or `(query_indices, target_indices)`
-                pair filter.
-            query_labels: Optional per-node label array for `queries`.
-            target_labels: Optional per-node label array for `targets`.
-            similarity: Optional occurrence-level sparse node-similarity matrix.
-            label_similarity: Optional vocabulary-level sparse label-similarity matrix.
-            seeds: Optional global 1-to-1 anchor node pairs.
-            query_node_weights: Optional non-negative per-node weights for `queries`.
-            target_node_weights: Optional non-negative per-node weights for `targets`.
-            node_mask: Optional 32-bit bitmask applied to `node_types`.
-            edge_mask: Optional 32-bit bitmask applied to `edge_types`.
-            score_only: When `True`, return scores without vertex-correspondence arrays.
-
-        Returns:
-            Ragged [`GraphMatchings`][baclib.graph.matching.GraphMatchings] batch of
-            pairwise graph alignments.
-
-        Examples:
-            ```python
-            from baclib.graph.matching import SparseFAQ
-            from baclib.graph.models import Graphs
-
-            q = Graphs.from_coo(2, [0], [1], node_types=[10, 20], directed=True)
-            t = Graphs.from_coo(2, [1], [0], node_types=[20, 10], directed=True)
-            matches = SparseFAQ(max_iter=15)(q, t)
-            assert len(matches) == 1 and matches[0].score > 0.0
-            ```
-        """
-        return self.match_pairs(
-            queries,
-            targets,
-            candidates,
-            query_labels=query_labels,
-            target_labels=target_labels,
-            similarity=similarity,
-            label_similarity=label_similarity,
-            seeds=seeds,
-            query_node_weights=query_node_weights,
-            target_node_weights=target_node_weights,
-            node_mask=node_mask,
-            edge_mask=edge_mask,
-            score_only=score_only,
         )

@@ -15,9 +15,9 @@ Extends [`Graphs`][baclib.graph.models.Graphs] with compact, zero-copy
   contiguous unsigned 32-bit CSR arrays, providing [Rust](https://www.rust-lang.org/)
   $O(V)$ [Euler tours](https://en.wikipedia.org/wiki/Euler_tour_technique),
   [Lowest common ancestor](https://en.wikipedia.org/wiki/Lowest_common_ancestor) (LCA)
-  and MRCA queries ([`lca`][baclib.phylo.models.PhyloTrees.lca],
-  [`mrca`][baclib.phylo.models.PhyloTrees.mrca]), patristic distance matrices, minimal
-  subtree induction, outgroup/midpoint rerooting, and taxonomic rank collapsing.
+  and MRCA queries ([`mrca`][baclib.phylo.models.PhyloTrees.mrca]), patristic distance
+  matrices, minimal subtree induction, outgroup/midpoint rerooting, and taxonomic rank
+  collapsing.
 - **Pairwise evolutionary distance matrices**:
   [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] (cursor
   [`DistanceMatrix`][baclib.phylo.models.DistanceMatrix]) stores dense or sparse
@@ -36,9 +36,9 @@ Examples:
         taxon_ids=[0, 101, 0, 102, 103],
         branch_lengths=[0.0, 0.4, 0.2, 0.1, 0.3],
     )
-    assert trees.lca(3, 4) == 2
+    assert trees.mrca([3, 4]) == 2
     assert np.array_equal(trees.lineage(3), [0, 2, 3])
-    pat = trees.patristic_distances(tips_only=True)
+    pat = trees.patristic_distances(tips_only=True).to_dense(0)
     assert pat.shape == (3, 3)
     assert np.isclose(pat[0, 1], 0.7, atol=1e-3)
     assert np.isclose(pat[1, 2], 0.4, atol=1e-3)
@@ -105,9 +105,9 @@ class PhyloNode(Node, total_bits=32):
     ) -> Self:
         """Construct a 32-bit packed `PhyloNode` from a raw word or taxonomic/tree attributes."""
         if raw and val is not None:
-            return super().__new__(cls, int(val) & cls._type_mask)
+            return super().__new__(cls, int(val) & 0xFFFFFFFF)
         if val is not None and taxon_id == 0 and int(rank) == 0 and support is None and not is_leaf and not is_root:
-            return super().__new__(cls, int(val) & cls._type_mask)
+            return super().__new__(cls, int(val) & 0xFFFFFFFF)
         return super().__new__(
             cls, cls.pack(taxon_id=taxon_id, rank=rank, support=support, is_leaf=is_leaf, is_root=is_root)
         )
@@ -285,14 +285,12 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
     forests for dnaA, recA, or wzy, or [NCBI Taxonomy](https://www.ncbi.nlm.nih.gov/taxonomy)
     and [GTDB](https://gtdb.ecogenomic.org/) hierarchies) in the five block-diagonal arrays
     inherited from [`Graphs`][baclib.graph.models.Graphs]. Node metadata (`is_leaf`,
-    `is_root`, `ranks`, `supports`, `taxon_ids`) and edge branch lengths
-    (`edge_branch_lengths`) unpack directly from bit-packed words.
+    `is_root`, `ranks`, `supports`, `taxon_ids`) unpacks directly from bit-packed words.
 
     Provides [Rust](https://www.rust-lang.org/)-backed $O(V)$
     [Euler tours](https://en.wikipedia.org/wiki/Euler_tour_technique),
-    [LCA](https://en.wikipedia.org/wiki/Lowest_common_ancestor)/MRCA queries, patristic
-    distance matrices, minimal subtree induction, outgroup and midpoint rerooting, and
-    taxonomic rank collapsing.
+    MRCA queries, batched patristic distance matrices, minimal subtree induction,
+    outgroup and midpoint rerooting, and taxonomic rank collapsing.
 
     Examples:
         ```python
@@ -313,12 +311,6 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
     """
 
     _type_mask: ClassVar[int] = PhyloNode.TAXONOMIC_MASK
-
-    @staticmethod
-    def _decode_f16_array(edge_types: Types.UInt32Array) -> Types.Float32Array:
-        return (
-            PhyloEdge.BRANCH_LENGTH_F16.extract_array(edge_types).astype(np.uint16).view(np.float16).astype(np.float32)
-        )
 
     @property
     def is_leaf(self) -> Types.BoolArray:
@@ -345,18 +337,13 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         """17-bit taxon IDs unpacked across active vertices."""
         return PhyloNode.TAXON_ID.extract_array(self.active_node_types)
 
-    @property
-    def edge_branch_lengths(self) -> Types.Float32Array:
-        """Decoded evolutionary branch lengths aligned with `active_edge_types`."""
-        return self._decode_f16_array(self.active_edge_types)
-
-    # Euler-RMQ LCA, Subtree Induction & Rerooting Methods -------------------------------------------------------------
-    def _tree_span(self, tree_idx: int = 0) -> tuple[int, int]:
+    # Euler-RMQ MRCA, Subtree Induction & Rerooting Methods ------------------------------------------------------------
+    def _tree_index(self, tree_idx: int = 0) -> tuple[int, int, int]:
         n_g = len(self)
         t = int(tree_idx) + n_g if int(tree_idx) < 0 else int(tree_idx)
         if not (0 <= t < n_g):
             raise IndexError(f"tree_idx {tree_idx} out of range for PhyloTrees batch of length {n_g}.")
-        return int(self.node_offsets[t]), int(self.node_offsets[t + 1])
+        return t, int(self.node_offsets[t]), int(self.node_offsets[t + 1])
 
     def euler_tour(
         self, tree_idx: int = 0
@@ -378,35 +365,15 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         Raises:
             IndexError: If `tree_idx` is out of bounds for `self`.
         """
-        n_s, n_e = self._tree_span(tree_idx)
-        return NativePhylo.euler_tour(n_s, n_e, self.edge_indptr, self.edge_targets, self.edge_types)
-
-    def lca(self, u: int, v: int, *, tree_idx: int = 0) -> int:
-        r"""Find the [Lowest common ancestor](https://en.wikipedia.org/wiki/Lowest_common_ancestor) (LCA) of vertices `u` and `v` in tree `tree_idx`.
-
-        Args:
-            u: Local 0-based vertex index of the first vertex.
-            v: Local 0-based vertex index of the second vertex.
-            tree_idx: Index of the tree inside `self`.
-
-        Returns:
-            Local 0-based vertex index of $\operatorname{LCA}(u, v)$.
-
-        Raises:
-            IndexError: If `tree_idx`, `u`, or `v` is out of bounds.
-        """
-        n_s, n_e = self._tree_span(tree_idx)
-        n = n_e - n_s
-        if not (0 <= u < n and 0 <= v < n):
-            raise IndexError(f"Vertex indices ({u}, {v}) out of range for tree with {n} nodes.")
-        q = np.array([int(u), int(v)], dtype=np.int32)
-        return NativePhylo.mrca(n_s, n_e, self.edge_indptr, self.edge_targets, self.edge_types, q)
+        t, _, _ = self._tree_index(tree_idx)
+        return NativePhylo.euler_tour(self, t)
 
     def mrca(self, nodes: Iterable[int], *, tree_idx: int = 0) -> int:
         """Find the Most Recent Common Ancestor (MRCA) of vertex set `nodes` in tree `tree_idx`.
 
         Identifies the deepest shared clade or taxonomic rank spanning `nodes` (such as
-        isolates carrying wzy or a shared plasmid replicon).
+        isolates carrying wzy or a shared plasmid replicon). Pass two vertices as
+        `mrca([u, v])` for pairwise lowest common ancestor queries.
 
         Args:
             nodes: Iterable of local 0-based vertex indices in tree `tree_idx`.
@@ -421,11 +388,11 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         raw = nodes if isinstance(nodes, (np.ndarray, Sequence)) else list(nodes)
         if len(arr := np.asarray(raw, dtype=np.int32).ravel()) == 0:
             return -1
-        n_s, n_e = self._tree_span(tree_idx)
+        t, n_s, n_e = self._tree_index(tree_idx)
         n = n_e - n_s
         if int(np.min(arr)) < 0 or int(np.max(arr)) >= n:
             raise IndexError(f"Node indices out of range for tree with {n} nodes.")
-        return NativePhylo.mrca(n_s, n_e, self.edge_indptr, self.edge_targets, self.edge_types, arr)
+        return NativePhylo.mrca(self, t, arr)
 
     def lineage(self, node: int, *, tree_idx: int = 0) -> Types.Int32Array:
         """Trace the ancestor path from the root down to `node` in tree `tree_idx`.
@@ -440,11 +407,11 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         Raises:
             IndexError: If `tree_idx` or `node` is out of bounds.
         """
-        n_s, n_e = self._tree_span(tree_idx)
+        t, n_s, n_e = self._tree_index(tree_idx)
         n = n_e - n_s
         if not (0 <= node < n):
             raise IndexError(f"node {node} out of range for tree with {n} nodes.")
-        _, _, _, parents, _ = self.euler_tour(tree_idx)
+        _, _, _, parents, _ = NativePhylo.euler_tour(self, t)
         path: list[int] = []
         curr, steps = int(node), 0
         while curr >= 0 and steps <= n:
@@ -471,63 +438,75 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         Raises:
             IndexError: If `tree_idx` or any index in `nodes` is out of bounds.
         """
-        n_s, n_e = self._tree_span(tree_idx)
+        t, n_s, n_e = self._tree_index(tree_idx)
         if len(arr := np.asarray(nodes, dtype=np.int32).ravel()) == 0:
             return self._make_single(Types.EMPTY_U32, Types.ZERO_INDPTR_U32, Types.EMPTY_U32, Types.EMPTY_U32)
         n = n_e - n_s
         if int(np.min(arr)) < 0 or int(np.max(arr)) >= n:
             raise IndexError(f"Node indices out of range for tree with {n} nodes.")
-        nt, indptr, targets, etypes = NativePhylo.induce_subtree(
-            n_s, n_e, self.node_types, self.edge_indptr, self.edge_targets, self.edge_types, arr
-        )
-        return self._make_single(nt, indptr, targets, etypes)
+        return NativePhylo.induce_subtree(self, t, arr, out_cls=type(self))
 
     def patristic_distances(
         self,
         nodes: Iterable[int] | Types.Int32Array | None = None,
         *,
-        tips_only: bool = False,
-        tree_idx: int = 0,
-    ) -> Types.Float64Array[int, int]:
-        r"""Compute the symmetric pairwise patristic distance matrix over `nodes` in tree `tree_idx`.
+        tips_only: bool = True,
+    ) -> DistanceMatrices:
+        r"""Compute batched symmetric pairwise patristic distance matrices across all trees in `self`.
 
         Evaluates exact tree-path distances via root distances and
         [Lowest common ancestor](https://en.wikipedia.org/wiki/Lowest_common_ancestor)
         (LCA) as $d_{\text{root}}(u) + d_{\text{root}}(v) - 2 d_{\text{root}}(\operatorname{LCA}(u, v))$
-        in $O(V + K^2)$ time for $K$ queried vertices.
+        in $O(V + K^2)$ parallel time per tree, returning one upper-triangular matrix per
+        tree in [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] with preserved
+        `taxon_ids` and `ranks`.
 
         Args:
-            nodes: Optional iterable of local 0-based vertex indices to measure; takes
-                precedence over `tips_only`.
+            nodes: Optional iterable of local 0-based vertex indices applied to every tree;
+                takes precedence over `tips_only`. An explicit empty sequence produces a
+                `len(self)`-entry `DistanceMatrices` with 0 vertices per matrix.
             tips_only: When `True` and `nodes is None`, compute distances solely among
-                leaf/tip vertices (`IS_LEAF == 1`).
-            tree_idx: Index of the tree inside `self`.
+                leaf/tip vertices (`IS_LEAF == 1`); when `False`, include all vertices.
 
         Returns:
-            Symmetric 2D `(K, K)` matrix of pairwise evolutionary path lengths.
+            [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] batch of length
+            `len(self)`.
 
         Raises:
-            IndexError: If `tree_idx` or any index in `nodes` is out of bounds.
+            IndexError: If any explicit index in `nodes` is out of bounds for any tree in
+                `self`.
         """
-        n_s, n_e = self._tree_span(tree_idx)
-        n = n_e - n_s
+        if len(self) == 0:
+            return DistanceMatrices.empty()
+        indices: Types.Int32Array | None = None
         if nodes is not None:
             raw = nodes if isinstance(nodes, (np.ndarray, Sequence)) else list(nodes)
             indices = np.ascontiguousarray(raw, dtype=np.int32).ravel()
-            if len(indices) > 0 and (int(np.min(indices)) < 0 or int(np.max(indices)) >= n):
-                raise IndexError(f"Node indices out of range for tree with {n} nodes.")
-        elif tips_only:
-            is_lf = PhyloNode.IS_LEAF.extract_array(self.node_types[n_s:n_e]).astype(np.bool_)
-            indices = np.flatnonzero(is_lf).astype(np.int32)
-        else:
-            indices = np.arange(n, dtype=np.int32)
-        return NativePhylo.patristic_matrix(n_s, n_e, self.edge_indptr, self.edge_targets, self.edge_types, indices)
+            if len(indices) == 0:
+                return DistanceMatrices(
+                    node_types=Types.EMPTY_U32,
+                    node_offsets=np.zeros(len(self) + 1, dtype=np.uint32),
+                    edge_indptr=Types.ZERO_INDPTR_U32,
+                    edge_targets=Types.EMPTY_U32,
+                    edge_types=Types.EMPTY_U32,
+                    distances=Types.EMPTY_F64,
+                )
+            min_n = int(self.node_lengths.min())
+            if int(np.min(indices)) < 0 or int(np.max(indices)) >= min_n:
+                raise IndexError(f"Node indices out of range for tree with {min_n} nodes.")
+        return NativePhylo.patristic_matrices(
+            self,
+            indices,
+            tips_only=bool(tips_only),
+            out_cls=DistanceMatrices,
+        )
 
     def root_at_outgroup(self, outgroup: int | Sequence[int] | Types.Int32Array) -> Self:
         r"""Reroot every tree in `self` on the branch leading to its designated `outgroup` vertex.
 
         Splits the edge incident to `outgroup` (preserving total pairwise patristic
-        distances) and re-orients all edges away from the new root in $O(V)$ time per tree.
+        distances) and re-orients all edges away from the new root in $O(V)$ parallel time
+        per tree.
 
         Args:
             outgroup: Single local 0-based outgroup vertex index broadcast to all trees,
@@ -549,27 +528,19 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         )
         if len(outs) != len(self):
             raise ValueError(f"outgroup length ({len(outs)}) must match PhyloTrees length ({len(self)}).")
-        parts: list[Self] = []
-        for g in range(len(self)):
-            n_s, n_e = int(self.node_offsets[g]), int(self.node_offsets[g + 1])
-            n, og = n_e - n_s, int(outs[g])
-            if not (0 <= og < n):
-                raise IndexError(f"outgroup {og} out of range for tree {g} with {n} nodes.")
-            if n <= 1:
-                parts.append(self[g : g + 1])
-                continue
-            nt, indptr, targets, etypes = NativePhylo.reroot_outgroup(
-                n_s, n_e, self.node_types, self.edge_indptr, self.edge_targets, self.edge_types, og
-            )
-            parts.append(self._make_single(nt, indptr, targets, etypes))
-        return self.concat(parts, _copy_single=True)
+        lens = self.node_lengths.astype(np.int64, copy=False)
+        bad_mask = (outs < 0) | (outs >= lens)
+        if np.any(bad_mask):
+            bad = int(np.flatnonzero(bad_mask)[0])
+            raise IndexError(f"outgroup {int(outs[bad])} out of range for tree {bad} with {int(lens[bad])} nodes.")
+        return NativePhylo.reroot_outgroup(self, outs, out_cls=type(self))
 
     def root_at_midpoint(self) -> Self:
         r"""Reroot every tree in `self` at the exact midpoint of its longest patristic diameter.
 
         Locates the farthest pair of leaves $(u^*, v^*)$ via two linear-time
-        [BFS](https://en.wikipedia.org/wiki/Breadth-first_search) sweeps in $O(V)$ time
-        per tree and places the root at distance $\frac{1}{2} d_{\text{pat}}(u^*, v^*)$
+        [BFS](https://en.wikipedia.org/wiki/Breadth-first_search) sweeps in $O(V)$ parallel
+        time per tree and places the root at distance $\frac{1}{2} d_{\text{pat}}(u^*, v^*)$
         along the diameter path.
 
         Returns:
@@ -577,17 +548,7 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         """
         if len(self) == 0:
             return self
-        parts: list[Self] = []
-        for g in range(len(self)):
-            n_s, n_e = int(self.node_offsets[g]), int(self.node_offsets[g + 1])
-            if n_e - n_s <= 1:
-                parts.append(self[g : g + 1])
-                continue
-            nt, indptr, targets, etypes = NativePhylo.reroot_midpoint(
-                n_s, n_e, self.node_types, self.edge_indptr, self.edge_targets, self.edge_types
-            )
-            parts.append(self._make_single(nt, indptr, targets, etypes))
-        return self.concat(parts, _copy_single=True)
+        return NativePhylo.reroot_midpoint(self, out_cls=type(self))
 
     def collapse_to_rank(self, rank: TaxonomicRank | int) -> Self:
         r"""Prune all vertices strictly more specific than taxonomic `rank` across all trees.
@@ -606,15 +567,7 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         """
         if len(self) == 0 or self.total_nodes == 0:
             return self
-        no, nt, ip, tg, et = NativePhylo.collapse_to_rank(
-            self.node_offsets,
-            self.node_types,
-            self.edge_indptr,
-            self.edge_targets,
-            self.edge_types,
-            int(rank),
-        )
-        return type(self)(node_types=nt, node_offsets=no, edge_indptr=ip, edge_targets=tg, edge_types=et)
+        return NativePhylo.collapse_to_rank(self, int(rank), out_cls=type(self))
 
     @classmethod
     def from_parents(
@@ -673,8 +626,7 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         if len(t_arr) != n or len(r_arr) != n or len(s_arr) != n or len(bl_arr) != n:
             raise ValueError(f"All node attribute arrays must match parents length ({n}).")
 
-        nt, indptr, targets, etypes = NativePhylo.build_csr_from_parents(p_arr, t_arr, r_arr, s_arr, bl_arr)
-        return cls._make_single(nt, indptr, targets, etypes)
+        return NativePhylo.build_csr_from_parents(p_arr, t_arr, r_arr, s_arr, bl_arr, out_cls=cls)
 
 
 # Pairwise Distance Matrix View & CSR SoA Batch ------------------------------------------------------------------------
@@ -1077,7 +1029,7 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
         self,
         *,
         symmetrize: bool = True,
-        use_weights: bool = True,
+        weighted: bool = True,
         sum_duplicates: bool = False,
         drop_self_loops: bool = True,
         matrix_idx: int | None = None,
@@ -1086,7 +1038,7 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
 
         Args:
             symmetrize: When `True`, mirror upper-triangular distances `(i, j)` to `(j, i)`.
-            use_weights: When `True`, populate values from `self.distances`; when `False`,
+            weighted: When `True`, populate values from `self.distances`; when `False`,
                 emit weight 1.0 per stored pair.
             sum_duplicates: When `True`, sum duplicate entries; when `False`, take the
                 maximum.
@@ -1111,7 +1063,7 @@ class DistanceMatrices[T: DistanceMatrix = DistanceMatrix](Graphs[T]):
         ip_loc = self.edge_indptr[n_s : n_e + 1] - np.uint32(e_s)
         rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(ip_loc))
         cols = (self.edge_targets[e_s:e_e] - np.uint32(n_s)).astype(np.int32)
-        vals = self.distances[e_s:e_e] if use_weights else np.ones(e_e - e_s, dtype=np.float64)
+        vals = self.distances[e_s:e_e] if weighted else np.ones(e_e - e_s, dtype=np.float64)
         if symmetrize:
             off = rows != cols
             rows = np.concatenate((rows, cols[off]))

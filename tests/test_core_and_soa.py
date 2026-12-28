@@ -1,16 +1,17 @@
-r"""Core `Struct` C-ABI bridge, `View`, `BitPacked`, hashing, `BloomFilter`, `Intervals`, `CSRMatrix`, and `Metrics` tests."""
+r"""Core `Struct` C-ABI bridge, `View`, `BitPacked`, `Edge`, hashing, `BloomFilter`, `Intervals`, `CSRMatrix`, and `Clusters` tests."""
 
 from dataclasses import FrozenInstanceError, field
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from baclib.bitfield import BitField, BitPacked
-from baclib.hashing import BloomFilter, BytesIndex, CountingBloomFilter, FNV1a64, SplitMix64, Wang64
+from baclib.graph.models import Edge
+from baclib.hashing import BloomFilter, BytesIndex, FNV1a64, SplitMix64, Wang64
 from baclib.interval import Interval, Intervals, Strand
 from baclib.math.clustering import Clusters
-from baclib.math.functions import Metrics
-from baclib.math.sparse import CSRMatrix, MaxMin, MaxPlus, MinPlus
+from baclib.math.sparse import CSRMatrix, MaxMin, MinPlus
 from baclib.seq.alphabet import Alphabet, GeneticCode
 from baclib.seq.kmers.seeds import MinimizerSeeder
 from baclib.seq.models import Seqs
@@ -87,7 +88,7 @@ class TestStructAndCAbiBridge:
         assert replaced_orfs.genetic_code is GeneticCode.MYCOPLASMA
         assert replaced_orfs.contig_indices.tolist() == [1, 2]
 
-        dna = Seqs.random(Alphabet.DNA, n_seqs=2, length=200, rng=19)
+        dna = Seqs.random(Alphabet.DNA, n_seqs=2, length=200, seed=19)
         can_seeds = MinimizerSeeder(k=13, w=6, canonical=True)(dna)
         assert can_seeds.is_canonical is True
         replaced_seeds = can_seeds.replace(positions=can_seeds.positions)
@@ -104,6 +105,12 @@ class TestBitPackedAndHashing:
         np.testing.assert_array_equal(PackedWord.FLAG.extract_array(arr), np.array([1, 0], dtype=np.uint32))
         np.testing.assert_array_equal(PackedWord.KIND.extract_array(arr), np.array([42, 7], dtype=np.uint32))
         np.testing.assert_array_equal(PackedWord.PAYLOAD.extract_array(arr), np.array([123456, 99], dtype=np.uint32))
+
+        assert not hasattr(BitPacked, "_type_bits") and not hasattr(PackedWord, "_type_bits")
+        assert not hasattr(pw, "type_id")
+        edge = Edge(2, 5, directed=True, weight=7)
+        assert Edge._type_bits == 32 and Edge._type_mask == 0xFFFFFFFF
+        assert edge.type_id == edge.edge_type == (Edge.DIRECTED.pack(1) | Edge.WEIGHT.pack(7))
 
     def test_hashers_bloom_unions_and_bytes_index(self) -> None:
         assert SplitMix64.seed_u64(0) != 0 and SplitMix64.seed_u64(42) == SplitMix64.seed_u64(42)
@@ -135,16 +142,12 @@ class TestBitPackedAndHashing:
         with pytest.raises(ValueError, match="at least one"):
             BloomFilter.union([])
 
-        cbf = CountingBloomFilter.from_hashes(np.repeat(all_h, 3), expected_items=64)
-        assert np.all(cbf(all_h) >= 3) and cbf(int(all_h[0])) >= 3
-        assert CountingBloomFilter.from_bytes(cbf.to_bytes()) == cbf
-
         idx = BytesIndex.build(np.array([b"K02847", b"K00975", b"K01710"], dtype="S"))
         assert idx.get(b"K00975") == 1 and idx.get(b"MISSING") == -1
 
 
-class TestIntervalsSparseAndMetrics:
-    def test_intervals_overlaps_merge_scheduling_and_arrow_roundtrip(self) -> None:
+class TestIntervalsSparseAndClusters:
+    def test_intervals_overlaps_merge_scheduling_and_arrow_roundtrip(self, tmp_path: Path) -> None:
         a = Intervals(
             starts=np.array([0, 50, 100, 140], dtype=np.int32),
             ends=np.array([60, 110, 150, 200], dtype=np.int32),
@@ -165,17 +168,25 @@ class TestIntervalsSparseAndMetrics:
         reloaded = Seqs.from_arrow(Seqs.concat([s1, Seqs.from_parts([b"contig_3"], [b"ATATATAT"])])[1:])
         assert len(reloaded) == 2 and reloaded[0].id == b"contig_2" and reloaded[1].seq.tobytes() == b"ATATATAT"
 
-    def test_csr_ops_validation_and_semiring_spmv_init(self) -> None:
+        seqs_path = tmp_path / "seqs.bacz"
+        s1.save(seqs_path, row_group_size=1)
+        assert Seqs.load(seqs_path) == s1
+        iv_path = tmp_path / "intervals.bacz"
+        a.save(iv_path, row_group_size=2)
+        assert Intervals.load(iv_path) == a
+
+    def test_csr_ops_validation_and_semiring_spmv_init(self, tmp_path: Path) -> None:
         dense = np.array([[2.0, 0.0, 4.0], [0.0, 3.0, 1.0], [5.0, 0.0, 0.0]], dtype=np.float64)
         m = CSRMatrix.from_dense(dense)
         np.testing.assert_allclose(m.to_dense(), dense)
-        np.testing.assert_allclose(m.transpose().to_dense(), dense.T)
         np.testing.assert_allclose(m.T.to_dense(), dense.T)
         np.testing.assert_allclose(m.row_sums(), np.array([6.0, 4.0, 5.0]))
         np.testing.assert_allclose(m.diagonal(), np.array([2.0, 3.0, 0.0]))
         np.testing.assert_allclose(m.with_diagonal([9.0, 8.0, 7.0]).diagonal(), np.array([9.0, 8.0, 7.0]))
-        np.testing.assert_allclose(m.normalize_rows().row_sums(), np.ones(3))
         np.testing.assert_allclose(CSRMatrix.eye(3, value=2.5).diagonal(), np.full(3, 2.5))
+        csr_path = tmp_path / "matrix.bacz"
+        m.save(csr_path, row_group_size=2)
+        assert CSRMatrix.load(csr_path) == m
 
         with pytest.raises(ValueError, match=r"indptr\[0\]"):
             CSRMatrix(
@@ -190,7 +201,7 @@ class TestIntervalsSparseAndMetrics:
         np.testing.assert_allclose(a @ np.array([1.0, 5.0, 2.0]), np.array([28.0, 6.0, 4.0]))
 
         sp = MinPlus.spgemm(a, a)
-        assert sp.has_entry(0, 2) and sp.to_dense(fill_value=np.inf)[0, 2] == 5.0
+        assert sp.to_dense(fill_value=np.inf)[0, 2] == 5.0
 
         x = np.array([10.0, 4.0, 7.0], dtype=np.float64)
         np.testing.assert_allclose(MinPlus.spmv(a, x), np.array([6.0, 10.0, 14.0]))
@@ -200,28 +211,7 @@ class TestIntervalsSparseAndMetrics:
         np.testing.assert_allclose(MaxMin.spmv(a, x), np.array([7.0, 3.0, 4.0]))
         np.testing.assert_allclose(MaxMin.spmv(a, x, init=np.array([2.0, 5.0, 1.0])), np.array([7.0, 5.0, 4.0]))
 
-        dag = CSRMatrix.from_coo(4, 4, [0, 0, 1, 2], [1, 2, 3, 3], [1.0, 4.0, 6.0, 2.0])
-        path, score = MaxPlus.dag_longest_path(dag, np.zeros(4, dtype=np.float64), 0, 3)
-        assert np.isclose(score, 7.0) and path.tolist() == [0, 1, 3]
-
-    def test_clusters_and_all_six_metrics_kernels(self) -> None:
+    def test_clusters_from_labels(self) -> None:
         cl = Clusters.from_labels(np.array([10, 20, 10, 30, 20], dtype=np.int32))
-        assert len(cl) == 3 and cl.n_nodes == 5
-
-        llr, qual = Metrics.binomial_llr([18.0, 1.0], [20.0, 20.0], [0.01, 0.01])
-        assert llr[0] > llr[1] and qual[0] > qual[1]
-
-        pv, phred = Metrics.fisher_exact_2x2([20, 10], [2, 10], [2, 10], [20, 10])
-        assert pv[0] < 1e-4 and phred[0] > 40.0 and pv[1] > 0.5
-
-        wz = Metrics.welch_zscore([10.0], [1.0], [30.0], [2.0], [1.0], [30.0])
-        assert wz[0] > 7.5
-
-        p2d = np.array([[0.001, 0.02, 0.5], [0.2, 0.01, 0.04]], dtype=np.float64)
-        adj2d = Metrics.false_discovery_control(p2d, axis=1)
-        assert adj2d.shape == (2, 3)
-        np.testing.assert_allclose(adj2d[0], Metrics.false_discovery_control(p2d[0], method="bh"))
-        assert np.all(Metrics.false_discovery_control(p2d[0], method="by") >= adj2d[0])
-
-        assert np.isclose(Metrics.spearman_rho([1, 2, 3, 4], [10, 20, 30, 40]), 1.0)
-        assert np.isclose(Metrics.kendall_tau([1, 2, 3, 4], [4, 3, 2, 1]), -1.0)
+        assert len(cl) == 3 and cl.n_items == 5
+        np.testing.assert_array_equal(cl.cluster_ids, np.array([0, 1, 0, 2, 1], dtype=np.int32))

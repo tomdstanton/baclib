@@ -3,7 +3,9 @@
 use crate::seq::align::cigar::{
     OP_D, OP_EQ, OP_I, OP_M, OP_N, OP_S, OP_X, cigar_span, step_len_usize, step_op,
 };
-use crate::soa::buf::{BlIntervalsView, BlRaggedView, BlSeqsView, slice_or_empty};
+use crate::soa::buf::{
+    BlIntervalsView, BlRaggedView, BlSeqsView, csr_bucket_order, slice_or_empty,
+};
 use crate::soa::simd::{reverse_bytes_simd, reverse_complement_slice};
 
 /// Canonical left-alignment (`vt normalize` / Tan et al., 2015) for a 0-based deletion.
@@ -387,7 +389,7 @@ pub(crate) struct TemplateExtractScratch {
     indels1: Vec<IndelObs>,
     indels2: Vec<IndelObs>,
     indel_tape: Vec<u8>,
-    aln_order: Vec<u32>,
+    aln_order: Vec<usize>,
 }
 
 pub(crate) struct ExtractedTemplate<'a> {
@@ -511,7 +513,7 @@ pub(crate) struct AlnTargetBuckets<'a> {
     n_syms: usize,
     cfg: AlnExtractCfg,
     tgt_ptr: Vec<usize>,
-    tgt_alns: Vec<u32>,
+    tgt_alns: Vec<usize>,
 }
 
 impl<'a> AlnTargetBuckets<'a> {
@@ -566,25 +568,7 @@ impl<'a> AlnTargetBuckets<'a> {
             (ti < n_targets && c_lens[a] > 0).then_some(ti)
         };
 
-        let mut tgt_deg = vec![0usize; n_targets];
-        for a in 0..n_aln {
-            if let Some(ti) = passes(a) {
-                tgt_deg[ti] += 1;
-            }
-        }
-        let mut tgt_ptr = vec![0usize; n_targets + 1];
-        for t in 0..n_targets {
-            tgt_ptr[t + 1] = tgt_ptr[t] + tgt_deg[t];
-        }
-        let mut tgt_alns = vec![0u32; tgt_ptr[n_targets]];
-        let mut heads = tgt_ptr[..n_targets].to_vec();
-        for a in 0..n_aln {
-            if let Some(ti) = passes(a) {
-                let p = heads[ti];
-                tgt_alns[p] = a as u32;
-                heads[ti] = p + 1;
-            }
-        }
+        let (tgt_ptr, tgt_alns) = csr_bucket_order(n_aln, n_targets, passes);
 
         Self {
             queries,
@@ -698,8 +682,7 @@ impl<'a> AlnTargetBuckets<'a> {
         sc.aln_order.clear();
         sc.aln_order.extend_from_slice(aln_slice);
         if let Some(pids) = self.pair_ids {
-            sc.aln_order.sort_unstable_by_key(|&au| {
-                let a = au as usize;
+            sc.aln_order.sort_unstable_by_key(|&a| {
                 let pid = pids[a];
                 if pid >= 0 {
                     (0u8, pid, self.t_starts[a], self.q_idx[a])
@@ -711,12 +694,12 @@ impl<'a> AlnTargetBuckets<'a> {
 
         let mut idx_k = 0usize;
         while idx_k < sc.aln_order.len() {
-            let a1 = sc.aln_order[idx_k] as usize;
+            let a1 = sc.aln_order[idx_k];
             let pid1 = self.pair_ids.map_or(-1, |p| p[a1]);
             let w1_f32 = self.weights.map_or(1.0f32, |w| w[a1]);
             let w1 = f64::from(w1_f32);
             let paired_mate = if pid1 >= 0 && idx_k + 1 < sc.aln_order.len() {
-                let a2 = sc.aln_order[idx_k + 1] as usize;
+                let a2 = sc.aln_order[idx_k + 1];
                 (self.pair_ids.map_or(-1, |p| p[a2]) == pid1 && self.q_idx[a1] != self.q_idx[a2])
                     .then_some(a2)
             } else {

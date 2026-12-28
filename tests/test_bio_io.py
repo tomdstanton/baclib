@@ -3,18 +3,20 @@ r"""Tests for `BioIO` (`open`, `open_stream`, `sniff`, `read`, `write`, `to_byte
 from compression import gzip, zstd
 from io import BytesIO, RawIOBase
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
 
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.auto import BioFormat, BioIO
+from baclib.io.bacz import BaczReader
 from baclib.io.bed import BedReader, BedWriter
 from baclib.io.fasta import FastaReader, FastaWriter
 from baclib.io.genbank import GenBankReader
-from baclib.io.gff import GffReader
+from baclib.io.gff import GffReader, GffWriter
 from baclib.io.hmm import HmmReader
+from baclib.io.motif import MemeWriter
 from baclib.io.newick import NewickReader, NewickWriter
 from baclib.io.zstd import SeekableZstdFile
 from baclib.phylo.models import PhyloTrees
@@ -59,6 +61,7 @@ class TestBioFormatAndSniffing:
         assert BioFormat.FASTA == "fasta" and BioFormat.resolve("FASTA") is BioFormat.FASTA
         assert BioFormat.resolve(".fna.gz") is BioFormat.FASTA and BioFormat.resolve("gff3") is BioFormat.GFF
         assert BioFormat.from_path("AB307-0294.gbff.zst") is BioFormat.GENBANK and BioFormat.from_path("-") is None
+        assert BioIO.strip_compression("AB307-0294.gbff.zst") == ("AB307-0294.gbff", "zst")
         assert BioFormat.FASTA.reader_cls is FastaReader and BioFormat.FASTA.writer_cls is FastaWriter
         assert BioFormat.GENBANK.writer_cls is None
 
@@ -75,6 +78,9 @@ class TestBioFormatAndSniffing:
         fna_zst = tmp_path / "contigs.fna.zst"
         seqs = Seqs.from_parts([b"s1"], [b"ACGT" * 20])
         BioIO.write(fna_zst, seqs)
+        fna_plain = tmp_path / "contigs.fna"
+        n_written = FastaWriter.to_file(fna_plain, seqs)
+        assert n_written == fna_plain.stat().st_size and n_written > 0
         with BioIO.open_stream(fna_zst) as st:
             assert isinstance(st._raw, SeekableZstdFile) and st._raw.is_seekable_zstd
         assert BioIO.read(fna_zst, Seqs) == seqs
@@ -124,6 +130,18 @@ class TestPolymorphicBioIOReadWrite:
         ann_unseq = BioIO.read(gff_no_fa, AnnotatedSeqs)
         assert ann_unseq.seqs[0].id == b"ctg1" and int(ann_unseq.seqs.lengths[0]) == 0
         assert len(GffReader.parse_features(gff_no_fa)) == 1
+        assert not GffWriter.to_bytes(ann, header=False, include_fasta=False).startswith(b"##gff-version")
+
+        ann2 = AnnotatedSeq(
+            Seqs.from_parts([b"ctg2"], [b"GCTAGCTAGCTAGCTAGCTA"])[0], Features.from_list([feat])
+        ).to_batch()
+        with GffWriter.from_bytes() as gw:
+            gw.write(ann)
+            gw.write(ann2)
+            assert b"##FASTA" not in gw.getvalue()
+        gff_multi = gw.getvalue()
+        assert gff_multi.count(b"##gff-version 3\n") == 1 and gff_multi.count(b"##FASTA\n") == 1
+        assert GffReader.parse_bytes(gff_multi) == AnnotatedSeqs.concat([ann, ann2])
 
         bed_path = tmp_path / "feats.bed.gz"
         BioIO.write(bed_path, ann.features, seqid=b"ctg1")
@@ -167,6 +185,11 @@ class TestPolymorphicBioIOReadWrite:
         meme_b, tf_b = BioIO.to_bytes(motifs), BioIO.to_bytes(motifs, fmt="transfac")
         assert BioIO.sniff(meme_b) is BioFormat.MEME and len(BioIO.read(meme_b, Motifs)) == 1
         assert BioIO.sniff(tf_b) is BioFormat.TRANSFAC and len(BioIO.read(tf_b, Motifs)) == 1
+        with MemeWriter.from_bytes() as mw:
+            mw.write(motifs)
+            mw.write(Motifs.from_probs([b"M2"], [probs], alphabet=Alphabet.DNA))
+        meme_multi = mw.getvalue()
+        assert meme_multi.count(b"MEME version 5") == 1 and len(BioIO.read(meme_multi, Motifs)) == 2
 
         prot = Seqs.from_parts(
             [b"K02847"], [b"MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELK"]
@@ -220,7 +243,9 @@ class TestPolymorphicBioIOReadWrite:
         trees2, taxa2 = NewickReader.parse_with_taxa(NewickWriter.to_bytes(trees, taxa=taxa), taxa=taxa)
         assert len(trees2) == 1 and len(taxa2) == 4
         np.testing.assert_allclose(
-            trees2.patristic_distances(tips_only=True), trees.patristic_distances(tips_only=True), atol=1e-2
+            trees2.patristic_distances(tips_only=True).to_dense(),
+            trees.patristic_distances(tips_only=True).to_dense(),
+            atol=1e-2,
         )
         nwk_path = tmp_path / "out.nwk"
         BioIO.write(nwk_path, trees)
@@ -244,6 +269,10 @@ def test_stateful_non_fastq_streaming_load_limit_and_bom(tmp_path: Path) -> None
     fa_path.write_bytes(fa_raw)
 
     assert FastaReader.parse_bytes(fa_raw) == seqs
+    with pytest.raises(TypeError):
+        cast(Any, FastaReader)(BytesIO(fa_raw), False)
+    with pytest.raises(TypeError):
+        cast(Any, BaczReader)(BytesIO(b""), 1024)
     with FastaReader.from_file(fa_path, chunk_size=64) as rdr:
         assert Seqs.concat(_drain(rdr.load, 3)) == seqs
     with FastaReader.from_bytes(fa_raw, chunk_size=64) as rdr:

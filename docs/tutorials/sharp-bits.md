@@ -391,7 +391,7 @@ from baclib.seq.reads.models import Reads
 from baclib.seq.reads.qc import ReadTrimmer
 
 # Configure immutable Tools once, then call them directly
-ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=240, rng=7)
+ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=240, seed=7)
 reads = Reads.from_parts([b"r0"], [bytes(ref[0].seq[20:140])], qual_parts=[bytes([35] * 120)])
 index = MapIndexer()(ref)
 

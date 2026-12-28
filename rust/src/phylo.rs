@@ -3,5 +3,3 @@
 pub mod inference;
 pub mod ops;
 pub mod topology;
-
-pub use {inference::*, ops::*, topology::*};

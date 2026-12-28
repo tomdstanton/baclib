@@ -43,8 +43,7 @@ Examples:
 """
 
 import io
-from collections.abc import Iterator, Sequence
-from itertools import islice
+from collections.abc import Sequence
 from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
@@ -157,11 +156,6 @@ class UniProtEntries(Batch[UniProtEntry], KeyedBase):
     is_fragment: Types.BoolArray
     sequences: Seqs
 
-    @staticmethod
-    def _parse_first_int(raw: bytes, default: int = 0) -> int:
-        """Parse the first integer token from a byte slice (handling semicolon-separated taxIDs)."""
-        return int(cleaned) if (cleaned := raw.split(b";", 1)[0].strip()).isdigit() else default
-
     @classmethod
     def from_tsv_bytes(cls, raw: bytes, *, limit: int | None = None) -> Self:
         r"""Parse a [UniProt](https://www.uniprot.org/) TSV byte buffer directly into `UniProtEntries`.
@@ -250,10 +244,14 @@ class UniProtEntries(Batch[UniProtEntry], KeyedBase):
             pname = cols[pname_col].strip() if 0 <= pname_col < n_cols else b""
             gnames = b" ".join(dict.fromkeys(cols[gene_col].split())) if 0 <= gene_col < n_cols else b""
             oname = cols[org_col].strip() if 0 <= org_col < n_cols else b""
-            tax_id = max(0, cls._parse_first_int(cols[tax_col], 0)) if 0 <= tax_col < n_cols else 0
+            tax_id = max(0, Client.clean_int(cols[tax_col].split(b";", 1)[0], 0)) if 0 <= tax_col < n_cols else 0
 
             seq_raw = Seqs.normalize_seq_bytes(cols[seq_col], uppercase=True) if 0 <= seq_col < n_cols else b""
-            seq_len = cls._parse_first_int(cols[len_col], len(seq_raw)) if 0 <= len_col < n_cols else len(seq_raw)
+            seq_len = (
+                Client.clean_int(cols[len_col].split(b";", 1)[0], len(seq_raw))
+                if 0 <= len_col < n_cols
+                else len(seq_raw)
+            )
             if seq_len < 0:
                 seq_len = len(seq_raw)
 
@@ -322,6 +320,10 @@ class UniProtClient(Client):
     type Database = Literal["uniprotkb", "uniref", "uniparc"]
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://rest.uniprot.org"
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-uniprot-client/0.1"
+    DEFAULT_TIMEOUT: ClassVar[float] = 40.0
+    DEFAULT_MAX_CONCURRENCY: ClassVar[int] = 4
+    DEFAULT_POLITE_DELAY: ClassVar[float] = 0.05
     DEFAULT_TSV_FIELDS: ClassVar[dict[str, str]] = {
         "uniprotkb": "accession,id,reviewed,protein_name,gene_names,organism_name,organism_id,length,fragment,sequence",
         "uniref": "id,name,organism,organism_id,length,sequence",
@@ -329,26 +331,8 @@ class UniProtClient(Client):
     }
     _MAX_SEARCH_SIZE: ClassVar[int] = 500
 
-    def __init__(
-        self,
-        base_url: str | bytes = DEFAULT_BASE_URL,
-        *,
-        timeout: float = 40.0,
-        max_concurrency: int = 4,
-        polite_delay: float = 0.05,
-        recorder: Any | None = None,
-        user_agent: str | bytes = "baclib-uniprot-client/0.1",
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(
-            base_url=base_url,
-            user_agent=user_agent,
-            timeout=timeout,
-            max_concurrency=max_concurrency,
-            polite_delay=polite_delay,
-            recorder=recorder,
-            **kwargs,
-        )
+    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+        super().__init__(base_url=base_url, **kwargs)
 
     @classmethod
     def _format_query(
@@ -405,24 +389,23 @@ class UniProtClient(Client):
         query: str | bytes,
         *,
         database: Database = "uniprotkb",
-        limit: int | None = None,
         include_fragments: bool = False,
         compressed: bool = False,
         include_isoform: bool = False,
         truncate_id: bool = True,
         uppercase: bool = True,
-    ) -> Iterator[Seq]:
-        """Stream matching [UniProt](https://www.uniprot.org/) protein sequences in constant memory.
+    ) -> FastaReader:
+        """Open a streaming [`FastaReader`][baclib.io.fasta.FastaReader] over matching [UniProt](https://www.uniprot.org/) protein sequences.
 
         Streams [FASTA](https://en.wikipedia.org/wiki/FASTA_format) bytes through
-        [`Client.stream_reader`][baclib.client.base.Client.stream_reader] and
+        [`Client.stream_reader`][baclib.client.base.Client.stream_reader] directly into
         [`FastaReader`][baclib.io.fasta.FastaReader], decompressing gzip responses when
-        `compressed=True`.
+        `compressed=True`. Use as a context manager (`with client.stream_seqs(...) as reader:`)
+        and consume via `reader.iter_batches()`, `reader.load(limit=...)`, or scalar iteration.
 
         Args:
             query: UniProt query expression (for example `"gene:dnaA AND reviewed:true"`).
             database: Target UniProt database.
-            limit: Maximum number of [`Seq`][baclib.seq.models.Seq] records to yield.
             include_fragments: If `False` on UniProtKB, appends `AND fragment:false` unless
                 `query` already filters on `fragment:`.
             compressed: If `True`, request gzip-compressed FASTA and decompress on the fly.
@@ -430,8 +413,9 @@ class UniProtClient(Client):
             truncate_id: If `True`, keep only the first whitespace-delimited FASTA header token.
             uppercase: If `True`, normalize residue bytes to ASCII uppercase.
 
-        Yields:
-            Individual [`Seq`][baclib.seq.models.Seq] records parsed from the UniProt FASTA stream.
+        Returns:
+            Context-managed [`FastaReader`][baclib.io.fasta.FastaReader] streaming sequences
+            directly from the HTTP socket.
 
         Raises:
             ValueError: If `query` is empty or whitespace-only.
@@ -441,34 +425,32 @@ class UniProtClient(Client):
             ```python
             from baclib.client.uniprot import UniProtClient
 
-            with UniProtClient() as client:
-                records = list(client.stream_seqs("accession:P0A7V0", limit=1))
-                assert len(records) == 1
+            with UniProtClient() as client, client.stream_seqs("accession:P0A7V0") as reader:
+                seqs = reader.load(limit=1)
+                assert len(seqs) == 1
             ```
         """
-        if limit is not None and limit <= 0:
-            return
         endpoint, params = self._build_fasta_request(
             query,
             database=database,
-            limit=limit,
+            limit=None,
             include_fragments=include_fragments,
             compressed=compressed,
             include_isoform=include_isoform,
         )
-        with (
-            self.stream_reader(
-                "GET",
-                endpoint,
-                params=params,
-                headers={"Accept": "text/plain; format=fasta"},
-                allow_404=True,
-                decompress=True,
-            ) as stream,
-            FastaReader(stream, truncate_id=truncate_id, uppercase=uppercase) as reader,
-        ):
-            records: Iterator[Seq] = islice(reader, limit) if limit is not None else reader
-            yield from records
+        stream = self.stream_reader(
+            "GET",
+            endpoint,
+            params=params,
+            headers={"Accept": "text/plain; format=fasta"},
+            allow_404=True,
+            decompress=True,
+        )
+        try:
+            return FastaReader(stream, truncate_id=truncate_id, uppercase=uppercase)
+        except BaseException:
+            stream.close()
+            raise
 
     def search_seqs(
         self,
@@ -503,15 +485,15 @@ class UniProtClient(Client):
         if limit is not None and limit <= 0:
             return Seqs.empty()
 
-        endpoint, params = self._build_fasta_request(
-            query,
-            database=database,
-            limit=limit,
-            include_fragments=include_fragments,
-            compressed=compressed,
-            include_isoform=include_isoform,
-        )
         if limit is not None and limit <= self._MAX_SEARCH_SIZE:
+            endpoint, params = self._build_fasta_request(
+                query,
+                database=database,
+                limit=limit,
+                include_fragments=include_fragments,
+                compressed=compressed,
+                include_isoform=include_isoform,
+            )
             raw = self.get_bytes(
                 endpoint,
                 params=params,
@@ -521,17 +503,15 @@ class UniProtClient(Client):
             )
             return FastaReader.parse_bytes(raw, truncate_id=truncate_id, uppercase=uppercase, limit=limit)
 
-        with (
-            self.stream_reader(
-                "GET",
-                endpoint,
-                params=params,
-                headers={"Accept": "text/plain; format=fasta"},
-                allow_404=True,
-                decompress=True,
-            ) as stream,
-            FastaReader(stream, truncate_id=truncate_id, uppercase=uppercase) as reader,
-        ):
+        with self.stream_seqs(
+            query,
+            database=database,
+            include_fragments=include_fragments,
+            compressed=compressed,
+            include_isoform=include_isoform,
+            truncate_id=truncate_id,
+            uppercase=uppercase,
+        ) as reader:
             return reader.load(limit=limit)
 
     def fetch_seqs(
@@ -583,21 +563,18 @@ class UniProtClient(Client):
                 uppercase=uppercase,
             )
 
-        batches = [b for b in self.map_batches(clean_accs, 100, _fetch_chunk, label="UniProt FASTA") if len(b) > 0]
+        batches = [b for b in self.map_batches(clean_accs, 100, _fetch_chunk) if len(b) > 0]
         result = batches[0] if len(batches) == 1 else (Seqs.concat(batches) if batches else Seqs.empty())
         if not allow_missing:
-            found: set[str] = set()
-            for raw_id in result.ids.tolist():
-                sid = raw_id.decode("utf-8", errors="ignore").strip().lower()
-                for part in sid.split("|"):
-                    if part:
-                        found.add(part)
-                        found.add(part.partition("-")[0])
-                        found.add(part.partition(".")[0])
-            missing = [
-                acc for acc in clean_accs if acc.lower() not in found and acc.lower().partition("-")[0] not in found
-            ]
-            self._check_missing(missing, label="UniProt", allow_missing=False)
+            self._verify_fetched_keys(
+                clean_accs,
+                result.ids.tolist(),
+                label="UniProt",
+                allow_missing=False,
+                split_pipe=True,
+                strip_version=True,
+                strip_isoform=True,
+            )
         return result
 
     def search_entries(
@@ -738,20 +715,17 @@ class UniProtClient(Client):
                 fields=fields,
             )
 
-        batches = [b for b in self.map_batches(clean_accs, 100, _fetch_chunk, label="UniProt entries") if len(b) > 0]
+        batches = [b for b in self.map_batches(clean_accs, 100, _fetch_chunk) if len(b) > 0]
         result = (
             batches[0] if len(batches) == 1 else (UniProtEntries.concat(batches) if batches else UniProtEntries.empty())
         )
         if not allow_missing:
-            found: set[str] = set()
-            for raw_acc in result.accessions.tolist():
-                tok = raw_acc.decode("utf-8", errors="ignore").strip().lower()
-                if tok:
-                    found.add(tok)
-                    found.add(tok.partition("-")[0])
-                    found.add(tok.partition(".")[0])
-            missing = [
-                acc for acc in clean_accs if acc.lower() not in found and acc.lower().partition("-")[0] not in found
-            ]
-            self._check_missing(missing, label="UniProt", allow_missing=False)
+            self._verify_fetched_keys(
+                clean_accs,
+                result.accessions.tolist(),
+                label="UniProt",
+                allow_missing=False,
+                strip_version=True,
+                strip_isoform=True,
+            )
         return result

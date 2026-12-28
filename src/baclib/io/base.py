@@ -66,7 +66,6 @@ from collections.abc import Buffer, Callable, Iterable, Iterator, Mapping, Seque
 from compression import bz2, gzip, lzma, zstd
 from enum import StrEnum
 from io import BufferedIOBase, BytesIO, RawIOBase
-from itertools import islice
 from os import fstat
 from pathlib import Path
 from re import IGNORECASE, Pattern
@@ -77,7 +76,7 @@ from types import MappingProxyType
 from typing import IO, Any, ClassVar, Literal, Self, TypeIs, cast, get_args, get_origin
 
 from baclib.io.zstd import SeekableZstd, SeekableZstdFile
-from baclib.struct import Batch, View
+from baclib.struct import Batch, Struct, View
 
 
 class BioFormat(StrEnum):
@@ -563,20 +562,12 @@ class _BaseIO:
                         cls._batch_cls = batch_cand
                 break
 
-        if cls._FORMAT is not None and not getattr(cls, "__abstractmethods__", None):
-            declares_format = "_FORMAT" in cls.__dict__ or any(
-                "_FORMAT" in b.__dict__
-                and not (
-                    ("BaseReader" in globals() and issubclass(b, BaseReader))
-                    or ("BaseWriter" in globals() and issubclass(b, BaseWriter))
-                )
-                for b in cls.__bases__
-            )
-            if declares_format:
-                if "BaseReader" in globals() and issubclass(cls, BaseReader):
-                    cls._READER_REGISTRY[cls._FORMAT] = cls
-                elif "BaseWriter" in globals() and issubclass(cls, BaseWriter):
-                    cls._WRITER_REGISTRY[cls._FORMAT] = cls
+        fmt = cls.__dict__.get("_FORMAT")
+        if isinstance(fmt, BioFormat) and not getattr(cls, "__abstractmethods__", None):
+            if "BaseReader" in globals() and issubclass(cls, BaseReader):
+                cls._READER_REGISTRY[fmt] = cls
+            elif "BaseWriter" in globals() and issubclass(cls, BaseWriter):
+                cls._WRITER_REGISTRY[fmt] = cls
 
     @staticmethod
     def _norm_bytes(val: Buffer | str) -> bytes:
@@ -755,16 +746,11 @@ class _BaseIO:
         return cur
 
     @classmethod
-    def _open_path(cls, filepath: str | Path, mode: str) -> IO[bytes]:
-        r"""Open a plain or compressed binary handle, supporting magic-byte decompression & content sniffing on read."""
-        is_in = "r" in mode and cls.is_stdin(filepath)
+    def _open_path(cls, filepath: str | Path) -> IO[bytes]:
+        r"""Open a plain or compressed binary read handle with magic-byte decompression and content sniffing."""
+        is_in = cls.is_stdin(filepath)
         path = Path(filepath)
         m = None if is_in else (cls._FILE_REGEX.search(path.name) if cls._FILE_REGEX is not None else None)
-        if "r" not in mode:
-            if m is None:
-                raise NotImplementedError(f"Unsupported format: {path}")
-            comp = m.group("compression")
-            return cls._OPENERS.get(comp.lower() if comp else "", open)(path, mode=mode)
 
         if is_in:
             fh: Any = cls.wrap_decompressor(PeekableReader(sys.stdin.buffer, close_raw=False))
@@ -798,9 +784,9 @@ class _BaseIO:
 class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
     r"""Abstract base class for chunked binary stream readers and [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) batch loaders.
 
-    Concrete subclasses (such as [`FastaReader`][baclib.io.fasta.FastaReader]) declare `_FORMAT`
-    and implement `_iter_records()`, and may override `sniff()`, `iter_batches()`, and `load()`
-    to dispatch directly to [Rust](https://www.rust-lang.org/)
+    Concrete subclasses (such as [`FastaReader`][baclib.io.fasta.FastaReader]) declare `_FORMAT`,
+    implement `sniff()`, and override `_parse_raw_bytes()` / `_pull_chunk_batch()` to dispatch
+    directly to [Rust](https://www.rust-lang.org/)
     [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) batch parsers. Unread
     regular files opened with [`from_file`][baclib.io.base.BaseReader.from_file] automatically
     take a zero-copy [memory-mapped](https://en.wikipedia.org/wiki/Memory-mapped_file) path (or
@@ -828,11 +814,16 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         "_stream_started",
         "_raw_bytes",
         "_mmap",
+        "_rem",
+        "_chunk_buf",
+        "_chunk_eof",
+        "_chunk_scan_pos",
     )
 
     def __init__(
         self,
         handle: IO[bytes] | BufferedIOBase | RawIOBase,
+        *,
         chunk_size: int = 4 * 1024 * 1024,
     ) -> None:
         """Initialize the stateful binary stream reader.
@@ -846,6 +837,10 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         self._raw_bytes: Buffer | None = None
         self._mmap: mmap.mmap | None = None
         self._stream_started: bool = False
+        self._rem: B | None = None
+        self._chunk_buf = bytearray()
+        self._chunk_eof: bool = False
+        self._chunk_scan_pos: int = 0
         self._stream: Iterator[T] = self._iter_records()
 
     @classmethod
@@ -873,11 +868,6 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         return False
 
     @classmethod
-    def registered_writers(cls) -> Mapping[BioFormat, type[BaseWriter[Any, Any]]]:
-        """Return a read-only mapping from `BioFormat` to registered `BaseWriter` subclasses."""
-        return MappingProxyType(cls._WRITER_REGISTRY)
-
-    @classmethod
     def from_bytes(
         cls,
         data: Buffer,
@@ -902,6 +892,20 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         inst = cls(BytesIO(data), **kwargs)
         inst._raw_bytes = data
         return inst
+
+    @classmethod
+    def parse_bytes(cls, raw: Buffer, *, limit: int | None = None) -> B:
+        """Parse an in-memory byte buffer into a contiguous `Batch`.
+
+        Args:
+            raw: Uncompressed or magic-compressed PEP 688 byte buffer.
+            limit: Maximum number of records to parse (`None` parses all records).
+
+        Returns:
+            Contiguous [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch`.
+        """
+        with cls.from_bytes(raw) as reader:
+            return reader.load(limit=limit)
 
     def _read_all_bytes(self) -> Buffer:
         """Return the entire remaining payload as a zero-copy `Buffer` (`mmap.mmap`, `_raw_bytes`, or `bytes`)."""
@@ -959,7 +963,7 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
             NotImplementedError: If neither the filename extension nor sniffed header matches
                 this reader's format.
         """
-        handle = cls._open_path(filepath, mode="rb")
+        handle = cls._open_path(filepath)
         try:
             return cls(handle, **kwargs)
         except BaseException:
@@ -999,17 +1003,24 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
                 pass
         self._handle.close()
 
-    def _iter_line_chunks(self) -> Iterator[bytes]:
-        r"""Yield newline-aligned byte blocks (~`_chunk_size` bytes) from `self._handle`."""
-        buf = bytearray()
-        while chunk := self._handle.read(self._chunk_size):
+    def _pull_line_chunk_bytes(self) -> bytes | None:
+        r"""Read the next newline-aligned byte block (~`_chunk_size` bytes) from `self._handle`, or `None` at EOF."""
+        buf = self._chunk_buf
+        while not self._chunk_eof:
+            chunk = self._handle.read(self._chunk_size)
+            if not chunk:
+                self._chunk_eof = True
+                break
             buf.extend(chunk)
             if (nl := buf.rfind(b"\n")) >= 0:
                 block = bytes(buf[: nl + 1])
                 del buf[: nl + 1]
-                yield block
+                return block
         if buf:
-            yield bytes(buf)
+            tail = bytes(buf)
+            buf.clear()
+            return tail
+        return None
 
     @staticmethod
     def _find_slash_terminator(buf: bytearray | bytes, scan_pos: int = 0) -> tuple[int, int]:
@@ -1032,6 +1043,36 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
             if buf[after:nl].strip(b" \t\r") == b"":
                 return nl + 1, nl + 1
             pos = nl
+
+    def _pull_slash_chunk_bytes(self) -> bytes | None:
+        r"""Read complete column-0 `//`-terminated record block(s) from `self._handle`, or `None` at EOF."""
+        buf = self._chunk_buf
+        while not self._chunk_eof:
+            rec_end, next_pos = self._find_slash_terminator(buf, self._chunk_scan_pos)
+            if rec_end >= 0:
+                last_end = rec_end
+                scan = next_pos
+                while True:
+                    nxt_end, scan = self._find_slash_terminator(buf, scan)
+                    if nxt_end < 0:
+                        break
+                    last_end = nxt_end
+                block = bytes(buf[:last_end])
+                del buf[:last_end]
+                self._chunk_scan_pos = 0
+                return block
+            self._chunk_scan_pos = next_pos
+            chunk = self._handle.read(self._chunk_size)
+            if not chunk:
+                self._chunk_eof = True
+                break
+            buf.extend(chunk)
+        if buf:
+            tail = bytes(buf)
+            buf.clear()
+            self._chunk_scan_pos = 0
+            return tail if tail.strip() else None
+        return None
 
     @staticmethod
     def _iter_rechunked[C: Batch[Any]](
@@ -1071,39 +1112,83 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         if acc:
             yield acc[0] if len(acc) == 1 else concat_fn(acc)
 
-    @abstractmethod
-    def _iter_records(self) -> Iterator[T]:
-        """Stateful generator yielding scalar view records across chunk boundaries."""
+    def _empty_batch(self) -> B:
+        """Return a 0-record `Batch` matching this reader's parameterized batch type."""
+        if (batch_cls := type(self)._batch_cls) is None:
+            raise TypeError(f"{type(self).__name__} must parameterize BaseReader[T, B] or override _empty_batch().")
+        return cast(B, batch_cls.empty())
 
-    def iter_batches(self, batch_size: int = 4096) -> Iterator[B]:
+    @staticmethod
+    def _concat_batches(batches: Sequence[B]) -> B:
+        """Concatenate one or more homogeneous `Batch` chunks in Structure-of-Arrays form."""
+        return batches[0] if len(batches) == 1 else type(batches[0]).concat(batches)
+
+    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> B:
+        """Parse an uncompressed byte buffer using this reader instance's configured options."""
+        return self.parse_bytes(raw, limit=limit)
+
+    def _pull_chunk_batch(self) -> B | None:
+        """Pull the next non-empty SoA `Batch` chunk from `self._handle`, or `None` at EOF."""
+        if self._chunk_eof:
+            return None
+        self._chunk_eof = True
+        batch = self._parse_raw_bytes(self._read_all_bytes())
+        return batch if len(batch) > 0 else None
+
+    def _next_chunk_batch(self) -> B | None:
+        """Drain any buffered remainder slice first, otherwise pull the next parsed chunk batch."""
+        self._stream_started = True
+        if self._rem is not None:
+            rem = self._rem
+            self._rem = None
+            if len(rem) > 0:
+                return rem
+        return self._pull_chunk_batch()
+
+    def _set_rem(self, rem: B | None) -> None:
+        self._rem = rem
+
+    def _can_bulk_load(self) -> bool:
+        return not self._stream_started and not self._chunk_eof and not self._chunk_buf and self._rem is None
+
+    def _iter_records(self) -> Iterator[T]:
+        """Yield scalar `View` cursors across chunk boundaries while keeping unread slices in `_rem`."""
+        while (batch := self._next_chunk_batch()) is not None:
+            n = len(batch)
+            for i in range(n):
+                self._rem = batch[i + 1 :] if i + 1 < n else None
+                yield batch[i]
+
+    def iter_batches(self, batch_size: int | None = 4096) -> Iterator[B]:
         r"""Stream contiguous [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch` chunks of at most `batch_size` records.
 
         Keeps peak memory proportional to `batch_size` ($O(\text{batch\_size})$ RAM) rather than
         total file size, allowing cohort-scale streaming into downstream
         [`Tool`][baclib.pipeline.Tool] pipelines or [`BaczWriter`][baclib.io.bacz.BaczWriter]
-        stores.
+        stores. Pass `batch_size=None` to yield raw parsed chunks directly without re-slicing.
 
         Args:
-            batch_size: Maximum number of records per yielded `Batch` (at least 1).
+            batch_size: Maximum number of records per yielded `Batch` (at least 1), or `None` to
+                yield underlying chunk batches directly.
 
         Yields:
-            Contiguous Structure of Arrays `Batch` instances of at most `batch_size` records.
+            Contiguous Structure of Arrays `Batch` instances.
 
         Raises:
-            ValueError: If `batch_size` is less than 1.
-            TypeError: If the subclass neither parameterizes `BaseReader[T, B]` nor overrides
-                `iter_batches()`.
+            ValueError: If `batch_size` is provided and less than 1.
         """
-        if batch_size < 1:
-            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
-        if (batch_cls := type(self)._batch_cls) is None:
-            raise TypeError(f"{type(self).__name__} must parameterize BaseReader[T, B] or override iter_batches().")
-        step = int(batch_size)
-        while chunk := list(islice(self, step)):
-            yield batch_cls.from_list(chunk)
+        if batch_size is None:
+            while (batch := self._next_chunk_batch()) is not None:
+                yield batch
+            return
+        yield from self._iter_rechunked(self._next_chunk_batch, batch_size, self._concat_batches, self._set_rem)
 
     def load(self, limit: int | None = None) -> B:
         """Load remaining records from the stream into a single contiguous `Batch`.
+
+        When called on an unread reader with `limit=None`, uses the zero-copy bulk fast path
+        (OS `mmap` for plain regular files, [Rayon](https://github.com/rayon-rs/rayon)-parallel
+        decompression for seekable `.zst` files, or direct `Buffer` reuse from `from_bytes()`).
 
         Args:
             limit: Maximum number of records to read. When `None`, reads until EOF; non-positive
@@ -1112,26 +1197,29 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
         Returns:
             Contiguous [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch`
             containing the loaded records.
-
-        Raises:
-            TypeError: If the subclass neither parameterizes `BaseReader[T, B]` nor overrides
-                `load()`.
         """
-        if (batch_cls := type(self)._batch_cls) is None:
-            raise TypeError(f"{type(self).__name__} must parameterize BaseReader[T, B] or override load().")
+        if limit is not None and limit <= 0:
+            return self._empty_batch()
+        if limit is None and self._can_bulk_load():
+            self._chunk_eof = True
+            self._stream_started = True
+            return self._parse_raw_bytes(self._read_all_bytes())
         if limit is not None:
-            return batch_cls.empty() if limit <= 0 else batch_cls.from_list(list(islice(self, int(limit))))
-        return batch_cls.from_list(list(self))
+            return next(self.iter_batches(int(limit)), self._empty_batch())
+        parts: list[B] = []
+        while (batch := self._next_chunk_batch()) is not None:
+            parts.append(batch)
+        return self._concat_batches(parts) if parts else self._empty_batch()
 
 
 class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
-    r"""Abstract base class for binary stream writers and one-shot byte/file serializers.
+    r"""Abstract base class for batch-first binary stream writers and one-shot byte/file serializers.
 
-    Concrete subclasses declare `_FORMAT` and implement `_format_scalar()`, and may also
-    implement `_header()` for one-time header emission and `_format_batch_buffer()` for
-    zero-copy [Rust](https://www.rust-lang.org/)
-    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) batch serialization.
-    File outputs opened through [`from_file`][baclib.io.base.BaseWriter.from_file] or
+    Concrete subclasses declare `_FORMAT` and implement `_format_batch_buffer()` for zero-copy
+    [Rust](https://www.rust-lang.org/)
+    [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) batch serialization,
+    and may also implement `_header()` for one-time header emission. File outputs opened through
+    [`from_file`][baclib.io.base.BaseWriter.from_file] or
     [`to_file`][baclib.io.base.BaseWriter.to_file] automatically apply `.gz`, `.bz2`, `.xz`, or
     seekable `.zst` compression based on the destination suffix.
 
@@ -1153,6 +1241,7 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         "_handle",
         "_wrote_header",
         "_close_handle",
+        "bytes_written",
     )
 
     def __init__(
@@ -1167,6 +1256,7 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         self._handle = handle
         self._wrote_header = False
         self._close_handle = True
+        self.bytes_written: int = 0
 
     @classmethod
     def registered_writers(cls) -> Mapping[BioFormat, type[BaseWriter[Any, Any]]]:
@@ -1268,21 +1358,37 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         """Optional format header written once before the first record or batch."""
         return b""
 
-    @abstractmethod
-    def _format_scalar(self, item: T) -> bytes:
-        """Format a single scalar view record as `bytes` (including trailing newline)."""
+    def _write_raw_buf(self, data: Buffer) -> int:
+        if memoryview(data).nbytes == 0:
+            return 0
+        n = self._handle.write(data)
+        self.bytes_written += n
+        return n
 
-    def _format_scalar_buffer(self, item: T) -> Buffer:
-        """Format a single scalar view record as a zero-copy `Buffer` when backed by [Rust](https://www.rust-lang.org/)."""
-        return self._format_scalar(item)
+    def _emit_header(self) -> int:
+        if not self._wrote_header:
+            self._wrote_header = True
+            if hdr := self._header():
+                return self._write_raw_buf(hdr)
+        return 0
+
+    @abstractmethod
+    def _format_batch_buffer(self, batch: B) -> Buffer:
+        """Format a [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch` as a zero-copy `Buffer`."""
 
     def _format_batch(self, batch: B) -> bytes:
         """Format a [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch` of records as `bytes`."""
-        return b"".join(self._format_scalar(item) for item in batch)
+        buf = self._format_batch_buffer(batch)
+        return buf if isinstance(buf, bytes) else bytes(buf)
 
-    def _format_batch_buffer(self, batch: B) -> Buffer:
-        """Format a [Structure of Arrays](https://en.wikipedia.org/wiki/AoS_and_SoA) `Batch` as a zero-copy `Buffer` when backed by [Rust](https://www.rust-lang.org/)."""
-        return self._format_batch(batch)
+    def _format_scalar_buffer(self, item: T) -> Buffer:
+        """Format a single scalar view record as a zero-copy `Buffer` via its 1-record `Batch`."""
+        return self._format_batch_buffer(cast(B, item.to_batch()))
+
+    def _format_scalar(self, item: T) -> bytes:
+        """Format a single scalar view record as `bytes` (including trailing newline)."""
+        buf = self._format_scalar_buffer(item)
+        return buf if isinstance(buf, bytes) else bytes(buf)
 
     def _is_batch(self, data: object) -> TypeIs[B]:
         return isinstance(data, type(self)._batch_cls or Batch)
@@ -1290,11 +1396,24 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
     def _is_scalar(self, data: object) -> TypeIs[T]:
         return isinstance(data, type(self)._scalar_cls or View)
 
+    def _write_batch(self, batch: B) -> int:
+        written = self._emit_header()
+        written += self._write_raw_buf(self._format_batch_buffer(batch))
+        return written
+
+    def _write_scalar(self, item: T) -> int:
+        written = self._emit_header()
+        written += self._write_raw_buf(self._format_scalar_buffer(item))
+        return written
+
+    def _write_empty_iterable(self) -> int:
+        return self._emit_header()
+
     def write(self, data: T | B | Iterable[T | B]) -> int:
         """Write a scalar record, a `Batch`, or an iterable of records or batches to the stream.
 
-        Emits the format header once on the first call if `_header()` is non-empty, then
-        dispatches `Batch` inputs to the vectorized zero-copy `_format_batch_buffer()` path and
+        Emits the format header once on the first call if `_header()` is non-empty, dispatches
+        `Batch` inputs to `_write_batch()`, packs scalar iterables into one SoA `Batch`, and
         streams iterables of `Batch` chunks one chunk at a time in bounded RAM.
 
         Args:
@@ -1304,33 +1423,37 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         Returns:
             Total number of bytes written to the underlying stream in this call.
         """
-        written = 0
-        if not self._wrote_header:
-            self._wrote_header = True
-            if hdr := self._header():
-                written += self._handle.write(hdr)
-
+        if self.closed:
+            raise ValueError(f"Cannot write to a closed {type(self).__name__}.")
         if self._is_batch(data):
-            payload: Buffer = self._format_batch_buffer(data)
-        elif self._is_scalar(data):
-            payload = self._format_scalar_buffer(data)
-        else:
-            it = iter(data)
-            first = next(it, None)
-            if first is None:
-                return written
-            if self._is_batch(first):
-                written += self.write(first)
-                for chunk in it:
-                    written += self.write(chunk)
-                return written
-            chunks: list[bytes] = [bytes(self._format_scalar_buffer(first))]
-            chunks.extend(self._format_scalar(cast(T, item)) for item in it)
-            payload = b"".join(chunks)
-
-        if memoryview(payload).nbytes > 0:
-            written += self._handle.write(payload)
-        return written
+            return self._write_batch(data)
+        if self._is_scalar(data):
+            return self._write_scalar(data)
+        if isinstance(data, Struct):
+            raise TypeError(
+                f"{type(self).__name__} only serializes Batch containers or View cursors, not scalar Struct models; "
+                "use Struct.save() instead."
+            )
+        if not isinstance(data, Iterable) or isinstance(data, (bytes, bytearray, str)):
+            raise TypeError(f"Unsupported input type {type(data).__name__} for {type(self).__name__}.write().")
+        it = iter(data)
+        first = next(it, None)
+        if first is None:
+            return self._write_empty_iterable()
+        if self._is_batch(first):
+            total = self._write_batch(first)
+            for chunk in it:
+                total += self.write(chunk)
+            return total
+        if self._is_scalar(first):
+            items: list[T] = [first]
+            for item in it:
+                if not self._is_scalar(item):
+                    raise TypeError(f"Expected View cursor in scalar iterable, got {type(item).__name__}.")
+                items.append(item)
+            batch_cls = cast(type[B], type(first.to_batch()))
+            return self._write_batch(batch_cls.from_list(items))
+        raise TypeError(f"Unsupported item type {type(first).__name__} in {type(self).__name__}.write() iterable.")
 
     @classmethod
     def to_bytes(
@@ -1355,27 +1478,27 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
     @classmethod
     def to_file(
         cls,
-        filepath: str | Path,
+        dest: str | Path | IO[bytes] | BufferedIOBase | RawIOBase,
         data: T | B | Iterable[T | B],
         *,
         compression: str | None = None,
         **kwargs: Any,
-    ) -> Path:
-        """Serialize a scalar record, `Batch`, or iterable of records to a plain or compressed file.
+    ) -> int:
+        """Serialize a scalar record, `Batch`, or iterable of records to a file, stdout, or binary stream.
 
         Args:
-            filepath: Output file path or `"-"` (stdout). Compression is inferred automatically
-                from any recognized compression suffix unless overridden.
+            dest: Output file path, `"-"` (stdout), or open writable binary stream. Compression is
+                inferred automatically from any recognized path suffix unless overridden.
             data: Record, `Batch`, or iterable of records or batches to serialize.
             compression: Explicit compression codec (`_BaseIO.Compression` or alias), or `None`.
             **kwargs: Format-specific keyword arguments forwarded to `__init__`.
 
         Returns:
-            Resolved `Path` pointing to the written destination.
+            Total number of bytes written to `dest`.
         """
-        with cls.from_file(filepath, compression=compression, **kwargs) as writer:
+        with cls.from_file(dest, compression=compression, **kwargs) as writer:
             writer.write(data)
-        return Path(filepath)
+        return writer.bytes_written
 
     @classmethod
     def from_store(
@@ -1403,7 +1526,6 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
         Returns:
             Total number of bytes written to `dest`.
         """
-        total = 0
         wrote_any = False
         with cls.from_file(dest, compression=compression, **kwargs) as writer:
             if isinstance(source, (str, Path)):
@@ -1412,13 +1534,13 @@ class BaseWriter[T: View, B: Batch[Any]](_BaseIO, ABC):
                 with BioFormat.BACZ.reader_cls.from_file(source) as rdr:
                     for chunk in cast(Any, rdr).iter_batches(batch_size=None):
                         wrote_any = True
-                        total += writer.write(chunk)
+                        writer.write(chunk)
                     if not wrote_any:
-                        total += writer.write(rdr.load(limit=0))
+                        writer.write(rdr.load(limit=0))
             else:
                 for chunk in source.iter_batches():
                     wrote_any = True
-                    total += writer.write(chunk)
+                    writer.write(chunk)
                 if not wrote_any:
-                    total += writer.write(source.to_batch())
-        return total
+                    writer.write(source.to_batch())
+        return writer.bytes_written

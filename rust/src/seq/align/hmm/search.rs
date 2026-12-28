@@ -20,21 +20,9 @@ impl Drop for OwnedHmmerWs {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_hmm_bank_build(
-    n_models: usize,
-    total_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    match_em_ptr: *const f32,
-    ins_em_ptr: *const f32,
-    trans_ptr: *const f32,
-    entry_ins_ptr: *const f32,
-    entry_trans_ptr: *const f32,
-    compo_ptr: *const f32,
-    stats12_ptr: *const f32,
-    seed: u32,
-) -> *mut HmmerBank {
+pub unsafe extern "C" fn bl_hmm_bank_build(hmms: BlHmmProfilesView, seed: u32) -> *mut HmmerBank {
     ensure_hmmer_init();
+    let n_models = hmms.n_models;
     if n_models == 0 {
         return unsafe {
             hmmer_bank_create(
@@ -51,92 +39,26 @@ pub unsafe extern "C" fn bl_hmm_bank_build(
             )
         };
     }
-    if offsets_ptr.is_null()
-        || lengths_ptr.is_null()
-        || entry_ins_ptr.is_null()
-        || entry_trans_ptr.is_null()
-        || compo_ptr.is_null()
-        || stats12_ptr.is_null()
-        || (total_len > 0
-            && (match_em_ptr.is_null() || ins_em_ptr.is_null() || trans_ptr.is_null()))
-    {
+    let Some((core, compo_in, stats_in)) = (unsafe { hmms.validated_slices() }) else {
         return std::ptr::null_mut();
-    }
-
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n_models) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n_models) };
-    let match_em = unsafe { slice_or_empty(match_em_ptr, total_len.saturating_mul(20)) };
-    let ins_em = unsafe { slice_or_empty(ins_em_ptr, total_len.saturating_mul(20)) };
-    let trans = unsafe { slice_or_empty(trans_ptr, total_len.saturating_mul(7)) };
-    let entry_ins = unsafe { slice_or_empty(entry_ins_ptr, n_models.saturating_mul(20)) };
-    let entry_trans = unsafe { slice_or_empty(entry_trans_ptr, n_models.saturating_mul(7)) };
-    let compo_in = unsafe { slice_or_empty(compo_ptr, n_models.saturating_mul(20)) };
-    let stats_in = unsafe { slice_or_empty(stats12_ptr, n_models.saturating_mul(12)) };
-
-    for i in 0..n_models {
-        if lengths[i] < 0 || offsets[i] < 0 {
-            return std::ptr::null_mut();
-        }
-        let end = (offsets[i] as usize).saturating_add(lengths[i] as usize);
-        if end > total_len {
-            return std::ptr::null_mut();
-        }
-    }
-
-    let any_uncal = (0..n_models).any(|i| {
-        lengths[i] > 0
-            && model_needs_calibration(
-                &compo_in[i * 20..(i + 1) * 20],
-                &stats_in[i * 12..(i + 1) * 12],
-            )
-    });
-
-    if any_uncal {
-        let mut local_compo = compo_in.to_vec();
-        let mut local_stats = stats_in.to_vec();
-        if !calibrate_missing_models(
-            offsets,
-            lengths,
-            match_em,
-            ins_em,
-            trans,
-            entry_ins,
-            entry_trans,
-            seed,
-            &mut local_compo,
-            &mut local_stats,
-        ) {
-            return std::ptr::null_mut();
-        }
-        unsafe {
-            hmmer_bank_create(
-                n_models,
-                offsets_ptr,
-                lengths_ptr,
-                match_em_ptr,
-                ins_em_ptr,
-                trans_ptr,
-                entry_ins_ptr,
-                entry_trans_ptr,
-                local_compo.as_ptr(),
-                local_stats.as_ptr(),
-            )
-        }
-    } else {
-        unsafe {
-            hmmer_bank_create(
-                n_models,
-                offsets_ptr,
-                lengths_ptr,
-                match_em_ptr,
-                ins_em_ptr,
-                trans_ptr,
-                entry_ins_ptr,
-                entry_trans_ptr,
-                compo_ptr,
-                stats12_ptr,
-            )
-        }
+    };
+    let Some((compo_cow, stats_cow)) = ensure_calibrated_slices(&core, compo_in, stats_in, seed)
+    else {
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        hmmer_bank_create(
+            n_models,
+            hmms.offsets,
+            hmms.lengths,
+            hmms.match_emissions,
+            hmms.insert_emissions,
+            hmms.transitions,
+            hmms.entry_insert_emissions,
+            hmms.entry_transitions,
+            compo_cow.as_ptr(),
+            stats_cow.as_ptr(),
+        )
     }
 }
 
@@ -158,20 +80,11 @@ fn evalue_to_max_lnp(max_evalue: f64, eff_z: f64) -> f64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_hmm_align(
     bank_ptr: *const HmmerBank,
     n_models: usize,
-    total_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    match_em_ptr: *const f32,
-    ins_em_ptr: *const f32,
-    trans_ptr: *const f32,
-    entry_ins_ptr: *const f32,
-    entry_trans_ptr: *const f32,
-    compo_ptr: *const f32,
-    stats12_ptr: *const f32,
     targets: BlSeqsView,
     mode: u8,
     n_pairs: usize,
@@ -198,7 +111,7 @@ pub unsafe extern "C" fn bl_hmm_align(
         return;
     }
     let n_targets = targets.n_seqs;
-    if n_models == 0 || n_targets == 0 {
+    if bank_ptr.is_null() || n_models == 0 || n_targets == 0 {
         unsafe { *out = BlHmmHitsResult::empty() };
         return;
     }
@@ -254,33 +167,6 @@ pub unsafe extern "C" fn bl_hmm_align(
     ensure_hmmer_init();
     let eff_seed = if seed == 0 { 42 } else { seed };
 
-    let mut owned_bank: *mut HmmerBank = std::ptr::null_mut();
-    let active_bank: *const HmmerBank = if !bank_ptr.is_null() {
-        bank_ptr
-    } else {
-        owned_bank = unsafe {
-            bl_hmm_bank_build(
-                n_models,
-                total_len,
-                offsets_ptr,
-                lengths_ptr,
-                match_em_ptr,
-                ins_em_ptr,
-                trans_ptr,
-                entry_ins_ptr,
-                entry_trans_ptr,
-                compo_ptr,
-                stats12_ptr,
-                eff_seed,
-            )
-        };
-        if owned_bank.is_null() {
-            unsafe { *out = BlHmmHitsResult::empty() };
-            return;
-        }
-        owned_bank
-    };
-
     // Pre-digitize referenced target sequences once into a single contiguous `[255, d_1..d_L, 255]` tape via SIMD LUT.
     let mut target_used = vec![mode == 0; n_targets];
     if mode != 0 {
@@ -301,9 +187,6 @@ pub unsafe extern "C" fn bl_hmm_align(
         }
     }
     if tape_bytes == 0 {
-        if !owned_bank.is_null() {
-            unsafe { hmmer_bank_destroy(owned_bank) };
-        }
         unsafe { *out = BlHmmHitsResult::empty() };
         return;
     }
@@ -348,7 +231,7 @@ pub unsafe extern "C" fn bl_hmm_align(
     let n_tiles = total_work.div_ceil(target_grain).clamp(1, (nt * 64).max(1));
     let tile_size = total_work.div_ceil(n_tiles);
 
-    let send_bank = SendConstPtr(active_bank);
+    let send_bank = SendConstPtr(bank_ptr);
     let send_tape = SendConstPtr(dsq_tape.as_ptr());
 
     let tile_outs: Vec<(Vec<HmmerHitRec>, Vec<u32>, Vec<u32>)> = parallel_map_init(
@@ -432,10 +315,6 @@ pub unsafe extern "C" fn bl_hmm_align(
         },
     );
 
-    if !owned_bank.is_null() {
-        unsafe { hmmer_bank_destroy(owned_bank) };
-    }
-
     let mut total_hits = 0usize;
     let mut total_ops = 0usize;
     let mut global_dom_z = vec![0u32; n_models];
@@ -464,7 +343,6 @@ pub unsafe extern "C" fn bl_hmm_align(
     let mut seq_evalues = Vec::with_capacity(total_hits);
     let mut c_evalues = Vec::with_capacity(total_hits);
     let mut mean_post = Vec::with_capacity(total_hits);
-    let mut scores = Vec::with_capacity(total_hits);
     let mut matches = Vec::with_capacity(total_hits);
     let mut mismatches = Vec::with_capacity(total_hits);
     let mut gaps = Vec::with_capacity(total_hits);
@@ -504,7 +382,6 @@ pub unsafe extern "C" fn bl_hmm_align(
             seq_evalues.push(seq_eval);
             c_evalues.push(c_eval);
             mean_post.push(r.mean_post);
-            scores.push((r.bit_score * 2.0).round() as i32);
             matches.push(r.matches);
             mismatches.push(r.mismatches);
             gaps.push(r.gaps);
@@ -529,15 +406,14 @@ pub unsafe extern "C" fn bl_hmm_align(
             n_hits: total_hits,
             query_indices: BlBuf::from_vec(q_idx),
             target_indices: BlBuf::from_vec(t_idx),
-            bit_scores: BlBuf::from_vec(bit_scores),
+            bitscores: BlBuf::from_vec(bit_scores),
             null2_bits: BlBuf::from_vec(null2_bits),
-            seq_bit_scores: BlBuf::from_vec(seq_bit_scores),
+            seq_bitscores: BlBuf::from_vec(seq_bit_scores),
             pvalues: BlBuf::from_vec(pvalues),
             evalues: BlBuf::from_vec(evalues),
             seq_evalues: BlBuf::from_vec(seq_evalues),
             c_evalues: BlBuf::from_vec(c_evalues),
             mean_posteriors: BlBuf::from_vec(mean_post),
-            scores: BlBuf::from_vec(scores),
             matches: BlBuf::from_vec(matches),
             mismatches: BlBuf::from_vec(mismatches),
             gaps: BlBuf::from_vec(gaps),

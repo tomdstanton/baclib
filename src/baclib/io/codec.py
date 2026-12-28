@@ -7,7 +7,7 @@ streaming (pipes, stdin/stdout, and sockets via [`BaczReader`][baclib.io.bacz.Ba
 [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
 frame gathering via [`BatchStore`][baclib.io.store.BatchStore]).
 
-### Uncompressed `.bacz` v2 Wire Layout (`MODE_BATCH`)
+### Uncompressed `.bacz` v2 Columnar Batch Wire Layout
 
 ```text
 +------------------+--------------------------+------------------------+-------------------------+------------------+
@@ -56,7 +56,8 @@ import importlib
 import os
 import struct as binstruct
 import tempfile
-from collections.abc import Buffer, Callable
+from collections.abc import Buffer, Callable, Generator
+from contextlib import contextmanager
 from dataclasses import MISSING, fields
 from enum import IntEnum
 from pathlib import Path
@@ -87,7 +88,6 @@ class BaczCodec:
         BACZ_MAGIC: 8-byte uncompressed `.bacz` v2 file header (`b"BACZ\x02\x00\x00\x00"`).
         TRAILER_MAGIC: 4-byte ASCII magic (`b"BACZ"`) terminating the 16-byte `"<QI4s"` trailer.
         MODE_STRUCT: Footer mode byte (0) for scalar or composite `Struct` snapshots.
-        MODE_BATCH: Archive mode identifier (1) for Row-Group columnar `Batch` files.
         TAG_STRUCT_BODY: Stream tag (0) at byte 8 identifying a scalar `Struct` payload.
         TAG_BATCH_HEADER: Stream tag (1) at byte 8 introducing the inline columnar header.
         TAG_ROW_GROUP: Stream tag (2) introducing each self-delimiting Row Group.
@@ -100,7 +100,6 @@ class BaczCodec:
     BACZ_MAGIC: ClassVar[bytes] = b"BACZ\x02\x00\x00\x00"
     TRAILER_MAGIC: ClassVar[bytes] = b"BACZ"
     MODE_STRUCT: ClassVar[int] = 0
-    MODE_BATCH: ClassVar[int] = 1
     TAG_STRUCT_BODY: ClassVar[int] = 0
     TAG_BATCH_HEADER: ClassVar[int] = 1
     TAG_ROW_GROUP: ClassVar[int] = 2
@@ -111,35 +110,44 @@ class BaczCodec:
         """Forbid instantiation of the static `BaczCodec` namespace."""
         raise TypeError("BaczCodec is a static namespace class and cannot be instantiated.")
 
-    @staticmethod
-    def write_bytes_atomic(path: str | Path, data: Buffer) -> None:
-        r"""Write `data` to `path` atomically via a sibling temporary file and `os.replace`.
+    @classmethod
+    @contextmanager
+    def atomic_output_file(cls, path: str | Path, *, overwrite: bool = True) -> Generator[Path]:
+        r"""Yield a writable target path that atomically replaces `path` on clean exit.
 
-        Existing special files such as FIFOs or character devices (for example `/dev/null`) are
-        written directly in place. Any failure before `os.replace` unlinks the temporary file so
-        partial or corrupt archives are never exposed at `path`.
+        For regular destinations, allocates a sibling temporary file in `path.parent`, yields its
+        path, and swaps it into place with `os.replace` once the block exits normally; any raised
+        exception unlinks the temporary file so partial archives are never exposed. Existing
+        special files such as FIFOs or character devices (for example `/dev/null`) are yielded
+        directly in place.
 
         Args:
             path: Destination filesystem path.
-            data: Complete byte buffer to persist.
+            overwrite: If `False`, raise `FileExistsError` when `path` already exists.
+
+        Yields:
+            Writable path (sibling temporary file for regular paths, or `path` itself for
+            special files).
 
         Raises:
+            FileExistsError: If `path` already exists and `overwrite=False`.
             IsADirectoryError: If `path` already exists as a directory.
         """
         out_path = Path(path)
         if out_path.exists():
+            if not overwrite:
+                raise FileExistsError(f"Destination archive already exists: {out_path}")
             if out_path.is_dir():
                 raise IsADirectoryError(f"Destination exists as a directory: {out_path}")
             if not out_path.is_file() and not out_path.is_symlink():
-                with out_path.open("wb") as fh:
-                    fh.write(data)
+                yield out_path
                 return
         out_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_str = tempfile.mkstemp(dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp")
+        os.close(fd)
         tmp_path = Path(tmp_str)
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
+            yield tmp_path
             os.replace(tmp_path, out_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
@@ -840,9 +848,9 @@ class BaczCodec:
         schema: list[tuple[str, np.dtype[Any], tuple[int, ...]]],
         rg_s2: Types.UInt64Array | None,
         shared_vals: dict[str, Any],
-        mv: memoryview,
+        source: memoryview | Callable[[int, int], Buffer],
     ) -> Any:
-        """Reconstruct one complete Row Group from an uncompressed `.bacz` memory view."""
+        """Reconstruct one complete Row Group from an uncompressed buffer or range-read callback."""
 
         def read_stream_all(s_name: str) -> np.ndarray[Any, Any]:
             sid = stream_idx[s_name]
@@ -854,11 +862,13 @@ class BaczCodec:
             base_off = int(rg_s2[sid, 0])
             n_items = int(rg_s2[sid, 1])
             nbytes = n_items * cls.row_stride(dt, inner)
-            arr = (
-                np.empty((n_items, *inner), dtype=dt)
-                if nbytes == 0
-                else np.frombuffer(mv[base_off : base_off + nbytes], dtype=dt).reshape((n_items, *inner))
-            )
+            if nbytes == 0:
+                arr = np.empty((n_items, *inner), dtype=dt)
+            else:
+                buf = (
+                    source[base_off : base_off + nbytes] if isinstance(source, memoryview) else source(base_off, nbytes)
+                )
+                arr = np.frombuffer(buf, dtype=dt).reshape((n_items, *inner))
             arr.flags.writeable = False
             return arr
 
@@ -874,7 +884,7 @@ class BaczCodec:
                     z = np.zeros(n_items, dtype=f"|S{max_w}")
                     z.flags.writeable = False
                     return z
-                offs_i32 = read_stream_all(f"{col_key}.__offsets__").astype(np.int32)
+                offs_i32 = np.cumulative_sum(lens_i32[:-1], dtype=np.int32, include_initial=True)
                 packed = Native.arrow_pack_fixed_bytes(offs_i32, lens_i32, raw_u8, max_w)
                 arr = packed.view(f"|S{max_w}").reshape((n_items,))
                 arr.flags.writeable = False
@@ -885,7 +895,7 @@ class BaczCodec:
         def decode_child(child_cls: type[Any], child_pfx: str) -> Any:
             cs = cls.first_count_stream(child_cls, child_pfx)
             eff_rg = None if (rg_s2 is None or (cs is not None and int(rg_s2[stream_idx[cs], 1]) == 0)) else rg_s2
-            return cls.decode_full_rg(child_cls, child_pfx, stream_idx, schema, eff_rg, shared_vals, mv)
+            return cls.decode_full_rg(child_cls, child_pfx, stream_idx, schema, eff_rg, shared_vals, source)
 
         kwargs: dict[str, Any] = {f: shared_vals[f"{prefix}{f}"] for f in node_cls._shared_fields}
         if getattr(node_cls, "_IS_GRAPH_BATCH", False):
@@ -943,8 +953,16 @@ class BaczCodec:
         for f, child_cls in node_cls._record_nested_fields.items():
             kwargs[f] = decode_child(child_cls, f"{prefix}{f}.")
         lens_i32 = read_stream_all(f"{prefix}lengths").astype(np.int32, copy=False)
-        offs_i32 = read_stream_all(f"{prefix}offsets").astype(np.int32)
-        offs_i32.flags.writeable = False
+        if len(lens_i32) > 0:
+            tot_elems = int(np.sum(lens_i32, dtype=np.int64))
+            if tot_elems > 2_147_483_647:
+                raise OverflowError(
+                    f"Materialized RaggedBatch slice exceeds int32 limit ({tot_elems} > 2,147,483,647)."
+                )
+            offs_i32 = np.cumulative_sum(lens_i32[:-1], dtype=np.int32, include_initial=True)
+            offs_i32.flags.writeable = False
+        else:
+            offs_i32 = Types.EMPTY_I32
         kwargs["offsets"] = offs_i32
         kwargs["lengths"] = lens_i32
         for f in node_cls._ragged_array_fields:
@@ -955,60 +973,160 @@ class BaczCodec:
 
     # One-Shot Struct / Batch Bytes & File Serialization --------------------------------------------------------------
     @classmethod
-    def encode_bytes(cls, obj: Any, *, compress: bool = True, level: int = 3, frame_size: int = 65_536) -> bytes:
-        r"""Serialize a `Struct` or columnar `Batch` to a single `.bacz` v2 byte payload."""
-        parts: list[Buffer] = [cls.BACZ_MAGIC]
-        cur_off = 8
+    def _encode_into(
+        cls,
+        obj: Any,
+        *,
+        write_raw: Callable[[memoryview], Any],
+        flush_frame: Callable[[], Any] | None,
+        row_group_size: int,
+    ) -> None:
+        if row_group_size < 1:
+            raise ValueError(f"row_group_size must be >= 1, got {row_group_size}.")
+        cur_off = 0
 
-        def append_raw(buf: Buffer) -> None:
+        def emit_raw(buf: Buffer) -> None:
             nonlocal cur_off
             mv = memoryview(buf).cast("B")
             if len(mv) > 0:
-                parts.append(buf)
+                write_raw(mv)
                 cur_off += len(mv)
 
         def emit_block(mv: Buffer) -> int:
             nonlocal cur_off
             pad = (-cur_off) & 7
             if pad:
-                parts.append(b"\x00" * pad)
-                cur_off += pad
+                emit_raw(b"\x00" * pad)
             start = cur_off
-            parts.append(mv)
-            cur_off += memoryview(mv).nbytes
+            emit_raw(mv)
             return start
 
+        emit_raw(cls.BACZ_MAGIC)
         obj_cls = type(obj)
         if getattr(obj_cls, "_IS_COLUMNAR_BATCH", False):
             sample = obj if len(obj) > 0 else obj_cls.empty()
             schema = cls.build_batch_schema(obj_cls, sample)
             shared_meta, extra_meta = cls.capture_batch_meta(obj)
             n_rows = len(obj)
-            cols = cls.prepare_row_group(obj, schema) if n_rows > 0 else []
+            rg_sz = int(row_group_size)
+            first_end = min(rg_sz, n_rows)
+            first_cols = (
+                cls.prepare_row_group(obj if first_end == n_rows else obj[:first_end], schema) if n_rows > 0 else []
+            )
             prefix16, meta_parts, hbuf = cls.pack_batch_header(obj_cls, schema, shared_meta, extra_meta)
-            append_raw(prefix16)
+            emit_raw(prefix16)
             for mp in meta_parts:
-                append_raw(mp)
-            append_raw(hbuf)
+                emit_raw(mp)
+            emit_raw(hbuf)
             hdr_end = cur_off
+            if flush_frame is not None:
+                flush_frame()
+
+            def emit_col_block(mv: Buffer) -> int:
+                if flush_frame is not None and cur_off > hdr_end:
+                    flush_frame()
+                return emit_block(mv)
+
+            rg_starts_l: list[int] = [0]
+            rg_entries: list[list[tuple[int, int]]] = []
             if n_rows > 0:
-                entries = cls.write_row_group(n_rows, cols, append_raw, emit_block)
-                rg_starts = np.array([0, n_rows], dtype=np.int64)
-                tbl = np.array([entries], dtype=np.uint64)
-            else:
-                rg_starts = np.array([0], dtype=np.int64)
-                tbl = np.empty((0, len(schema), 2), dtype=np.uint64)
+                rg_entries.append(cls.write_row_group(first_end, first_cols, emit_raw, emit_col_block))
+                if flush_frame is not None:
+                    flush_frame()
+                rg_starts_l.append(first_end)
+                for start in range(first_end, n_rows, rg_sz):
+                    end = min(start + rg_sz, n_rows)
+                    sub = obj[start:end]
+                    cols = cls.prepare_row_group(sub, schema)
+                    rg_entries.append(cls.write_row_group(len(sub), cols, emit_raw, emit_col_block))
+                    if flush_frame is not None:
+                        flush_frame()
+                    rg_starts_l.append(end)
+            rg_starts = np.array(rg_starts_l, dtype=np.int64)
+            tbl = (
+                np.array(rg_entries, dtype=np.uint64) if rg_entries else np.empty((0, len(schema), 2), dtype=np.uint64)
+            )
             fbuf = cls.pack_batch_footer(n_rows, hdr_end, rg_starts, len(schema), tbl)
+            if flush_frame is not None:
+                flush_frame()
         else:
-            append_raw(bytes((cls.TAG_STRUCT_BODY,)))
+            emit_raw(bytes((cls.TAG_STRUCT_BODY,)))
             fbuf = bytearray((cls.MODE_STRUCT,))
             cls.pack_value(obj, fbuf, emit_block)
 
         footer_off = cur_off
-        parts.append(fbuf)
-        parts.append(binstruct.pack("<QI4s", footer_off, len(fbuf), cls.TRAILER_MAGIC))
-        raw = b"".join(bytes(p) if not isinstance(p, (bytes, bytearray)) else p for p in parts)
-        return NativeZstd.compress_seekable(raw, level=level, frame_size=frame_size) if compress else raw
+        emit_raw(fbuf)
+        emit_raw(binstruct.pack("<QI4s", footer_off, len(fbuf), cls.TRAILER_MAGIC))
+
+    @classmethod
+    def encode_bytes(
+        cls,
+        obj: Any,
+        *,
+        compress: bool = True,
+        level: int = 3,
+        frame_size: int = 65_536,
+        row_group_size: int = 65_536,
+    ) -> bytes:
+        r"""Serialize a `Struct` or columnar `Batch` to a single `.bacz` v2 byte payload.
+
+        Columnar `Batch` instances are chunked into `row_group_size`-record Row Groups with
+        column-isolated Seekable Zstandard frames when `compress=True`. Non-batch `Struct`
+        snapshots are encoded as single-chunk `MODE_STRUCT` payloads.
+        """
+        if compress:
+            enc = NativeZstd.encoder_open_mem(level=level, frame_size=frame_size)
+            try:
+                cls._encode_into(
+                    obj,
+                    write_raw=lambda mv: NativeZstd.encoder_write(enc, mv, drain=False),
+                    flush_frame=lambda: NativeZstd.encoder_flush_frame(enc, drain=False),
+                    row_group_size=row_group_size,
+                )
+                return NativeZstd.encoder_finish(enc, drain=True)
+            except BaseException:
+                enc.close_raw()
+                raise
+        out = bytearray()
+        cls._encode_into(obj, write_raw=out.extend, flush_frame=None, row_group_size=row_group_size)
+        return bytes(out)
+
+    @classmethod
+    def save_to_path(
+        cls,
+        obj: Any,
+        path: str | Path,
+        *,
+        compress: bool = True,
+        level: int = 3,
+        frame_size: int = 65_536,
+        row_group_size: int = 65_536,
+        overwrite: bool = True,
+    ) -> None:
+        r"""Write a `Struct` or columnar `Batch` atomically to disk as a `.bacz` v2 archive.
+
+        Streams Row Groups directly through `NativeZstd.encoder_open_path` (when `compress=True`)
+        or buffered binary file I/O (when `compress=False`) inside `atomic_output_file`, enabling
+        multi-Row-Group random access via `BatchStore.open()` without buffering the full archive
+        in RAM.
+        """
+        with cls.atomic_output_file(path, overwrite=overwrite) as target:
+            if compress:
+                enc = NativeZstd.encoder_open_path(target, level=level, frame_size=frame_size)
+                try:
+                    cls._encode_into(
+                        obj,
+                        write_raw=lambda mv: NativeZstd.encoder_write(enc, mv, drain=False),
+                        flush_frame=lambda: NativeZstd.encoder_flush_frame(enc, drain=False),
+                        row_group_size=row_group_size,
+                    )
+                    NativeZstd.encoder_finish(enc, drain=False)
+                except BaseException:
+                    enc.close_raw()
+                    raise
+            else:
+                with target.open("wb") as fh:
+                    cls._encode_into(obj, write_raw=fh.write, flush_frame=None, row_group_size=row_group_size)
 
     @classmethod
     def decode_bytes(cls, data: Buffer, target_cls: type[Any], *, compressed: bool | None = None) -> Any:

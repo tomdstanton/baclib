@@ -3,7 +3,9 @@
 use std::collections::VecDeque;
 
 use crate::graph::ops::slice_weighted_csr;
-use crate::math::{Prng, compact_labels_core};
+use crate::math::metrics::compact_labels_core;
+use crate::math::prng::Prng;
+use crate::soa::buf::BlGraphsView;
 
 use super::*;
 
@@ -594,13 +596,7 @@ fn leiden_single_graph(
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_graphs_cluster_leiden(
-    no_ptr: *const u32,
-    n_graphs: usize,
-    ip_ptr: *const u32,
-    ip_len: usize,
-    tg_ptr: *const u32,
-    et_ptr: *const u32,
-    edges_len: usize,
+    graphs: BlGraphsView,
     weight_shift: i32,
     weight_max: u32,
     resolution: f64,
@@ -614,18 +610,12 @@ pub unsafe extern "C" fn bl_graphs_cluster_leiden(
 ) {
     unsafe {
         run_batch_graph_clusterer(
-            no_ptr,
-            n_graphs,
-            ip_ptr,
-            ip_len,
-            tg_ptr,
-            et_ptr,
-            edges_len,
+            graphs,
             weight_shift,
             weight_max,
             out,
             |g, n_v, n_s, n_e, ip, tg, et| {
-                let g_seed = Prng::split(seed, g).state();
+                let g_seed = Prng::split(seed, g).0;
                 leiden_single_graph(
                     n_v,
                     n_s,

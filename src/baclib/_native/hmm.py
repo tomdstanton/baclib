@@ -3,12 +3,30 @@ r"""Typed zero-copy Rust/C FFI wrappers (`NativeHmm`) for vendored HMMER 3.4 Pla
 import ctypes
 import weakref
 from collections.abc import Buffer
-from typing import Any, ClassVar, Never, final
+from typing import Any, final
 
 import numpy as np
 
-from baclib._native.loader import BlBuf, BlCigarsResult, BlIntervalsResult, BlSeqsView, Native
+from baclib._native.loader import BlBuf, BlCigarsResult, BlIntervalsResult, BlSeqsView, Native, _NativeNamespace
 from baclib.types import Types
+
+
+class BlHmmProfilesView(ctypes.Structure):
+    r"""Zero-copy C-ABI borrow over an `HmmProfiles` batch."""
+
+    _fields_ = (
+        ("n_models", ctypes.c_size_t),
+        ("total_len", ctypes.c_size_t),
+        ("offsets", ctypes.c_void_p),
+        ("lengths", ctypes.c_void_p),
+        ("match_emissions", ctypes.c_void_p),
+        ("insert_emissions", ctypes.c_void_p),
+        ("transitions", ctypes.c_void_p),
+        ("entry_insert_emissions", ctypes.c_void_p),
+        ("entry_transitions", ctypes.c_void_p),
+        ("compo", ctypes.c_void_p),
+        ("stats", ctypes.c_void_p),
+    )
 
 
 class BlHmmProfilesResult(ctypes.Structure):
@@ -37,9 +55,9 @@ class BlHmmHitsResult(ctypes.Structure):
         *(
             (k, BlBuf)
             for k in (
-                "query_indices target_indices bit_scores null2_bits seq_bit_scores "
+                "query_indices target_indices bitscores null2_bits seq_bitscores "
                 "pvalues evalues seq_evalues c_evalues mean_posteriors "
-                "scores matches mismatches gaps"
+                "matches mismatches gaps"
             ).split()
         ),
         ("query_intervals", BlIntervalsResult),
@@ -61,13 +79,8 @@ class HmmerBankHandle:
 
 
 @final
-class NativeHmm:
+class NativeHmm(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` vendored HMMER 3.4 Plan7 Profile-HMM entry points."""
-
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeHmm is a static namespace class and cannot be instantiated.")
 
     @staticmethod
     def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
@@ -75,14 +88,9 @@ class NativeHmm:
         f32, f64 = ctypes.c_float, ctypes.c_double
         p_buf = ctypes.POINTER(BlBuf)
         p_hp, p_hh = ctypes.POINTER(BlHmmProfilesResult), ctypes.POINTER(BlHmmHitsResult)
-        cal_args = [sz, sz, *[vp] * 7, u32, vp, vp]
-        fmt_args = [sz, sz, vp, sz, vp, sz, *[vp] * 9, u32, p_buf]
-        bank_args = [sz, sz, *[vp] * 9, u32]
         align_args = [
             vp,
             sz,
-            sz,
-            *[vp] * 9,
             BlSeqsView,
             u8,
             sz,
@@ -104,18 +112,30 @@ class NativeHmm:
         ]
         return (
             ("bl_hmm_parse_p7hmm", [vp, sz, p_hp], None),
-            ("bl_hmm_from_seqs", [BlSeqsView, vp, sz, vp, vp, p_hp], None),
-            ("bl_hmm_calibrate", cal_args, u8),
-            ("bl_hmm_format_p7hmm", fmt_args, u8),
-            ("bl_hmm_bank_build", bank_args, vp),
+            ("bl_hmm_from_seqs", [BlSeqsView, vp, sz, vp, vp, vp, vp, p_hp], None),
+            ("bl_hmm_calibrate", [BlHmmProfilesView, u32, vp, vp], u8),
+            ("bl_hmm_format_p7hmm", [BlHmmProfilesView, vp, sz, vp, sz, u32, p_buf], u8),
+            ("bl_hmm_bank_build", [BlHmmProfilesView, u32], vp),
             ("bl_hmm_bank_free", [vp], None),
             ("bl_hmm_align", align_args, None),
         )
 
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
+    @staticmethod
+    def _profiles_view(hmms: Any) -> BlHmmProfilesView:
+        p = Native.ptr
+        return BlHmmProfilesView(
+            n_models=len(hmms.offsets),
+            total_len=len(hmms.match_emissions),
+            offsets=p(hmms.offsets),
+            lengths=p(hmms.lengths),
+            match_emissions=p(hmms.match_emissions),
+            insert_emissions=p(hmms.insert_emissions),
+            transitions=p(hmms.transitions),
+            entry_insert_emissions=p(hmms.entry_insert_emissions),
+            entry_transitions=p(hmms.entry_transitions),
+            compo=p(hmms.compo),
+            stats=p(hmms.stats),
+        )
 
     @staticmethod
     def _unpack_bytes_column(buf: Types.UInt8Array, offs: Types.Int32Array, lens: Types.Int32Array) -> Types.BytesArray:
@@ -170,8 +190,15 @@ class NativeHmm:
         return cls._unpack_hmm_profiles(res)
 
     @classmethod
-    def hmm_from_seqs(cls, seqs: Any) -> tuple[bool, tuple[Any, ...]]:
+    def hmm_from_seqs(
+        cls,
+        seqs: Any,
+        bg: Types.Float32Array,
+        cond: Types.Float32Array[int, int],
+    ) -> tuple[bool, tuple[Any, ...]]:
         offs, lens, joined = Native.arrow_unpack_fixed_bytes(seqs.ids)
+        bg_c = np.ascontiguousarray(bg, dtype=np.float32).ravel()
+        cond_c = np.ascontiguousarray(cond, dtype=np.float32)
         res = BlHmmProfilesResult()
         cls._lib().bl_hmm_from_seqs(
             Native.seqs_view(seqs),
@@ -179,6 +206,8 @@ class NativeHmm:
             len(joined),
             Native.ptr(offs),
             Native.ptr(lens),
+            Native.ptr(bg_c),
+            Native.ptr(cond_c),
             ctypes.byref(res),
         )
         return cls._unpack_hmm_profiles(res)
@@ -192,20 +221,11 @@ class NativeHmm:
         *,
         seed: int = 42,
     ) -> bool:
-        p = Native.ptr
         rc = cls._lib().bl_hmm_calibrate(
-            len(hmms.offsets),
-            len(hmms.match_emissions),
-            p(hmms.offsets),
-            p(hmms.lengths),
-            p(hmms.match_emissions),
-            p(hmms.insert_emissions),
-            p(hmms.transitions),
-            p(hmms.entry_insert_emissions),
-            p(hmms.entry_transitions),
+            cls._profiles_view(hmms),
             int(seed) & 0xFFFF_FFFF,
-            p(inout_compo),
-            p(inout_stats),
+            Native.ptr(inout_compo),
+            Native.ptr(inout_stats),
         )
         return bool(rc)
 
@@ -226,25 +246,14 @@ class NativeHmm:
         acc_stride = int(acc_c.dtype.itemsize)
         ids_u8 = ids_c.view(np.uint8) if id_stride > 0 else Types.EMPTY_U8
         acc_u8 = acc_c.view(np.uint8) if acc_stride > 0 else Types.EMPTY_U8
-        p = Native.ptr
         buf = BlBuf()
         ok = bool(
             cls._lib().bl_hmm_format_p7hmm(
-                n,
-                len(hmms.match_emissions),
-                p(ids_u8),
+                cls._profiles_view(hmms),
+                Native.ptr(ids_u8),
                 id_stride,
-                p(acc_u8),
+                Native.ptr(acc_u8),
                 acc_stride,
-                p(hmms.offsets),
-                p(hmms.lengths),
-                p(hmms.match_emissions),
-                p(hmms.insert_emissions),
-                p(hmms.transitions),
-                p(hmms.entry_insert_emissions),
-                p(hmms.entry_transitions),
-                p(hmms.compo),
-                p(hmms.stats),
                 int(seed) & 0xFFFF_FFFF,
                 ctypes.byref(buf),
             )
@@ -256,21 +265,7 @@ class NativeHmm:
 
     @classmethod
     def hmm_bank_build(cls, hmms: Any, *, seed: int = 42) -> HmmerBankHandle:
-        p = Native.ptr
-        raw_ptr = cls._lib().bl_hmm_bank_build(
-            len(hmms.offsets),
-            len(hmms.match_emissions),
-            p(hmms.offsets),
-            p(hmms.lengths),
-            p(hmms.match_emissions),
-            p(hmms.insert_emissions),
-            p(hmms.transitions),
-            p(hmms.entry_insert_emissions),
-            p(hmms.entry_transitions),
-            p(hmms.compo),
-            p(hmms.stats),
-            int(seed) & 0xFFFF_FFFF,
-        )
+        raw_ptr = cls._lib().bl_hmm_bank_build(cls._profiles_view(hmms), int(seed) & 0xFFFF_FFFF)
         return HmmerBankHandle(0 if raw_ptr is None else int(raw_ptr))
 
     @classmethod
@@ -281,7 +276,7 @@ class NativeHmm:
     @classmethod
     def hmm_align(
         cls,
-        hmms: Any,
+        n_models: int,
         targets: Any,
         *,
         bank_ptr: int = 0,
@@ -294,8 +289,8 @@ class NativeHmm:
         db_num_targets: int,
         max_seq_evalue: float,
         max_dom_evalue: float,
-        min_seq_bit_score: float,
-        min_dom_bit_score: float,
+        min_seq_bitscore: float,
+        min_dom_bitscore: float,
         f1: float,
         f2: float,
         f3: float,
@@ -310,17 +305,7 @@ class NativeHmm:
         p = Native.ptr
         cls._lib().bl_hmm_align(
             int(bank_ptr),
-            len(hmms.offsets),
-            len(hmms.match_emissions),
-            p(hmms.offsets),
-            p(hmms.lengths),
-            p(hmms.match_emissions),
-            p(hmms.insert_emissions),
-            p(hmms.transitions),
-            p(hmms.entry_insert_emissions),
-            p(hmms.entry_transitions),
-            p(hmms.compo),
-            p(hmms.stats),
+            int(n_models),
             Native.seqs_view(targets),
             int(mode),
             int(n_pairs),
@@ -331,8 +316,8 @@ class NativeHmm:
             max(1, int(db_num_targets)),
             float(max_seq_evalue),
             float(max_dom_evalue),
-            float(min_seq_bit_score),
-            float(min_dom_bit_score),
+            float(min_seq_bitscore),
+            float(min_dom_bitscore),
             float(f1),
             float(f2),
             float(f3),

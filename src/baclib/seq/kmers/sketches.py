@@ -45,11 +45,11 @@ Examples:
     from baclib.seq.kmers.sketches import FracMinHashSketcher, SketchDistancer
     from baclib.seq.models import Seqs
 
-    base = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, rng=7)[0].seq.tobytes()
+    base = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, seed=7)[0].seq.tobytes()
     mut = bytearray(base)
     for pos in range(50, 2950, 100):
         mut[pos] = ord("C") if mut[pos] != ord("C") else ord("G")
-    distant = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, rng=99)[0].seq.tobytes()
+    distant = Seqs.random(Alphabet.DNA, n_seqs=1, length=3000, seed=99)[0].seq.tobytes()
     seqs = Seqs.from_parts([b"K12_ref", b"K12_var", b"Z2491_out"], [base, bytes(mut), distant])
 
     sketches = FracMinHashSketcher(k=15, scaled=5)(seqs)
@@ -59,7 +59,7 @@ Examples:
 
     dm = SketchDistancer(k=15, max_distance=0.05)(sketches)
     assert len(dm) == 1
-    assert dm[0].num_nodes == 3
+    assert dm[0].n_nodes == 3
     ```
 """
 
@@ -67,19 +67,17 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import field
-from typing import Any, ClassVar, Literal, Self, overload
+from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
-from baclib._native.hash import NativeHash
 from baclib._native.seq import NativeSeq
-from baclib.coloring import ColoredBase, ColorSets, EquivalenceClasses
+from baclib.coloring import ColoredBase, ColorSets
 from baclib.hashing import HasherBase, SplitMix64
 from baclib.phylo.models import DistanceMatrices
 from baclib.pipeline import Tool
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2, SeqHasherBase
-from baclib.seq.kmers.seeds import SeederBase
 from baclib.seq.models import Seqs
 from baclib.seq.reads.models import ReadInfo, Reads
 from baclib.struct import RaggedBatch, View
@@ -136,7 +134,7 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
         from baclib.seq.kmers.sketches import FracMinHashSketcher
         from baclib.seq.models import Seqs
 
-        chrom = Seqs.random(Alphabet.DNA, n_seqs=1, length=2000, rng=11)[0].seq.tobytes()
+        chrom = Seqs.random(Alphabet.DNA, n_seqs=1, length=2000, seed=11)[0].seq.tobytes()
         sub = chrom[200:1000]
         sk = FracMinHashSketcher(k=15, scaled=4)(Seqs.from_parts([b"chr", b"locus"], [chrom, sub]))
         assert sk.containment()[1, 0] > 0.99
@@ -277,29 +275,28 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
     def filter_pairs(
         self,
         other: Sketches | None = None,
-        min_containment: float = 0.1,
+        min_similarity: float = 0.1,
         min_shared: int = 1,
         *,
-        metric: Sketches.Metric = "asymmetric_containment",
+        metric: Sketches.SimilarityMetric = "ani",
         k: int = 21,
         upper_triangle: bool = False,
     ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.Float64Array]:
-        r"""Discover sparse sketch pairs exceeding a threshold via a [radix-sorted](https://en.wikipedia.org/wiki/Radix_sort) inverted index.
+        r"""Discover sparse sketch pairs exceeding a similarity threshold via a [radix-sorted](https://en.wikipedia.org/wiki/Radix_sort) inverted index.
 
         Avoids $O(N_q N_t)$ all-pairs scans by indexing target hashes in
         [Rust](https://www.rust-lang.org/) and accumulating only pairs sharing at least
-        `min_shared` hashes. Evaluates any similarity or [Mash](https://github.com/marbl/Mash)
-        distance metric in `Sketches.Metric`.
+        `min_shared` hashes. Evaluates any similarity metric in `Sketches.SimilarityMetric`
+        (`"mash_distance"` is disallowed; use `"ani"` with `min_similarity = 1 - max_distance`).
 
         Args:
             other: Target [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch (`None` searches
                 `self` against `self`).
-            min_containment: Minimum threshold on the selected `metric` (for `"mash_distance"`,
-                values above `min_containment` are retained; use `"ani"` or `"jaccard"` for
-                similarity cutoffs).
+            min_similarity: Minimum similarity threshold on the selected `metric`.
             min_shared: Minimum number of shared hashes $|Q_i \cap T_j|$ required to emit a pair.
-            metric: Metric from `Sketches.Metric` used for thresholding and output values.
-            k: k-mer length used when `metric` is `"ani"` or `"mash_distance"`.
+            metric: Similarity metric from `Sketches.SimilarityMetric` used for thresholding and
+                output values.
+            k: k-mer length used when `metric` is `"ani"`.
             upper_triangle: If `True`, emit only strictly upper-triangular pairs `i < j` (intended
                 for symmetric self-searches where `other is None`).
 
@@ -308,7 +305,7 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
             passing both thresholds.
 
         Raises:
-            ValueError: If `k < 1` or `metric` is unsupported.
+            ValueError: If `k < 1` or `metric` is unsupported (including `"mash_distance"`).
 
         Examples:
             Find closely related upper-triangle pairs without building a dense matrix:
@@ -318,12 +315,12 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
             from baclib.seq.kmers.sketches import FracMinHashSketcher
             from baclib.seq.models import Seqs
 
-            s0 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, rng=3)[0].seq.tobytes()
+            s0 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, seed=3)[0].seq.tobytes()
             s1 = s0[:1000] + b"A" + s0[1001:]
-            s2 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, rng=4)[0].seq.tobytes()
+            s2 = Seqs.random(Alphabet.DNA, n_seqs=1, length=2500, seed=4)[0].seq.tobytes()
             sk = FracMinHashSketcher(k=15, scaled=5)(Seqs.from_parts([b"a", b"b", b"c"], [s0, s1, s2]))
             u, v, vals = sk.filter_pairs(
-                min_containment=0.95,
+                min_similarity=0.95,
                 min_shared=5,
                 metric="ani",
                 k=15,
@@ -335,7 +332,7 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
         """
         if int(k) < 1:
             raise ValueError(f"k must be >= 1; got {k}.")
-        metric_id = self.resolve_metric(metric)
+        metric_id = self.resolve_metric(metric, allow_distance=False)
         target = self if other is None else other
         if len(self) == 0 or len(target) == 0 or self.total_elements == 0 or target.total_elements == 0:
             return Types.EMPTY_U32, Types.EMPTY_U32, Types.EMPTY_F64
@@ -344,7 +341,7 @@ class Sketches[T: Sketch[Any] = Sketch[Any]](RaggedBatch[T]):
             target,
             int(k),
             metric_id,
-            float(min_containment),
+            float(min_similarity),
             int(min_shared),
             bool(upper_triangle),
         )
@@ -357,8 +354,8 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
     Subclasses ([`FracMinHashSketcher`][baclib.seq.kmers.sketches.FracMinHashSketcher] and
     [`MinHashSketcher`][baclib.seq.kmers.sketches.MinHashSketcher]) run parallel
     [Rust](https://www.rust-lang.org/) k-mer hashing in per-record (`group_by="record"`),
-    per-run (`group_by="run"` on multi-sample `Reads`), and pooled sample (`group_by="batch"` or
-    `as_samples=True`) modes, with optional [Phred](https://en.wikipedia.org/wiki/Phred_quality_score)
+    per-run (`group_by="run"` on multi-sample `Reads`), and pooled sample (`group_by="batch"`)
+    modes, with optional [Phred](https://en.wikipedia.org/wiki/Phred_quality_score)
     base-quality masking, exact or automatic-valley k-mer abundance filtering (`min_count="auto"`),
     and deterministic hash seeding (`seed`).
 
@@ -434,7 +431,7 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
         return (
             resolved_k,
             resolved_canonical,
-            SeederBase.resolve_hasher_kind(seq_hasher is not None, int_hasher_cls),
+            NativeSeq.resolve_hasher_kind(seq_hasher is not None, int_hasher_cls),
             NtHash2.DNA if seq_hasher is None else seq_hasher,
         )
 
@@ -444,6 +441,32 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
         object.__setattr__(self, "_resolved_canonical", rcan)
         object.__setattr__(self, "_hasher_kind", hk)
         object.__setattr__(self, "_seq_hasher", seq_hasher)
+
+    def _dispatch_sketch(
+        self,
+        kernel: Any,
+        param: int,
+        batch: Seqs[Any],
+        group_ids: Types.Int32Array | None,
+        n_groups: int,
+    ) -> Sketches:
+        quals = batch.quals if (isinstance(batch, Reads) and int(self.min_base_qual) > 0) else None
+        return kernel(
+            batch,
+            self._resolved_k,
+            param,
+            self._resolved_canonical,
+            self._hasher_kind,
+            self.alphabet,
+            self._seq_hasher,
+            Sketches,
+            quals=quals,
+            group_ids=group_ids,
+            n_groups=n_groups,
+            min_count=self._min_count_code(),
+            min_base_qual=int(self.min_base_qual),
+            hash_seed=int(self.seed),
+        )
 
     @abstractmethod
     def _sketch_native(
@@ -455,26 +478,16 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
         r"""Dispatch `batch` to the compiled Rust sketcher kernel under grouping `(group_ids, n_groups)`."""
         ...
 
-    @overload
-    def __call__(self, seqs: Seqs[Any], /) -> Sketches: ...
+    def __call__(self, seqs: Seqs[Any], /) -> Sketches:
+        r"""Sketch one [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads] batch according to `self.group_by`.
 
-    @overload
-    def __call__(self, *seqs: Seqs[Any], as_samples: bool = False) -> Sketches: ...
-
-    def __call__(self, *seqs: Seqs[Any], as_samples: bool = False) -> Sketches:
-        r"""Sketch one [`Seqs`][baclib.seq.models.Seqs] or [`Reads`][baclib.seq.reads.models.Reads] batch or pool batches into sample sketches.
-
-        When called with a single batch and `as_samples=False`, respects `self.group_by`:
         `"record"` yields one sketch per sequence record, `"run"` yields one pooled sketch per
-        `ReadInfo.RUN_ID` in a multi-sample `Reads` cohort, and `"batch"` yields one pooled sketch.
-        When called with `as_samples=True` or multiple positional `Seqs` arguments, pools all valid
-        k-mers within each argument into one combined deduplicated sketch (`len(out) == len(seqs)`).
+        `ReadInfo.RUN_ID` in a multi-sample `Reads` cohort, and `"batch"` yields one pooled sketch
+        combining all valid k-mers in `seqs`.
 
         Args:
-            *seqs: Zero, one, or more [`Seqs`][baclib.seq.models.Seqs] or
-                [`Reads`][baclib.seq.reads.models.Reads] batches to sketch.
-            as_samples: If `True`, pool all sequences inside a single passed batch into a 1-record
-                sample sketch regardless of `group_by`.
+            seqs: Positional [`Seqs`][baclib.seq.models.Seqs] or
+                [`Reads`][baclib.seq.reads.models.Reads] batch to sketch.
 
         Returns:
             A [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch of sorted, deduplicated
@@ -485,28 +498,15 @@ class SketcherBase(Tool[Seqs[Any], Sketches], ABC):
         """
         if len(seqs) == 0:
             return Sketches.empty()
-
-        if len(seqs) == 1 and not as_samples:
-            batch = seqs[0]
-            if len(batch) == 0:
-                return Sketches.empty()
-            if self.group_by == "record":
-                return self._sketch_native(batch, None, 0)
-            if self.group_by == "batch":
-                return self._sketch_native(batch, None, 1)
-            if not isinstance(batch, Reads):
-                raise TypeError(f"group_by='run' requires a Reads input batch, got {type(batch).__name__}.")
-            rids = ReadInfo.RUN_ID.extract_array(batch.infos).astype(np.int32, copy=False)
-            n_groups = max(len(batch.run_names), int(rids.max()) + 1)
-            return self._sketch_native(batch, rids, n_groups)
-
-        empty_single = Sketches(
-            hashes=Types.EMPTY_U64,
-            offsets=np.zeros(1, dtype=np.int32),
-            lengths=np.zeros(1, dtype=np.int32),
-        )
-        parts = [self._sketch_native(b, None, 1) if len(b) > 0 else empty_single for b in seqs]
-        return Sketches.concat(parts)
+        if self.group_by == "record":
+            return self._sketch_native(seqs, None, 0)
+        if self.group_by == "batch":
+            return self._sketch_native(seqs, None, 1)
+        if not isinstance(seqs, Reads):
+            raise TypeError(f"group_by='run' requires a Reads input batch, got {type(seqs).__name__}.")
+        rids = ReadInfo.RUN_ID.extract_array(seqs.infos).astype(np.int32, copy=False)
+        n_groups = max(len(seqs.run_names), int(rids.max()) + 1)
+        return self._sketch_native(seqs, rids, n_groups)
 
 
 class FracMinHashSketcher(SketcherBase):
@@ -532,13 +532,13 @@ class FracMinHashSketcher(SketcherBase):
 
         ```python
         from baclib.seq.alphabet import Alphabet
-        from baclib.seq.kmers.sketches import FracMinHashSketcher
+        from baclib.seq.kmers.sketches import FracMinHashSketcher, Sketches
         from baclib.seq.models import Seqs
 
-        asm_a = Seqs.random(Alphabet.DNA, n_seqs=2, length=1500, rng=1)
+        asm_a = Seqs.random(Alphabet.DNA, n_seqs=2, length=1500, seed=1)
         asm_b = Seqs.from_parts([b"c0"], [asm_a[0].seq.tobytes()])
-        sketcher = FracMinHashSketcher(k=15, scaled=10)
-        pooled = sketcher(asm_a, asm_b)
+        sketcher = FracMinHashSketcher(k=15, scaled=10, group_by="batch")
+        pooled = Sketches.concat([sketcher(asm_a), sketcher(asm_b)])
         assert len(pooled) == 2
         assert pooled.containment()[1, 0] > 0.99
         ```
@@ -557,23 +557,7 @@ class FracMinHashSketcher(SketcherBase):
         group_ids: Types.Int32Array | None,
         n_groups: int,
     ) -> Sketches:
-        quals = batch.quals if (isinstance(batch, Reads) and int(self.min_base_qual) > 0) else None
-        return NativeSeq.sketch_fracminhash(
-            batch,
-            self._resolved_k,
-            self.scaled,
-            self._resolved_canonical,
-            self._hasher_kind,
-            self.alphabet,
-            self._seq_hasher,
-            Sketches,
-            quals=quals,
-            group_ids=group_ids,
-            n_groups=n_groups,
-            min_count=self._min_count_code(),
-            min_base_qual=int(self.min_base_qual),
-            hash_seed=int(self.seed),
-        )
+        return self._dispatch_sketch(NativeSeq.sketch_fracminhash, self.scaled, batch, group_ids, n_groups)
 
 
 class MinHashSketcher(SketcherBase):
@@ -601,7 +585,7 @@ class MinHashSketcher(SketcherBase):
         from baclib.seq.kmers.sketches import MinHashSketcher
         from baclib.seq.models import Seqs
 
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=2000, rng=5)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=2000, seed=5)
         sk = MinHashSketcher(k=15, num_hashes=128)(seqs)
         assert len(sk) == 2
         assert len(sk[0]) == 128
@@ -622,23 +606,7 @@ class MinHashSketcher(SketcherBase):
         group_ids: Types.Int32Array | None,
         n_groups: int,
     ) -> Sketches:
-        quals = batch.quals if (isinstance(batch, Reads) and int(self.min_base_qual) > 0) else None
-        return NativeSeq.sketch_minhash(
-            batch,
-            self._resolved_k,
-            self.num_hashes,
-            self._resolved_canonical,
-            self._hasher_kind,
-            self.alphabet,
-            self._seq_hasher,
-            Sketches,
-            quals=quals,
-            group_ids=group_ids,
-            n_groups=n_groups,
-            min_count=self._min_count_code(),
-            min_base_qual=int(self.min_base_qual),
-            hash_seed=int(self.seed),
-        )
+        return self._dispatch_sketch(NativeSeq.sketch_minhash, self.num_hashes, batch, group_ids, n_groups)
 
 
 class SketchDistancer(Tool[Sketches, DistanceMatrices]):
@@ -669,11 +637,11 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
         from baclib.seq.kmers.sketches import FracMinHashSketcher, SketchDistancer
         from baclib.seq.models import Seqs
 
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=3, length=1500, rng=13)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=3, length=1500, seed=13)
         pipe = FracMinHashSketcher(k=15, scaled=10) | SketchDistancer(k=15)
         dm = pipe(seqs)
         assert len(dm) == 1
-        assert dm[0].num_nodes == 3
+        assert dm[0].n_nodes == 3
         assert dm.to_dense(0).shape == (3, 3)
         ```
     """
@@ -728,7 +696,7 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
             exp_val = math.exp(-float(self.k) * cap)
             min_j = exp_val / (2.0 - exp_val) if exp_val < 2.0 else 1.0
             u_idx, v_idx, j_vals = sketches.filter_pairs(
-                min_containment=min_j,
+                min_similarity=min_j,
                 min_shared=self.min_shared,
                 metric="jaccard",
                 k=self.k,
@@ -741,10 +709,12 @@ class SketchDistancer(Tool[Sketches, DistanceMatrices]):
             keep = dists <= cap + 1e-12
             return DistanceMatrices.from_upper_coo(n, u_idx[keep], v_idx[keep], dists[keep])
 
-        filter_metric: Sketches.Metric = "max_containment" if self.metric == "asymmetric_containment" else self.metric
+        filter_metric: Sketches.SimilarityMetric = (
+            "max_containment" if self.metric == "asymmetric_containment" else self.metric
+        )
         min_sim = max(0.0, 1.0 - cap)
         u_idx, v_idx, sims = sketches.filter_pairs(
-            min_containment=min_sim,
+            min_similarity=min_sim,
             min_shared=self.min_shared,
             metric=filter_metric,
             k=self.k,
@@ -802,7 +772,7 @@ class ColoredSketches(Sketches[ColoredSketch], ColoredBase):
     Pre-indexes FracMinHash or [MinHash](https://en.wikipedia.org/wiki/MinHash) target sketches
     once into a `.bacz`-savable colored index (`isinstance(cs, Sketches) == True`) with lazily
     cached `(unique_hashes, unique_color_ids)` for containment screening via
-    [`pseudoalign`][baclib.seq.kmers.sketches.ColoredSketches.pseudoalign].
+    [`Pseudoaligner`][baclib.seq.kmers.seeds.Pseudoaligner].
 
     Attributes:
         color_ids: Per-hash row indices into `color_sets`, aligned 1-to-1 with `hashes`.
@@ -815,9 +785,6 @@ class ColoredSketches(Sketches[ColoredSketch], ColoredBase):
 
     color_ids: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
     color_sets: ColorSets = field(default_factory=ColorSets.empty)
-    _color_lookup_cache: tuple[Types.UInt64Array, Types.UInt32Array] | None = field(
-        default=None, init=False, repr=False, compare=False, hash=False
-    )
 
     def __post_init__(self) -> None:
         if len(self.hashes) > 0 and len(self.color_ids) == 0:
@@ -843,8 +810,8 @@ class ColoredSketches(Sketches[ColoredSketch], ColoredBase):
             populated `(unique_hashes, unique_color_ids)` lookup cache.
         """
         n_targets = len(sketches)
-        arr_names, eff_nc = ColorSets.coerce_names(names, n_targets)
         if n_targets == 0:
+            arr_names, eff_nc = ColorSets.coerce_names(names, 0)
             return cls(
                 hashes=Types.EMPTY_U64,
                 offsets=Types.EMPTY_I32,
@@ -855,16 +822,7 @@ class ColoredSketches(Sketches[ColoredSketch], ColoredBase):
         s, e = sketches.active_bounds
         h_act = sketches.hashes[s:e]
         offs_norm = (sketches.offsets - np.int32(s)).astype(np.int32, copy=False) if s != 0 else sketches.offsets
-        nc, item_cids, uniq_h, uniq_c, cs_cols, cs_offs, cs_lens = NativeHash.color_u64_ragged(
-            h_act, offs_norm, sketches.lengths
-        )
-        cs = ColorSets(
-            colors=cs_cols,
-            offsets=cs_offs,
-            lengths=cs_lens,
-            meta=np.array([max(nc, eff_nc)], dtype=np.int32),
-            names=arr_names if len(arr_names) == max(nc, eff_nc) else Types.EMPTY_BYTES,
-        )
+        item_cids, cs, lookup = cls._color_u64_ragged(h_act, offs_norm, sketches.lengths, names=names)
         out = cls(
             hashes=h_act,
             offsets=offs_norm,
@@ -872,75 +830,8 @@ class ColoredSketches(Sketches[ColoredSketch], ColoredBase):
             color_ids=item_cids,
             color_sets=cs,
         )
-        object.__setattr__(out, "_color_lookup_cache", (uniq_h, uniq_c))
+        object.__setattr__(out, "_color_lookup_cache", lookup)
         return out
-
-    def color_lookup(self) -> tuple[Types.UInt64Array, Types.UInt32Array]:
-        r"""Return (and lazily build) the sorted unique-hash `(unique_hashes, unique_color_ids)` lookup table."""
-        if (cached := self._color_lookup_cache) is not None:
-            return cached
-        s, e = self.active_bounds
-        if s >= e:
-            pair = (Types.EMPTY_U64, Types.EMPTY_U32)
-        else:
-            pair = NativeHash.dedup_u64_u32(self.hashes[s:e], self.color_ids[s:e])
-        object.__setattr__(self, "_color_lookup_cache", pair)
-        return pair
-
-    def pseudoalign(
-        self,
-        queries: Sketches,
-        *,
-        min_fraction: float = 0.0,
-        min_hits: int = 1,
-        max_targets_per_seed: int = 0,
-    ) -> EquivalenceClasses:
-        r"""Query `queries` against this colored sketch index to produce weighted [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses].
-
-        Args:
-            queries: Query [`Sketches`][baclib.seq.kmers.sketches.Sketches] batch.
-            min_fraction: Quorum fraction in [0.0, 1.0] (0.0 collects any target with at least one
-                matching hash on queries passing `min_hits`).
-            min_hits: Minimum matching sketch hashes required per query (at least 1).
-            max_targets_per_seed: High-frequency hash cap (0 disables capping).
-
-        Returns:
-            Weighted [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses] across `queries`.
-        """
-        mf = float(min_fraction)
-        if not (0.0 <= mf <= 1.0):
-            raise ValueError(f"min_fraction must be in [0.0, 1.0], got {min_fraction}.")
-        if min_hits < 1:
-            raise ValueError(f"min_hits must be >= 1, got {min_hits}.")
-        if max_targets_per_seed < 0:
-            raise ValueError(f"max_targets_per_seed must be >= 0, got {max_targets_per_seed}.")
-        n_q = len(queries)
-        if n_q == 0 or len(self) == 0 or not self.is_colored:
-            return EquivalenceClasses(
-                meta=self.color_sets.meta,
-                names=self.color_sets.names,
-                query_meta=np.array([n_q, 0], dtype=np.uint64),
-            )
-        uniq_h, uniq_c = self.color_lookup()
-        nc, _n_q, n_mapped, cols, offs, lens, cnts = NativeHash.pseudoalign_quorum(
-            queries,
-            uniq_h,
-            uniq_c,
-            self.color_sets,
-            mf,
-            int(min_hits),
-            int(max_targets_per_seed),
-            False,
-        )
-        return EquivalenceClasses(
-            colors=cols,
-            offsets=offs,
-            lengths=lens,
-            counts=cnts,
-            meta=np.array([nc], dtype=np.int32),
-            names=self.color_sets.names if len(self.color_sets.names) == nc else Types.EMPTY_BYTES,
-            query_meta=np.array([n_q, n_mapped], dtype=np.uint64),
-        )
 
 
 class SketchColorer(Tool[Sketches, ColoredSketches]):
@@ -970,7 +861,7 @@ class SketchColorer(Tool[Sketches, ColoredSketches]):
             from baclib.seq.kmers.sketches import FracMinHashSketcher, SketchColorer
             from baclib.seq.models import Seqs
 
-            seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=1000, rng=4)
+            seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=1000, seed=4)
             colored = (FracMinHashSketcher(k=15, scaled=4) | SketchColorer(names=seqs.ids))(seqs)
             assert colored.is_colored and colored.num_colors == 2
             ```

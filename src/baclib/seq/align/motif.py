@@ -47,7 +47,7 @@ Examples:
 
     flank = b"CGCGCGCGCGCGCGCGCGCGCGCG"
     seqs = Seqs.from_parts([b"NC_000913_reg"], [flank + site + flank + site_rc + flank])
-    hits = MotifScanner(pvalue=1e-4, both_strands=True)(seqs, motifs).select_non_overlapping()
+    hits = MotifScanner(max_pvalue=1e-4, both_strands=True)(motifs, seqs).select_non_overlapping()
     assert len(hits) == 2
     assert set(int(st) for st in hits.intervals.strands) == {int(Strand.FORWARD), int(Strand.REVERSE)}
     assert len(hits.to_features(motifs)) == 2
@@ -63,8 +63,8 @@ from baclib._native.align import NativeAlign
 from baclib._native.loader import Native
 from baclib.interval import Interval, Intervals, LocusBase
 from baclib.pipeline import Tool
-from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
-from baclib.seq.motifs import Motif, Motifs
+from baclib.seq.models import FeatureKey, Features, Qualifiers, Seqs
+from baclib.seq.motifs import Motifs
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
@@ -140,7 +140,7 @@ class MotifHits(Batch[MotifHit], LocusBase):
         ```
     """
 
-    _input_index_fields: ClassVar[tuple[str, ...]] = ("seq_indices", "motif_indices")
+    _input_index_fields: ClassVar[tuple[str, ...]] = ("motif_indices", "seq_indices")
     _seq_index_field: ClassVar[str | None] = "seq_indices"
     _score_field: ClassVar[str | None] = "scores"
     _score_shift_positive: ClassVar[bool] = True
@@ -179,7 +179,7 @@ class MotifHits(Batch[MotifHit], LocusBase):
 
             ```python
             from baclib.interval import Interval, Strand
-            from baclib.seq.align.motif import MotifHit, MotifHits
+            from baclib.seq.align.motif import MotifHit
             from baclib.seq.models import FeatureKey
 
             hits = MotifHit(0, 0, Interval(5, 17, Strand.FORWARD), score=12.5, pvalue=1e-4, qvalue=5e-3).to_batch()
@@ -248,7 +248,7 @@ class MotifHits(Batch[MotifHit], LocusBase):
 
 
 # Engine ---------------------------------------------------------------------------------------------------------------
-class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
+class MotifScanner(Tool[tuple[Motifs, Seqs], MotifHits]):
     r"""[Rust](https://www.rust-lang.org/) [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) ungapped [PWM](https://en.wikipedia.org/wiki/Position_weight_matrix) motif scanner with TFM-PVALUE calibration and [FIMO](https://meme-suite.org/meme/doc/fimo.html)-style `qvalues`.
 
     Compiles forward (and reverse-complement for complement-capable alphabets) motif orientations
@@ -258,10 +258,10 @@ class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
     across [Rayon](https://github.com/rayon-rs/rayon) threads.
 
     Attributes:
-        pvalue: Exact TFM-PVALUE significance threshold in (0, 1] inverted into per-motif score
+        max_pvalue: Exact TFM-PVALUE significance threshold in (0, 1] inverted into per-motif score
             cutoffs; set to `None` to threshold solely via `min_score`.
-        min_score: Raw log-odds score floor in bits; when both `pvalue` and `min_score` are set,
-            each motif uses $\max(s_{\mathrm{pvalue}}, s_{\mathrm{min}})$.
+        min_score: Raw log-odds score floor in bits; when both `max_pvalue` and `min_score` are
+            set, each motif uses $\max(s_{\mathrm{pvalue}}, s_{\mathrm{min}})$.
         both_strands: Scan both forward and reverse strands on complement-capable alphabets
             (`Alphabet.DNA`, `Alphabet.RNA`); ignored on amino-acid motifs.
         qvalue_by_motif: If `True` (matching FIMO), compute
@@ -292,22 +292,22 @@ class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
         motifs = Motifs.from_probs([b"fur_box"], [probs], alphabet=Alphabet.DNA)
         seqs = Seqs.from_parts([b"contig"], [b"GGGGGGGG" + consensus + b"CCCCCCCC"])
 
-        hits = MotifScanner(pvalue=1e-3, both_strands=False)(seqs, motifs)
+        hits = MotifScanner(max_pvalue=1e-3, both_strands=False)(motifs, seqs)
         assert len(hits) == 1
         assert int(hits[0].interval.start) == 8 and float(hits[0].pvalue) <= 1e-3
         ```
     """
 
-    pvalue: float | None = 1e-4
+    max_pvalue: float | None = 1e-4
     min_score: float | None = None
     both_strands: bool = True
     qvalue_by_motif: bool = True
 
     def __post_init__(self) -> None:
-        if self.pvalue is None and self.min_score is None:
-            raise ValueError("At least one of 'pvalue' or 'min_score' must be specified on MotifScanner.")
-        if self.pvalue is not None and not (0.0 < float(self.pvalue) <= 1.0):
-            raise ValueError(f"pvalue must lie in (0, 1], got {self.pvalue}.")
+        if self.max_pvalue is None and self.min_score is None:
+            raise ValueError("At least one of 'max_pvalue' or 'min_score' must be specified on MotifScanner.")
+        if self.max_pvalue is not None and not (0.0 < float(self.max_pvalue) <= 1.0):
+            raise ValueError(f"max_pvalue must lie in (0, 1], got {self.max_pvalue}.")
 
     @staticmethod
     def _bh_qvalues_1d(pvals: Types.Float64Array, n_tests: float) -> Types.Float32Array:
@@ -354,27 +354,25 @@ class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
 
     def __call__(
         self,
-        seqs: Seq[Any] | Seqs[Any],
-        motifs: Motif[Any] | Motifs[Any],
+        motifs: Motifs[Any],
+        targets: Seqs[Any],
+        /,
         *,
-        pvalue: float | Sequence[float] | Types.Float32Array | None = None,
+        max_pvalue: float | Sequence[float] | Types.Float32Array | None = None,
         min_score: float | Sequence[float] | Types.Float32Array | None = None,
         both_strands: bool | None = None,
     ) -> MotifHits:
-        r"""Scan `seqs` against `motifs` in one L1-tiled [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) pass, returning [`MotifHits`][baclib.seq.align.motif.MotifHits].
+        r"""Scan `targets` against `motifs` in one L1-tiled [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) pass, returning [`MotifHits`][baclib.seq.align.motif.MotifHits].
 
-        Accepts either single cursor views (`Seq`, `Motif`) or full batches (`Seqs`, `Motifs`).
-        Per-call `pvalue` and `min_score` overrides accept either a scalar or a per-motif sequence
-        of length `len(motifs)`. Passing only `min_score` on a call overrides the scanner's
-        `pvalue` threshold; passing both takes the elementwise maximum threshold.
+        Per-call `max_pvalue` and `min_score` overrides accept either a scalar or a per-motif
+        sequence of length `len(motifs)`. Passing only `min_score` on a call overrides the
+        scanner's `max_pvalue` threshold; passing both takes the elementwise maximum threshold.
 
         Args:
-            seqs: Single [`Seq`][baclib.seq.models.Seq] or [`Seqs`][baclib.seq.models.Seqs] batch
-                to scan.
-            motifs: Single [`Motif`][baclib.seq.motifs.Motif] or
-                [`Motifs`][baclib.seq.motifs.Motifs] batch defining log-odds
+            motifs: Query [`Motifs`][baclib.seq.motifs.Motifs] batch defining log-odds
                 [PWMs](https://en.wikipedia.org/wiki/Position_weight_matrix) and backgrounds.
-            pvalue: Scalar or per-motif sequence of TFM-PVALUE thresholds in (0, 1].
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch to scan.
+            max_pvalue: Scalar or per-motif sequence of TFM-PVALUE thresholds in (0, 1].
             min_score: Scalar or per-motif sequence of minimum log-odds score thresholds.
             both_strands: Override for `self.both_strands` on complement-capable alphabets.
 
@@ -385,12 +383,13 @@ class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
             `qvalues`.
 
         Raises:
-            ValueError: If neither `pvalue` nor `min_score` is set (on either the scanner or the
-                call), if `pvalue` lies outside (0, 1], or if a per-motif `pvalue` or `min_score`
-                sequence length does not match `len(motifs)`.
+            ValueError: If neither `max_pvalue` nor `min_score` is set (on either the scanner or
+                the call), if `max_pvalue` lies outside (0, 1], or if a per-motif `max_pvalue` or
+                `min_score` sequence length does not match `len(motifs)`.
 
         Examples:
-            Scan with an explicit `min_score` threshold on a single `Seq` cursor:
+            Bind a panel of motifs with `.bind_queries()` and scan target sequences with a score
+            threshold:
 
             ```python
             import numpy as np
@@ -404,23 +403,21 @@ class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
             for i, b in enumerate(site):
                 probs[i, int(Alphabet.DNA.kmer_lut[b])] = 0.97
             motifs = Motifs.from_probs([b"pal"], [probs], alphabet=Alphabet.DNA)
-            seq = Seqs.from_parts([b"s0"], [b"AAAA" + site + b"TTTT"])[0]
-            hits = MotifScanner(pvalue=1e-3)(seq, motifs, min_score=10.0)
+            targets = Seqs.from_parts([b"s0"], [b"AAAA" + site + b"TTTT"])
+            hits = MotifScanner(max_pvalue=1e-3)(motifs, targets, min_score=10.0)
             assert len(hits) >= 1 and float(hits[0].score) >= 10.0
             ```
         """
-        seqs_b = seqs.to_batch() if isinstance(seqs, Seq) else seqs
-        motifs_b = motifs.to_batch() if isinstance(motifs, Motif) else motifs
-        n_m = len(motifs_b)
-        if len(seqs_b) == 0 or len(seqs_b.seqs) == 0 or n_m == 0 or motifs_b.total_elements == 0:
+        n_m = len(motifs)
+        if len(targets) == 0 or len(targets.seqs) == 0 or n_m == 0 or motifs.total_elements == 0:
             return MotifHits.empty()
 
-        eff_pv = self.pvalue if pvalue is None else pvalue
+        eff_pv = self.max_pvalue if max_pvalue is None else max_pvalue
         eff_ms = self.min_score if min_score is None else min_score
         if eff_pv is None and eff_ms is None:
-            raise ValueError("At least one of 'pvalue' or 'min_score' must be provided.")
+            raise ValueError("At least one of 'max_pvalue' or 'min_score' must be provided.")
 
-        th_pv: Types.Float32Array | None = motifs_b.score_thresholds(eff_pv) if eff_pv is not None else None
+        th_pv: Types.Float32Array | None = motifs.score_thresholds(eff_pv) if eff_pv is not None else None
         if eff_ms is not None:
             if isinstance(eff_ms, (int, float, np.floating, np.integer)):
                 ms_arr = np.full(n_m, float(eff_ms), dtype=np.float32)
@@ -429,18 +426,18 @@ class MotifScanner(Tool[tuple[Seqs, Motifs], MotifHits]):
                 if len(ms_arr) != n_m:
                     raise ValueError(f"min_score length ({len(ms_arr)}) must match len(motifs) ({n_m}).")
             thresholds = (
-                ms_arr if (th_pv is None or min_score is not None and pvalue is None) else np.maximum(th_pv, ms_arr)
+                ms_arr if (th_pv is None or min_score is not None and max_pvalue is None) else np.maximum(th_pv, ms_arr)
             )
         else:
             assert th_pv is not None
             thresholds = th_pv
 
         req_both = self.both_strands if both_strands is None else bool(both_strands)
-        alph = motifs_b.alphabet
+        alph = motifs.alphabet
         eff_both = req_both and alph.supports_canonical
         comp_lut = alph.complement_lut if eff_both else None
 
-        hits, win_cnts = NativeAlign.motif_scan(seqs_b, motifs_b, thresholds, comp_lut, eff_both, MotifHits)
+        hits, win_cnts = NativeAlign.motif_scan(targets, motifs, thresholds, comp_lut, eff_both, MotifHits)
         if len(hits) == 0:
             return hits
         qvals = self._compute_fimo_qvalues(

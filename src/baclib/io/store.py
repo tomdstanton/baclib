@@ -64,7 +64,7 @@ Examples:
 import mmap
 import os
 from collections.abc import Buffer, Iterable, Iterator, Sequence
-from dataclasses import field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self, cast, overload
 
@@ -75,12 +75,13 @@ from baclib._native.zstd import NativeZstd, ZstdReaderHandle
 from baclib.hashing import BytesIndex, KeyedBase
 from baclib.io.bacz import BaczWriter
 from baclib.io.codec import BaczCodec
-from baclib.struct import Batch, RaggedBatch, Struct
+from baclib.struct import Batch, RaggedBatch
 from baclib.types import Types
 
 
-class BatchStore[B: Batch[Any]](Struct):
-    r"""Immutable single-file [Apache Parquet](https://parquet.apache.org/)-style random-access [`Struct`][baclib.struct.Struct] over a `.bacz` archive.
+@dataclass(slots=True)
+class BatchStore[B: Batch[Any]]:
+    r"""Single-file [Apache Parquet](https://parquet.apache.org/)-style random-access columnar store over a `.bacz` archive.
 
     Opens any `.bacz` archive written by [`BaczWriter`][baclib.io.bacz.BaczWriter],
     [`BatchStore.from_batch`][baclib.io.store.BatchStore.from_batch], or `batch.save(...)` in
@@ -292,7 +293,7 @@ class BatchStore[B: Batch[Any]](Struct):
         [memory mapping](https://en.wikipedia.org/wiki/Memory-mapped_file).
 
         Args:
-            path: Path to an existing `.bacz` archive written in `BaczCodec.MODE_BATCH`.
+            path: Path to an existing columnar `.bacz` archive.
             batch_cls: Expected `Batch` class (or base class) checked against the stored schema
                 on open.
 
@@ -327,7 +328,7 @@ class BatchStore[B: Batch[Any]](Struct):
         batch_cls: type[B] | None = None,
         *,
         compressed: bool | None = None,
-    ) -> BatchStore[B]:  # type: ignore[override]
+    ) -> BatchStore[B]:
         """Open an in-memory `.bacz` buffer as a seekable `BatchStore` without full decompression.
 
         Args:
@@ -352,32 +353,6 @@ class BatchStore[B: Batch[Any]](Struct):
                 raise ValueError("In-memory Zstandard buffer is missing a 0x8F92EAB1 seek table.")
             return cls._build_from_sources(None, batch_cls, rdr, None, None)
         return cls._build_from_sources(None, batch_cls, None, data, None)
-
-    def to_bytes(self, *, compress: bool = True, level: int = 3, frame_size: int = 65_536) -> bytes:
-        """Materialize and re-encode this store as a single `.bacz` byte buffer.
-
-        Args:
-            compress: Whether to apply
-                [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
-                compression.
-            level: [Zstandard](https://facebook.github.io/zstd/) compression level when
-                `compress=True`.
-            frame_size: Uncompressed bytes per independent Zstandard frame.
-
-        Returns:
-            Serialized `.bacz` archive.
-        """
-        return self.to_batch().to_bytes(compress=compress, level=level, frame_size=frame_size)
-
-    def save(self, path: str | Path, *, compress: bool = True) -> None:
-        """Materialize and write this store's batch to a `.bacz` file at `path`.
-
-        Args:
-            path: Destination file path on disk.
-            compress: Whether to compress the output archive with
-                [Seekable Zstandard](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md).
-        """
-        self.to_batch().save(path, compress=compress)
 
     def _check_open(self) -> None:
         if self._is_closed:
@@ -551,6 +526,24 @@ class BatchStore[B: Batch[Any]](Struct):
         np.cumsum(idx, dtype=np.int64, out=idx)
         return idx
 
+    def _read_span_bytes(self, off: int, nbytes: int) -> Buffer:
+        if nbytes <= 0:
+            return b""
+        if nbytes <= BaczCodec.MAX_CHUNK_U32:
+            if self._zstd_rdr is not None:
+                return NativeZstd.reader_read_at(self._zstd_rdr, off, nbytes)
+            return memoryview(self._raw_buf).cast("B")[off : off + nbytes]
+        offs_l: list[int] = []
+        lens_l: list[int] = []
+        cur, rem = off, nbytes
+        while rem > 0:
+            ch = min(rem, BaczCodec.MAX_CHUNK_U32)
+            offs_l.append(cur)
+            lens_l.append(ch)
+            cur += ch
+            rem -= ch
+        return self._gather_raw_bytes(np.array(offs_l, dtype=np.uint64), np.array(lens_l, dtype=np.uint32))
+
     def _empty_field_val(self, node_cls: type[Any], prefix: str, field_name: str) -> Any:
         if field_name in node_cls._field_dtypes:
             dt = node_cls._field_dtypes[field_name]
@@ -561,27 +554,18 @@ class BatchStore[B: Batch[Any]](Struct):
         return self._empty_node(node_cls._nested_fields[field_name], f"{prefix}{field_name}.")
 
     def _empty_node(self, node_cls: type[Any], prefix: str) -> Batch[Any]:
-        if getattr(node_cls, "_IS_GRAPH_BATCH", False):
-            base = node_cls.empty()
-            if node_cls._shared_fields:
-                return base.replace(**{f: self._shared_vals[f"{prefix}{f}"] for f in node_cls._shared_fields})
-            return base
-        kw: dict[str, Any] = {f: self._shared_vals[f"{prefix}{f}"] for f in node_cls._shared_fields}
-        sh = node_cls._shared_fields_set
-        for f, dt in node_cls._field_dtypes.items():
-            if f in sh:
-                continue
-            if dt.kind == "S":
-                kw[f] = Types.EMPTY_BYTES
-            elif issubclass(node_cls, RaggedBatch) and f in ("offsets", "lengths"):
-                kw[f] = Types.EMPTY_I32
-            else:
-                _, _, inner = self._schema[self._stream_idx[f"{prefix}{f}"]]
-                kw[f] = np.empty((0, *inner), dtype=dt)
-        for f, child_cls in node_cls._nested_fields.items():
-            if f not in sh:
-                kw[f] = self._empty_node(child_cls, f"{prefix}{f}.")
-        return node_cls(**kw)
+        return cast(
+            Batch[Any],
+            BaczCodec.decode_full_rg(
+                node_cls,
+                prefix,
+                self._stream_idx,
+                self._schema,
+                None,
+                self._shared_vals,
+                self._read_span_bytes,
+            ),
+        )
 
     def _nested_rg_has_rows(self, child_cls: type[Any], prefix: str, rg_s2: Types.UInt64Array) -> bool:
         cs = BaczCodec.first_count_stream(child_cls, prefix)
@@ -864,7 +848,24 @@ class BatchStore[B: Batch[Any]](Struct):
         return node_cls(**kwargs)
 
     def _materialize_rg(self, g: int, sel: tuple[int, int] | Types.Int64Array) -> B:
-        rg_s2 = self._stream_table[g] if self.n_row_groups > 0 else np.zeros((len(self._schema), 2), dtype=np.uint64)
+        k = sel[1] if isinstance(sel, tuple) else len(sel)
+        if k == 0 or self.n_row_groups == 0:
+            return cast(B, self._empty_node(self.batch_type, ""))
+        rg_len = int(self._rg_row_starts[g + 1] - self._rg_row_starts[g])
+        rg_s2 = self._stream_table[g]
+        if isinstance(sel, tuple) and sel[0] == 0 and sel[1] == rg_len:
+            return cast(
+                B,
+                BaczCodec.decode_full_rg(
+                    self.batch_type,
+                    "",
+                    self._stream_idx,
+                    self._schema,
+                    rg_s2,
+                    self._shared_vals,
+                    self._read_span_bytes,
+                ),
+            )
         return cast(B, self._materialize_rg_node(self.batch_type, "", rg_s2, sel))
 
     def read_range(self, start: int, count: int) -> B:
@@ -948,8 +949,9 @@ class BatchStore[B: Batch[Any]](Struct):
             raise TypeError(f"{self.batch_type.__name__} does not declare an 'ids' or 'names' byte-key column.")
         if self._key_index is None:
             keys_arr = Types.EMPTY_BYTES if self.n_rows == 0 else self.read_column(self._key_col)
-            idx = BytesIndex.build(keys_arr, strip_whitespace=self._key_strip_ws, skip_empty=self._key_skip_empty)
-            object.__setattr__(self, "_key_index", idx)
+            self._key_index = BytesIndex.build(
+                keys_arr, strip_whitespace=self._key_strip_ws, skip_empty=self._key_skip_empty
+            )
         assert self._key_index is not None
         return self._key_index
 
@@ -1151,9 +1153,9 @@ class BatchStore[B: Batch[Any]](Struct):
                     self._mmap_obj.close()
                 except BufferError:
                     pass
-            object.__setattr__(self, "_raw_buf", None)
-            object.__setattr__(self, "_key_index", None)
-            object.__setattr__(self, "_is_closed", True)
+            self._raw_buf = None
+            self._key_index = None
+            self._is_closed = True
 
     def __enter__(self) -> Self:
         """Enter the context manager and return this store."""

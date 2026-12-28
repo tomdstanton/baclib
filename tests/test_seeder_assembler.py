@@ -87,12 +87,12 @@ def test_assemblies_names_keyed_gfa_walks_subgraphs_and_subclass(tmp_path: Path)
 
     split = comp_asm.subgraphs()
     assert len(split) == 2 and split.names.tolist() == [b"mix", b"mix"]
-    assert split[0].num_nodes == 2 and split[1].num_nodes == 2
+    assert split[0].n_nodes == 2 and split[1].n_nodes == 2
     assert split[1].node_types[0] & int(ContigNode.IS_CYCLE.mask) != 0
 
     renamed = comp_asm.subgraphs([[0, 1], [1, 2]], names=[b"sub_a", b"sub_b"])
     assert renamed.names.tolist() == [b"sub_a", b"sub_b"] and renamed[0].nnz == 2 and renamed[1].nnz == 2
-    assert comp_asm.subgraphs([[1, 2]], remove_self_loops=True)[0].nnz == 0
+    assert comp_asm.subgraphs([[1, 2]], drop_self_loops=True)[0].nnz == 0
     by_cl = comp_asm.subgraphs(Clusters.from_labels([0, 0, 1, 1]), names=[b"c_a", b"c_b"])
     assert by_cl.names.tolist() == [b"c_a", b"c_b"] and by_cl.node_lengths.tolist() == [2, 2]
 
@@ -129,7 +129,7 @@ def test_seeder_assembler_hpc_consensus_and_validation() -> None:
     assert isinstance(aligned.seeder, SyncmerSeeder) and aligned.seeder.canonical is True
 
     rng = np.random.default_rng(123)
-    chunks = Seqs.random(Alphabet.DNA, n_seqs=16, length=240, rng=rng)
+    chunks = Seqs.random(Alphabet.DNA, n_seqs=16, length=240, seed=123)
     hps = (b"AAAAA", b"TTTTTT", b"GGGG", b"CCCCC", b"AAAAAAA")
     truth = b"".join(bytes(chunks[i].seq) + hps[i % len(hps)] for i in range(len(chunks)))
     rc_truth = bytes(Seqs.from_parts([b"t"], [truth]).reverse_complement()[0].seq)
@@ -145,7 +145,7 @@ def test_seeder_assembler_hpc_consensus_and_validation() -> None:
 
 def test_seeder_assembler_circular_plasmid_recovery() -> None:
     rng = np.random.default_rng(77)
-    plasmid_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=5000, rng=77)
+    plasmid_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=5000, seed=77)
     plasmid = bytes(plasmid_batch[0].seq)
     rc_plasmid = bytes(plasmid_batch.reverse_complement()[0].seq)
     doubled, rc_doubled = plasmid + plasmid, rc_plasmid + rc_plasmid
@@ -163,9 +163,9 @@ def test_seeder_assembler_circular_plasmid_recovery() -> None:
 
 
 def test_seeder_assembler_coloring_tips_minimizer_and_polisher() -> None:
-    flank_l, flank_r = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=900, rng=3))
-    mid_1, mid_2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=600, rng=5))
-    err_tail = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=400, rng=8)[0].seq)
+    flank_l, flank_r = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=900, seed=3))
+    mid_1, mid_2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=600, seed=5))
+    err_tail = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=400, seed=8)[0].seq)
 
     a1, a2 = flank_l + mid_1 + flank_r, flank_l + mid_2 + flank_r
     alleles = Seqs.from_parts([b"KL1", b"KL2"], [a1, a2])
@@ -202,7 +202,7 @@ def test_seeder_assembler_coloring_tips_minimizer_and_polisher() -> None:
 
 def test_seeder_assembler_minimizer_indels_and_bubble_popping() -> None:
     rng = np.random.default_rng(404)
-    chunks = Seqs.random(Alphabet.DNA, n_seqs=20, length=240, rng=rng)
+    chunks = Seqs.random(Alphabet.DNA, n_seqs=20, length=240, seed=404)
     hps = (b"AAAAA", b"TTTT", b"GGGGG", b"CCCC")
     plasmid = b"".join(bytes(chunks[i].seq) + hps[i % len(hps)] for i in range(len(chunks)))
     rc_plasmid = bytes(Seqs.from_parts([b"p"], [plasmid]).reverse_complement()[0].seq)
@@ -252,8 +252,7 @@ def test_seeder_assembler_min_base_qual_n_runs_noncanonical_and_bounds() -> None
         with pytest.raises(ValueError):
             SeederAssembler(**bad_kw)
 
-    rng = np.random.default_rng(607)
-    tpl = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=1600, rng=rng)[0].seq)
+    tpl = bytes(Seqs.random(Alphabet.DNA, n_seqs=1, length=1600, seed=607)[0].seq)
     rc_tpl = bytes(Seqs.from_parts([b"t"], [tpl]).reverse_complement()[0].seq)
     q_hi = np.full(len(tpl), 35, dtype=np.uint8)
     err_seq = bytearray(tpl)

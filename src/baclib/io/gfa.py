@@ -46,7 +46,7 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer, Iterator
+from collections.abc import Buffer
 from io import BufferedIOBase, RawIOBase
 from typing import IO, ClassVar
 
@@ -62,14 +62,7 @@ from baclib.seq.models import Seqs
 from baclib.types import Types
 
 
-class _BaseGfaIO:
-    """Shared `BioFormat.GFA` format binding for [GFA](https://gfa-spec.github.io/GFA-spec/) readers and writers."""
-
-    _FORMAT: ClassVar[BioFormat | None] = BioFormat.GFA
-    __slots__ = ()
-
-
-class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
+class GfaReader(BaseReader[Assembly, Assemblies]):
     r"""[Rust](https://www.rust-lang.org/)-accelerated [GFA](https://gfa-spec.github.io/GFA-spec/) v1.0/v1.1 stream iterator and `Assemblies` batch loader.
 
     Parses `H`, `S`, `L`, `P`, and `W` records in Rust into
@@ -96,6 +89,7 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
         ```
     """
 
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.GFA
     __slots__ = ("_uppercase", "_expand_twins")
 
     def __init__(
@@ -192,7 +186,6 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
             p_offs,
             p_lens,
             has_colors,
-            _n_color_classes,
             num_colors,
             cids,
             cs_offsets,
@@ -354,44 +347,34 @@ class GfaReader(_BaseGfaIO, BaseReader[Assembly, Assemblies]):
             cls._parse_single_graph_bytes(blk, uppercase=uppercase, expand_twins=expand_twins) for blk in blocks
         )
 
-    def _iter_records(self) -> Iterator[Assembly]:
-        buf = bytearray()
-        while chunk := self._handle.read(self._chunk_size):
+    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> Assemblies:
+        return self.parse_bytes(raw, uppercase=self._uppercase, expand_twins=self._expand_twins, limit=limit)
+
+    def _pull_chunk_batch(self) -> Assemblies | None:
+        buf = self._chunk_buf
+        while not self._chunk_eof:
+            chunk = self._handle.read(self._chunk_size)
+            if not chunk:
+                self._chunk_eof = True
+                break
             buf.extend(chunk)
-            for blk in self._split_gfa_blocks_from_buffer(buf, eof=False):
-                parsed = self._parse_single_graph_bytes(blk, uppercase=self._uppercase, expand_twins=self._expand_twins)
-                yield parsed[0] if len(parsed) > 0 else Assembly()
+            if blocks := self._split_gfa_blocks_from_buffer(buf, eof=False):
+                parts = [
+                    self._parse_single_graph_bytes(blk, uppercase=self._uppercase, expand_twins=self._expand_twins)
+                    for blk in blocks
+                ]
+                return parts[0] if len(parts) == 1 else Assemblies.concat(parts)
         if buf:
-            for blk in self._split_gfa_blocks_from_buffer(buf, eof=True):
-                parsed = self._parse_single_graph_bytes(blk, uppercase=self._uppercase, expand_twins=self._expand_twins)
-                yield parsed[0] if len(parsed) > 0 else Assembly()
-
-    def load(self, limit: int | None = None) -> Assemblies:
-        r"""Load the [GFA](https://gfa-spec.github.io/GFA-spec/) stream into a contiguous `Assemblies` batch.
-
-        Args:
-            limit: Maximum number of assembly graphs to load (`None` loads all graphs).
-
-        Returns:
-            Contiguous [`Assemblies`][baclib.seq.assembly.Assemblies] batch.
-
-        Raises:
-            ValueError: If any graph block contains unknown segment references or malformed
-                link [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
-                or path records.
-        """
-        if limit is not None and limit <= 0:
-            return Assemblies.empty()
-        if limit is None and not self._stream_started:
-            return self.parse_bytes(
-                self._read_all_bytes(),
-                uppercase=self._uppercase,
-                expand_twins=self._expand_twins,
-            )
-        return super().load(limit=limit)
+            if blocks := self._split_gfa_blocks_from_buffer(buf, eof=True):
+                parts = [
+                    self._parse_single_graph_bytes(blk, uppercase=self._uppercase, expand_twins=self._expand_twins)
+                    for blk in blocks
+                ]
+                return parts[0] if len(parts) == 1 else Assemblies.concat(parts)
+        return None
 
 
-class GfaWriter(_BaseGfaIO, BaseWriter[Assembly, Assemblies]):
+class GfaWriter(BaseWriter[Assembly, Assemblies]):
     r"""[Rust](https://www.rust-lang.org/)-accelerated [GFA](https://gfa-spec.github.io/GFA-spec/) v1.0/v1.1 stream writer and `Assemblies` serializer.
 
     Serializes each [`Assembly`][baclib.seq.assembly.Assembly] in an
@@ -415,6 +398,7 @@ class GfaWriter(_BaseGfaIO, BaseWriter[Assembly, Assemblies]):
         ```
     """
 
+    _FORMAT: ClassVar[BioFormat | None] = BioFormat.GFA
     __slots__ = ("_version", "_deduplicate_twins", "_write_walks")
 
     def __init__(
@@ -448,24 +432,19 @@ class GfaWriter(_BaseGfaIO, BaseWriter[Assembly, Assemblies]):
 
     def _format_scalar_buffer(self, item: Assembly) -> Buffer:
         if item.name:
-            return self._format_scalar(item)
+            out = NativeIO.gfa_format_graph(
+                item, self._version, self._deduplicate_twins, self._write_walks, as_buffer=False
+            )
+            raw = out if isinstance(out, bytes) else bytes(out)
+            return self._inject_header_name(raw, item.name)
         return NativeIO.gfa_format_graph(
             item, self._version, self._deduplicate_twins, self._write_walks, as_buffer=True
         )
 
-    def _format_scalar(self, item: Assembly) -> bytes:
-        out = NativeIO.gfa_format_graph(
-            item, self._version, self._deduplicate_twins, self._write_walks, as_buffer=False
-        )
-        raw = out if isinstance(out, bytes) else bytes(out)
-        return self._inject_header_name(raw, item.name) if item.name else raw
-
     def _format_batch_buffer(self, batch: Assemblies) -> Buffer:
-        if len(batch) == 0:
+        n = len(batch)
+        if n == 0:
             return b""
-        if len(batch) == 1:
+        if n == 1:
             return self._format_scalar_buffer(batch[0])
-        return self._format_batch(batch)
-
-    def _format_batch(self, batch: Assemblies) -> bytes:
-        return b"".join(self._format_scalar(batch[i]) for i in range(len(batch)))
+        return b"".join(self._format_scalar(batch[i]) for i in range(n))

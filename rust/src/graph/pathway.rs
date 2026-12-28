@@ -1,6 +1,6 @@
 //! `ReactionCatalog` DNF evaluation and $O(V + E)$ hypergraph `Pathways` completeness & scope expansion.
 
-use crate::soa::buf::{slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlGraphsView, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 use std::collections::VecDeque;
 
@@ -134,32 +134,27 @@ pub unsafe extern "C" fn bl_pathways_remap_rxns(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_pathways_completeness(
-    node_offsets_ptr: *const u32,
-    n_graphs: usize,
-    edge_indptr_ptr: *const u32,
-    edge_indptr_len: usize,
-    edge_types_ptr: *const u32,
-    edge_types_len: usize,
+    graphs: BlGraphsView,
     active_rxns_ptr: *const u8,
     n_rxns: usize,
     role_mask: u32,
     main_only: u8,
     out_ptr: *mut f32,
 ) {
+    let n_graphs = graphs.n_graphs;
     if n_graphs == 0 || out_ptr.is_null() {
         return;
     }
     let out = unsafe { slice_mut_or_empty(out_ptr, n_graphs) };
     out.fill(0.0);
-    if node_offsets_ptr.is_null() || edge_indptr_ptr.is_null() {
+    if graphs.node_offsets.is_null() || graphs.edge_indptr.is_null() {
         return;
     }
-    let no = unsafe { slice_or_empty(node_offsets_ptr, n_graphs + 1) };
-    let ip = unsafe { slice_or_empty(edge_indptr_ptr, edge_indptr_len) };
-    let et = unsafe { slice_or_empty(edge_types_ptr, edge_types_len) };
+    let no = unsafe { graphs.node_offsets_slice() };
+    let ip = unsafe { graphs.edge_indptr_slice() };
+    let et = unsafe { graphs.edge_types_slice() };
     let active_rxns = unsafe { slice_or_empty(active_rxns_ptr, n_rxns) };
     let mo = main_only != 0;
     let p_out = SendMutPtr(out.as_mut_ptr());
@@ -170,8 +165,11 @@ pub unsafe extern "C" fn bl_pathways_completeness(
         for g in gs..ge {
             let n_s = no[g] as usize;
             let n_e = no[g + 1] as usize;
+            if n_e >= ip.len() {
+                continue;
+            }
             let e_s = ip[n_s] as usize;
-            let e_e = ip[n_e] as usize;
+            let e_e = (ip[n_e] as usize).min(et.len());
             if e_e <= e_s {
                 continue;
             }
@@ -222,13 +220,7 @@ pub unsafe extern "C" fn bl_pathways_completeness(
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_pathways_scope(
-    node_offsets_ptr: *const u32,
-    n_graphs: usize,
-    edge_indptr_ptr: *const u32,
-    n_total_nodes: usize,
-    edge_targets_ptr: *const u32,
-    edge_types_ptr: *const u32,
-    n_total_edges: usize,
+    graphs: BlGraphsView,
     init_reach_ptr: *const u8,
     active_rxns_ptr: *const u8,
     n_rxns: usize,
@@ -237,20 +229,30 @@ pub unsafe extern "C" fn bl_pathways_scope(
     ignore_cofactors: u8,
     out_reach_ptr: *mut u8,
 ) {
-    if n_total_nodes == 0 || out_reach_ptr.is_null() || init_reach_ptr.is_null() {
+    let n_graphs = graphs.n_graphs;
+    if n_graphs == 0
+        || graphs.node_offsets.is_null()
+        || out_reach_ptr.is_null()
+        || init_reach_ptr.is_null()
+    {
         return;
     }
-    let no = unsafe { slice_or_empty(node_offsets_ptr, n_graphs + 1) };
-    let ip = unsafe { slice_or_empty(edge_indptr_ptr, n_total_nodes + 1) };
-    let tg = unsafe { slice_or_empty(edge_targets_ptr, n_total_edges) };
-    let et = unsafe { slice_or_empty(edge_types_ptr, n_total_edges) };
-    let init_reach = unsafe { slice_or_empty(init_reach_ptr, n_total_nodes) };
-    let active_rxns = unsafe { slice_or_empty(active_rxns_ptr, n_rxns) };
-    let out_reach = unsafe { slice_mut_or_empty(out_reach_ptr, n_total_nodes) };
+    let no = unsafe { graphs.node_offsets_slice() };
+    let base_node = no[0] as usize;
+    let active_nodes = (no[n_graphs] as usize).saturating_sub(base_node);
+    if active_nodes == 0 {
+        return;
+    }
+    let init_reach = unsafe { slice_or_empty(init_reach_ptr, active_nodes) };
+    let out_reach = unsafe { slice_mut_or_empty(out_reach_ptr, active_nodes) };
     out_reach.copy_from_slice(init_reach);
-    if n_graphs == 0 {
+    if graphs.edge_indptr.is_null() {
         return;
     }
+    let ip = unsafe { graphs.edge_indptr_slice() };
+    let tg = unsafe { graphs.edge_targets_slice() };
+    let et = unsafe { graphs.edge_types_slice() };
+    let active_rxns = unsafe { slice_or_empty(active_rxns_ptr, n_rxns) };
 
     let enf_cat = enforce_catalysts != 0;
     let ign_cof = ignore_cofactors != 0;
@@ -263,7 +265,7 @@ pub unsafe extern "C" fn bl_pathways_scope(
             let n_s = no[g] as usize;
             let n_e = no[g + 1] as usize;
             let n_v = n_e.saturating_sub(n_s);
-            if n_v == 0 {
+            if n_v == 0 || n_e >= ip.len() {
                 continue;
             }
             let e_s = ip[n_s] as usize;
@@ -271,14 +273,15 @@ pub unsafe extern "C" fn bl_pathways_scope(
             if e_e <= e_s {
                 continue;
             }
-            let reach = unsafe { core::slice::from_raw_parts_mut(p_out.ptr().add(n_s), n_v) };
-            let init_g = &init_reach[n_s..n_e];
+            let loc_s = n_s - base_node;
+            let reach = unsafe { core::slice::from_raw_parts_mut(p_out.ptr().add(loc_s), n_v) };
+            let init_g = &init_reach[loc_s..loc_s + n_v];
 
             triples.clear();
             for u_loc in 0..n_v {
                 let gu = n_s + u_loc;
                 let ks = ip[gu] as usize;
-                let ke = ip[gu + 1] as usize;
+                let ke = (ip[gu + 1] as usize).min(tg.len()).min(et.len());
                 for k in ks..ke {
                     let v_abs = tg[k] as usize;
                     if v_abs < n_s || v_abs >= n_e {

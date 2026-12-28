@@ -705,7 +705,7 @@ class InterProClient(Client):
             [`search_entries`][baclib.client.interpro.InterProClient.search_entries].
         DEFAULT_HMM_SOURCES: Default prioritized HMMER3 member databases consulted when expanding
             InterPro umbrella accessions.
-        RETRY_STATUSES: HTTP status codes retried automatically.
+        DEFAULT_RETRY_STATUSES: HTTP status codes retried automatically.
 
     Examples:
         <!-- live-network -->
@@ -719,36 +719,22 @@ class InterProClient(Client):
     """
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://www.ebi.ac.uk/interpro/api"
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-interpro-client/0.1"
+    DEFAULT_TIMEOUT: ClassVar[float] = 60.0
+    DEFAULT_MAX_CONCURRENCY: ClassVar[int] = 4
+    DEFAULT_POLITE_DELAY: ClassVar[float] = 0.1
+    DEFAULT_MAX_RETRIES: ClassVar[int] = 4
+    DEFAULT_RETRY_BACKOFF: ClassVar[float] = 1.5
+    DEFAULT_RETRY_STATUSES: ClassVar[frozenset[int]] = frozenset((408, 429, 502, 503, 504))
     DEFAULT_PAGE_SIZE: ClassVar[int] = 200
     DEFAULT_HMM_SOURCES: ClassVar[tuple[InterProDb, ...]] = (
         InterProDb.NCBIFAM,
         InterProDb.PFAM,
         InterProDb.PANTHER,
     )
-    RETRY_STATUSES: ClassVar[tuple[int, ...]] = (408, 429, 502, 503, 504)
 
-    def __init__(
-        self,
-        *,
-        base_url: str | bytes = DEFAULT_BASE_URL,
-        timeout: float = 60.0,
-        max_concurrency: int = 4,
-        polite_delay: float = 0.1,
-        max_retries: int = 4,
-        retry_backoff: float = 1.5,
-        recorder: Any | None = None,
-    ) -> None:
-        super().__init__(
-            base_url=base_url,
-            user_agent="baclib-interpro-client/0.1",
-            timeout=timeout,
-            max_concurrency=max_concurrency,
-            polite_delay=polite_delay,
-            max_retries=max_retries,
-            retry_backoff=retry_backoff,
-            retry_statuses=self.RETRY_STATUSES,
-            recorder=recorder,
-        )
+    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+        super().__init__(base_url=base_url, **kwargs)
 
     @classmethod
     def _normalize_hmm_sources(
@@ -873,21 +859,17 @@ class InterProClient(Client):
         if not targets:
             return InterProEntries.empty()
 
-        payloads = self.map_concurrent(
+        valid = self._fetch_optional_items(
+            targets,
             lambda pair: self._get_interpro_json(
                 f"entry/{pair[0].to_api_str()}/{urllib.parse.quote(pair[1], safe=':')}",
                 allow_404=True,
             ),
-            targets,
+            label="InterPro entry",
+            allow_missing=allow_missing,
+            format_key=lambda pair: f"{pair[0].to_api_str()}:{pair[1]}",
         )
-
-        missing = [
-            f"{db.to_api_str()}:{acc}" for (db, acc), data in zip(targets, payloads, strict=True) if data is None
-        ]
-        self._check_missing(missing, label="InterPro entry", allow_missing=allow_missing)
-
-        valid_dicts = [d for d in payloads if d is not None]
-        return InterProEntries.from_raw_dicts(valid_dicts) if valid_dicts else InterProEntries.empty()
+        return InterProEntries.from_raw_dicts(d for _, d in valid) if valid else InterProEntries.empty()
 
     def count_entries(
         self,
@@ -1190,17 +1172,16 @@ class InterProClient(Client):
         if not targets:
             return HmmProfiles.empty()
 
-        raw_blobs = self.map_concurrent(
-            lambda pair: self._fetch_single_hmm_bytes(pair[0], pair[1]),
+        valid = self._fetch_optional_items(
             targets,
+            lambda pair: self._fetch_single_hmm_bytes(pair[0], pair[1]) or None,
+            label="InterPro HMM",
+            allow_missing=allow_missing,
+            format_key=lambda pair: f"{pair[0].to_api_str()}:{pair[1]}",
         )
-
-        missing = [f"{db.to_api_str()}:{acc}" for (db, acc), blob in zip(targets, raw_blobs, strict=True) if not blob]
-        self._check_missing(missing, label="InterPro HMM", allow_missing=allow_missing)
-
-        valid_pairs = [(acc.encode("ascii"), blob) for (_, acc), blob in zip(targets, raw_blobs, strict=True) if blob]
-        if not valid_pairs:
+        if not valid:
             return HmmProfiles.empty()
+        valid_pairs = [(acc.encode("ascii"), blob) for (_, acc), blob in valid]
 
         # Fast single-FFI parse across the concatenated HMMER3 stream when each blob contains one model
         joined = b"\n".join(blob.rstrip(b"\r\n") + b"\n" for _, blob in valid_pairs)

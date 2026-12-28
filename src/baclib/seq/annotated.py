@@ -247,6 +247,21 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
             pids,
         )
 
+    @staticmethod
+    def filter_feature_mask(
+        feats: Features,
+        key: FeatureKey | int | None,
+        include_pseudo: bool,
+    ) -> tuple[Types.BoolArray, Types.BoolArray]:
+        r"""Compute boolean `(keep_mask, is_pseudo_all)` filtering `feats` by `key` and pseudogene policy."""
+        pseudo_all = Genomes.is_pseudo_mask(feats)
+        mask = np.ones(len(feats), dtype=np.bool_)
+        if key is not None:
+            mask &= feats.keys == np.uint8(int(FeatureKey(int(key))))
+        if not include_pseudo:
+            mask &= ~pseudo_all
+        return mask, pseudo_all
+
     def select_features(
         self, key: FeatureKey | int | None, include_pseudo: bool
     ) -> tuple[Features, Types.UInt32Array, Types.BoolArray, Types.Int64Array]:
@@ -255,12 +270,7 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         active_feats, rec_idx = self._active_features()
         if len(active_feats) == 0:
             return Features.empty(), Types.EMPTY_U32, Types.EMPTY_BOOL, np.zeros(n_recs + 1, dtype=np.int64)
-        pseudo_all = Genomes.is_pseudo_mask(active_feats)
-        mask = np.ones(len(active_feats), dtype=np.bool_)
-        if key is not None:
-            mask &= active_feats.keys == np.uint8(int(FeatureKey(int(key))))
-        if not include_pseudo:
-            mask &= ~pseudo_all
+        mask, pseudo_all = self.filter_feature_mask(active_feats, key, include_pseudo)
         if not np.all(mask):
             active_feats = active_feats[mask]
             rec_idx = rec_idx[mask]
@@ -307,102 +317,14 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
         out[~has_q] = fb
         return out
 
-    @staticmethod
-    def _translate_readthrough_seqs(nt_seqs: Seqs, code: GeneticCode) -> Seqs:
-        full_aa = nt_seqs.translate(code=code, to_stop=False)
-        if len(full_aa) == 0 or len(full_aa.seqs) == 0:
-            return full_aa
-        stop_b = np.uint8(GeneticCode.STOP_BYTE)
-        buf = full_aa.seqs.copy()
-        offs = full_aa.offsets
-        lens = full_aa.lengths
-        non_empty = lens > 0
-        last_pos = offs[non_empty] + lens[non_empty] - 1
-        term_stops = last_pos[buf[last_pos] == stop_b]
-        buf[buf == stop_b] = np.uint8(ord("X"))
-        if len(term_stops) == 0:
-            return Seqs(ids=full_aa.ids, seqs=buf, offsets=offs, lengths=lens)
-        keep = np.ones(len(buf), dtype=np.bool_)
-        keep[term_stops] = False
-        new_buf, new_offs, new_lens = Native.ragged_compress(buf, offs, lens, keep, compact_mask=False)
-        return Seqs(ids=full_aa.ids, seqs=new_buf, offsets=new_offs, lengths=new_lens)
-
-    def _infer_partial_5p(
-        self,
-        feats: Features,
-        fb_arr: Types.Int32Array,
-        rec_fb: Types.Int32Array,
-        starts_fb: Types.Int32Array,
-        ends_fb: Types.Int32Array,
-        strands_fb: Types.Int8Array,
-        nt_seqs: Seqs,
-        part_fb: Types.BoolArray,
-        start_mask_64: Types.UInt8Array,
-        stop_mask_64: Types.UInt8Array,
-    ) -> Types.BoolArray:
-        if not bool(np.any(part_fb)):
-            return part_fb
-        part_5p = part_fb.copy()
-        p_idx = np.flatnonzero(part_fb)
-        quals = feats.qualifiers
-        resolved = np.zeros(len(p_idx), dtype=np.bool_)
-        if len(quals) > 0:
-            pq = feats.first_qualifier_indices((b"partial",))[fb_arr[p_idx]]
-            has_2 = (pq >= 0) & (quals.lengths[np.maximum(pq, 0)] == 2)
-            if bool(np.any(has_2)):
-                pos2 = np.flatnonzero(has_2)
-                q2 = pq[pos2]
-                off2 = quals.offsets[q2]
-                c0 = quals.values[off2]
-                c1 = quals.values[off2 + 1]
-                is_01 = (c0 == ord("0")) & (c1 == ord("1"))
-                is_1x = (c0 == ord("1")) & ((c1 == ord("0")) | (c1 == ord("1")))
-                if bool(np.any(is_01)):
-                    part_5p[p_idx[pos2[is_01]]] = False
-                    resolved[pos2[is_01]] = True
-                if bool(np.any(is_1x)):
-                    resolved[pos2[is_1x]] = True
-        rem = np.flatnonzero(~resolved)
-        if len(rem) == 0:
-            return part_5p
-        rem_idx = p_idx[rem]
-        lens = nt_seqs.lengths[rem_idx]
-        offs = nt_seqs.offsets[rem_idx]
-        lut = Alphabet.DNA.kmer_lut
-        has_stop = np.zeros(len(rem_idx), dtype=np.bool_)
-        full3 = (lens >= 3) & ((lens % 3) == 0)
-        if bool(np.any(full3)):
-            f_pos = np.flatnonzero(full3)
-            last_off = offs[f_pos] + lens[f_pos] - 3
-            b0 = lut[nt_seqs.seqs[last_off]].astype(np.int32)
-            b1 = lut[nt_seqs.seqs[last_off + 1]].astype(np.int32)
-            b2 = lut[nt_seqs.seqs[last_off + 2]].astype(np.int32)
-            ok3 = (b0 < 4) & (b1 < 4) & (b2 < 4)
-            if bool(np.any(ok3)):
-                has_stop[f_pos[ok3]] = stop_mask_64[(b0[ok3] << 4) | (b1[ok3] << 2) | b2[ok3]] != 0
-        has_start = np.zeros(len(rem_idx), dtype=np.bool_)
-        has3 = lens >= 3
-        if bool(np.any(has3)):
-            s_pos = np.flatnonzero(has3)
-            first_off = offs[s_pos]
-            sb0 = lut[nt_seqs.seqs[first_off]].astype(np.int32)
-            sb1 = lut[nt_seqs.seqs[first_off + 1]].astype(np.int32)
-            sb2 = lut[nt_seqs.seqs[first_off + 2]].astype(np.int32)
-            ok_s = (sb0 < 4) & (sb1 < 4) & (sb2 < 4)
-            if bool(np.any(ok_s)):
-                has_start[s_pos[ok_s]] = start_mask_64[(sb0[ok_s] << 4) | (sb1[ok_s] << 2) | sb2[ok_s]] != 0
-        fwd_3p = (strands_fb[rem_idx] >= 0) & (starts_fb[rem_idx] > 0)
-        rev_3p = (strands_fb[rem_idx] < 0) & (ends_fb[rem_idx] < self.seqs.lengths[rec_fb[rem_idx]]) & has_start
-        part_5p[rem_idx[(~has_stop) & (fwd_3p | rev_3p)]] = False
-        return part_5p
-
     def translate(
         self,
+        code: GeneticCode | None = None,
         *,
+        to_stop: bool = True,
+        init_met: bool = True,
         include_pseudo: bool = True,
         conceptual_pseudo: bool = True,
-        code: GeneticCode | None = None,
-        init_met: bool = True,
     ) -> Seqs:
         r"""Extract or translate CDS protein sequences across all annotated records.
 
@@ -422,15 +344,16 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
            `conceptual_pseudo=True`, or emit zero-length placeholders when `False`.
 
         Args:
+            code: Explicit [`GeneticCode`][baclib.seq.alphabet.GeneticCode] overriding
+                per-feature /transl_table qualifiers (`None` dispatches per feature with
+                bacterial table 11 default).
+            to_stop: If `True`, terminate translation of clean CDSs before the first stop codon (*).
+            init_met: If `True`, rewrite N-terminal residues of 5'-complete alternative initiator
+                codons with `codon_start == 1` to M.
             include_pseudo: Whether to include CDS features flagged as pseudogenes.
             conceptual_pseudo: If `True`, conceptually translate pseudogenes lacking a
                 /translation qualifier with internal stops masked as X; if `False`, emit empty
                 sequences for those records.
-            code: Explicit [`GeneticCode`][baclib.seq.alphabet.GeneticCode] overriding
-                per-feature /transl_table qualifiers (`None` dispatches per feature with
-                bacterial table 11 default).
-            init_met: If `True`, rewrite N-terminal residues of 5'-complete alternative initiator
-                codons with `codon_start == 1` to M.
 
         Returns:
             A [`Seqs`][baclib.seq.models.Seqs] batch of protein sequences named via
@@ -509,50 +432,31 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
             )
             rep_mask = pseudo_mask[fb_arr] | fs_mask[fb_arr]
             part_fb = part_mask[fb_arr]
-
-            if code is not None:
-                tbl_ids = np.full(len(fb_arr), code.table_id, dtype=np.int32)
-            else:
-                tbl_ids = np.full(len(fb_arr), 11, dtype=np.int32)
-                tt_q = feats.first_qualifier_indices((b"transl_table",))[fb_arr]
-                tt_locs = np.flatnonzero(tt_q >= 0)
-                if len(tt_locs) > 0:
-                    parsed_tt = quals.parse_uint(tt_q[tt_locs])
-                    ok_tt = (parsed_tt == 1) | (parsed_tt == 4) | (parsed_tt == 11)
-                    tbl_ids[tt_locs[ok_tt]] = parsed_tt[ok_tt]
-
-            for tbl in np.unique(tbl_ids):
-                t_code = code if code is not None else GeneticCode.from_table(int(tbl))
-                t_mask = tbl_ids == tbl
-                skip_patch = (
-                    self._infer_partial_5p(
-                        feats,
-                        fb_arr,
-                        rec_fb,
+            contig_lens_fb = self.seqs.lengths[rec_fb]
+            tbl_ids = None if code is not None else GeneticCode.parse_transl_tables(feats, default_table=11)[fb_arr]
+            fb_aa = GeneticCode.translate_by_tables(
+                nt_seqs,
+                tbl_ids,
+                code=code,
+                fallback=GeneticCode.BACTERIAL,
+                to_stop=to_stop,
+                init_met=init_met,
+                partial_5p=lambda tc: (
+                    tc.infer_partial_5p(
+                        nt_seqs,
+                        part_fb,
                         starts_fb,
                         ends_fb,
                         strands_fb,
-                        nt_seqs,
-                        part_fb,
-                        t_code.start_mask_64,
-                        t_code.stop_mask_64,
+                        contig_lengths=contig_lens_fb,
+                        feats=feats,
+                        feat_indices=fb_arr,
                     )
                     | (shifts_fb > 0)
-                    if init_met
-                    else None
-                )
-                if len(rep_idx := np.flatnonzero(t_mask & rep_mask).astype(np.int32)) > 0:
-                    sub_nt = nt_seqs[rep_idx]
-                    sub_aa = self._translate_readthrough_seqs(sub_nt, t_code)
-                    if skip_patch is not None:
-                        sub_aa = t_code.patch_initiator_met(sub_nt, sub_aa, skip_patch[rep_idx])
-                    blocks.append((fb_arr[rep_idx], sub_aa))
-                if len(clean_idx := np.flatnonzero(t_mask & ~rep_mask).astype(np.int32)) > 0:
-                    sub_nt = nt_seqs[clean_idx]
-                    sub_aa = sub_nt.translate(code=t_code, to_stop=True)
-                    if skip_patch is not None:
-                        sub_aa = t_code.patch_initiator_met(sub_nt, sub_aa, skip_patch[clean_idx])
-                    blocks.append((fb_arr[clean_idx], sub_aa))
+                ),
+                readthrough_mask=rep_mask,
+            )
+            blocks.append((fb_arr, fb_aa))
 
         if len(blocks) == 1 and len(blocks[0][0]) == m and np.array_equal(blocks[0][0], np.arange(m, dtype=np.int32)):
             b_seq = blocks[0][1]
@@ -619,7 +523,7 @@ class AnnotatedSeqs(RaggedBatch[AnnotatedSeq]):
                 ]
             )
             g = AnnotatedSeqs.from_parts(seqs, [feats]).to_genomes(key=None)
-            assert g[0].num_nodes == 2
+            assert g[0].n_nodes == 2
             assert g.sense_edges().edge_gaps.tolist() == [15]
             ```
         """

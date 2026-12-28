@@ -1,4 +1,4 @@
-r"""`PhyloTrees` LCA, rerooting, CSR `DistanceMatrices`, `UPGMA`/`NeighborJoining`, `RobinsonFoulds`, resampling, and Mashtree support tests."""
+r"""`PhyloTrees` MRCA, rerooting, CSR `DistanceMatrices`, `UPGMA`/`NeighborJoining`, `RobinsonFoulds`, resampling, and Mashtree support tests."""
 
 from pathlib import Path
 from typing import Any, cast
@@ -34,8 +34,8 @@ def _mutate_mask(arr: np.ndarray, mask: np.ndarray, rng: np.random.Generator) ->
 
 
 def _make_quartet_cohort() -> Reads:
-    a1 = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, rng=101)[0].seq
-    b1 = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, rng=202)[0].seq
+    a1 = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, seed=101)[0].seq
+    b1 = Seqs.random(Alphabet.DNA, n_seqs=1, length=6000, seed=202)[0].seq
     rng = np.random.default_rng(7)
     a2 = _mutate_mask(a1, rng.random(len(a1)) < 0.015, rng)
     b2 = _mutate_mask(b1, rng.random(len(b1)) < 0.015, rng)
@@ -64,7 +64,7 @@ def _rf_pair(rf: RobinsonFoulds, a: PhyloTrees, b: PhyloTrees) -> float:
 
 
 class TestPhyloModelsAndInference:
-    def test_phylo_node_edge_lca_subtree_and_collapse(self) -> None:
+    def test_phylo_node_edge_mrca_subtree_and_collapse(self) -> None:
         node = PhyloNode(taxon_id=42, rank=TaxonomicRank.SPECIES, support=98, is_leaf=True)
         assert node.taxon_id == 42 and node.rank == TaxonomicRank.SPECIES and node.support == 98 and node.is_leaf
 
@@ -86,7 +86,7 @@ class TestPhyloModelsAndInference:
             ranks=ranks,
             branch_lengths=[0.0, 0.2, 0.3, 0.1, 0.1, 0.2],
         )
-        assert trees.lca(3, 4) == 1 and trees.lca(3, 5) == 0 and trees.mrca([3, 4, 5]) == 0
+        assert trees.mrca([3, 4]) == 1 and trees.mrca([3, 5]) == 0 and trees.mrca([3, 4, 5]) == 0
         np.testing.assert_array_equal(trees.lineage(3), np.array([0, 1, 3], dtype=np.int32))
         assert trees.induce([3, 4, 5]).total_nodes == 5
         assert trees.collapse_to_rank(TaxonomicRank.GENUS).total_nodes == 3
@@ -94,18 +94,20 @@ class TestPhyloModelsAndInference:
     def test_kodama_upgma_neighbor_joining_batched_and_robinson_foulds(self) -> None:
         dm_u = DistanceMatrices.from_dense(_U_DIST, taxon_ids=[1, 2, 3, 4])
         t_upgma = UPGMA()(dm_u)
-        lf = np.flatnonzero(t_upgma.is_leaf)
-        order = np.argsort(t_upgma.taxon_ids[lf])
-        np.testing.assert_allclose(t_upgma.patristic_distances(nodes=lf)[np.ix_(order, order)], _U_DIST, atol=2e-2)
+        pat_u = t_upgma.patristic_distances(tips_only=True)
+        order = np.argsort(pat_u[0].taxon_ids)
+        assert isinstance(pat_u, DistanceMatrices) and len(pat_u) == 1 and pat_u[0].n_nodes == 4
+        np.testing.assert_allclose(pat_u.to_dense(0)[np.ix_(order, order)], _U_DIST, atol=2e-2)
+        assert t_upgma.patristic_distances(tips_only=False)[0].n_nodes == t_upgma.total_nodes
 
         # Additive non-ultrametric 4-taxon quartet: (1:0.1, 2:0.4) --0.3-- (3:0.2, 4:0.5)
         a_dist = np.array(
             [[0.0, 0.5, 0.6, 0.9], [0.5, 0.0, 0.9, 1.2], [0.6, 0.9, 0.0, 0.7], [0.9, 1.2, 0.7, 0.0]], dtype=np.float64
         )
         t_nj = NeighborJoining(root_midpoint=True)(DistanceMatrices.from_dense(a_dist, taxon_ids=[1, 2, 3, 4]))
-        lf_nj = np.flatnonzero(t_nj.is_leaf)
-        ord_nj = np.argsort(t_nj.taxon_ids[lf_nj])
-        np.testing.assert_allclose(t_nj.patristic_distances(nodes=lf_nj)[np.ix_(ord_nj, ord_nj)], a_dist, atol=2e-2)
+        pat_nj = t_nj.patristic_distances(tips_only=True)
+        ord_nj = np.argsort(pat_nj[0].taxon_ids)
+        np.testing.assert_allclose(pat_nj.to_dense(0)[np.ix_(ord_nj, ord_nj)], a_dist, atol=2e-2)
 
         dm_both = DistanceMatrices.from_dense([_U_DIST, a_dist], taxon_ids=[[1, 2, 3, 4], [1, 2, 3, 4]])
         assert len(dm_both) == 2 and len(UPGMA()(dm_both)) == 2 and UPGMA()(dm_both)[0:1] == t_upgma
@@ -113,13 +115,26 @@ class TestPhyloModelsAndInference:
         assert (
             len(trees_nj) == 2 and trees_nj[1:2] == t_nj and NeighborJoining(root_midpoint=True)(dm_both[1:2]) == t_nj
         )
+        pat_batch = trees_nj.patristic_distances(tips_only=True)
+        assert len(pat_batch) == 2 and pat_batch[0].n_nodes == 4 and pat_batch[1].n_nodes == 4
+        o0, o1 = np.argsort(pat_batch[0].taxon_ids), np.argsort(pat_batch[1].taxon_ids)
+        np.testing.assert_allclose(pat_batch.to_dense(0)[np.ix_(o0, o0)], _U_DIST, atol=2e-2)
+        np.testing.assert_allclose(pat_batch.to_dense(1)[np.ix_(o1, o1)], a_dist, atol=2e-2)
         assert UPGMA()(DistanceMatrices.empty()) == PhyloTrees.empty()
 
         rf = RobinsonFoulds(unrooted=True, normalize=False)
         assert _rf_pair(rf, t_upgma, t_nj) == 0.0
+        lf_nj = np.flatnonzero(t_nj.is_leaf)
         rerooted = t_nj.root_at_outgroup(int(lf_nj[0]))
         assert _rf_pair(rf, t_nj, rerooted) == 0.0
         assert _rf_pair(rf, t_nj, rerooted.root_at_midpoint()) == 0.0
+
+        batch_mid = trees_nj.root_at_midpoint()
+        batch_og = trees_nj.root_at_outgroup(
+            [int(np.flatnonzero(trees_nj[0:1].is_leaf)[0]), int(np.flatnonzero(trees_nj[1:2].is_leaf)[0])]
+        )
+        assert len(batch_mid) == 2 and len(batch_og) == 2
+        assert _rf_pair(rf, trees_nj[0:1], batch_mid[0:1]) == 0.0 and _rf_pair(rf, trees_nj[1:2], batch_og[1:2]) == 0.0
 
         t_swapped = UPGMA()(DistanceMatrices.from_dense(_U_DIST, taxon_ids=[1, 3, 2, 4]))
         assert _rf_pair(rf, t_upgma, t_swapped) > 0.0
@@ -156,7 +171,7 @@ class TestPhyloModelsAndInference:
         dm_u = DistanceMatrices.from_dense(_U_DIST, taxon_ids=[10, 20, 30, 40], ranks=[int(TaxonomicRank.SPECIES)] * 4)
         dm_a = DistanceMatrices.from_dense(a3_dist, taxon_ids=[1, 2, 3])
         dm_cat = DistanceMatrices.concat([dm_u, dm_a])
-        assert len(dm_cat) == 2
+        assert len(dm_cat) == 2 and dm_cat[0].n_nodes == 4 and dm_cat[1].n_nodes == 3
         np.testing.assert_allclose(dm_cat.to_dense(0), _U_DIST)
         np.testing.assert_allclose(dm_cat.to_dense(1), a3_dist)
         np.testing.assert_array_equal(dm_cat[0].taxon_ids, np.array([10, 20, 30, 40], dtype=np.uint32))
@@ -200,7 +215,7 @@ class TestResamplingAndMashtreeSupport:
         bt_rec = Bootstrap(axis="records", fraction=1.0, seed=5)(iv)
         assert len(bt_rec) == 10 and bt_rec == Bootstrap(axis="records", fraction=1.0, seed=5)(iv)
 
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=3, length=1500, rng=11)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=3, length=1500, seed=11)
         sk = MinHashSketcher(k=15, num_hashes=100)(seqs)
         csk = ColoredSketches.from_sketches(sk, names=seqs.ids)
 
@@ -246,12 +261,15 @@ class TestResamplingAndMashtreeSupport:
 
     def test_mashtree_jackknife_bootstrap_support_and_partial_taxa(self, tmp_path: Path) -> None:
         cohort = _make_quartet_cohort()
-        jk_pipe = MinHashSketcher(
-            k=15, num_hashes=400, min_count="auto", min_base_qual=20, group_by="run"
-        ) | PhyloSupport(
+        support_stage = PhyloSupport(
             estimator=SketchDistancer(k=15) | NeighborJoining(),
             resampler=Jackknife(axis="elements", fraction=0.5, n_replicates=20, seed=7),
         )
+        assert support_stage.input_type is SketchDistancer.input_type and support_stage.output_type is PhyloTrees
+        jk_pipe = (
+            MinHashSketcher(k=15, num_hashes=400, min_count="auto", min_base_qual=20, group_by="run") | support_stage
+        )
+        assert jk_pipe.input_type is Seqs and jk_pipe.output_type is PhyloTrees
         jk_tree = jk_pipe(cohort)
         annotated_vals = jk_tree.supports[jk_tree.supports < PhyloNode.UNANNOTATED_SUPPORT]
         assert len(jk_tree) == 1 and len(annotated_vals) >= 1 and int(annotated_vals.max()) == 100

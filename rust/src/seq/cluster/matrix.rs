@@ -1,12 +1,170 @@
 //! Parallel `float64` COO pair builders for `SeqClusterer.build_matrix`
 //! (symmetric self-search and rectangular `queries` x `targets` cross-search).
 
-use super::{
-    ALN_NORMALIZED_SCORE, SEED_CONTAINMENT, SEED_JACCARD, SEED_UNGAPPED_SCORE, eval_alignment_edge,
-    length_coverage_passes,
-};
+use super::{ALN_NORMALIZED_SCORE, eval_alignment_edge, eval_seed_edge, length_coverage_passes};
 use crate::soa::buf::{BlBuf, BlPairsResult, slice_or_empty};
 use crate::soa::pool::parallel_map_chunks;
+
+/// C-ABI alignment pair batch and filter thresholds shared by `bl_cluster_filter_alignments`
+/// and `bl_cluster_alignment_matrix_pairs`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BlClusterAlnView {
+    pub n_pairs: usize,
+    pub u_ptr: *const u32,
+    pub v_ptr: *const u32,
+    pub scores_ptr: *const i32,
+    pub matches_ptr: *const i32,
+    pub mismatches_ptr: *const i32,
+    pub gaps_ptr: *const i32,
+    pub q_starts_ptr: *const i32,
+    pub q_ends_ptr: *const i32,
+    pub t_starts_ptr: *const i32,
+    pub t_ends_ptr: *const i32,
+    pub n_q: usize,
+    pub q_lengths_ptr: *const i32,
+    pub q_self_scores_ptr: *const i32,
+    pub n_t: usize,
+    pub t_lengths_ptr: *const i32,
+    pub t_self_scores_ptr: *const i32,
+    pub lambda_: f64,
+    pub ln_k: f64,
+    pub min_identity: f64,
+    pub min_coverage: f64,
+    pub min_bitscore: f64,
+    pub metric_id: i32,
+    pub cov_mode: i32,
+    pub min_score: i32,
+}
+
+pub(super) struct ClusterAlnRef<'a> {
+    pub n_pairs: usize,
+    u_idx: &'a [u32],
+    v_idx: &'a [u32],
+    scores: &'a [i32],
+    matches: &'a [i32],
+    mismatches: &'a [i32],
+    gaps: &'a [i32],
+    q_starts: &'a [i32],
+    q_ends: &'a [i32],
+    t_starts: &'a [i32],
+    t_ends: &'a [i32],
+    q_lens: &'a [i32],
+    q_self: &'a [i32],
+    t_lens: &'a [i32],
+    t_self: &'a [i32],
+    lambda_: f64,
+    ln_k: f64,
+    min_identity: f64,
+    min_coverage: f64,
+    min_bitscore: f64,
+    metric_id: i32,
+    cov_mode: i32,
+    min_score: i32,
+}
+
+impl<'a> ClusterAlnRef<'a> {
+    pub(super) unsafe fn from_raw(v: &BlClusterAlnView) -> Option<Self> {
+        if v.n_pairs == 0
+            || v.n_q == 0
+            || v.n_t == 0
+            || v.u_ptr.is_null()
+            || v.v_ptr.is_null()
+            || v.scores_ptr.is_null()
+            || v.matches_ptr.is_null()
+            || v.mismatches_ptr.is_null()
+            || v.gaps_ptr.is_null()
+            || v.q_starts_ptr.is_null()
+            || v.q_ends_ptr.is_null()
+            || v.t_starts_ptr.is_null()
+            || v.t_ends_ptr.is_null()
+            || v.q_lengths_ptr.is_null()
+            || v.t_lengths_ptr.is_null()
+        {
+            return None;
+        }
+        let need_self = v.metric_id == ALN_NORMALIZED_SCORE;
+        Some(Self {
+            n_pairs: v.n_pairs,
+            u_idx: unsafe { slice_or_empty(v.u_ptr, v.n_pairs) },
+            v_idx: unsafe { slice_or_empty(v.v_ptr, v.n_pairs) },
+            scores: unsafe { slice_or_empty(v.scores_ptr, v.n_pairs) },
+            matches: unsafe { slice_or_empty(v.matches_ptr, v.n_pairs) },
+            mismatches: unsafe { slice_or_empty(v.mismatches_ptr, v.n_pairs) },
+            gaps: unsafe { slice_or_empty(v.gaps_ptr, v.n_pairs) },
+            q_starts: unsafe { slice_or_empty(v.q_starts_ptr, v.n_pairs) },
+            q_ends: unsafe { slice_or_empty(v.q_ends_ptr, v.n_pairs) },
+            t_starts: unsafe { slice_or_empty(v.t_starts_ptr, v.n_pairs) },
+            t_ends: unsafe { slice_or_empty(v.t_ends_ptr, v.n_pairs) },
+            q_lens: unsafe { slice_or_empty(v.q_lengths_ptr, v.n_q) },
+            q_self: unsafe {
+                slice_or_empty(v.q_self_scores_ptr, if need_self { v.n_q } else { 0 })
+            },
+            t_lens: unsafe { slice_or_empty(v.t_lengths_ptr, v.n_t) },
+            t_self: unsafe {
+                slice_or_empty(v.t_self_scores_ptr, if need_self { v.n_t } else { 0 })
+            },
+            lambda_: v.lambda_,
+            ln_k: v.ln_k,
+            min_identity: v.min_identity,
+            min_coverage: v.min_coverage,
+            min_bitscore: v.min_bitscore,
+            metric_id: v.metric_id,
+            cov_mode: v.cov_mode,
+            min_score: v.min_score,
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn eval_pair(&self, i: usize, skip_diag: bool) -> Option<(usize, usize, f64)> {
+        let u = self.u_idx[i] as usize;
+        let v = self.v_idx[i] as usize;
+        if u >= self.q_lens.len() || v >= self.t_lens.len() || (skip_diag && u == v) {
+            return None;
+        }
+        let su = self.q_self.get(u).copied().unwrap_or(0);
+        let sv = self.t_self.get(v).copied().unwrap_or(0);
+        let w = eval_alignment_edge(
+            self.scores[i],
+            self.matches[i],
+            self.mismatches[i],
+            self.gaps[i],
+            self.q_ends[i] - self.q_starts[i],
+            self.t_ends[i] - self.t_starts[i],
+            self.q_lens[u],
+            self.t_lens[v],
+            su,
+            sv,
+            self.lambda_,
+            self.ln_k,
+            self.metric_id,
+            self.min_identity,
+            self.min_coverage,
+            self.cov_mode,
+            self.min_score,
+            self.min_bitscore,
+        )?;
+        Some((u, v, w))
+    }
+}
+
+fn merge_u32_pairs(vecs: Vec<(Vec<u32>, Vec<u32>)>, out: *mut BlPairsResult) {
+    let total: usize = vecs.iter().map(|(a, _)| a.len()).sum();
+    let mut out_u = Vec::with_capacity(total);
+    let mut out_v = Vec::with_capacity(total);
+    for (a, b) in vecs {
+        out_u.extend_from_slice(&a);
+        out_v.extend_from_slice(&b);
+    }
+    unsafe {
+        *out = BlPairsResult {
+            n_pairs: total,
+            first: BlBuf::from_vec(out_u),
+            second: BlBuf::from_vec(out_v),
+            values: BlBuf::empty::<f64>(),
+        };
+    }
+}
 
 fn merge_f64_pairs(chunks: Vec<Vec<(i32, i32, f64)>>, out: *mut BlPairsResult) {
     let total: usize = chunks.iter().map(Vec::len).sum();
@@ -28,6 +186,38 @@ fn merge_f64_pairs(chunks: Vec<Vec<(i32, i32, f64)>>, out: *mut BlPairsResult) {
             values: BlBuf::from_vec(vals),
         };
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_cluster_upper_triangle_pairs(
+    n_seqs: usize,
+    seq_lengths_ptr: *const i32,
+    min_coverage: f64,
+    cov_mode: i32,
+    out: *mut BlPairsResult,
+) {
+    if out.is_null() {
+        return;
+    }
+    if n_seqs <= 1 || seq_lengths_ptr.is_null() {
+        unsafe { *out = BlPairsResult::empty::<u32, f64>() };
+        return;
+    }
+    let seq_lens = unsafe { slice_or_empty(seq_lengths_ptr, n_seqs) };
+    let vecs = parallel_map_chunks(n_seqs, 8, |us, ue| {
+        let mut lu_vec: Vec<u32> = Vec::new();
+        let mut lv_vec: Vec<u32> = Vec::new();
+        for (u, &lu) in seq_lens.iter().enumerate().take(ue).skip(us) {
+            for (v, &lv) in seq_lens.iter().enumerate().skip(u + 1) {
+                if length_coverage_passes(lu, lv, min_coverage, cov_mode) {
+                    lu_vec.push(u as u32);
+                    lv_vec.push(v as u32);
+                }
+            }
+        }
+        (lu_vec, lv_vec)
+    });
+    merge_u32_pairs(vecs, out);
 }
 
 #[unsafe(no_mangle)]
@@ -62,21 +252,7 @@ pub unsafe extern "C" fn bl_cluster_cross_pairs(
         }
         (lu_vec, lv_vec)
     });
-    let total: usize = vecs.iter().map(|(a, _)| a.len()).sum();
-    let mut out_u = Vec::with_capacity(total);
-    let mut out_v = Vec::with_capacity(total);
-    for (a, b) in vecs {
-        out_u.extend_from_slice(&a);
-        out_v.extend_from_slice(&b);
-    }
-    unsafe {
-        *out = BlPairsResult {
-            n_pairs: total,
-            first: BlBuf::from_vec(out_u),
-            second: BlBuf::from_vec(out_v),
-            values: BlBuf::empty::<f64>(),
-        };
-    }
+    merge_u32_pairs(vecs, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -194,33 +370,18 @@ pub unsafe extern "C" fn bl_cluster_seed_matrix_pairs(
             if u >= n_q || v >= n_t || (sym && u == v) {
                 continue;
             }
-            let sc = i64::from(scores[i]);
-            if metric_id != SEED_UNGAPPED_SCORE && sc < i64::from(min_shared_seeds) {
-                continue;
-            }
-            if !length_coverage_passes(q_lens[u], t_lens[v], min_coverage, cov_mode) {
-                continue;
-            }
-            let su = i64::from(q_seeds[u]);
-            let sv = i64::from(t_seeds[v]);
-            let sim = if metric_id == SEED_CONTAINMENT {
-                let min_s = su.min(sv);
-                if min_s > 0 {
-                    ((sc as f64) / (min_s as f64)).min(1.0)
-                } else {
-                    0.0
-                }
-            } else if metric_id == SEED_JACCARD {
-                let denom = su + sv - sc;
-                if denom > 0 {
-                    ((sc as f64) / (denom as f64)).min(1.0)
-                } else {
-                    0.0
-                }
-            } else {
-                sc as f64
-            };
-            if sim >= min_similarity && sim > 0.0 {
+            if let Some(sim) = eval_seed_edge(
+                scores[i],
+                q_seeds[u],
+                t_seeds[v],
+                q_lens[u],
+                t_lens[v],
+                metric_id,
+                min_shared_seeds,
+                min_similarity,
+                min_coverage,
+                cov_mode,
+            ) {
                 local.push((u as i32, v as i32, sim));
                 if sym {
                     local.push((v as i32, u as i32, sim));
@@ -232,114 +393,30 @@ pub unsafe extern "C" fn bl_cluster_seed_matrix_pairs(
     merge_f64_pairs(chunks, out);
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_cluster_alignment_matrix_pairs(
-    n_pairs: usize,
-    u_ptr: *const u32,
-    v_ptr: *const u32,
-    scores_ptr: *const i32,
-    matches_ptr: *const i32,
-    mismatches_ptr: *const i32,
-    gaps_ptr: *const i32,
-    q_starts_ptr: *const i32,
-    q_ends_ptr: *const i32,
-    t_starts_ptr: *const i32,
-    t_ends_ptr: *const i32,
-    n_q: usize,
-    q_lengths_ptr: *const i32,
-    q_self_scores_ptr: *const i32,
-    n_t: usize,
-    t_lengths_ptr: *const i32,
-    t_self_scores_ptr: *const i32,
-    lambda_: f64,
-    ln_k: f64,
-    metric_id: i32,
-    min_identity: f64,
-    min_coverage: f64,
-    cov_mode: i32,
-    min_score: i32,
-    min_bitscore: f64,
+    view_ptr: *const BlClusterAlnView,
     is_self: u8,
     out: *mut BlPairsResult,
 ) {
     if out.is_null() {
         return;
     }
-    if n_pairs == 0
-        || n_q == 0
-        || n_t == 0
-        || u_ptr.is_null()
-        || v_ptr.is_null()
-        || scores_ptr.is_null()
-        || matches_ptr.is_null()
-        || mismatches_ptr.is_null()
-        || gaps_ptr.is_null()
-        || q_starts_ptr.is_null()
-        || q_ends_ptr.is_null()
-        || t_starts_ptr.is_null()
-        || t_ends_ptr.is_null()
-        || q_lengths_ptr.is_null()
-        || t_lengths_ptr.is_null()
-    {
+    let aln = if view_ptr.is_null() {
+        None
+    } else {
+        unsafe { ClusterAlnRef::from_raw(&*view_ptr) }
+    };
+    let Some(aln) = aln else {
         unsafe { *out = BlPairsResult::empty::<i32, f64>() };
         return;
-    }
-    let u_idx = unsafe { slice_or_empty(u_ptr, n_pairs) };
-    let v_idx = unsafe { slice_or_empty(v_ptr, n_pairs) };
-    let scores = unsafe { slice_or_empty(scores_ptr, n_pairs) };
-    let matches = unsafe { slice_or_empty(matches_ptr, n_pairs) };
-    let mismatches = unsafe { slice_or_empty(mismatches_ptr, n_pairs) };
-    let gaps = unsafe { slice_or_empty(gaps_ptr, n_pairs) };
-    let q_starts = unsafe { slice_or_empty(q_starts_ptr, n_pairs) };
-    let q_ends = unsafe { slice_or_empty(q_ends_ptr, n_pairs) };
-    let t_starts = unsafe { slice_or_empty(t_starts_ptr, n_pairs) };
-    let t_ends = unsafe { slice_or_empty(t_ends_ptr, n_pairs) };
-    let q_lens = unsafe { slice_or_empty(q_lengths_ptr, n_q) };
-    let t_lens = unsafe { slice_or_empty(t_lengths_ptr, n_t) };
-    let need_self = metric_id == ALN_NORMALIZED_SCORE;
-    let q_self = unsafe { slice_or_empty(q_self_scores_ptr, if need_self { n_q } else { 0 }) };
-    let t_self = unsafe { slice_or_empty(t_self_scores_ptr, if need_self { n_t } else { 0 }) };
+    };
     let sym = is_self != 0;
 
-    let chunks = parallel_map_chunks(n_pairs, 1024, |s, e| {
+    let chunks = parallel_map_chunks(aln.n_pairs, 1024, |s, e| {
         let mut local: Vec<(i32, i32, f64)> = Vec::new();
         for i in s..e {
-            let u = u_idx[i] as usize;
-            let v = v_idx[i] as usize;
-            if u >= n_q || v >= n_t || (sym && u == v) {
-                continue;
-            }
-            let su = if need_self && u < q_self.len() {
-                q_self[u]
-            } else {
-                0
-            };
-            let sv = if need_self && v < t_self.len() {
-                t_self[v]
-            } else {
-                0
-            };
-            if let Some(w) = eval_alignment_edge(
-                scores[i],
-                matches[i],
-                mismatches[i],
-                gaps[i],
-                q_ends[i] - q_starts[i],
-                t_ends[i] - t_starts[i],
-                q_lens[u],
-                t_lens[v],
-                su,
-                sv,
-                lambda_,
-                ln_k,
-                metric_id,
-                min_identity,
-                min_coverage,
-                cov_mode,
-                min_score,
-                min_bitscore,
-            ) {
+            if let Some((u, v, w)) = aln.eval_pair(i, sym) {
                 local.push((u as i32, v as i32, w));
                 if sym {
                     local.push((v as i32, u as i32, w));

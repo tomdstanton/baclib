@@ -89,8 +89,14 @@ class Edge(BitPacked, total_bits=64):
     WEIGHT = BitField(shift=1, width=31)
     SOURCE = BitField(shift=32, width=16)
     TARGET = BitField(shift=48, width=16)
+    _type_bits: ClassVar[int] = 32
+    _type_mask: ClassVar[int] = 0xFFFFFFFF
     _match_mask: ClassVar[int] = 0
     _bidir_mode: ClassVar[int] = 0
+
+    def __init_subclass__(cls, total_bits: int | None = None, **kwargs: Any) -> None:
+        super().__init_subclass__(total_bits=total_bits, **kwargs)
+        cls._type_mask = (1 << cls._type_bits) - 1
 
     def __new__(
         cls,
@@ -116,17 +122,17 @@ class Edge(BitPacked, total_bits=64):
         return super().__new__(cls, payload | cls.SOURCE.pack(src) | cls.TARGET.pack(tgt))
 
     @classmethod
-    def weight_spec(cls, *, use_weights: bool = True) -> tuple[int, int]:
+    def weight_spec(cls, *, weighted: bool = True) -> tuple[int, int]:
         r"""Return `(bit_shift, max_value)` describing how `WEIGHT` is packed in `edge_types`.
 
         Args:
-            use_weights: When `False`, disables weight unpacking and returns `(-1, 0)`.
+            weighted: When `False`, disables weight unpacking and returns `(-1, 0)`.
 
         Returns:
             Tuple `(shift, max_val)` for extracting unsigned edge weights, or `(-1, 0)`
             when weights are disabled or the subclass omits a `WEIGHT` field.
         """
-        if not use_weights or (bf := cls._fields.get("WEIGHT")) is None:
+        if not weighted or (bf := cls._fields.get("WEIGHT")) is None:
             return -1, 0
         return bf.shift, bf.max_val
 
@@ -149,6 +155,11 @@ class Edge(BitPacked, total_bits=64):
     def weight(self) -> int:
         """Unsigned integer edge weight unpacked from `WEIGHT` (or 1 if absent)."""
         return 1 if (bf := type(self)._fields.get("WEIGHT")) is None else bf.extract(int(self))
+
+    @property
+    def type_id(self) -> int:
+        r"""Unsigned lower-bit attribute payload (`int(self) & self._type_mask`)."""
+        return int(self) & self._type_mask
 
     @property
     def edge_type(self) -> int:
@@ -217,10 +228,10 @@ class Graph[B: Graphs[Any] = Any](View[B]):
         self._bind_batch(self._graph_batch_cls()._make_single(nt, ip, tg, et), 0)
 
     def __len__(self) -> int:
-        return self.num_nodes
+        return self.n_nodes
 
     def __repr__(self) -> str:
-        return f"<{type(self).__name__} num_nodes={self.num_nodes} nnz={self.nnz}>"
+        return f"<{type(self).__name__} n_nodes={self.n_nodes} nnz={self.nnz}>"
 
     def _node_span(self) -> tuple[int, int]:
         offs = self._batch.node_offsets
@@ -232,7 +243,7 @@ class Graph[B: Graphs[Any] = Any](View[B]):
         return n_s, int(ip[n_s]), int(ip[n_e])
 
     @property
-    def num_nodes(self) -> int:
+    def n_nodes(self) -> int:
         """Number of vertices in this graph."""
         n_s, n_e = self._node_span()
         return n_e - n_s
@@ -260,7 +271,7 @@ class Graph[B: Graphs[Any] = Any](View[B]):
 
     @property
     def edge_indptr(self) -> Types.UInt32Array:
-        """Local 0-based CSR row pointer array of length `num_nodes + 1`."""
+        """Local 0-based CSR row pointer array of length `n_nodes + 1`."""
         n_s, n_e = self._node_span()
         ptr = self._batch.edge_indptr
         base = ptr[n_s]
@@ -385,8 +396,8 @@ class Graphs[T: Graph = Graph](Batch[T]):
         skip_n = cls._node_fields_set | cls._edge_fields_set | cls._aux_child_set | cls._shared_fields_set
         cls._record_nested_fields = {f: c for f, c in cls._nested_fields.items() if f not in skip_n}
 
-    def _edge_weight_spec(self, *, use_weights: bool = True) -> tuple[int, int]:
-        return self._edge_cls.weight_spec(use_weights=use_weights)
+    def _edge_weight_spec(self, *, weighted: bool = True) -> tuple[int, int]:
+        return self._edge_cls.weight_spec(weighted=weighted)
 
     def __len__(self) -> int:
         return len(self.node_offsets) - 1
@@ -576,7 +587,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         """Logical edge count of each graph, deduplicating symmetric undirected pairs."""
         if len(self.node_offsets) <= 1:
             return Types.EMPTY_U32
-        return NativeGraph.logical_edge_lengths(self.node_offsets, self.edge_indptr, self.edge_targets, self.edge_types)
+        return NativeGraph.logical_edge_lengths(self)
 
     # Batch Topology & Transform Methods -------------------------------------------------------------------------------
     def _local_components(self, *, strong: bool) -> tuple[Types.Int32Array, Types.Int32Array]:
@@ -584,7 +595,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         n_comps = np.zeros(n_g, dtype=np.int32)
         if n_g == 0 or n_tot == 0:
             return n_comps, np.zeros(n_tot, dtype=np.int32)
-        csr = self.to_csr(symmetrize=False, use_weights=False, drop_self_loops=True)
+        csr = self.to_csr(symmetrize=False, weighted=False, drop_self_loops=True)
         all_lbl, _ = csr.strongly_connected_components(0.0) if strong else csr.connected_components(0.0)
         lens = self.node_lengths.astype(np.int64)
         nz = lens > 0
@@ -646,7 +657,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         *,
         max_cost: float = float("inf"),
         max_hops: int | None = None,
-        use_weights: bool = True,
+        weighted: bool = True,
     ) -> tuple[Types.Float64Array, Types.Int32Array, Types.Int32Array]:
         r"""Compute single- or multi-source shortest paths across this batched [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format)) graph container.
 
@@ -660,7 +671,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
                 indices in $[0, \text{total\_nodes})$.
             max_cost: Maximum cumulative path cost to explore.
             max_hops: Optional maximum edge-hop budget (`None` disables the hop limit).
-            use_weights: When `True`, unpack integer `Edge.WEIGHT` costs and run
+            weighted: When `True`, unpack integer `Edge.WEIGHT` costs and run
                 [Dijkstra's algorithm](https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm);
                 when `False`, treat every edge as unit cost and run linear-time
                 [BFS](https://en.wikipedia.org/wiki/Breadth-first_search).
@@ -679,8 +690,8 @@ class Graphs[T: Graph = Graph](Batch[T]):
             assert dist.tolist() == [0.0, 2.0, 5.0] and pred.tolist() == [-1, 0, 1]
             ```
         """
-        return self.to_csr(symmetrize=False, use_weights=use_weights, drop_self_loops=True).shortest_paths(
-            sources, max_cost=max_cost, max_hops=max_hops, unweighted=not use_weights
+        return self.to_csr(symmetrize=False, weighted=weighted, drop_self_loops=True).shortest_paths(
+            sources, max_cost=max_cost, max_hops=max_hops, weighted=weighted
         )
 
     def _refresh_node_types(
@@ -773,86 +784,11 @@ class Graphs[T: Graph = Graph](Batch[T]):
             self.node_types[n_s:n_e].copy(), new_no, new_ip, new_tg, self.edge_types[e_s:e_e][mask], kept_g, kept_e
         )
 
-    def add_edges(
-        self,
-        sources: IntSeq,
-        targets: IntSeq,
-        edge_types: IntSeq | None = None,
-        *,
-        expand_undirected: bool = False,
-    ) -> Self:
-        r"""Merge additional intra-graph edges `(sources, targets)` into a new batch.
-
-        Appends edges indexed relative to the active batch ($0 \dots \text{total\_nodes} - 1$),
-        stably re-sorts [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
-        adjacency lists, and preserves all vertex and record fields. Every edge must
-        connect two vertices belonging to the same graph in `self`.
-
-        Args:
-            sources: Active source vertex indices in $[0, \text{total\_nodes})$.
-            targets: Active target vertex indices matching `sources`.
-            edge_types: Optional packed 32-bit edge payloads (unit-weight directed edges,
-                or undirected when `expand_undirected=True`, if `None`).
-            expand_undirected: When `True`, duplicate any undirected edge (`DIRECTED == 0`
-                with `u != v`) into both `(u, v)` and `(v, u)` CSR entries.
-
-        Returns:
-            New batch of the same `Graphs` subclass containing the union of existing and
-            newly added edges.
-
-        Raises:
-            ValueError: If array lengths mismatch or an edge spans two distinct graphs.
-            IndexError: If any vertex index lies outside $[0, \text{total\_nodes})$.
-        """
-        src = np.ascontiguousarray(sources, dtype=np.int64).ravel()
-        dst = np.ascontiguousarray(targets, dtype=np.int64).ravel()
-        if (m := len(src)) != len(dst):
-            raise ValueError(f"sources ({m}) and targets ({len(dst)}) must have equal length.")
-        def_et = np.uint32(Edge.WEIGHT.encode(1) | Edge.DIRECTED.encode(int(not expand_undirected)))
-        et_new = (
-            np.full(m, def_et, dtype=np.uint32)
-            if edge_types is None
-            else np.ascontiguousarray(edge_types, dtype=np.uint32).ravel()
-        )
-        if len(et_new) != m:
-            raise ValueError(f"edge_types length ({len(et_new)}) must match sources length ({m}).")
-        if m == 0:
-            return self
-        n_tot = self.total_nodes
-        if int(np.min(src)) < 0 or int(np.max(src)) >= n_tot or int(np.min(dst)) < 0 or int(np.max(dst)) >= n_tot:
-            raise IndexError(f"Edge endpoint out of bounds for batch with total_nodes={n_tot}.")
-        node_g = np.repeat(np.arange(len(self), dtype=np.int32), self.node_lengths)
-        if np.any(node_g[src] != node_g[dst]):
-            raise ValueError("Cannot add edges spanning distinct graphs within the batch.")
-        u_new, v_new = src.astype(np.uint32), dst.astype(np.uint32)
-        if expand_undirected and np.any(rev := (u_new != v_new) & (Edge.DIRECTED.extract_array(et_new) == 0)):
-            u_new, v_new, et_new = (
-                np.concatenate((u_new, v_new[rev])),
-                np.concatenate((v_new, u_new[:m][rev])),
-                np.concatenate((et_new, et_new[rev])),
-            )
-        new_ip, new_tg, new_et = self._coo_to_csr(
-            n_tot,
-            np.concatenate((self.edge_sources, u_new)),
-            np.concatenate((self.active_edge_targets, v_new)),
-            np.concatenate((self.active_edge_types, et_new)),
-            expand_undirected=False,
-        )
-        n_s, n_e = int(self.node_offsets[0]), int(self.node_offsets[-1])
-        return self._rebuild_subgraph(
-            self.node_types[n_s:n_e].copy(),
-            self.node_offsets - np.uint32(n_s),
-            new_ip,
-            new_tg,
-            new_et,
-            np.arange(n_s, n_e, dtype=np.int64),
-        )
-
     def to_csr(
         self,
         *,
         symmetrize: bool = False,
-        use_weights: bool = True,
+        weighted: bool = True,
         sum_duplicates: bool = False,
         drop_self_loops: bool = False,
     ) -> CSRMatrix:
@@ -864,7 +800,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
 
         Args:
             symmetrize: When `True`, mirror every edge `(u, v)` to `(v, u)`.
-            use_weights: When `True`, unpack integer weights from `edge_types`; when
+            weighted: When `True`, unpack integer weights from `edge_types`; when
                 `False`, emit weight 1.0 per edge.
             sum_duplicates: When `True`, sum weights of parallel edges `(u, v)`; when
                 `False`, keep the maximum weight.
@@ -875,21 +811,16 @@ class Graphs[T: Graph = Graph](Batch[T]):
         """
         if len(self) == 0 or self.total_nodes == 0:
             return CSRMatrix.empty(0, 0)
-        w_sh, w_mx = self._edge_weight_spec(use_weights=use_weights)
-        s, e = int(self.node_offsets[0]), int(self.node_offsets[-1])
-        ip, ix, vl, _ = NativeGraph.slice_csr(
-            s,
-            e,
-            self.edge_indptr,
-            self.edge_targets,
-            self.edge_types,
+        w_sh, w_mx = self._edge_weight_spec(weighted=weighted)
+        return NativeGraph.slice_csr(
+            self,
             symmetrize=bool(symmetrize),
             sum_duplicates=bool(sum_duplicates),
             drop_self_loops=bool(drop_self_loops),
             weight_shift=w_sh,
             weight_max=w_mx,
+            out_cls=CSRMatrix,
         )
-        return CSRMatrix(e - s, e - s, ip, ix, vl)
 
     # Batch Constructors & Slicing -------------------------------------------------------------------------------------
     @classmethod
@@ -1080,9 +1011,14 @@ class Graphs[T: Graph = Graph](Batch[T]):
         kw.update({f: getattr(bl[0], f) for f in cls._shared_fields if f in cls._field_dtypes})
         for ip_f, ch_f in cls._aux_indptr_fields:
             cc = cls._nested_fields[ch_f]
-            p_sp = [
-                getattr(b, ch_f)[s:e] for b in bl if (e := int(getattr(b, ip_f)[-1])) > (s := int(getattr(b, ip_f)[0]))
-            ]
+            p_sp: list[Any] = []
+            g_off = 0
+            for b in bl:
+                ip_a = getattr(b, ip_f)
+                s, e = int(ip_a[0]), int(ip_a[-1])
+                if e > s and len(ch := getattr(b, ch_f)) > 0:
+                    p_sp.append(cls._rebase_aux_graph_indices(ch[s:e], np.diff(ip_a), g_off))
+                g_off += len(b)
             kw[ch_f] = cc.concat(p_sp) if p_sp else cc.empty()
             kw[ip_f] = np.cumulative_sum(
                 np.concatenate([np.diff(getattr(b, ip_f)) for b in bl]),
@@ -1099,6 +1035,16 @@ class Graphs[T: Graph = Graph](Batch[T]):
                 )
         return cls(**kw)
 
+    @staticmethod
+    def _rebase_aux_graph_indices(ch: Any, counts: np.ndarray[Any, Any], offset: int = 0) -> Any:
+        if len(ch) == 0 or "graph_indices" not in ch._field_dtypes:
+            return ch
+        dt = ch._field_dtypes["graph_indices"]
+        gi = np.repeat(np.arange(len(counts), dtype=dt) + dt.type(offset), counts)
+        if len(gi) != len(ch) or np.array_equal(ch.graph_indices, gi):
+            return ch
+        return ch.replace(graph_indices=gi)
+
     @classmethod
     def random(
         cls,
@@ -1110,7 +1056,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         n_edge_types: int = 4,
         directed: bool = True,
         allow_self_loops: bool = False,
-        rng: np.random.Generator | int | None = None,
+        seed: int = 0,
     ) -> Self:
         r"""Sample a batch of [Erdős-Rényi](https://en.wikipedia.org/wiki/Erd%C5%91s%E2%80%93R%C3%A9nyi_model) random graphs $G(n, p)$ with random node types and edge weights.
 
@@ -1123,7 +1069,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
             n_edge_types: Maximum random integer edge weight ($1 \dots \text{n\_edge\_types}$).
             directed: Whether generated edges are directed (`True`) or undirected (`False`).
             allow_self_loops: When `True`, permit diagonal edges `u == u`.
-            rng: Optional [NumPy](https://numpy.org/) `Generator`, integer seed, or `None`.
+            seed: Deterministic integer PRNG seed.
 
         Returns:
             Batch of `n_graphs` sampled graphs of type `cls`.
@@ -1136,7 +1082,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
             raise ValueError("Invalid Erdős-Rényi parameters.")
         if n_graphs == 0:
             return cls.empty()
-        gen = np.random.default_rng(rng)
+        gen = np.random.default_rng(int(seed))
         is_int = isinstance(n_nodes, (int, np.integer))
         min_n, max_n = (int(n_nodes), int(n_nodes)) if is_int else (int(n_nodes[0]), int(n_nodes[1]))
         if min_n < 0 or max_n < min_n:
@@ -1173,6 +1119,13 @@ class Graphs[T: Graph = Graph](Batch[T]):
         )
         for f in (*self._node_fields, *self._edge_fields, *(k for k in self._shared_fields if k in self._field_dtypes)):
             kw[f] = getattr(self, f)
+        for ip_f, ch_f in self._aux_indptr_fields:
+            ip_a, ch = getattr(self, ip_f), getattr(self, ch_f)
+            p_s, p_e = int(ip_a[start]), int(ip_a[stop])
+            sub_ip = ip_a[start : stop + 1]
+            kw[ip_f] = sub_ip if p_s == 0 else sub_ip - ip_a.dtype.type(p_s)
+            sub_ch = ch[p_s:p_e] if (p_e > p_s and len(ch) > 0) else ch.empty()
+            kw[ch_f] = self._rebase_aux_graph_indices(sub_ch, np.diff(kw[ip_f]))
         for f in self._record_fields:
             kw[f] = getattr(self, f)[start:stop]
         skip_nested = self._node_fields_set | self._edge_fields_set | self._aux_child_set
@@ -1194,7 +1147,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
     ) -> Types.BoolArray:
         if (min_w := max(int(min_edge_weight), 1)) <= 1:
             return valid_e
-        w_shift, w_max = self._edge_weight_spec(use_weights=True)
+        w_shift, w_max = self._edge_weight_spec(weighted=True)
         if w_shift < 0:
             return np.zeros_like(valid_e)
         return valid_e & (np.maximum((et >> np.uint32(w_shift)) & np.uint32(w_max), np.uint32(1)) >= np.uint32(min_w))
@@ -1203,7 +1156,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         self,
         nodes: Types.BoolArray | IntSeq,
         *,
-        remove_self_loops: bool = False,
+        drop_self_loops: bool = False,
         min_edge_weight: int = 1,
         drop_isolated: bool = False,
     ) -> Self:
@@ -1218,7 +1171,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         Args:
             nodes: Boolean mask of length `total_nodes` or sequence of active vertex
                 indices in $[0, \text{total\_nodes})$ to keep.
-            remove_self_loops: When `True`, exclude edges with `u == v`.
+            drop_self_loops: When `True`, exclude edges with `u == v`.
             min_edge_weight: Minimum unpacked integer edge weight required to retain an
                 edge.
             drop_isolated: When `True`, drop retained vertices that have zero incident
@@ -1256,7 +1209,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         valid_e = (
             (col_v >= 0) & (col_v < n_total) & (node_g[row_u] == node_g[safe_v]) & keep_mask[row_u] & keep_mask[safe_v]
         )
-        if remove_self_loops:
+        if drop_self_loops:
             valid_e &= row_u != col_v
         valid_e = self._filter_edge_weights(valid_e, et, min_edge_weight)
         eff_keep = keep_mask
@@ -1282,7 +1235,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         self,
         subsets: Sequence[IntSeq] | Clusters | None = None,
         *,
-        remove_self_loops: bool = False,
+        drop_self_loops: bool = False,
         min_edge_weight: int = 1,
     ) -> Self:
         r"""Partition or project `self` into a new multi-record batch of vertex-induced subgraphs.
@@ -1300,7 +1253,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
                 Each non-empty subset must contain unique vertices belonging to a single
                 source graph in `self`; overlapping subsets across distinct output records
                 are supported. When `None`, defaults to all weakly connected components.
-            remove_self_loops: When `True`, exclude edges with `u == v`.
+            drop_self_loops: When `True`, exclude edges with `u == v`.
             min_edge_weight: Minimum unpacked integer edge weight required to retain an
                 edge.
 
@@ -1372,7 +1325,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         s_pos = np.minimum(np.searchsorted(sorted_keys, q_keys), v_out - 1)
         valid_e = (cand_v_loc >= 0) & (cand_v_loc < n_total) & (sorted_keys[s_pos] == q_keys)
         new_tg_all = sort_ord[s_pos].astype(np.uint32, copy=False)
-        if remove_self_loops:
+        if drop_self_loops:
             valid_e &= cand_u_out != new_tg_all
         valid_e = self._filter_edge_weights(valid_e, cand_et, min_edge_weight)
         new_ip = np.cumulative_sum(
@@ -1426,7 +1379,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
             ```
         """
         mask_u32, acc_w = self._resolve_node_mask(node_mask), bool(accumulate_weights)
-        w_shift, w_max = self._edge_weight_spec(use_weights=acc_w)
+        w_shift, w_max = self._edge_weight_spec(weighted=acc_w)
         n_s, n_e, e_s, e_e = self._spans()
         total_v, src_cnt = n_e - n_s, np.array([len(self)], dtype=np.uint32)
         if total_v == 0:

@@ -457,38 +457,18 @@ class KeggClient(Client):
     type FindOption = Literal["formula", "exact_mass", "mol_weight", "nop"]
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://rest.kegg.jp"
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-kegg-client/0.1"
+    DEFAULT_MAX_CONCURRENCY: ClassVar[int] = 3
+    DEFAULT_POLITE_DELAY: ClassVar[float] = 0.35
+    DEFAULT_MAX_RETRIES: ClassVar[int] = 4
+    DEFAULT_RETRY_BACKOFF: ClassVar[float] = 1.5
+    DEFAULT_RETRY_STATUSES: ClassVar[frozenset[int]] = frozenset((403, 429, 500, 502, 503, 504))
+    DEFAULT_HEADERS: ClassVar[dict[str, str]] = {"Accept": "text/plain, */*"}
     _MAX_GET_BATCH: ClassVar[int] = 10
     _MAX_QUERY_BATCH: ClassVar[int] = 100
 
-    def __init__(
-        self,
-        base_url: str | bytes = DEFAULT_BASE_URL,
-        *,
-        timeout: float = 30.0,
-        max_concurrency: int = 3,
-        polite_delay: float = 0.35,
-        max_retries: int = 4,
-        retry_backoff: float = 1.5,
-        retry_statuses: Iterable[int] = (403, 429, 500, 502, 503, 504),
-        recorder: Any | None = None,
-        user_agent: str | bytes = "baclib-kegg-client/0.1",
-        **kwargs: Any,
-    ) -> None:
-        headers = dict(kwargs.pop("headers", None) or {})
-        headers.setdefault("Accept", "text/plain, */*")
-        super().__init__(
-            base_url=base_url,
-            user_agent=user_agent,
-            timeout=timeout,
-            max_concurrency=max_concurrency,
-            polite_delay=polite_delay,
-            max_retries=max_retries,
-            retry_backoff=retry_backoff,
-            retry_statuses=retry_statuses,
-            recorder=recorder,
-            headers=headers,
-            **kwargs,
-        )
+    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+        super().__init__(base_url=base_url, **kwargs)
 
     @staticmethod
     def _clean_token(val: Client.IdLike) -> bytes:
@@ -541,7 +521,7 @@ class KeggClient(Client):
             res = await self.aget_bytes("/".join(parts), allow_404=True)
             return res if res.strip() else b""
 
-        return [raw for raw in self.map_batches(ids, batch_size, _fetch_chunk, label=f"KEGG {op}") if raw]
+        return [raw for raw in self.map_batches(ids, batch_size, _fetch_chunk) if raw]
 
     # Core REST Operations (`info`, `list`, `find`, `get`, `conv`, `link`) ---------------------------------------------
     def info(self, database: Client.IdLike = b"kegg") -> bytes:
@@ -746,18 +726,9 @@ class KeggClient(Client):
         eff_batch = min(max(1, int(batch_size)), self._MAX_GET_BATCH)
         entries = KeggEntries.from_flatfile_bytes(self._batched_get_bytes("get", ids, batch_size=eff_batch))
         if not allow_missing:
-            found: set[bytes] = set()
-            for eid in entries.entry_ids.tolist():
-                low = bytes(eid).strip().lower()
-                if low:
-                    found.add(low)
-                    found.add(self._strip_kegg_prefix(low))
-            missing = [
-                req.decode("utf-8", errors="ignore")
-                for req in ids
-                if req.lower() not in found and self._strip_kegg_prefix(req.lower()) not in found
-            ]
-            self._check_missing(missing, label="KEGG entry", allow_missing=False)
+            self._verify_fetched_keys(
+                ids, entries.entry_ids.tolist(), label="KEGG entry", allow_missing=False, strip_prefix_sep=":"
+            )
         return entries
 
     def fetch_seqs(
@@ -797,18 +768,9 @@ class KeggClient(Client):
             else FastaReader.parse_bytes(raw_fasta, truncate_id=truncate_id, uppercase=uppercase)
         )
         if not allow_missing:
-            found: set[bytes] = set()
-            for sid in seqs.ids.tolist():
-                low = bytes(sid).strip().lower()
-                if low:
-                    found.add(low)
-                    found.add(self._strip_kegg_prefix(low))
-            missing = [
-                req.decode("utf-8", errors="ignore")
-                for req in ids
-                if req.lower() not in found and self._strip_kegg_prefix(req.lower()) not in found
-            ]
-            self._check_missing(missing, label="KEGG sequence", allow_missing=False)
+            self._verify_fetched_keys(
+                ids, seqs.ids.tolist(), label="KEGG sequence", allow_missing=False, strip_prefix_sep=":"
+            )
         return seqs
 
     # Chemical Structure & Pathway Synthesis Helpers -------------------------------------------------------------------

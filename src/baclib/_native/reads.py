@@ -1,11 +1,11 @@
 r"""Typed zero-copy Rust `SIMD` wrappers (`NativeReads`) for `Reads` quality extraction, QC stats, and trimming."""
 
 import ctypes
-from typing import Any, ClassVar, Never, final
+from typing import Any, final
 
 import numpy as np
 
-from baclib._native.loader import BlBuf, BlSeqsView, Native
+from baclib._native.loader import BlBuf, BlSeqsView, Native, _NativeNamespace
 from baclib.types import Types
 
 
@@ -114,16 +114,11 @@ class BlReadsTrimResult(ctypes.Structure):
 
 
 @final
-class NativeReads:
+class NativeReads(_NativeNamespace):
     r"""Static namespace wrapping `baclib-core` quality-scored read extraction, QC, and trimming kernels."""
 
-    _bound_lib: ClassVar[ctypes.CDLL | None] = None
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
-        raise TypeError("NativeReads is a static namespace class and cannot be instantiated.")
-
-    @staticmethod
-    def _specs() -> tuple[tuple[str, list[Any], Any], ...]:
+    @classmethod
+    def _specs(cls) -> tuple[tuple[str, list[Any], Any], ...]:
         vp, sz = ctypes.c_void_p, ctypes.c_size_t
         return (
             ("bl_reads_extract_quals", [vp, sz, vp, vp, sz, *[vp] * 4, sz, vp, vp], BlBuf),
@@ -161,11 +156,6 @@ class NativeReads:
                 None,
             ),
         )
-
-    @classmethod
-    def _lib(cls) -> ctypes.CDLL:
-        lib = Native.lib()
-        return lib if cls._bound_lib is lib else Native.bind_lazy(cls, cls._specs)
 
     @classmethod
     def reads_extract_quals(

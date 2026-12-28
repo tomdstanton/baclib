@@ -345,14 +345,7 @@ pub fn sw_score_only(
         }
     }
 
-    if gap_oe <= 16_000 && ge <= 16_000 {
-        let sc16 = score_i16_dispatch(prof, target, gap_oe as i16, ge as i16, scratch, None).0;
-        if sc16 < I16_SAT_FLOOR {
-            return sc16;
-        }
-    }
-
-    score_scalar_i32(prof, target, gap_oe, ge, scratch, None).0
+    sw_score_only_no_u8(prof, target, gap_oe, ge, scratch)
 }
 
 /// Score two targets `(t0, t1)` simultaneously against `prof` to interleave independent `F`-chains across SIMD pipes.
@@ -409,7 +402,6 @@ fn sw_score_only_no_u8(
 /// Locate exact optimal local alignment score and 0-based half-open `(qs, qe, ts, te)` intervals.
 pub fn sw_locate_endpoints(
     prof: &StripedQueryProfile,
-    _lut: &[i8; 65536],
     query: &[u8],
     target: &[u8],
     gap_open: i32,
@@ -635,7 +627,7 @@ mod tests {
 
     #[test]
     fn farrar_striped_sw_exact_parity_and_overflow() {
-        use crate::math::prng::{Prng, prng_next_int};
+        use crate::math::prng::Prng;
 
         let mut aa_lut_vec = vec![-2i8; 65536];
         let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
@@ -662,7 +654,7 @@ mod tests {
         let mut rng = Prng::new(0x1234_5678_9ABC_DEF0);
         let mut next_seq = |len: usize| -> Vec<u8> {
             (0..len)
-                .map(|_| alphabet[prng_next_int(&mut rng.0, alphabet.len())])
+                .map(|_| alphabet[rng.next_int(alphabet.len())])
                 .collect()
         };
 
@@ -679,8 +671,7 @@ mod tests {
                 }
                 let expected = reference_gotoh_local(&q, &t, aa_lut, 11, 1);
                 assert_eq!(sw_score_only(&prof, &t, 11, 1, &mut sc), expected);
-                let (ep_sc, qs, qe, ts, te) =
-                    sw_locate_endpoints(&prof, aa_lut, &q, &t, 11, 1, &mut sc);
+                let (ep_sc, qs, qe, ts, te) = sw_locate_endpoints(&prof, &q, &t, 11, 1, &mut sc);
                 assert_eq!(ep_sc, expected);
                 if expected > 0 {
                     assert!(qs < qe && qe <= q_len && ts < te && te <= t_len);
@@ -701,7 +692,7 @@ mod tests {
         assert!(exp_long > 300);
         assert_eq!(sw_score_only(&prof_long, &long_t, 11, 1, &mut sc), exp_long);
         let (ep_long, lqs, lqe, lts, lte) =
-            sw_locate_endpoints(&prof_long, aa_lut, &long_q, &long_t, 11, 1, &mut sc);
+            sw_locate_endpoints(&prof_long, &long_q, &long_t, 11, 1, &mut sc);
         assert_eq!(ep_long, exp_long);
         assert!(lqs < lqe && lqe <= long_q.len() && lts < lte && lte <= long_t.len());
         assert_eq!(
@@ -727,8 +718,7 @@ mod tests {
         assert!(!dprof.can_use_u8);
         let exp_dna = reference_gotoh_local(dq, dt, dna_lut, 4, 1);
         assert_eq!(sw_score_only(&dprof, dt, 4, 1, &mut sc), exp_dna);
-        let (ep_dna, dqs, dqe, dts, dte) =
-            sw_locate_endpoints(&dprof, dna_lut, dq, dt, 4, 1, &mut sc);
+        let (ep_dna, dqs, dqe, dts, dte) = sw_locate_endpoints(&dprof, dq, dt, 4, 1, &mut sc);
         assert_eq!(ep_dna, exp_dna);
         assert!(dqs < dqe && dqe <= dq.len() && dts < dte && dte <= dt.len());
         assert_eq!(

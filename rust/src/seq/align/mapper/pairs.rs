@@ -1,7 +1,6 @@
 //! Paired-end insert-size calibration, concordant joint pair scoring, and SIMD SW mate rescue.
 
 use crate::seq::align::chaining::compute_chain_mapq;
-use crate::seq::align::cigar::left_normalize_cigar_into;
 use crate::seq::align::mapper::{
     AlignCtx, BlReadMapCfg, BlReadMappingsResult, ClassifiedChain, EmittedMapping,
     MAP_FLAG_MATE_MAPPED, MAP_FLAG_MATE_RESCUED, MAP_FLAG_PRIMARY, MAP_FLAG_PROPER_PAIR,
@@ -244,29 +243,23 @@ fn try_rescue_mate(
 
     let ts = win_s as i32 + outcome.ts;
     let te = win_s as i32 + outcome.te;
-    let (qs, qe) = if exp_strand < 0 {
-        (p_len - outcome.qe, p_len - outcome.qs)
+    let (qs, qe) = ws.aln.finalize_pair_cigar(
+        partner_seq,
+        t_seq,
+        outcome.qs,
+        outcome.qe,
+        ts,
+        te,
+        exp_strand,
+        ctx.comp_lut,
+        emit_cig,
+        &ws.piece_cig,
+    );
+    let norm_cig = if emit_cig {
+        ws.aln.norm_cigar.clone()
     } else {
-        (outcome.qs, outcome.qe)
+        Vec::new()
     };
-
-    let mut norm_cig = Vec::new();
-    if emit_cig {
-        left_normalize_cigar_into(
-            partner_seq,
-            qs as usize,
-            qe as usize,
-            exp_strand,
-            t_seq,
-            ts as usize,
-            te as usize,
-            ctx.comp_lut,
-            &ws.piece_cig,
-            &mut ws.aln.norm_stack,
-            &mut ws.aln.norm_cigar,
-        );
-        norm_cig.extend_from_slice(&ws.aln.norm_cigar);
-    }
 
     let (cl, cr) = compute_clips(partner_seq.len(), qs, qe, exp_strand);
     let rec = EmittedMapping {

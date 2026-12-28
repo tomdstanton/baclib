@@ -1,6 +1,6 @@
 //! Parallel `TFM-PVALUE` (Touzet & Varré 2007) exact motif score threshold & P-value solver.
 
-use crate::soa::buf::{slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlRaggedView, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 
 // 1. TFM-PVALUE Exact Score Distribution & Threshold Engine (Touzet & Varré 2007) -------------------------------------
@@ -388,31 +388,33 @@ impl TailCdfTable {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_motifs_score_thresholds(
-    log_odds_ptr: *const f32,
-    total_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n_motifs: usize,
+    log_odds: BlRaggedView,
     k_alpha: usize,
     bg_ptr: *const f32,
     pvalues_ptr: *const f32,
     out_thresholds_ptr: *mut f32,
 ) {
+    let n_motifs = log_odds.n_records;
+    let total_len = log_odds.data_len;
     if n_motifs == 0
         || k_alpha == 0
-        || log_odds_ptr.is_null()
+        || log_odds.data.is_null()
+        || log_odds.offsets.is_null()
+        || log_odds.lengths.is_null()
         || bg_ptr.is_null()
         || pvalues_ptr.is_null()
         || out_thresholds_ptr.is_null()
     {
         return;
     }
-    let log_odds = unsafe { slice_or_empty(log_odds_ptr, total_len * k_alpha) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n_motifs) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n_motifs) };
+    let Some(total_elems) = total_len.checked_mul(k_alpha) else {
+        return;
+    };
+    let offsets = unsafe { log_odds.offsets_slice() };
+    let lengths = unsafe { log_odds.lengths_slice() };
+    let log_odds = unsafe { slice_or_empty(log_odds.data as *const f32, total_elems) };
     let bg = unsafe { slice_or_empty(bg_ptr, k_alpha) };
     let pvals = unsafe { slice_or_empty(pvalues_ptr, n_motifs) };
     let out_p = SendMutPtr(out_thresholds_ptr);
@@ -437,14 +439,9 @@ pub unsafe extern "C" fn bl_motifs_score_thresholds(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_motifs_pvalues(
-    log_odds_ptr: *const f32,
-    total_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n_motifs: usize,
+    log_odds: BlRaggedView,
     k_alpha: usize,
     bg_ptr: *const f32,
     scores_ptr: *const f32,
@@ -452,10 +449,14 @@ pub unsafe extern "C" fn bl_motifs_pvalues(
     n_queries: usize,
     out_pvalues_ptr: *mut f32,
 ) {
+    let n_motifs = log_odds.n_records;
+    let total_len = log_odds.data_len;
     if n_queries == 0
         || n_motifs == 0
         || k_alpha == 0
-        || log_odds_ptr.is_null()
+        || log_odds.data.is_null()
+        || log_odds.offsets.is_null()
+        || log_odds.lengths.is_null()
         || bg_ptr.is_null()
         || scores_ptr.is_null()
         || motif_indices_ptr.is_null()
@@ -463,9 +464,12 @@ pub unsafe extern "C" fn bl_motifs_pvalues(
     {
         return;
     }
-    let log_odds = unsafe { slice_or_empty(log_odds_ptr, total_len * k_alpha) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n_motifs) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n_motifs) };
+    let Some(total_elems) = total_len.checked_mul(k_alpha) else {
+        return;
+    };
+    let offsets = unsafe { log_odds.offsets_slice() };
+    let lengths = unsafe { log_odds.lengths_slice() };
+    let log_odds = unsafe { slice_or_empty(log_odds.data as *const f32, total_elems) };
     let bg = unsafe { slice_or_empty(bg_ptr, k_alpha) };
     let scores = unsafe { slice_or_empty(scores_ptr, n_queries) };
     let m_idx = unsafe { slice_or_empty(motif_indices_ptr, n_queries) };

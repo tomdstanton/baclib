@@ -52,7 +52,6 @@ Examples:
 """
 
 import json
-import os
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import field
@@ -61,7 +60,6 @@ from typing import Any, ClassVar, Self
 import numpy as np
 
 from baclib.client.base import Client
-from baclib.client.progress import ProgressReporter
 from baclib.hashing import KeyedBase
 from baclib.struct import Batch, Column, Struct, View
 from baclib.types import Types
@@ -206,10 +204,10 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection], KeyedBase):
         created_list: list[bytes] = []
 
         for data in items:
-            if not isinstance(data, dict) or not (uuid_str := str(data.get("uuid") or "").strip()):
+            if not isinstance(data, dict) or not (uuid_b := Client.clean_bytes(data.get("uuid"))):
                 continue
-            name_b = str(data.get("name") or "").strip().encode("utf-8")
-            desc_b = str(data.get("description") or "").strip().encode("utf-8")
+            name_b = Client.clean_bytes(data.get("name"))
+            desc_b = Client.clean_bytes(data.get("description"))
 
             size_val = data.get("size")
             if size_val is None:
@@ -218,32 +216,26 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection], KeyedBase):
                 size_val = data.get("genome_count")
             if size_val is None and isinstance(genome_ids := data.get("genomeIds"), list):
                 size_val = len(genome_ids)
-            try:
-                size_int = int(size_val) if size_val is not None else -1
-            except ValueError, TypeError:
-                size_int = -1
+            size_int = Client.clean_int(size_val, -1)
 
             org_id_raw = raw_oid if (raw_oid := data.get("organismId")) is not None else data.get("organism_id")
-            org_id_int = int(org_id_str) if (org_id_str := str(org_id_raw or "").strip()).isdigit() else 0
+            org_id_int = max(0, Client.clean_int(org_id_raw, 0))
 
             org_name_raw: Any = data.get("organismName") or data.get("organism_name")
             if not org_name_raw and isinstance(sup_org := data.get("supportedOrganism"), Mapping):
                 org_name_raw = sup_org.get("name") or sup_org.get("fullName")
             if not org_name_raw and organism_names is not None and org_id_int in organism_names:
                 org_name_raw = organism_names[org_id_int]
-            if isinstance(org_name_raw, bytes):
-                org_name_b = org_name_raw.strip()
-            else:
-                org_name_b = str(org_name_raw or "").strip().encode("utf-8")
+            org_name_b = Client.clean_bytes(org_name_raw)
 
             owner_raw = data["group"] if data.get("group") in ("me", "shared") else (data.get("owner") or "")
-            owner_b = str(owner_raw).strip().encode("utf-8")
-            access_b = str(data.get("access") or "").strip().encode("utf-8")
+            owner_b = Client.clean_bytes(owner_raw)
+            access_b = Client.clean_bytes(data.get("access"))
             is_binned = bool(data.get("binned"))
             is_showcase = bool(data.get("showcase"))
-            created_b = str(data.get("createdAt") or data.get("created_at") or "").strip().encode("utf-8")
+            created_b = Client.clean_bytes(data.get("createdAt") or data.get("created_at"))
 
-            uuid_list.append(uuid_str.encode("utf-8"))
+            uuid_list.append(uuid_b)
             name_list.append(name_b)
             desc_list.append(desc_b)
             size_list.append(size_int)
@@ -325,37 +317,25 @@ class PathogenwatchClient(Client):
     """
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://pathogen.watch/api"
+    DEFAULT_USER_AGENT: ClassVar[str] = "baclib-pathogenwatch-client/0.1"
+    DEFAULT_MAX_CONCURRENCY: ClassVar[int] = 8
+    DEFAULT_HEADERS: ClassVar[dict[str, str]] = {"Accept": "application/json"}
+    API_KEY_HEADER: ClassVar[str | None] = "X-API-Key"
+    API_KEY_ENV_VARS: ClassVar[tuple[str, ...]] = ("PW_API_KEY", "PATHOGENWATCH_API_KEY")
 
     def __init__(
         self,
         api_key: str | bytes | None = None,
         *,
-        base_url: str | bytes = DEFAULT_BASE_URL,
-        timeout: float = 30.0,
-        max_concurrency: int = 8,
-        polite_delay: float = 0.0,
-        recorder: Any | None = None,
+        base_url: str | bytes | None = None,
+        **kwargs: Any,
     ) -> None:
-        clean_key = (
-            self.to_str(api_key).strip()
-            if api_key is not None
-            else (os.environ.get("PW_API_KEY") or os.environ.get("PATHOGENWATCH_API_KEY") or "").strip()
-        )
+        clean_key = self._resolve_api_key(api_key)
         if not clean_key:
             raise ValueError("A non-empty Pathogenwatch API key is required (pass api_key or set PW_API_KEY).")
-        resolved_url = f"{self.to_str(base_url).rstrip('/').removesuffix('/api')}/api"
-
-        super().__init__(
-            base_url=resolved_url,
-            api_key_header="X-API-Key",
-            api_key=clean_key,
-            user_agent="baclib-pathogenwatch-client/0.1",
-            timeout=timeout,
-            max_concurrency=max_concurrency,
-            polite_delay=polite_delay,
-            recorder=recorder,
-            headers={"Accept": "application/json"},
-        )
+        raw_base = self.DEFAULT_BASE_URL if base_url is None else self.to_str(base_url)
+        resolved_url = f"{raw_base.rstrip('/').removesuffix('/api')}/api"
+        super().__init__(base_url=resolved_url, api_key=clean_key, **kwargs)
         self._organism_names: dict[int, bytes] | None = None
 
     def _get_organism_names(self) -> dict[int, bytes]:
@@ -481,10 +461,6 @@ class PathogenwatchClient(Client):
     ) -> list[dict[str, Any]]:
         """Fetch paginated genome assembly and typing records for a [Pathogenwatch](https://pathogen.watch/) collection.
 
-        Reports page-level progress to the active
-        [`ProgressReporter`][baclib.client.progress.ProgressReporter] when paginating across
-        multiple pages.
-
         Args:
             uuid: Target collection UUID.
             share_id: Collection share token passed as `shareId`.
@@ -497,7 +473,6 @@ class PathogenwatchClient(Client):
         """
         all_records: list[dict[str, Any]] = []
         current_page = page
-        prog = ProgressReporter.current()
         uuid_str = self.to_str(uuid)
         share_str = self.to_str(share_id) if share_id is not None else None
 
@@ -514,12 +489,6 @@ class PathogenwatchClient(Client):
 
             if not all_pages or not res.get("hasMore") or not records:
                 break
-
-            if prog.is_active:
-                prog.report(
-                    min(0.95, 1.0 - 1.0 / (current_page + 1.0)),
-                    detail=f"Fetched page {current_page} ({len(all_records):,} genomes)...",
-                )
             current_page += 1
 
         return all_records
@@ -662,8 +631,7 @@ class PathogenwatchClient(Client):
 
         Fetches collection details and paginated genome IDs concurrently, then dispatches
         requested typing analysis CSVs, isolate metadata CSV, and pairwise distance matrix
-        downloads in parallel while reporting hierarchical progress through
-        [`ProgressReporter`][baclib.client.progress.ProgressReporter].
+        downloads in parallel.
 
         Args:
             uuid: Target collection UUID.
@@ -703,25 +671,17 @@ class PathogenwatchClient(Client):
         uuid_str = self.to_str(uuid)
         uuid_b = self._to_bytes(uuid)
         m_type_str = self.to_str(matrix_type)
-        prog = ProgressReporter.current()
-        prog.report(
-            0.05,
-            message="Fetching Pathogenwatch collection",
-            detail=f"Metadata and isolate list for {uuid_str}...",
-            force=True,
-        )
 
-        with prog.subrange(0.05, 0.25, message="Fetching Pathogenwatch collection"):
-            stage1 = self.map_concurrent(
-                lambda task: (
-                    self.get_collection(uuid_str)
-                    if task == "details"
-                    else self.get_collection_genomes(uuid_str, all_pages=True)
-                ),
-                ("details", "records"),
-            )
-            details: dict[str, Any] = stage1[0]
-            records: list[dict[str, Any]] = stage1[1]
+        stage1 = self.map_concurrent(
+            lambda task: (
+                self.get_collection(uuid_str)
+                if task == "details"
+                else self.get_collection_genomes(uuid_str, all_pages=True)
+            ),
+            ("details", "records"),
+        )
+        details: dict[str, Any] = stage1[0]
+        records: list[dict[str, Any]] = stage1[1]
 
         resolved_name_str = (
             self.to_str(dataset_name)
@@ -759,13 +719,6 @@ class PathogenwatchClient(Client):
             str(trees_list[0].get("newick", "")).strip().encode("utf-8")
             if (isinstance(trees_list, list) and trees_list and isinstance(trees_list[0], dict))
             else b""
-        )
-
-        prog.report(
-            0.25,
-            message=f"Downloading '{resolved_name_str}' ({len(genome_ids):,} isolates)",
-            detail="Requesting genotypes, metadata, and distance matrix...",
-            force=True,
         )
 
         tasks: list[tuple[str, str]] = [("analysis", k) for k in requested_analyses]
@@ -813,7 +766,6 @@ class PathogenwatchClient(Client):
             else:
                 dist_csv = payload
 
-        prog.report(1.0, message=f"Downloaded '{resolved_name_str}'", force=True)
         if (
             not geno_items
             and not meta_csv

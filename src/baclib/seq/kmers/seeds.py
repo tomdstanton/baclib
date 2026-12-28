@@ -55,7 +55,7 @@ Examples:
     from baclib.seq.kmers.seeds import MinimizerSeeder
     from baclib.seq.models import Seqs
 
-    dna = Seqs.random(Alphabet.DNA, n_seqs=2, length=400, rng=7)
+    dna = Seqs.random(Alphabet.DNA, n_seqs=2, length=400, seed=7)
     seeder = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=15, w=10, canonical=True)
     fwd = seeder(dna)
     rev = seeder(dna.reverse_complement())
@@ -77,10 +77,11 @@ from baclib._native.loader import Native
 from baclib._native.seq import NativeSeq
 from baclib.arrow import Arrow
 from baclib.coloring import ColoredBase, ColorSets, EquivalenceClasses
-from baclib.hashing import BloomFilter, FNV1a64, HasherBase, SplitMix64, Wang64
+from baclib.hashing import BloomFilter, HasherBase, SplitMix64
 from baclib.pipeline import Tool
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2, SeqHasherBase
+from baclib.seq.kmers.sketches import ColoredSketches, Sketches
 from baclib.seq.models import Seqs
 from baclib.seq.motifs import Motifs
 from baclib.seq.reads.models import ReadInfo, Reads
@@ -166,7 +167,7 @@ class Seeds[T: Seed[Any] = Seed[Any]](RaggedBatch[T]):
         from baclib.seq.kmers.seeds import MinimizerSeeder
         from baclib.seq.models import Seqs
 
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, rng=3)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, seed=3)
         seeds = MinimizerSeeder(k=13, w=8)(seqs)
         t_hashes, t_seq_idx, t_pos, t_strands = seeds.sorted_soa()
         assert seeds.is_sorted is True
@@ -370,9 +371,6 @@ class ColoredSeeds(Seeds[ColoredSeed], ColoredBase):
 
     color_ids: Types.UInt32Array = field(default_factory=lambda: Types.EMPTY_U32)
     color_sets: ColorSets = field(default_factory=ColorSets.empty)
-    _color_lookup_cache: tuple[Types.UInt64Array, Types.UInt32Array] | None = field(
-        default=None, init=False, repr=False, compare=False, hash=False
-    )
 
     def __post_init__(self) -> None:
         if len(self.hashes) > 0 and len(self.color_ids) == 0:
@@ -398,8 +396,8 @@ class ColoredSeeds(Seeds[ColoredSeed], ColoredBase):
             `(unique_hashes, unique_color_ids)` lookup cache.
         """
         n_targets = len(seeds)
-        arr_names, eff_nc = ColorSets.coerce_names(names, n_targets)
         if n_targets == 0:
+            arr_names, eff_nc = ColorSets.coerce_names(names, 0)
             out = cls(
                 hashes=Types.EMPTY_U64,
                 positions=Types.EMPTY_U32,
@@ -416,16 +414,7 @@ class ColoredSeeds(Seeds[ColoredSeed], ColoredBase):
         p_act = seeds.positions[s:e]
         st_act = seeds.strands[s:e]
         offs_norm = (seeds.offsets - np.int32(s)).astype(np.int32, copy=False) if s != 0 else seeds.offsets
-        nc, item_cids, uniq_h, uniq_c, cs_cols, cs_offs, cs_lens = NativeHash.color_u64_ragged(
-            h_act, offs_norm, seeds.lengths
-        )
-        cs = ColorSets(
-            colors=cs_cols,
-            offsets=cs_offs,
-            lengths=cs_lens,
-            meta=np.array([max(nc, eff_nc)], dtype=np.int32),
-            names=arr_names if len(arr_names) == max(nc, eff_nc) else Types.EMPTY_BYTES,
-        )
+        item_cids, cs, lookup = cls._color_u64_ragged(h_act, offs_norm, seeds.lengths, names=names)
         out = cls(
             hashes=h_act,
             positions=p_act,
@@ -436,20 +425,8 @@ class ColoredSeeds(Seeds[ColoredSeed], ColoredBase):
             color_sets=cs,
         )
         object.__setattr__(out, "_is_canonical", seeds.is_canonical)
-        object.__setattr__(out, "_color_lookup_cache", (uniq_h, uniq_c))
+        object.__setattr__(out, "_color_lookup_cache", lookup)
         return out
-
-    def color_lookup(self) -> tuple[Types.UInt64Array, Types.UInt32Array]:
-        r"""Return (and lazily build) the sorted unique-hash `(unique_hashes, unique_color_ids)` lookup table."""
-        if (cached := self._color_lookup_cache) is not None:
-            return cached
-        s, e = self.active_bounds
-        if s >= e:
-            pair = (Types.EMPTY_U64, Types.EMPTY_U32)
-        else:
-            pair = NativeHash.dedup_u64_u32(self.hashes[s:e], self.color_ids[s:e])
-        object.__setattr__(self, "_color_lookup_cache", pair)
-        return pair
 
 
 # Seeder Hierarchy -----------------------------------------------------------------------------------------------------
@@ -469,6 +446,8 @@ class SeederBase(Tool[Seqs, Seeds], ABC):
             hasher ([`SeqHasherBase`][baclib.seq.hashing.SeqHasherBase], such as `NtHash2` or
             `AAHash`).
         k: [k-mer](https://en.wikipedia.org/wiki/K-mer) length in symbols.
+        seed: 64-bit hash seed mixed into rolling sequence hash tables (0 preserves canonical
+            unseeded hash tables).
         sort_by_hash: If `True`, eagerly invoke [`Seeds.to_sorted`][baclib.seq.kmers.seeds.Seeds.to_sorted]
             on the returned batch for immediate target binary search.
     """
@@ -476,6 +455,7 @@ class SeederBase(Tool[Seqs, Seeds], ABC):
     alphabet: Alphabet = Alphabet.DNA
     hasher: type[HasherBase] | SeqHasherBase = SplitMix64
     k: int = 10
+    seed: int = 0
     sort_by_hash: bool = False
     _hasher_kind: int = field(default=NativeSeq.HASHER_SPLITMIX64, init=False, repr=False, compare=False, hash=False)
     _seq_hasher: SeqHasherBase = field(
@@ -484,36 +464,21 @@ class SeederBase(Tool[Seqs, Seeds], ABC):
 
     @staticmethod
     def resolve_hasher_kind(use_seq_hasher: bool, int_hasher_cls: type[HasherBase]) -> int:
-        r"""Map a sequence-hasher flag and integer mixer class to the native [Rust](https://www.rust-lang.org/) dispatch code.
-
-        Args:
-            use_seq_hasher: Whether a rolling [`SeqHasherBase`][baclib.seq.hashing.SeqHasherBase]
-                (such as `NtHash2` or `AAHash`) is active.
-            int_hasher_cls: Integer [`HasherBase`][baclib.hashing.HasherBase] subclass used
-                when `use_seq_hasher` is `False`.
-
-        Returns:
-            `NativeSeq.HASHER_*` dispatch constant selecting the Rust hashing kernel.
-        """
-        if use_seq_hasher:
-            return NativeSeq.HASHER_SEQ
-        if issubclass(int_hasher_cls, Wang64):
-            return NativeSeq.HASHER_WANG64
-        if issubclass(int_hasher_cls, FNV1a64):
-            return NativeSeq.HASHER_FNV1A64
-        return NativeSeq.HASHER_SPLITMIX64
+        r"""Map a sequence-hasher flag and integer mixer class to the native [Rust](https://www.rust-lang.org/) dispatch code."""
+        return NativeSeq.resolve_hasher_kind(use_seq_hasher, int_hasher_cls)
 
     def resolve_hasher(
         self,
         *,
         canonical: bool = False,
     ) -> tuple[int, SeqHasherBase]:
-        r"""Validate `(alphabet, hasher, k, canonical)` and resolve `(hasher_kind, seq_hasher)`."""
+        r"""Validate `(alphabet, hasher, k, canonical, seed)` and resolve `(hasher_kind, seq_hasher)`."""
         _, _, seq_hasher, int_hasher_cls = SeqHasherBase.validate_kmer_params(
             self.alphabet,
             self.hasher,
             self.k,
             canonical,
+            seed=self.seed,
         )
         use_seq = seq_hasher is not None
         return (
@@ -595,15 +560,13 @@ class MinimizerSeeder(SeederBase):
         from baclib.seq.kmers.seeds import MinimizerSeeder
         from baclib.seq.models import Seqs
 
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=2000, rng=42)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=2000, seed=42)
         seeds = MinimizerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=15, w=10, canonical=True)(seqs)
         density = len(seeds[0]) / (2000 - 15 + 1)
         assert 0.12 < density < 0.28
         ```
     """
 
-    alphabet: Alphabet = Alphabet.DNA
-    hasher: type[HasherBase] | SeqHasherBase = SplitMix64
     k: int = 15
     w: int = 10
     canonical: bool = False
@@ -664,7 +627,7 @@ class SyncmerSeeder(SeederBase):
         from baclib.seq.kmers.seeds import SyncmerSeeder
         from baclib.seq.models import Seqs
 
-        seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=1000, rng=19)
+        seqs = Seqs.random(Alphabet.DNA, n_seqs=1, length=1000, seed=19)
         seeds = SyncmerSeeder(alphabet=Alphabet.DNA, hasher=NtHash2, k=15, s=5)(seqs)
         pos = seeds[0].positions
         assert len(pos) > 50
@@ -672,8 +635,6 @@ class SyncmerSeeder(SeederBase):
         ```
     """
 
-    alphabet: Alphabet = Alphabet.DNA
-    hasher: type[HasherBase] | SeqHasherBase = SplitMix64
     k: int = 15
     s: int = 5
     canonical: bool = False
@@ -731,7 +692,7 @@ class RandstrobeSeeder(SeederBase):
         from baclib.seq.kmers.seeds import RandstrobeSeeder
         from baclib.seq.models import Seqs
 
-        ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, rng=29)[0].seq.tobytes()
+        ref = Seqs.random(Alphabet.DNA, n_seqs=1, length=600, seed=29)[0].seq.tobytes()
         mut = ref[:300] + (b"C" if ref[300:301] != b"C" else b"G") + ref[301:]
         seeder = RandstrobeSeeder(alphabet=Alphabet.DNA, k=13, s=9, w_min=2, w_max=6)
         seeds = seeder(Seqs.from_parts([b"ref", b"mut"], [ref, mut]))
@@ -741,7 +702,6 @@ class RandstrobeSeeder(SeederBase):
     """
 
     alphabet: Alphabet = Alphabet.MMSEQS
-    hasher: type[HasherBase] | SeqHasherBase = SplitMix64
     k: int = 10
     s: int = 5
     w_min: int = 1
@@ -915,7 +875,7 @@ class SeedColorer(Tool[Seeds, ColoredSeeds]):
             from baclib.seq.kmers.seeds import MinimizerSeeder, SeedColorer
             from baclib.seq.models import Seqs
 
-            loci = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, rng=5)
+            loci = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, seed=5)
             indexer = MinimizerSeeder(k=15, w=5, canonical=True) | SeedColorer(names=loci.ids)
             colored = indexer(loci)
             assert colored.is_colored and colored.num_colors == 2
@@ -924,29 +884,34 @@ class SeedColorer(Tool[Seeds, ColoredSeeds]):
         return ColoredSeeds.from_seeds(seeds, names=self.names if len(self.names) > 0 else None)
 
 
-class Pseudoaligner(Tool[tuple[Seeds, ColoredSeeds], EquivalenceClasses]):
-    r"""Parallel quorum and exact equivalence-class pseudoalignment engine over [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds].
+class Pseudoaligner(Tool[tuple[Seeds | Sketches, ColoredSeeds | ColoredSketches], EquivalenceClasses]):
+    r"""Parallel quorum and exact equivalence-class pseudoalignment engine over [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] or [`ColoredSketches`][baclib.seq.kmers.sketches.ColoredSketches].
 
-    Maps each query sequence or paired template's seed hashes against a pre-indexed
-    [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] target panel in parallel across
+    Maps each query sequence, sketch, or paired template's 64-bit hashes against a pre-indexed
+    [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] or
+    [`ColoredSketches`][baclib.seq.kmers.sketches.ColoredSketches] target panel in parallel across
     [Rayon](https://github.com/rayon-rs/rayon) workers, aggregating identical compatible target
     sets into weighted [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses]. Supports strict
     intersection (`min_fraction=1.0`, [Kallisto](https://pachterlab.github.io/kallisto/) /
-    [Themisto](https://github.com/algbio/themisto) style), error-tolerant quorum voting,
+    [Themisto](https://github.com/algbio/themisto) style), error-tolerant quorum voting
+    (`0.0 < min_fraction < 1.0`), pure `min_hits` containment screening (`min_fraction=0.0`),
     high-frequency seed capping (`max_targets_per_seed`), and template-level paired-end voting.
 
-    Use `.bind_targets(colored_seeds)` to produce a streamable unary tool composable with any
-    seeder (`MinimizerSeeder(...) | Pseudoaligner().bind_targets(colored_seeds)`).
+    Use `.bind_targets(colored_index)` to produce a streamable unary tool composable with any
+    seeder or sketcher (`MinimizerSeeder(...) | Pseudoaligner().bind_targets(colored_seeds)` or
+    `FracMinHashSketcher(...) | Pseudoaligner(min_fraction=0.0).bind_targets(colored_sketches)`).
 
     Attributes:
-        min_fraction: Minimum fraction in (0.0, 1.0] of a query's informative matching target seeds
-            that must support a target to include it (1.0 enforces strict intersection).
-        min_hits: Minimum number of matching target seeds required on a query or template to emit
+        min_fraction: Minimum fraction in [0.0, 1.0] of a query's informative matching target
+            hashes that must support a target to include it (1.0 enforces strict intersection;
+            0.0 disables fraction gating so `min_hits` governs quorum).
+        min_hits: Minimum number of matching target hashes required on a query or template to emit
             an equivalence class (at least 1).
-        max_targets_per_seed: Upper cap on color-set cardinality per seed (0 disables capping;
-            seeds exceeding the cap are skipped unless all hits on the query exceed it).
-        deduplicate_query_hashes: If `True`, deduplicate repeated hashes within each query before
-            tallying votes.
+        max_targets_per_seed: Upper cap on color-set cardinality per hash (0 disables capping;
+            hashes exceeding the cap are skipped unless all hits on the query exceed it).
+        deduplicate_query_hashes: If `True` (and `queries` is `Seeds`), deduplicate repeated hashes
+            within each query before tallying votes (ignored for `Sketches`, which are already
+            deduplicated).
         pair_mode: Paired-end template combination strategy when `queries` come from paired
             [`Reads`][baclib.seq.reads.models.Reads] (intersects per-mate equivalence classes with
             single-mate fallback, pools R1 and R2 hashes, or scores mates independently).
@@ -968,8 +933,8 @@ class Pseudoaligner(Tool[tuple[Seeds, ColoredSeeds], EquivalenceClasses]):
 
     def __post_init__(self) -> None:
         mf = float(self.min_fraction)
-        if not (0.0 < mf <= 1.0):
-            raise ValueError(f"min_fraction must be in (0.0, 1.0], got {self.min_fraction}.")
+        if not (0.0 <= mf <= 1.0):
+            raise ValueError(f"min_fraction must be in [0.0, 1.0], got {self.min_fraction}.")
         if self.min_hits < 1:
             raise ValueError(f"min_hits must be >= 1, got {self.min_hits}.")
         if self.max_targets_per_seed < 0:
@@ -981,18 +946,25 @@ class Pseudoaligner(Tool[tuple[Seeds, ColoredSeeds], EquivalenceClasses]):
         object.__setattr__(self, "max_targets_per_seed", int(self.max_targets_per_seed))
         object.__setattr__(self, "deduplicate_query_hashes", bool(self.deduplicate_query_hashes))
 
-    def __call__(self, queries: Seeds, targets: ColoredSeeds, /) -> EquivalenceClasses:
-        r"""Pseudoalign query `Seeds` against a pre-indexed `ColoredSeeds` panel into `EquivalenceClasses`.
+    def __call__(
+        self,
+        queries: Seeds | Sketches,
+        targets: ColoredSeeds | ColoredSketches,
+        /,
+    ) -> EquivalenceClasses:
+        r"""Pseudoalign query `Seeds` or `Sketches` against a colored index into `EquivalenceClasses`.
 
-        When `queries` carries paired [`ReadInfo`][baclib.seq.reads.models.ReadInfo] metadata propagated
-        from [`Reads`][baclib.seq.reads.models.Reads] and `pair_mode != "independent"`, each intact
-        (R1, R2) pair is scored as one DNA template (weight 1.0, `n_queries` equal to total
-        templates).
+        When `queries` is `Seeds` carrying paired [`ReadInfo`][baclib.seq.reads.models.ReadInfo]
+        metadata propagated from [`Reads`][baclib.seq.reads.models.Reads] and
+        `pair_mode != "independent"`, each intact (R1, R2) pair is scored as one DNA template
+        (weight 1.0, `n_queries` equal to total templates).
 
         Args:
-            queries: Query [`Seeds`][baclib.seq.kmers.seeds.Seeds] extracted from sequencing reads
-                or contigs using the same seeder parameters as `targets`.
-            targets: Indexed [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] reference panel.
+            queries: Query [`Seeds`][baclib.seq.kmers.seeds.Seeds] or
+                [`Sketches`][baclib.seq.kmers.sketches.Sketches] extracted using the same hashing
+                parameters as `targets`.
+            targets: Indexed [`ColoredSeeds`][baclib.seq.kmers.seeds.ColoredSeeds] or
+                [`ColoredSketches`][baclib.seq.kmers.sketches.ColoredSketches] reference panel.
 
         Returns:
             Weighted [`EquivalenceClasses`][baclib.coloring.EquivalenceClasses] summarizing all
@@ -1006,7 +978,7 @@ class Pseudoaligner(Tool[tuple[Seeds, ColoredSeeds], EquivalenceClasses]):
             from baclib.seq.kmers.seeds import MinimizerSeeder, Pseudoaligner, SeedColorer
             from baclib.seq.models import Seqs
 
-            loci = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, rng=9)
+            loci = Seqs.random(Alphabet.DNA, n_seqs=2, length=300, seed=9)
             seeder = MinimizerSeeder(k=15, w=5, canonical=True)
             index = SeedColorer(names=loci.ids)(seeder(loci))
             ecs = Pseudoaligner(min_fraction=0.8)(seeder(loci), index)
@@ -1014,11 +986,11 @@ class Pseudoaligner(Tool[tuple[Seeds, ColoredSeeds], EquivalenceClasses]):
             ```
         """
         n_q = len(queries)
-        pm_code = self._PAIR_MODE_CODES[self.pair_mode]
+        is_sketches = isinstance(queries, Sketches)
+        pm_code = NativeHash.PAIR_MODE_INDEPENDENT if is_sketches else self._PAIR_MODE_CODES[self.pair_mode]
+        q_infos = getattr(queries, "_read_infos", Types.EMPTY_U32)
         read_infos = (
-            queries._read_infos
-            if (pm_code != NativeHash.PAIR_MODE_INDEPENDENT and len(queries._read_infos) == n_q and n_q > 0)
-            else None
+            q_infos if (pm_code != NativeHash.PAIR_MODE_INDEPENDENT and len(q_infos) == n_q and n_q > 0) else None
         )
         if n_q == 0 or len(targets) == 0 or not targets.is_colored:
             n_q_eff = (
@@ -1038,7 +1010,7 @@ class Pseudoaligner(Tool[tuple[Seeds, ColoredSeeds], EquivalenceClasses]):
             self.min_fraction,
             self.min_hits,
             self.max_targets_per_seed,
-            self.deduplicate_query_hashes,
+            False if is_sketches else self.deduplicate_query_hashes,
             read_infos,
             pm_code,
         )

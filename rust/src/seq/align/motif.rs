@@ -3,7 +3,7 @@
 //! - Zero-transpose in-place `NEON vqtbl1q_u8` / `AVX2 _mm256_shuffle_epi8` 4×4 dinucleotide-pair & `SimdLut32`
 //!   scanner with IC-sorted superblock early-exit and L1-tiled multi-motif Rayon parallelism.
 
-use crate::soa::buf::{BlBuf, BlIntervalsResult, BlSeqsView, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlIntervalsResult, BlRaggedView, BlSeqsView, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map, parallel_map_init};
 use crate::soa::simd::SimdAsciiLut;
 
@@ -43,12 +43,8 @@ impl BlMotifScanResult {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_motif_scan(
     seqs: BlSeqsView,
-    probs_ptr: *const f32,
+    probs: BlRaggedView,
     log_odds_ptr: *const f32,
-    total_len: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n_motifs: usize,
     symbols_ptr: *const u8,
     k_alpha: usize,
     bg_ptr: *const f32,
@@ -60,10 +56,14 @@ pub unsafe extern "C" fn bl_motif_scan(
     if out.is_null() {
         return;
     }
+    let n_motifs = probs.n_records;
+    let total_len = probs.data_len;
     if seqs.n_seqs == 0
         || n_motifs == 0
         || k_alpha == 0
-        || probs_ptr.is_null()
+        || probs.data.is_null()
+        || probs.offsets.is_null()
+        || probs.lengths.is_null()
         || log_odds_ptr.is_null()
         || symbols_ptr.is_null()
         || bg_ptr.is_null()
@@ -72,11 +72,15 @@ pub unsafe extern "C" fn bl_motif_scan(
         unsafe { *out = BlMotifScanResult::empty(n_motifs) };
         return;
     }
+    let Some(total_elems) = total_len.checked_mul(k_alpha) else {
+        unsafe { *out = BlMotifScanResult::empty(n_motifs) };
+        return;
+    };
 
-    let probs = unsafe { slice_or_empty(probs_ptr, total_len * k_alpha) };
-    let log_odds = unsafe { slice_or_empty(log_odds_ptr, total_len * k_alpha) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n_motifs) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n_motifs) };
+    let offsets = unsafe { probs.offsets_slice() };
+    let lengths = unsafe { probs.lengths_slice() };
+    let probs = unsafe { slice_or_empty(probs.data as *const f32, total_elems) };
+    let log_odds = unsafe { slice_or_empty(log_odds_ptr, total_elems) };
     let symbols = unsafe { slice_or_empty(symbols_ptr, k_alpha) };
     let bg = unsafe { slice_or_empty(bg_ptr, k_alpha) };
     let thresholds = unsafe { slice_or_empty(thresholds_ptr, n_motifs) };

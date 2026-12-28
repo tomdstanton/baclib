@@ -400,7 +400,22 @@ def _check_ffi_and_struct_invariants(root: Path, errors: list[str]) -> None:
                 engine_classes.add(cname)
                 changed = True
 
-    forbidden_tool_verbs = frozenset({"find", "scan", "extract", "sketch", "cluster", "infer"})
+    forbidden_tool_verbs = frozenset(
+        {
+            "find",
+            "scan",
+            "extract",
+            "sketch",
+            "cluster",
+            "infer",
+            "search",
+            "scores",
+            "align_chains",
+            "refine",
+            "match",
+            "match_pairs",
+        }
+    )
     for py_file, cls_node in src_class_nodes:
         if cls_node.name not in engine_classes or cls_node.name in ("Tool", "Pipeline"):
             continue

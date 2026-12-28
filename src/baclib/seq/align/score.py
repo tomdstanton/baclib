@@ -1,19 +1,18 @@
-r"""Biological sequence substitution matrices and Rust SIMD ungapped and CIGAR scoring engines.
+r"""Biological sequence substitution matrices and Rust SIMD ungapped and local scoring engines.
 
 Provides [`SubstitutionMatrix`][baclib.seq.align.score.SubstitutionMatrix], an immutable scoring
 primitive backed by a cache-resident $256 \times 256$ ASCII lookup table (`lut`). Storing
 case-insensitive ASCII pairs directly in a 64 KiB table avoids per-residue alphabet translation
 branches inside [Rust](https://www.rust-lang.org/)
 [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) scoring loops, ungapped
-diagonal prefiltering, and parallel
-[CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) evaluation.
+diagonal prefiltering, and Farrar striped
+[Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) pair scoring.
 
 Log-odds substitution entries quantify residue-pair enrichment across divergent protein families
 (such as recA or dnaA orthologs under [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM)) and
 nucleotide replicons such as NC_000913.3, and project onto reduced alphabets (such as
 `Alphabet.MMSEQS`) for sensitive [k-mer](https://en.wikipedia.org/wiki/K-mer) prefiltering. Raw
-local alignment scores convert into Karlin-Altschul bitscores and expect values ($E$-values), while
-gapped CIGAR scoring supports both single-affine and dual-affine piecewise-linear gap penalties.
+local alignment scores convert into Karlin-Altschul bitscores and expect values ($E$-values).
 
 Examples:
     Score a conserved protein fragment with BLOSUM62, convert raw scores to Karlin-Altschul
@@ -41,13 +40,12 @@ Examples:
 import math
 from collections.abc import Sequence
 from dataclasses import field
-from typing import Any, ClassVar, Self, overload
+from typing import Any, ClassVar, Literal, Self, overload
 
 import numpy as np
 
 from baclib._native.align import NativeAlign
 from baclib._native.seq import NativeSeq
-from baclib.interval import Intervals, Strand
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.alphabet import Alphabet, GeneticCode, ResidueScale
 from baclib.seq.models import Seqs
@@ -176,44 +174,6 @@ class SubstitutionMatrix(Struct, eq=False):
         object.__setattr__(self, "background", bg)
         object.__setattr__(self, "conditional", cond)
         object.__setattr__(self, "karlin_stats", ks)
-
-    @staticmethod
-    def validate_pairs(
-        query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None,
-        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None,
-        n_queries: int,
-        n_targets: int,
-        *,
-        expected_len: int | None = None,
-    ) -> tuple[Types.UInt32Array, Types.UInt32Array]:
-        r"""Normalize and bounds-check `(query_indices, target_indices)` into contiguous index arrays.
-
-        Delegates to [`Cigars.validate_pairs`][baclib.seq.align.cigar.Cigars.validate_pairs] so
-        all alignment engines share identical pair-broadcasting and out-of-bounds validation rules.
-
-        Args:
-            query_indices: Query index sequence; inferred from `expected_len`,
-                `len(target_indices)`, or `n_queries` when `None`.
-            target_indices: Target index sequence; inferred from `expected_len`,
-                `len(query_indices)`, or `n_targets` when `None`.
-            n_queries: Total number of available query records.
-            n_targets: Total number of available target records.
-            expected_len: Required pair count (for example, `len(cigars)`) when specified.
-
-        Returns:
-            Pair of equal-length, C-contiguous index arrays `(q_indices, t_indices)`.
-
-        Raises:
-            ValueError: If array lengths are mismatched or any index falls outside
-                $[0, n_{\mathrm{queries}})$ or $[0, n_{\mathrm{targets}})$.
-        """
-        return Cigars.validate_pairs(
-            query_indices,
-            target_indices,
-            n_queries,
-            n_targets,
-            expected_len=expected_len,
-        )
 
     @classmethod
     def from_match_mismatch(
@@ -589,6 +549,142 @@ class SubstitutionMatrix(Struct, eq=False):
         """
         return NativeSeq.seqs_self_scores(seqs, self.lut)
 
+    @overload
+    def score_pairs(
+        self,
+        queries: Seqs[Any],
+        targets: Seqs[Any],
+        *,
+        gap_open: int = 11,
+        gap_extend: int = 1,
+        all_pairs: Literal[True],
+        both_strands: bool = False,
+    ) -> Types.Int32Array[int, int]: ...
+
+    @overload
+    def score_pairs(
+        self,
+        queries: Seqs[Any],
+        targets: Seqs[Any],
+        *,
+        gap_open: int = 11,
+        gap_extend: int = 1,
+        query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
+        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
+        all_pairs: Literal[False] = False,
+        both_strands: bool = False,
+    ) -> Types.Int32Array: ...
+
+    def score_pairs(
+        self,
+        queries: Seqs[Any],
+        targets: Seqs[Any],
+        *,
+        gap_open: int = 11,
+        gap_extend: int = 1,
+        query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
+        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
+        all_pairs: bool = False,
+        both_strands: bool = False,
+    ) -> Types.Int32Array:
+        r"""Compute exact local [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) scores without traceback via Farrar striped [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data).
+
+        Executes exact affine-gap local DP in $O(L_q L_t / W_{\mathrm{SIMD}})$ per pair without
+        traceback storage. When `all_pairs=True`, fills a `(len(queries), len(targets))` score
+        matrix directly in [Rust](https://www.rust-lang.org/) without materializing $N_q \times N_t$
+        index arrays in Python; otherwise scores explicit `(query_indices, target_indices)` pairs
+        or 1-to-1 pairs when indices are omitted.
+
+        Args:
+            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
+            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
+            gap_open: Affine gap opening penalty ($o \ge 0$).
+            gap_extend: Affine gap extension penalty ($e \ge 1$) per residue or base.
+            query_indices: Query indices (mutually exclusive with `all_pairs=True`).
+            target_indices: Target indices (mutually exclusive with `all_pairs=True`).
+            all_pairs: If `True`, compute the full Cartesian `(len(queries), len(targets))` score
+                matrix.
+            both_strands: If `True`, take the maximum score across forward and reverse-complement
+                strands on complement-capable alphabets.
+
+        Returns:
+            Score matrix of shape `(len(queries), len(targets))` when `all_pairs=True`, or 1D pair
+            scores otherwise.
+
+        Raises:
+            ValueError: If `gap_open < 0` or `gap_extend < 1`, if `both_strands=True` on a
+                non-complementable alphabet, if `all_pairs=True` is combined with explicit indices,
+                or if explicit indices fail bounds validation.
+
+        Examples:
+            Compute an all-pairs [BLOSUM62](https://en.wikipedia.org/wiki/BLOSUM) local score
+            matrix across three protein sequences:
+
+            ```python
+            from baclib.seq.align.score import SubstitutionMatrix
+            from baclib.seq.models import Seqs
+
+            seqs = Seqs.from_parts([b"a", b"b", b"c"], [b"MKVLWAALL", b"MKVLWVALL", b"DDDDDDDDD"])
+            mat = SubstitutionMatrix.BLOSUM62.score_pairs(seqs, seqs, all_pairs=True)
+            assert mat.shape == (3, 3)
+            assert int(mat[0, 0]) > int(mat[0, 1]) > int(mat[0, 2])
+            ```
+        """
+        if gap_open < 0 or gap_extend < 1:
+            raise ValueError(f"Expected gap_open >= 0 and gap_extend >= 1, got ({gap_open}, {gap_extend}).")
+        alph = self.alphabet
+        if both_strands and not alph.supports_canonical:
+            raise ValueError(f"both_strands=True requires a complement-capable alphabet, got {alph}.")
+        comp_lut = alph.complement_lut if alph.supports_canonical else Alphabet.DNA.complement_lut
+
+        if all_pairs:
+            if query_indices is not None or target_indices is not None:
+                raise ValueError("query_indices and target_indices cannot be combined with all_pairs=True.")
+            n_q, n_t = len(queries), len(targets)
+            out_2d = np.zeros((n_q, n_t), dtype=np.int32)
+            if n_q == 0 or n_t == 0:
+                return out_2d
+            NativeAlign.align_scores(
+                queries,
+                targets,
+                True,
+                n_q * n_t,
+                False,
+                None,
+                None,
+                self.lut,
+                comp_lut,
+                int(gap_open),
+                int(gap_extend),
+                bool(both_strands),
+                out_2d.ravel(),
+            )
+            return out_2d
+
+        has_idx = query_indices is not None or target_indices is not None
+        q_arr, t_arr = Cigars.validate_pairs(query_indices, target_indices, len(queries), len(targets))
+        n_pairs = len(q_arr)
+        out_1d = np.zeros(n_pairs, dtype=np.int32)
+        if n_pairs == 0:
+            return out_1d
+
+        NativeAlign.align_scores(
+            queries,
+            targets,
+            False,
+            n_pairs,
+            has_idx,
+            q_arr if has_idx else None,
+            t_arr if has_idx else None,
+            self.lut,
+            comp_lut,
+            int(gap_open),
+            int(gap_extend),
+            bool(both_strands),
+            out_1d,
+        )
+        return out_1d
+
     def score_diagonals(
         self,
         queries: Seqs,
@@ -646,209 +742,12 @@ class SubstitutionMatrix(Struct, eq=False):
             ```
         """
         diags = np.ascontiguousarray(diagonals, dtype=np.int32).ravel()
-        q_idx, t_idx = self.validate_pairs(
+        q_idx, t_idx = Cigars.validate_pairs(
             query_indices, target_indices, len(queries), len(targets), expected_len=len(diags)
         )
         if len(diags) == 0:
             return Types.EMPTY_I32, Types.EMPTY_I32
         return NativeAlign.score_diagonals(queries, targets, q_idx, t_idx, diags, int(window), int(min_span), self.lut)
-
-    def _resolve_cigar_inputs(
-        self,
-        queries: Seqs,
-        targets: Seqs,
-        cigars: Cigars,
-        query_intervals: Intervals | None,
-        target_intervals: Intervals | None,
-        query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None,
-        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None,
-    ) -> tuple[
-        Types.UInt32Array,
-        Types.UInt32Array,
-        Intervals,
-        Intervals,
-        Types.UInt8Array,
-    ]:
-        n = len(cigars)
-        q_idx, t_idx = self.validate_pairs(query_indices, target_indices, len(queries), len(targets), expected_len=n)
-
-        def_st = int(Strand.FORWARD if self.alphabet.supports_canonical else Strand.UNSTRANDED)
-        if query_intervals is None:
-            q_ivs = Intervals(
-                np.zeros(n, dtype=np.int32),
-                np.ascontiguousarray(queries.lengths[q_idx], dtype=np.int32),
-                np.full(n, def_st, dtype=np.int8),
-            )
-        else:
-            if len(query_intervals) != n:
-                raise ValueError(f"query_intervals length ({len(query_intervals)}) must match cigars length ({n}).")
-            q_ivs = query_intervals
-
-        if target_intervals is None:
-            t_ivs = Intervals(
-                np.zeros(n, dtype=np.int32),
-                np.ascontiguousarray(targets.lengths[t_idx], dtype=np.int32),
-                np.full(n, def_st, dtype=np.int8),
-            )
-        else:
-            if len(target_intervals) != n:
-                raise ValueError(f"target_intervals length ({len(target_intervals)}) must match cigars length ({n}).")
-            t_ivs = target_intervals
-
-        if np.any(q_ivs.strands < 0) and not self.alphabet.supports_canonical:
-            raise ValueError(
-                f"Reverse-strand CIGAR evaluation requires a complement-capable alphabet, got {self.alphabet}."
-            )
-        comp_lut = self.alphabet.complement_lut if self.alphabet.supports_canonical else Alphabet.DNA.complement_lut
-        return q_idx, t_idx, q_ivs, t_ivs, comp_lut
-
-    def score_cigars(
-        self,
-        queries: Seqs,
-        targets: Seqs,
-        cigars: Cigars,
-        *,
-        query_intervals: Intervals | None = None,
-        target_intervals: Intervals | None = None,
-        query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        gap_open: int = 11,
-        gap_extend: int = 1,
-        gap_open2: int | None = None,
-        gap_extend2: int | None = None,
-    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
-        r"""Score a [`Cigars`][baclib.seq.align.cigar.Cigars] batch against `(queries, targets)` in parallel.
-
-        Walks each packed [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
-        against its query/target slice (reverse-complementing the query slice when
-        `query_intervals.strands[i] < 0`), summing residue substitution scores via `self.lut` and
-        subtracting single-affine ($o + e \cdot \ell$) or dual-affine
-        ($\min(o + e \cdot \ell, o_2 + e_2 \cdot \ell)$) indel penalties when `gap_open2` and
-        `gap_extend2` are supplied. Dual-affine penalties ($o_2 > o, e_2 < e$) provide
-        piecewise-linear concave scoring across both small frameshift indels and larger structural
-        insertions. Runs in parallel in $O\!\left(\sum_i L_i\right)$ time.
-
-        Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
-            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            cigars: [`Cigars`][baclib.seq.align.cigar.Cigars] batch to evaluate.
-            query_intervals: Aligned query intervals; spans full queries when `None`. Negative
-                strands reverse-complement the query slice before scoring.
-            target_intervals: Aligned target intervals; spans full targets when `None`.
-            query_indices: Query sequence indices for each CIGAR; 0 to `len(cigars) - 1` when
-                `None`.
-            target_indices: Target sequence indices for each CIGAR; 0 to `len(cigars) - 1` when
-                `None`.
-            gap_open: Primary affine gap opening penalty $o$.
-            gap_extend: Primary affine gap extension penalty $e$ per residue or base.
-            gap_open2: Secondary gap opening penalty $o_2$ for dual-affine scoring.
-            gap_extend2: Secondary gap extension penalty $e_2$ for dual-affine scoring.
-
-        Returns:
-            Four-tuple `(scores, matches, mismatches, gaps)` aligned with `cigars`.
-
-        Raises:
-            ValueError: If interval or index lengths disagree with `len(cigars)`, indices are out
-                of bounds, or a reverse-strand interval is supplied with a non-complementable
-                alphabet.
-
-        Examples:
-            Re-score an alignment CIGAR containing one SNP and a 2 bp deletion:
-
-            ```python
-            from baclib.seq.align.cigar import Cigars
-            from baclib.seq.align.score import SubstitutionMatrix
-            from baclib.seq.models import Seqs
-
-            q = Seqs.from_parts([b"q"], [b"ACGTATGTT"])
-            t = Seqs.from_parts([b"t"], [b"ACGTCCACGTT"])
-            cigs = Cigars.parse([b"4M2D5M"])
-            sc, m, mm, g = SubstitutionMatrix.DNA.score_cigars(q, t, cigs, gap_open=4, gap_extend=2)
-            assert int(m[0]) == 8 and int(mm[0]) == 1 and int(g[0]) == 2
-            assert int(sc[0]) == 8 * 2 + 1 * (-3) - (4 + 2 * 2)
-            ```
-        """
-        n = len(cigars)
-        if n == 0:
-            return Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32, Types.EMPTY_I32
-        q_idx, t_idx, q_ivs, t_ivs, comp_lut = self._resolve_cigar_inputs(
-            queries, targets, cigars, query_intervals, target_intervals, query_indices, target_indices
-        )
-        go2 = 0 if gap_open2 is None else int(gap_open2)
-        ge2 = 0 if gap_extend2 is None else int(gap_extend2)
-        return NativeAlign.score_cigars(
-            queries,
-            targets,
-            cigars,
-            q_idx,
-            t_idx,
-            q_ivs,
-            t_ivs,
-            self.lut,
-            comp_lut,
-            int(gap_open),
-            int(gap_extend),
-            go2,
-            ge2,
-        )
-
-    def refine_cigars(
-        self,
-        queries: Seqs,
-        targets: Seqs,
-        cigars: Cigars,
-        *,
-        query_intervals: Intervals | None = None,
-        target_intervals: Intervals | None = None,
-        query_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-        target_indices: Types.UInt32Array | Types.Int32Array | Sequence[int] | None = None,
-    ) -> Cigars:
-        r"""Expand collapsed `CigarOp.M` operations into coalesced `CigarOp.EQ` / `CigarOp.X` runs.
-
-        Replaces generic alignment-match (M) steps with exact match (=) and mismatch (X) runs using
-        a [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data)
-        longest-common-prefix kernel over `self.lut`, coalescing adjacent identical operations. Runs
-        in parallel in $O\!\left(\sum_i L_i\right)$ time.
-
-        Args:
-            queries: Query [`Seqs`][baclib.seq.models.Seqs] batch.
-            targets: Target [`Seqs`][baclib.seq.models.Seqs] batch.
-            cigars: Input [`Cigars`][baclib.seq.align.cigar.Cigars] batch containing M runs.
-            query_intervals: Aligned query intervals; spans full queries when `None`.
-            target_intervals: Aligned target intervals; spans full targets when `None`.
-            query_indices: Query sequence indices; 0 to `len(cigars) - 1` when `None`.
-            target_indices: Target sequence indices; 0 to `len(cigars) - 1` when `None`.
-
-        Returns:
-            New [`Cigars`][baclib.seq.align.cigar.Cigars] batch with every M operation resolved
-            into exact = and X steps.
-
-        Raises:
-            ValueError: If interval or index lengths disagree with `len(cigars)`, indices are out
-                of bounds, or a reverse-strand interval is used with a non-complementable alphabet.
-
-        Examples:
-            Convert a classic `b"8M"` [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations)
-            into an extended =/X CIGAR exposing a point mutation:
-
-            ```python
-            from baclib.seq.align.cigar import Cigars
-            from baclib.seq.align.score import SubstitutionMatrix
-            from baclib.seq.models import Seqs
-
-            q = Seqs.from_parts([b"q"], [b"ATGCTAGC"])
-            t = Seqs.from_parts([b"t"], [b"ATGTTAGC"])
-            refined = SubstitutionMatrix.DNA.refine_cigars(q, t, Cigars.parse([b"8M"]))
-            assert refined.to_bytes_list() == [b"3=1X4="]
-            ```
-        """
-        n = len(cigars)
-        if n == 0:
-            return cigars
-        q_idx, t_idx, q_ivs, t_ivs, comp_lut = self._resolve_cigar_inputs(
-            queries, targets, cigars, query_intervals, target_intervals, query_indices, target_indices
-        )
-        return NativeAlign.refine_cigars(queries, targets, cigars, q_idx, t_idx, q_ivs, t_ivs, self.lut, comp_lut)
 
     def to_scales(self, k: int = 8, *, varimax: bool = True) -> tuple[ResidueScale, ...]:
         r"""Derive up to `k` orthogonal physicochemical [`ResidueScale`][baclib.seq.alphabet.ResidueScale] axes.

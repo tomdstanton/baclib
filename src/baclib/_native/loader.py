@@ -75,6 +75,50 @@ class BlCsrView(ctypes.Structure):
     )
 
 
+class BlGraphsView(ctypes.Structure):
+    r"""Zero-copy C-ABI borrow over a `Graphs` batch (`node_offsets`, `node_types`, `edge_*`)."""
+
+    _fields_ = (
+        ("node_offsets", ctypes.c_void_p),
+        ("n_graphs", ctypes.c_size_t),
+        ("node_types", ctypes.c_void_p),
+        ("total_nodes", ctypes.c_size_t),
+        ("edge_indptr", ctypes.c_void_p),
+        ("edge_targets", ctypes.c_void_p),
+        ("edge_types", ctypes.c_void_p),
+        ("total_edges", ctypes.c_size_t),
+    )
+
+
+class BlGraphsResult(ctypes.Structure):
+    r"""C-ABI output block matching `Graphs` (`node_offsets`, `node_types`, `edge_indptr`, `edge_targets`, `edge_types`)."""
+
+    _fields_ = (
+        ("node_offsets", BlBuf),
+        ("node_types", BlBuf),
+        ("edge_indptr", BlBuf),
+        ("edge_targets", BlBuf),
+        ("edge_types", BlBuf),
+    )
+
+
+class _NativeNamespace:
+    r"""Abstract static namespace base for lazy-bound `_native` C-ABI facade classes."""
+
+    _bound_lib: ClassVar[ctypes.CDLL | None] = None
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Never:
+        raise TypeError(f"{cls.__name__} is a static native namespace and cannot be instantiated.")
+
+    @classmethod
+    def _specs(cls) -> tuple[tuple[str, list[Any], Any], ...]:
+        raise NotImplementedError
+
+    @classmethod
+    def _lib(cls) -> ctypes.CDLL:
+        return Native.bind_lazy(cls, cls._specs)
+
+
 class BlIntervalsResult(ctypes.Structure):
     r"""C-ABI output block matching `Intervals` (`starts`, `ends`, `strands`)."""
 
@@ -412,6 +456,31 @@ class Native:
         )
 
     @classmethod
+    def graphs_view(cls, graphs: Any) -> BlGraphsView:
+        r"""Construct a zero-copy `BlGraphsView` descriptor over a `Graphs` batch."""
+        if graphs is None or len(graphs.node_offsets) == 0:
+            return BlGraphsView(
+                node_offsets=0,
+                n_graphs=0,
+                node_types=0,
+                total_nodes=0,
+                edge_indptr=0,
+                edge_targets=0,
+                edge_types=0,
+                total_edges=0,
+            )
+        return BlGraphsView(
+            node_offsets=cls.ptr(graphs.node_offsets),
+            n_graphs=max(0, len(graphs.node_offsets) - 1),
+            node_types=cls.ptr(graphs.node_types),
+            total_nodes=len(graphs.node_types),
+            edge_indptr=cls.ptr(graphs.edge_indptr),
+            edge_targets=cls.ptr(graphs.edge_targets),
+            edge_types=cls.ptr(graphs.edge_types),
+            total_edges=len(graphs.edge_targets),
+        )
+
+    @classmethod
     def take_array(cls, buf: BlBuf, dtype: Any) -> np.ndarray[Any, Any]:
         r"""Adopt an owned `BlBuf` as a zero-copy read-only `np.ndarray` tied to Python GC."""
         dt = np.dtype(dtype)
@@ -501,33 +570,6 @@ class Native:
         return out_cls._from_native(**slots)
 
     @classmethod
-    def take_csr(
-        cls,
-        res: BlCsrResult,
-        idx_dtype: Any = np.int32,
-        val_dtype: Any = np.float64,
-    ) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any], np.ndarray[Any, Any]]:
-        r"""Drain a `BlCsrResult` into `(indptr, indices, values)` arrays."""
-        return (
-            cls.take_array(res.indptr, idx_dtype),
-            cls.take_array(res.indices, idx_dtype),
-            cls.take_array(res.values, val_dtype),
-        )
-
-    @classmethod
-    def take_clusters(
-        cls,
-        res: BlGreedyClustersResult,
-    ) -> tuple[Types.Int32Array, Types.Int32Array, Types.Int32Array, Types.Int32Array]:
-        r"""Drain a `BlGreedyClustersResult` into `(representatives, members, offsets, lengths)` arrays."""
-        return (
-            cls.take_array(res.representatives, np.int32),
-            cls.take_array(res.members, np.int32),
-            cls.take_array(res.offsets, np.int32),
-            cls.take_array(res.lengths, np.int32),
-        )
-
-    @classmethod
     def take_pairs(
         cls,
         res: BlPairsResult,
@@ -557,7 +599,7 @@ class Native:
         cls.lib().bl_clusters_from_labels(cls.ptr(l_c), len(l_c), ctypes.byref(res))
         if representatives is not None:
             if len(representatives) != int(res.n_clusters):
-                cls.take_clusters(res)
+                cls._free_struct_bufs(res)
                 raise ValueError(
                     f"representatives length ({len(representatives)}) must match n_clusters ({int(res.n_clusters)})."
                 )

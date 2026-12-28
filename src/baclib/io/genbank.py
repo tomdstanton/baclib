@@ -56,7 +56,7 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer, Iterator
+from collections.abc import Buffer
 from io import BufferedIOBase, RawIOBase
 from typing import IO, ClassVar
 
@@ -208,44 +208,11 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
             raise ValueError("GenBankReader supports nucleotide records only; got protein ('aa') LOCUS.")
         return AnnotatedSeqs.from_unpacked(unpacked)
 
-    def _iter_records(self) -> Iterator[AnnotatedSeq]:
-        r"""Stream `AnnotatedSeq` records across chunk boundaries in linear time."""
-        buf = bytearray()
-        scan_pos = 0
-        while chunk := self._handle.read(self._chunk_size):
-            buf.extend(chunk)
-            while True:
-                rec_end, scan_pos = self._find_slash_terminator(buf, scan_pos)
-                if rec_end < 0:
-                    break
-                raw_rec = bytes(buf[:rec_end])
-                del buf[:rec_end]
-                scan_pos = 0
-                batch = self.parse_bytes(raw_rec, uppercase=self._uppercase, limit=1)
-                if len(batch) > 0:
-                    yield batch[0]
+    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> AnnotatedSeqs:
+        return self.parse_bytes(raw, uppercase=self._uppercase, limit=limit)
 
-        tail = bytes(buf).strip()
-        if tail:
-            batch = self.parse_bytes(tail, uppercase=self._uppercase, limit=1)
-            if len(batch) > 0:
-                yield batch[0]
-
-    def load(self, limit: int | None = None) -> AnnotatedSeqs:
-        r"""Load the [GenBank](https://www.ncbi.nlm.nih.gov/genbank/) stream into a contiguous `AnnotatedSeqs` batch.
-
-        Args:
-            limit: Maximum number of GenBank records to load (`None` loads all remaining
-                records in a single [Rust](https://www.rust-lang.org/) pass when unread).
-
-        Returns:
-            Contiguous [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch.
-
-        Raises:
-            ValueError: If any record declares a protein (aa) `LOCUS` line.
-        """
-        if limit is not None and limit <= 0:
-            return AnnotatedSeqs.empty()
-        if limit is None and not self._stream_started:
-            return self.parse_bytes(self._read_all_bytes(), uppercase=self._uppercase)
-        return super().load(limit=limit)
+    def _pull_chunk_batch(self) -> AnnotatedSeqs | None:
+        while (block := self._pull_slash_chunk_bytes()) is not None:
+            if len(batch := self._parse_raw_bytes(block)) > 0:
+                return batch
+        return None

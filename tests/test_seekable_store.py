@@ -130,7 +130,7 @@ def test_npy_writer_reader_streaming_and_np_load_parity(tmp_path: Path) -> None:
         np.testing.assert_array_equal(np.load(io.BytesIO(raw_bytes), allow_pickle=False), expected)
 
         with NpyReader.open(out_path) as nr:
-            assert isinstance(nr, Struct) and nr.is_compressed is comp
+            assert not isinstance(nr, Struct) and nr.is_compressed is comp
             assert nr.shape == expected.shape and nr.dtype == np.float32 and len(nr) == len(expected)
             np.testing.assert_array_equal(nr[0], expected[0])
             np.testing.assert_array_equal(nr[-1], expected[-1])
@@ -146,10 +146,10 @@ def test_npy_writer_reader_streaming_and_np_load_parity(tmp_path: Path) -> None:
                 _ = nr[len(expected)]
 
     empty_path = tmp_path / "empty.npy.zst"
-    with NpyWriter(empty_path, dtype=np.int64, inner_shape=(3,)) as ew:
+    with NpyWriter.open(empty_path, dtype=np.int64, inner_shape=(3,)) as ew:
         assert ew.n_rows == 0
     with NpyReader(empty_path) as er:
-        assert er.shape == (0, 3)
+        assert not isinstance(er, Struct) and er.shape == (0, 3)
 
 
 def test_bacz_live_pipe_streaming_and_random_access() -> None:
@@ -177,7 +177,7 @@ def test_bacz_live_pipe_streaming_and_random_access() -> None:
             assert next(it) == seqs[2:] and next(it, None) is None
 
     with BatchStore.from_bytes(bytes(captured), Seqs) as store:
-        assert store.n_row_groups == 2 and len(store) == 4
+        assert not isinstance(store, Struct) and store.n_row_groups == 2 and len(store) == 4
         assert store.read_column("lengths").tolist() == [12, 12, 12, 12]
         assert store[b"KL2_galF"].seq.tobytes() == b"ATGAACAAACCA" and store[1:3] == seqs[1:3]
 

@@ -17,14 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod phasing;
 
-pub use crate::seq::csq::*;
-
 use phasing::{
     CandAllele, PHRED_BINS, TemplateSpan, TplVarObs, VariantCallParams,
     emit_phased_target_variants, score_prokaryotic_qual,
 };
 
-pub const VAR_MODE_HAPLOID: u8 = 0;
 pub const VAR_MODE_CONTINUOUS: u8 = 1;
 
 pub const VAR_PHASE_NONE: u8 = 0;

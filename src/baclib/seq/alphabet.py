@@ -55,12 +55,14 @@ Examples:
     ```
 """
 
-from collections.abc import Buffer
+from collections.abc import Buffer, Callable, Mapping
 from dataclasses import field
 from typing import Any, ClassVar
 
 import numpy as np
 
+from baclib._native.loader import Native
+from baclib.arrow import Arrow
 from baclib.struct import Struct
 from baclib.types import Types
 
@@ -874,6 +876,248 @@ class GeneticCode(Struct, eq=False):
                 return cls.BACTERIAL
             case _:
                 raise ValueError(f"Unsupported NCBI translation table: {table_id}")
+
+    @classmethod
+    def resolve(cls, code_or_table: GeneticCode | int) -> GeneticCode:
+        r"""Normalize a [`GeneticCode`][baclib.seq.alphabet.GeneticCode] or NCBI table ID to a `GeneticCode`."""
+        return code_or_table if isinstance(code_or_table, GeneticCode) else cls.from_table(int(code_or_table))
+
+    def same_as(self, other: GeneticCode) -> bool:
+        r"""Return `True` if `other` has identical codon translation and start-codon tables."""
+        return self is other or (
+            np.array_equal(self.codons, other.codons) and np.array_equal(self.starts, other.starts)
+        )
+
+    def pack_arrow_columns(self, n_rows: int, prefix: str = "") -> dict[str, Any]:
+        r"""Pack this genetic code's tables as wrapped shared Arrow columns for `Orfs` and `CodonDeltas`."""
+        return {
+            f"{prefix}_code_codons": Arrow.wrap_shared_column(n_rows, self.codons),
+            f"{prefix}_code_starts": Arrow.wrap_shared_column(n_rows, self.starts),
+            f"{prefix}_code_table_id": Arrow.wrap_shared_column(n_rows, np.array([self.table_id], dtype=np.int32)),
+        }
+
+    @classmethod
+    def unpack_arrow_columns(cls, cols: Mapping[str, Any], prefix: str = "") -> GeneticCode | None:
+        r"""Unpack a `GeneticCode` from wrapped shared Arrow columns (returning `None` if absent or empty)."""
+        tid_k, cod_k, st_k = f"{prefix}_code_table_id", f"{prefix}_code_codons", f"{prefix}_code_starts"
+        if tid_k not in cols:
+            return None
+        raw_tid = cols[tid_k]
+        tid_arr = Arrow.coerce_column(
+            raw_tid.values if isinstance(raw_tid, Arrow.Column) and not raw_tid.binary else raw_tid,
+            np.dtype(np.int32),
+        )
+        if len(tid_arr) == 0:
+            return None
+        tid = int(tid_arr[0])
+        cod_arr = (
+            Arrow.coerce_column(
+                cols[cod_k].values if isinstance(cols[cod_k], Arrow.Column) and not cols[cod_k].binary else cols[cod_k],
+                np.dtype(np.uint8),
+            )
+            if cod_k in cols
+            else None
+        )
+        st_arr = (
+            Arrow.coerce_column(
+                cols[st_k].values if isinstance(cols[st_k], Arrow.Column) and not cols[st_k].binary else cols[st_k],
+                np.dtype(np.uint8),
+            )
+            if st_k in cols
+            else None
+        )
+        if tid in (1, 4, 11):
+            canon = cls.from_table(tid)
+            if cod_arr is None or (
+                np.array_equal(cod_arr, canon.codons) and (st_arr is None or np.array_equal(st_arr, canon.starts))
+            ):
+                return canon
+        if cod_arr is not None and len(cod_arr) > 0:
+            starts = st_arr if (st_arr is not None and len(st_arr) > 0) else cls.DEFAULT_START_CODONS
+            return cls(codons=cod_arr, starts=starts, table_id=tid)
+        return None
+
+    @staticmethod
+    def parse_transl_tables(feats: Any, default_table: int = 11) -> Types.Int32Array:
+        r"""Parse per-feature `b"transl_table"` qualifiers (supporting NCBI tables 1, 4, 11; fallback `default_table`)."""
+        n = len(feats)
+        tbl_ids = np.full(n, int(default_table), dtype=np.int32)
+        if n == 0 or len(feats.qualifiers) == 0:
+            return tbl_ids
+        tt_q = feats.first_qualifier_indices((b"transl_table",))
+        tt_locs = np.flatnonzero(tt_q >= 0)
+        if len(tt_locs) > 0:
+            parsed = feats.qualifiers.parse_uint(tt_q[tt_locs])
+            ok = (parsed == 1) | (parsed == 4) | (parsed == 11)
+            tbl_ids[tt_locs[ok]] = parsed[ok]
+        return tbl_ids
+
+    def infer_partial_5p(
+        self,
+        nt_seqs: Any,
+        is_partial: Types.BoolArray,
+        starts: Types.Int32Array,
+        ends: Types.Int32Array,
+        strands: Types.Int8Array,
+        *,
+        contig_lengths: Types.Int32Array | None = None,
+        feats: Any = None,
+        feat_indices: Types.Int32Array | None = None,
+    ) -> Types.BoolArray:
+        r"""Infer 5'-partial CDS flags from Prodigal `b"partial"` qualifiers, terminal stop/start codons, and coordinates."""
+        if not bool(np.any(is_partial)):
+            return is_partial
+        part_5p = is_partial.copy()
+        p_idx = np.flatnonzero(is_partial)
+        resolved = np.zeros(len(p_idx), dtype=np.bool_)
+        if feats is not None and len(quals := feats.qualifiers) > 0:
+            sel = p_idx if feat_indices is None else feat_indices[p_idx]
+            pq = feats.first_qualifier_indices((b"partial",))[sel]
+            has_2 = (pq >= 0) & (quals.lengths[np.maximum(pq, 0)] == 2)
+            if bool(np.any(has_2)):
+                pos2 = np.flatnonzero(has_2)
+                off2 = quals.offsets[pq[pos2]]
+                c0, c1 = quals.values[off2], quals.values[off2 + 1]
+                is_01 = (c0 == ord("0")) & (c1 == ord("1"))
+                is_1x = (c0 == ord("1")) & ((c1 == ord("0")) | (c1 == ord("1")))
+                if bool(np.any(is_01)):
+                    part_5p[p_idx[pos2[is_01]]] = False
+                    resolved[pos2[is_01]] = True
+                if bool(np.any(is_1x)):
+                    resolved[pos2[is_1x]] = True
+        rem = np.flatnonzero(~resolved)
+        if len(rem) == 0:
+            return part_5p
+        rem_idx = p_idx[rem]
+        lens, offs = nt_seqs.lengths[rem_idx], nt_seqs.offsets[rem_idx]
+        lut = Alphabet.DNA.kmer_lut
+        has_stop = np.zeros(len(rem_idx), dtype=np.bool_)
+        full3 = (lens >= 3) & ((lens % 3) == 0)
+        if bool(np.any(full3)):
+            f_pos = np.flatnonzero(full3)
+            last_off = offs[f_pos] + lens[f_pos] - 3
+            b0 = lut[nt_seqs.seqs[last_off]].astype(np.int32)
+            b1 = lut[nt_seqs.seqs[last_off + 1]].astype(np.int32)
+            b2 = lut[nt_seqs.seqs[last_off + 2]].astype(np.int32)
+            ok3 = (b0 < 4) & (b1 < 4) & (b2 < 4)
+            if bool(np.any(ok3)):
+                has_stop[f_pos[ok3]] = self.stop_mask_64[(b0[ok3] << 4) | (b1[ok3] << 2) | b2[ok3]] != 0
+        has_start = np.zeros(len(rem_idx), dtype=np.bool_)
+        has3 = lens >= 3
+        if bool(np.any(has3)):
+            s_pos = np.flatnonzero(has3)
+            first_off = offs[s_pos]
+            sb0 = lut[nt_seqs.seqs[first_off]].astype(np.int32)
+            sb1 = lut[nt_seqs.seqs[first_off + 1]].astype(np.int32)
+            sb2 = lut[nt_seqs.seqs[first_off + 2]].astype(np.int32)
+            ok_s = (sb0 < 4) & (sb1 < 4) & (sb2 < 4)
+            if bool(np.any(ok_s)):
+                has_start[s_pos[ok_s]] = self.start_mask_64[(sb0[ok_s] << 4) | (sb1[ok_s] << 2) | sb2[ok_s]] != 0
+        fwd_3p = (strands[rem_idx] >= 0) & (starts[rem_idx] > 0)
+        rev_ok = (ends[rem_idx] < contig_lengths[rem_idx]) if contig_lengths is not None else True
+        rev_3p = (strands[rem_idx] < 0) & rev_ok & has_start
+        part_5p[rem_idx[(~has_stop) & (fwd_3p | rev_3p)]] = False
+        return part_5p
+
+    def translate_readthrough(self, nt_seqs: Any) -> Any:
+        r"""Translate pseudogene/frameshifted nucleotide sequences with internal stops masked as `X` and terminal stop stripped."""
+        full_aa = nt_seqs.translate(self, to_stop=False)
+        if len(full_aa) == 0 or len(full_aa.seqs) == 0:
+            return full_aa
+        stop_b = np.uint8(self.STOP_BYTE)
+        buf, offs, lens = full_aa.seqs.copy(), full_aa.offsets, full_aa.lengths
+        non_empty = lens > 0
+        last_pos = offs[non_empty] + lens[non_empty] - 1
+        term_stops = last_pos[buf[last_pos] == stop_b]
+        buf[buf == stop_b] = np.uint8(ord("X"))
+        if len(term_stops) == 0:
+            return type(full_aa)(ids=full_aa.ids, seqs=buf, offsets=offs, lengths=lens)
+        keep = np.ones(len(buf), dtype=np.bool_)
+        keep[term_stops] = False
+        new_buf, new_offs, new_lens = Native.ragged_compress(buf, offs, lens, keep, compact_mask=False)
+        return type(full_aa)(ids=full_aa.ids, seqs=new_buf, offsets=new_offs, lengths=new_lens)
+
+    @classmethod
+    def translate_by_tables(
+        cls,
+        nt_seqs: Any,
+        table_ids: Types.Int32Array | Types.UInt8Array | None = None,
+        *,
+        code: GeneticCode | None = None,
+        fallback: GeneticCode | None = None,
+        to_stop: bool = True,
+        init_met: bool = True,
+        partial_5p: Types.BoolArray | Callable[[GeneticCode], Types.BoolArray] | None = None,
+        readthrough_mask: Types.BoolArray | None = None,
+    ) -> Any:
+        r"""Translate coding `nt_seqs` grouped by per-record `table_ids` with optional initiator-Met patching and readthrough."""
+        if len(nt_seqs) == 0:
+            return type(nt_seqs).empty()
+        fb_code = cls.BACTERIAL if fallback is None else fallback
+
+        def resolve_p5p(tc: GeneticCode) -> Types.BoolArray | None:
+            if not init_met or partial_5p is None:
+                return None
+            if isinstance(partial_5p, np.ndarray):
+                return partial_5p
+            return partial_5p(tc)
+
+        def finish(sub_nt: Any, tc: GeneticCode, p5p_sub: Types.BoolArray | None, readthrough: bool) -> Any:
+            sub_aa = tc.translate_readthrough(sub_nt) if readthrough else sub_nt.translate(tc, to_stop=to_stop)
+            return tc.patch_initiator_met(sub_nt, sub_aa, p5p_sub) if init_met else sub_aa
+
+        has_rt = readthrough_mask is not None and bool(np.any(readthrough_mask))
+        uniq = np.unique(table_ids) if (code is None and table_ids is not None) else None
+        if uniq is None or len(uniq) <= 1:
+            if code is not None:
+                eff = code
+            elif uniq is not None and len(uniq) == 1 and int(uniq[0]) in (1, 4, 11):
+                eff = cls.from_table(int(uniq[0]))
+            else:
+                eff = fb_code
+            p5p = resolve_p5p(eff)
+            if not has_rt:
+                return finish(nt_seqs, eff, p5p, False)
+            assert readthrough_mask is not None
+            if bool(np.all(readthrough_mask)):
+                return finish(nt_seqs, eff, p5p, True)
+            rep_idx = np.flatnonzero(readthrough_mask).astype(np.int32)
+            cln_idx = np.flatnonzero(~readthrough_mask).astype(np.int32)
+            blocks = [
+                (rep_idx, finish(nt_seqs[rep_idx], eff, None if p5p is None else p5p[rep_idx], True)),
+                (cln_idx, finish(nt_seqs[cln_idx], eff, None if p5p is None else p5p[cln_idx], False)),
+            ]
+        else:
+            assert table_ids is not None
+            blocks = []
+            for tbl_val in uniq:
+                tbl = int(tbl_val)
+                t_code = cls.from_table(tbl) if tbl in (1, 4, 11) else fb_code
+                t_mask = table_ids == tbl_val
+                p5p_all = resolve_p5p(t_code)
+                if has_rt:
+                    assert readthrough_mask is not None
+                    if len(rep_idx := np.flatnonzero(t_mask & readthrough_mask).astype(np.int32)) > 0:
+                        blocks.append(
+                            (
+                                rep_idx,
+                                finish(nt_seqs[rep_idx], t_code, None if p5p_all is None else p5p_all[rep_idx], True),
+                            )
+                        )
+                    if len(cln_idx := np.flatnonzero(t_mask & ~readthrough_mask).astype(np.int32)) > 0:
+                        blocks.append(
+                            (
+                                cln_idx,
+                                finish(nt_seqs[cln_idx], t_code, None if p5p_all is None else p5p_all[cln_idx], False),
+                            )
+                        )
+                else:
+                    idx = np.flatnonzero(t_mask).astype(np.int32)
+                    blocks.append((idx, finish(nt_seqs[idx], t_code, None if p5p_all is None else p5p_all[idx], False)))
+
+        order = np.concatenate([b[0] for b in blocks])
+        merged = type(nt_seqs).concat([b[1] for b in blocks])[np.argsort(order).astype(np.int32)]
+        return type(nt_seqs)(ids=nt_seqs.ids, seqs=merged.seqs, offsets=merged.offsets, lengths=merged.lengths)
 
     def patch_initiator_met(
         self,

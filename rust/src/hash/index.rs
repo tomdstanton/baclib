@@ -302,18 +302,6 @@ pub struct BlU64IndexResult {
     pub slots: BlBuf,
 }
 
-impl BlU64IndexResult {
-    #[inline]
-    pub fn empty() -> Self {
-        Self {
-            n_entries: 0,
-            keys: BlBuf::empty::<u64>(),
-            values: BlBuf::empty::<u32>(),
-            slots: BlBuf::from_vec(vec![-1i32; 1]),
-        }
-    }
-}
-
 pub fn u64_index_build_core(keys: &[u64], values: &[u32]) -> (Vec<u64>, Vec<u32>, Vec<i32>) {
     let n = keys.len().min(values.len());
     if n == 0 {

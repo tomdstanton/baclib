@@ -40,13 +40,13 @@ fn mash_distance_from_jaccard(jac: f64, inv_k: f64) -> f64 {
 }
 
 #[inline(always)]
-fn eval_pair_metric(inter: usize, ql: usize, tl: usize, inv_k: f64, metric: i32) -> f64 {
+fn eval_pair_similarity(inter: usize, ql: usize, tl: usize, inv_k: f64, metric: i32) -> f64 {
     if ql == 0 || tl == 0 || inter == 0 {
-        return if metric == 4 { 1.0 } else { 0.0 };
+        return 0.0;
     }
     match metric {
         5 => (inter as f64) / (ql as f64), // ASYMMETRIC_CONTAINMENT
-        2 => (inter as f64) / (ql.max(tl) as f64), // CONTAINMENT
+        2 => (inter as f64) / (ql.max(tl) as f64), // MIN_CONTAINMENT
         3 => (inter as f64) / (ql.min(tl) as f64), // MAX_CONTAINMENT
         1 => {
             let union = ql + tl - inter;
@@ -55,15 +55,6 @@ fn eval_pair_metric(inter: usize, ql: usize, tl: usize, inv_k: f64, metric: i32)
             } else {
                 0.0
             }
-        }
-        4 => {
-            let union = ql + tl - inter;
-            let jac = if union > 0 {
-                (inter as f64) / (union as f64)
-            } else {
-                0.0
-            };
-            mash_distance_from_jaccard(jac, inv_k)
         }
         _ => {
             let union = ql + tl - inter;
@@ -75,6 +66,23 @@ fn eval_pair_metric(inter: usize, ql: usize, tl: usize, inv_k: f64, metric: i32)
             1.0 - mash_distance_from_jaccard(jac, inv_k)
         }
     }
+}
+
+#[inline(always)]
+fn eval_pair_metric(inter: usize, ql: usize, tl: usize, inv_k: f64, metric: i32) -> f64 {
+    if metric == 4 {
+        if ql == 0 || tl == 0 || inter == 0 {
+            return 1.0;
+        }
+        let union = ql + tl - inter;
+        let jac = if union > 0 {
+            (inter as f64) / (union as f64)
+        } else {
+            0.0
+        };
+        return mash_distance_from_jaccard(jac, inv_k);
+    }
+    eval_pair_similarity(inter, ql, tl, inv_k, metric)
 }
 
 #[unsafe(no_mangle)]
@@ -145,7 +153,7 @@ pub unsafe extern "C" fn bl_u64_sets_filter_pairs(
     }
     let nq = queries.n_records;
     let nt = targets.n_records;
-    if nq == 0 || nt == 0 {
+    if nq == 0 || nt == 0 || metric_id == 4 {
         unsafe {
             *out = BlPairsResult::empty::<u32, f64>();
         }
@@ -297,7 +305,7 @@ pub unsafe extern "C" fn bl_u64_sets_filter_pairs(
                 if lv == 0 {
                     continue;
                 }
-                let sim = eval_pair_metric(inter, lu, lv, inv_k, metric_id).min(1.0);
+                let sim = eval_pair_similarity(inter, lu, lv, inv_k, metric_id).min(1.0);
                 if sim >= min_similarity {
                     pb.u.push(u as u32);
                     pb.v.push(v as u32);
