@@ -30,13 +30,14 @@ import struct as binstruct
 import sys
 import tempfile
 from collections.abc import Buffer, Iterable, Iterator
+from compression import zstd
 from io import BufferedIOBase, BytesIO, RawIOBase
 from pathlib import Path
 from typing import IO, Any, ClassVar, Self, cast
 
 import numpy as np
 
-from baclib.io.base import BaseReader, BaseWriter, BioFormat
+from baclib.io.base import BaseReader, BaseWriter, BioFormat, PeekableReader
 from baclib.io.codec import BaczCodec
 from baclib.io.zstd import SeekableZstdFile
 from baclib.struct import Batch, Struct, View
@@ -278,6 +279,37 @@ class BaczReader(BaseReader[View[Any], Batch[Any]]):
         assert self._batch_type is not None
         return chunks[0] if len(chunks) == 1 else self._batch_type.concat(chunks)
 
+    @staticmethod
+    def _drain_stream(stream: Any) -> None:
+        if getattr(stream, "closed", False) or not hasattr(stream, "read"):
+            return
+        try:
+            while stream.read(65_536):
+                pass
+        except OSError, ValueError, EOFError, zstd.ZstdError:
+            pass
+
+    def close(self) -> None:
+        """Drain trailing footer and seek-table bytes on non-seekable pipes at EOF, then close."""
+        if not self.closed and self._eof:
+            chain: list[Any] = [self._handle]
+            cur: Any = self._handle
+            while isinstance(cur, (PeekableReader, SeekableZstdFile)):
+                if isinstance(cur, SeekableZstdFile) and cur.is_seekable_zstd:
+                    cur = None
+                    break
+                cur = cur.raw if isinstance(cur, PeekableReader) else cur.raw_stream
+                if cur is not None:
+                    chain.append(cur)
+            try:
+                non_seekable = cur is not None and not (hasattr(cur, "seekable") and bool(cur.seekable()))
+            except OSError, ValueError:
+                non_seekable = True
+            if non_seekable:
+                for st in chain:
+                    self._drain_stream(st)
+        super().close()
+
 
 class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
     """Single-pass streaming and crash-safe atomic Row-Group writer for `.bacz` v2 (`BioFormat.BACZ`).
@@ -307,6 +339,8 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
     """
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.BACZ
+    DEFAULT_FRAME_SIZE: ClassVar[int] = 65_536
+    PIPE_FRAME_SIZE: ClassVar[int] = 1_048_576
 
     __slots__ = (
         "path",
@@ -345,14 +379,14 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
         row_group_size: int = 65_536,
         compress: bool = True,
         level: int = 3,
-        frame_size: int = 65_536,
+        frame_size: int | None = None,
         overwrite: bool = True,
     ) -> None:
-        """Open a streaming `.bacz` v2 writer targeting a file path, `"-"` (stdout), or stream.
+        """Open a streaming `.bacz` v2 writer targeting a file path, stdout, or stream.
 
         Args:
-            dest: Destination filesystem path, `"-"` (`sys.stdout.buffer`), or writable binary
-                stream.
+            dest: Destination filesystem path, `"-"` or `"/dev/stdout"` (`sys.stdout.buffer`),
+                or writable binary stream.
             batch_cls: Concrete columnar `Batch` subclass to enforce, or `None` to infer it from
                 the first `write()` call.
             row_group_size: Number of logical records buffered per Row Group (at least 1).
@@ -362,6 +396,8 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
             level: [Zstandard](https://facebook.github.io/zstd/) compression level when
                 `compress=True`.
             frame_size: Target uncompressed byte budget per Zstandard frame (minimum 1,024).
+                Defaults to `DEFAULT_FRAME_SIZE` (65,536) for regular files and seekable streams,
+                or `PIPE_FRAME_SIZE` (1,048,576) for non-seekable pipes and special device paths.
             overwrite: When `dest` is an existing file path, replace it atomically on `close()` if
                 `True` or raise `FileExistsError` if `False`.
 
@@ -378,14 +414,13 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
                 raise TypeError(f"{batch_cls.__name__} uses non-record CSR indexing; use Struct.save('.bacz') instead.")
         if row_group_size < 1:
             raise ValueError(f"row_group_size must be >= 1, got {row_group_size}.")
-        if frame_size < 1024:
+        if frame_size is not None and frame_size < 1024:
             raise ValueError(f"frame_size must be >= 1024 bytes, got {frame_size}.")
 
         self.batch_type: type[B] | None = batch_cls
         self.row_group_size: int = int(row_group_size)
         self.compress: bool = bool(compress)
         self.level: int = int(level)
-        self.frame_size: int = int(frame_size)
         self.n_rows: int = 0
         self.n_row_groups: int = 0
         self.bytes_written: int = 0
@@ -393,7 +428,8 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
         self._tmp_path: Path | None = None
         self._start_pos: int | None = None
 
-        if isinstance(dest, (str, Path)) and str(dest) == "-":
+        explicit_fs = int(frame_size) if frame_size is not None else None
+        if self.is_stdout(dest):
             dest = sys.stdout.buffer
 
         if isinstance(dest, (str, Path)):
@@ -405,6 +441,7 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
                 if out_path.is_dir():
                     raise IsADirectoryError(f"Destination exists as a directory: {out_path}")
                 is_special = not out_path.is_file() and not out_path.is_symlink()
+            self.frame_size: int = explicit_fs or (self.PIPE_FRAME_SIZE if is_special else self.DEFAULT_FRAME_SIZE)
             self.path: Path | None = out_path
             if is_special:
                 write_target = out_path
@@ -437,13 +474,18 @@ class BaczWriter[B: Batch[Any]](BaseWriter[View[Any], B]):
                     self._start_pos = int(dest.tell())
                 except OSError, ValueError:
                     self._start_pos = None
+            self.frame_size = explicit_fs or (
+                self.DEFAULT_FRAME_SIZE if self._start_pos is not None else self.PIPE_FRAME_SIZE
+            )
             self._zstd = (
                 SeekableZstdFile(dest, "wb", level=self.level, frame_size=self.frame_size) if self.compress else None
             )
             self._raw_fp = dest
             self._close_raw = False
         else:
-            raise TypeError("BaczWriter requires a destination file path, '-', or writable binary stream.")
+            raise TypeError(
+                "BaczWriter requires a destination file path, '-', '/dev/stdout', or writable binary stream."
+            )
 
         super().__init__(cast(IO[bytes], self._zstd if self._zstd is not None else self._raw_fp))
         self._close_handle = False

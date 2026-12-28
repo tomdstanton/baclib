@@ -2,6 +2,7 @@ r"""Tests for Seekable Zstandard (`SeekableZstdFile`), streaming `.npy(.zst)`, a
 
 import io
 import os
+import threading
 from compression import zstd
 from pathlib import Path
 from typing import Any
@@ -99,7 +100,7 @@ def test_seekable_zstd_file_random_seek_and_stdlib_interop(tmp_path: Path) -> No
         assert not lf.is_seekable_zstd and lf.read1(64) == payload[:64]
         assert lf.read() == payload[64:]
     with SeekableZstdFile(io.BytesIO(legacy_raw), "rb") as bf:
-        assert bf.read(256) == payload[:256]
+        assert bf.seekable() and bf.read(256) == payload[:256]
 
     mem_buf = io.BytesIO()
     with SeekableZstdFile(mem_buf, "wb", frame_size=2048) as mf:
@@ -207,16 +208,32 @@ def test_bacz_bioio_stdio_coercions_generators_and_struct_rejection(
     )
     assert BioIO.read(ann_bacz, Seqs) == seqs[:1] and len(BioIO.read(ann_bacz, Features)) == 1
 
+    assert all(BioIO.is_stdin(s) and BioFormat.from_path(s) is None for s in ("-", "/dev/stdin", Path("/dev/stdin")))
+    assert all(BioIO.is_stdout(s) and BioFormat.from_path(s) is None for s in ("-", "/dev/stdout", Path("/dev/stdout")))
+    assert not any(
+        BioIO.is_stdin(s) or BioIO.is_stdout(s) for s in ("stdin", "stdout", Path("stdin"), "a.bacz", io.BytesIO())
+    )
+    with pytest.raises(TypeError, match="Cannot sniff stdin"):
+        BioIO.sniff("/dev/stdin")
+    with pytest.raises(ValueError, match="both R1 and R2"):
+        BioIO.open_reader("-", r2="/dev/stdin")
+
     fake_in = _DummyStdStream(BioIO.to_bytes(seqs, fmt="bacz"))
     fake_out = _DummyStdStream()
     monkeypatch.setattr("sys.stdin", fake_in)
     monkeypatch.setattr("sys.stdout", fake_out)
-    with BioIO.open("-") as st_in:
-        assert st_in.format is BioFormat.BACZ
-        from_in = st_in.load()
-    assert from_in == seqs and not fake_in.buffer.closed
-    BioIO.write("-", from_in, fmt="bacz")
-    assert not fake_out.buffer.closed and BioIO.read(fake_out.buffer.getvalue(), Seqs) == seqs
+    for in_s, out_s in (("-", "-"), ("/dev/stdin", "/dev/stdout")):
+        fake_in.buffer.seek(0)
+        fake_out.buffer = io.BytesIO()
+        with BioIO.open(in_s) as st_in:
+            assert st_in.format is BioFormat.BACZ
+            from_in = st_in.load()
+        assert from_in == seqs and not fake_in.buffer.closed
+        BioIO.write(out_s, from_in, fmt="bacz")
+        assert not fake_out.buffer.closed and BioIO.read(fake_out.buffer.getvalue(), Seqs) == seqs
+    fake_in.buffer.seek(0)
+    with BaczReader.from_file("/dev/stdin") as direct_rdr:
+        assert direct_rdr.load() == seqs and not fake_in.buffer.closed
 
     scalar_idx = UInt64Index.build(np.array([11, 22, 33], dtype=np.uint64))
     scalar_blob = scalar_idx.to_bytes()
@@ -245,3 +262,67 @@ def test_bacz_atomic_writes_and_error_cleanup(tmp_path: Path) -> None:
 
     assert Seqs.load(p) == orig
     assert [f.name for f in tmp_path.iterdir() if f.name.endswith(".tmp")] == []
+
+
+def test_bacz_pipe_draining_early_exit_and_adaptive_frame_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    small = Seqs.from_parts([b"c1", b"c2"], [b"ATGCGTAC", b"GCTAGCTA"])
+    for dest, fs, exp in (
+        (tmp_path / "r.bacz", None, 65_536),
+        (io.BytesIO(), None, 65_536),
+        (tmp_path / "e.bacz", 4096, 4096),
+    ):
+        with BaczWriter(dest, Seqs, frame_size=fs) as w:
+            assert w.frame_size == exp
+    for target in ("pipe", "-", "/dev/stdout"):
+        r_fd, w_fd = os.pipe()
+        with os.fdopen(r_fd, "rb") as r_fp, os.fdopen(w_fd, "wb") as w_fp:
+            if target != "pipe":
+                monkeypatch.setattr("sys.stdout", type("_Std", (), {"buffer": w_fp})())
+            with BaczWriter(w_fp if target == "pipe" else target, Seqs) as w:
+                assert w.frame_size == BaczWriter.PIPE_FRAME_SIZE == 1_048_576
+                w.write(small)
+            w_fp.close()
+            if target == "pipe":
+                with SeekableZstdFile(r_fp, "rb") as pf:
+                    assert not pf.seekable() and BaczReader(pf).load() == small
+            else:
+                assert BioIO.read(r_fp, Seqs) == small
+
+    rng = np.random.default_rng(7)
+    blocks = [rng.choice(list(b"ACGT"), size=10_240).tobytes() for _ in range(8)]
+    seqs = Seqs.from_parts([f"s{i}".encode() for i in range(1024)], [blocks[i & 7] for i in range(1024)])
+
+    def _writer(fd: int, errs: list[BaseException]) -> None:
+        try:
+            with os.fdopen(fd, "wb") as w_fp, BaczWriter(w_fp, Seqs, row_group_size=256, frame_size=1024, level=1) as w:
+                w.write(seqs)
+        except BaseException as exc:
+            errs.append(exc)
+
+    for mode in ("-", "/dev/stdin", "pipe_fh"):
+        r_fd, w_fd = os.pipe()
+        errors: list[BaseException] = []
+        thread = threading.Thread(target=_writer, args=(w_fd, errors), daemon=True)
+        thread.start()
+        with os.fdopen(r_fd, "rb") as r_fp:
+            if mode == "pipe_fh":
+                got = BioIO.read(r_fp, Seqs)
+                assert r_fp.closed
+            else:
+                monkeypatch.setattr("sys.stdin", type("_Std", (), {"buffer": r_fp})())
+                if mode == "-":
+                    got = BioIO.read("-", Seqs)
+                else:
+                    with BioIO.open_reader("/dev/stdin") as rdr:
+                        got = Seqs.concat(list(rdr.iter_batches()))
+                assert not r_fp.closed
+        thread.join(timeout=30)
+        assert not thread.is_alive() and errors == [] and got == seqs
+
+    r_fd, w_fd = os.pipe()
+    with os.fdopen(r_fd, "rb") as r_fp, os.fdopen(w_fd, "wb", buffering=0) as w_fp:
+        w = BaczWriter(w_fp, Seqs, row_group_size=1, frame_size=1024, level=1)
+        w.write(seqs[:1])
+        assert BioIO.read(r_fp, Seqs, limit=1) == seqs[:1]
+        with pytest.raises(BrokenPipeError):
+            w.close()

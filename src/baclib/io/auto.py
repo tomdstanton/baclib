@@ -151,23 +151,35 @@ class BioIO:
         (BioFormat.FASTA, FastaReader),
         (BioFormat.NEWICK, NewickReader),
     )
+    STDIN_SENTINELS: ClassVar[frozenset[str]] = _BaseIO.STDIN_SENTINELS
+    STDOUT_SENTINELS: ClassVar[frozenset[str]] = _BaseIO.STDOUT_SENTINELS
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Never:
         """Forbid instantiation of the static `BioIO` namespace."""
         raise TypeError("BioIO is a static namespace class and cannot be instantiated.")
 
     @classmethod
+    def is_stdin(cls, value: object) -> bool:
+        """Return `True` if `value` is a canonical standard-input path sentinel (`"-"` or `"/dev/stdin"`)."""
+        return _BaseIO.is_stdin(value)
+
+    @classmethod
+    def is_stdout(cls, value: object) -> bool:
+        """Return `True` if `value` is a canonical standard-output path sentinel (`"-"` or `"/dev/stdout"`)."""
+        return _BaseIO.is_stdout(value)
+
+    @classmethod
     def open_stream(cls, source: Source) -> PeekableReader:
         """Open any binary source as a magic-decompressed `PeekableReader`.
 
         Automatically detects and peels `.gz`, `.bz2`, `.xz`, and `.zst` compression layers
-        from leading magic bytes without consuming payload data. When `source` is `"-"`, wraps
-        `sys.stdin.buffer` with `close_raw=False` so closing the reader does not close process
-        stdin.
+        from leading magic bytes without consuming payload data. When `source` is `"-"` or
+        `"/dev/stdin"`, wraps `sys.stdin.buffer` with `close_raw=False` so closing the reader
+        does not close process stdin.
 
         Args:
-            source: File path, `"-"` for stdin, in-memory `Buffer`, binary handle, or existing
-                `PeekableReader`.
+            source: File path, `"-"` or `"/dev/stdin"` for stdin, in-memory `Buffer`, binary
+                handle, or existing `PeekableReader`.
 
         Returns:
             `PeekableReader` positioned at byte 0 of the decompressed binary stream.
@@ -180,7 +192,7 @@ class BioIO:
         if isinstance(source, PeekableReader):
             return _BaseIO.wrap_decompressor(source)
         if isinstance(source, (str, Path)):
-            if str(source) == "-":
+            if cls.is_stdin(source):
                 return _BaseIO.wrap_decompressor(PeekableReader(sys.stdin.buffer, close_raw=False))
             raw_fh = open(Path(source), "rb")
             try:
@@ -269,10 +281,8 @@ class BioIO:
         if isinstance(source, Buffer):
             return cls.sniff_bytes(source)
         if isinstance(source, (str, Path)):
-            if str(source) == "-":
-                raise TypeError(
-                    "Cannot sniff stdin ('-') without consuming bytes; use `with BioIO.open('-') as r:` and inspect `r.format`."
-                )
+            if cls.is_stdin(source):
+                raise TypeError("Cannot sniff stdin without consuming bytes; use `with BioIO.open('-') as r:` instead.")
             with cls.open_stream(source) as st:
                 return cls.sniff_bytes(st.peek(8192), fallback=BioFormat.from_path(source))
         if source.seekable():
@@ -305,17 +315,17 @@ class BioIO:
     ) -> FastqReader:
         if fmt is not None and BioFormat.resolve(fmt) is not BioFormat.FASTQ:
             raise ValueError(f"Paired r2 input requires BioFormat.FASTQ, got {BioFormat.resolve(fmt).name}.")
-        if isinstance(source, (str, Path)) and isinstance(r2, (str, Path)) and str(source) == "-" and str(r2) == "-":
-            raise ValueError("Cannot stream both R1 and R2 from '-' (stdin); use an interleaved FASTQ stream instead.")
+        if cls.is_stdin(source) and cls.is_stdin(r2):
+            raise ValueError("Cannot stream both R1 and R2 from stdin; use an interleaved FASTQ stream instead.")
         owned: list[PeekableReader] = []
         src1: Any = source
         src2: Any = r2
         try:
-            if isinstance(source, (str, Path)) and str(source) == "-":
-                src1 = cls.open_stream("-")
+            if cls.is_stdin(source):
+                src1 = cls.open_stream(source)
                 owned.append(src1)
-            if isinstance(r2, (str, Path)) and str(r2) == "-":
-                src2 = cls.open_stream("-")
+            if cls.is_stdin(r2):
+                src2 = cls.open_stream(r2)
                 owned.append(src2)
             return FastqReader.from_paired(src1, src2, **kwargs)
         except BaseException:
@@ -370,7 +380,7 @@ class BioIO:
             if fmt is not None and source.format != BioFormat.resolve(fmt):
                 raise ValueError(f"Open reader has format {source.format!r}, expected {BioFormat.resolve(fmt)!r}.")
             return source
-        if isinstance(source, (str, Path)) and str(source) != "-":
+        if isinstance(source, (str, Path)) and not cls.is_stdin(source):
             resolved_fmt = BioFormat.resolve(fmt) if fmt is not None else cls.sniff(source)
             reader_cls = cls._get_reader_cls(resolved_fmt)
             if reader_cls.matches_filename(Path(source).name):
@@ -514,7 +524,7 @@ class BioIO:
                 raise ValueError(f"Open reader has format {source.format!r}, expected {BioFormat.resolve(fmt)!r}.")
             yield source.format, source, False
             return
-        if isinstance(source, (str, Path)) and str(source) != "-":
+        if isinstance(source, (str, Path)) and not cls.is_stdin(source):
             resolved = BioFormat.resolve(fmt) if fmt is not None else cls.sniff(source)
             yield resolved, source, False
             return
@@ -1496,7 +1506,7 @@ class BioIO:
     ) -> BioFormat:
         if fmt is not None:
             return BioFormat.resolve(fmt)
-        if isinstance(dest, (str, Path)) and str(dest) != "-":
+        if isinstance(dest, (str, Path)) and not cls.is_stdout(dest):
             if (by_path := BioFormat.from_path(dest)) is not None:
                 return by_path
         probe = (

@@ -206,8 +206,8 @@ class BioFormat(StrEnum):
 
         Strips any recognized trailing compression suffix (`.gz`, `.gzip`, `.bz2`, `.bzip2`,
         `.xz`, `.lzma`, `.zst`, `.zstd`) before matching the remaining extension against
-        `_BaseIO.EXT_TO_FORMAT`. Returns `None` for `"-"` (stdin/stdout), extensionless paths,
-        or unrecognized extensions.
+        `_BaseIO.EXT_TO_FORMAT`. Returns `None` for standard stream sentinels (`"-"`,
+        `"/dev/stdin"`, `"/dev/stdout"`), extensionless paths, or unrecognized extensions.
 
         Args:
             filepath: Filesystem path or filename string to inspect.
@@ -224,8 +224,10 @@ class BioFormat(StrEnum):
             assert BioFormat.from_path("-") is None
             ```
         """
+        if _BaseIO.is_stdin(filepath) or _BaseIO.is_stdout(filepath):
+            return None
         name = Path(filepath).name
-        if not name or name == "-":
+        if not name:
             return None
         stem, _ = _BaseIO.strip_compression(name)
         if "." not in stem:
@@ -488,6 +490,18 @@ class _BaseIO:
     MAGIC_BZIP2: ClassVar[bytes] = b"BZh"
     MAGIC_XZ: ClassVar[bytes] = b"\xfd7zXZ\x00"
     MAGIC_ZSTD: ClassVar[bytes] = b"\x28\xb5\x2f\xfd"
+    STDIN_SENTINELS: ClassVar[frozenset[str]] = frozenset({"-", "/dev/stdin"})
+    STDOUT_SENTINELS: ClassVar[frozenset[str]] = frozenset({"-", "/dev/stdout"})
+
+    @classmethod
+    def is_stdin(cls, value: object) -> bool:
+        """Return `True` if `value` is a canonical standard-input path sentinel (`"-"` or `"/dev/stdin"`)."""
+        return isinstance(value, (str, Path)) and str(value) in cls.STDIN_SENTINELS
+
+    @classmethod
+    def is_stdout(cls, value: object) -> bool:
+        """Return `True` if `value` is a canonical standard-output path sentinel (`"-"` or `"/dev/stdout"`)."""
+        return isinstance(value, (str, Path)) and str(value) in cls.STDOUT_SENTINELS
 
     _OPENERS: ClassVar[dict[str, Callable[..., Any]]] = {
         "gz": gzip.open,
@@ -655,8 +669,8 @@ class _BaseIO:
         from any recognized trailing suffix. Explicit `compression` always takes precedence.
 
         Args:
-            dest: Destination filesystem path, `"-"` for `sys.stdout.buffer`, or an open
-                writable binary handle.
+            dest: Destination filesystem path, `"-"` or `"/dev/stdout"` for `sys.stdout.buffer`,
+                or an open writable binary handle.
             compression: Explicit compression codec (`_BaseIO.Compression` or alias), or `None`.
 
         Returns:
@@ -666,7 +680,7 @@ class _BaseIO:
         """
         explicit_comp = cls.normalize_compression(compression)
         if isinstance(dest, (str, Path)):
-            if str(dest) == "-":
+            if cls.is_stdout(dest):
                 if explicit_comp is not None:
                     return cls.wrap_compressor(sys.stdout.buffer, explicit_comp), True
                 return sys.stdout.buffer, False
@@ -743,40 +757,42 @@ class _BaseIO:
     @classmethod
     def _open_path(cls, filepath: str | Path, mode: str) -> IO[bytes]:
         r"""Open a plain or compressed binary handle, supporting magic-byte decompression & content sniffing on read."""
+        is_in = "r" in mode and cls.is_stdin(filepath)
         path = Path(filepath)
-        m = cls._FILE_REGEX.search(path.name) if cls._FILE_REGEX is not None else None
+        m = None if is_in else (cls._FILE_REGEX.search(path.name) if cls._FILE_REGEX is not None else None)
         if "r" not in mode:
             if m is None:
                 raise NotImplementedError(f"Unsupported format: {path}")
             comp = m.group("compression")
-            opener = cls._OPENERS.get(comp.lower() if comp else "", open)
-            return opener(path, mode=mode)
+            return cls._OPENERS.get(comp.lower() if comp else "", open)(path, mode=mode)
 
-        raw_fh = open(path, "rb")
-        try:
-            hdr = raw_fh.peek(6)[:6]
-            magic_comp = cls.detect_compression(hdr)
-            ext_comp = m.group("compression") if m is not None else None
-            if magic_comp is not None:
+        if is_in:
+            fh: Any = cls.wrap_decompressor(PeekableReader(sys.stdin.buffer, close_raw=False))
+        else:
+            raw_fh = open(path, "rb")
+            try:
+                if not raw_fh.seekable():
+                    fh = cls.wrap_decompressor(PeekableReader(raw_fh))
+                else:
+                    magic_comp = cls.detect_compression(raw_fh.peek(6)[:6])
+                    ext_comp = m.group("compression") if m is not None else None
+                    comp_key = magic_comp or (ext_comp.lower() if ext_comp else None)
+                    if comp_key is not None:
+                        raw_fh.close()
+                        fh = cls._OPENERS[comp_key](path, mode="rb")
+                    else:
+                        fh = raw_fh
+            except Exception:
                 raw_fh.close()
-                fh: IO[bytes] = cls._OPENERS[magic_comp](path, mode="rb")
-            elif ext_comp:
-                raw_fh.close()
-                fh = cls._OPENERS[ext_comp.lower()](path, mode="rb")
-            else:
-                fh = raw_fh
-        except Exception:
-            raw_fh.close()
-            raise
+                raise
 
         if m is not None:
-            return fh
-
-        peek_fh = PeekableReader(fh)
+            return cast(IO[bytes], fh)
+        peek_fh = fh if isinstance(fh, PeekableReader) else PeekableReader(fh)
         if issubclass(cls, BaseReader) and cls.sniff(peek_fh.peek(8192)):
             return cast(IO[bytes], peek_fh)
         peek_fh.close()
-        raise NotImplementedError(f"Unsupported format: {path}")
+        raise NotImplementedError(f"Unsupported format: {filepath if is_in else path}")
 
 
 class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):

@@ -186,17 +186,17 @@ class SeekableZstdFile(BufferedIOBase):
             else:
                 self._fallback = zstd.ZstdFile(in_path, mode="rb")
         elif isinstance(file, BytesIO) and file.tell() == 0:
+            self._fp = file
             rdr = NativeZstd.reader_open_bytes(file.getbuffer())
             if rdr is not None:
                 self._rdr = rdr
-                self._fp = file
             else:
                 self._fallback = zstd.ZstdFile(file, mode="rb")
         elif hasattr(file, "read"):
+            self._fp = file
             rdr = self._try_open_handle_seekable(file)
             if rdr is not None:
                 self._rdr = rdr
-                self._fp = file
             else:
                 self._fallback = zstd.ZstdFile(file, mode="rb")
         else:
@@ -229,6 +229,11 @@ class SeekableZstdFile(BufferedIOBase):
     def path(self) -> Path | None:
         """Backing filesystem path if opened from a path, else `None`."""
         return self._path
+
+    @property
+    def raw_stream(self) -> Any:
+        """Underlying file object wrapped by this stream, or `None` if opened from a path."""
+        return self._fp
 
     @property
     def name(self) -> str:
@@ -271,7 +276,9 @@ class SeekableZstdFile(BufferedIOBase):
         if self._rdr is not None:
             return True
         if self._fallback is not None:
-            return bool(self._fallback.seekable())
+            if self._path is not None:
+                return True
+            return bool(self._fp is not None and hasattr(self._fp, "seekable") and self._fp.seekable())
         return False
 
     def tell(self) -> int:
