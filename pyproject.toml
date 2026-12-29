@@ -77,7 +77,7 @@ requires = ["hatchling", "hatch-vcs"]
 
 [tool.hatch.version]
 source = "vcs"
-fallback-version = "0.0.2"
+fallback-version = "0.0.3"
 
 [tool.hatch.build.hooks.vcs]
 version-file = "src/baclib/_version.py"
