@@ -10,7 +10,8 @@ use crate::seq::reads::error::{
     BlErrorModelView, ErrorModelRef, compute_homopolymer_lengths, indel_homopolymer_len,
 };
 use crate::soa::buf::{
-    BlAllelesResult, BlBuf, BlRaggedView, BlSeqsView, alloc_vec_with, slice_or_empty,
+    BlAllelesResult, BlBuf, BlRaggedView, BlSeqsView, alloc_vec_with, csr_bucket_order,
+    slice_or_empty,
 };
 use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map_init};
 use std::collections::{BTreeMap, BTreeSet};
@@ -583,6 +584,115 @@ impl BlVariantsApplyResult {
     }
 }
 
+pub(crate) struct TargetEditPlan {
+    pub edits: Vec<(usize, usize, usize)>,
+    pub out_len: usize,
+}
+
+/// Greedily accept non-overlapping `(pos, ref_len, idx)` edits in priority order, sorted ascending.
+pub(crate) fn resolve_non_overlapping_edits(
+    t_len: usize,
+    ranked_cands: impl IntoIterator<Item = (usize, usize, usize)>,
+    alt_len_of: impl Fn(usize) -> usize,
+) -> TargetEditPlan {
+    let mut ins_pts = BTreeSet::<usize>::new();
+    let mut spans = BTreeMap::<usize, usize>::new();
+    let mut edits = Vec::<(usize, usize, usize)>::new();
+    let mut delta = 0isize;
+
+    for (p, rl, idx) in ranked_cands {
+        let conflict = if rl == 0 {
+            ins_pts.contains(&p) || spans.range(..p).next_back().is_some_and(|(_, &e)| p < e)
+        } else {
+            let e = p + rl;
+            spans.range(..=p).next_back().is_some_and(|(_, &pe)| p < pe)
+                || spans.range(p..).next().is_some_and(|(&ns, _)| ns < e)
+                || (e > p + 1 && ins_pts.range((p + 1)..e).next().is_some())
+        };
+        if conflict {
+            continue;
+        }
+        if rl == 0 {
+            ins_pts.insert(p);
+        } else {
+            spans.insert(p, p + rl);
+        }
+        delta += (alt_len_of(idx) as isize) - (rl as isize);
+        edits.push((p, rl, idx));
+    }
+
+    edits.sort_unstable_by_key(|&(p, rl, _)| (p, rl));
+    TargetEditPlan {
+        edits,
+        out_len: (t_len as isize + delta).max(0) as usize,
+    }
+}
+
+/// Splice non-overlapping per-target edits into one contiguous `Seqs` buffer in parallel.
+pub(crate) fn splice_target_edits<F>(
+    targets: BlSeqsView,
+    plans: &[TargetEditPlan],
+    alts: BlRaggedView,
+    spell_gap: F,
+) -> (Vec<u8>, Vec<i32>, Vec<i32>)
+where
+    F: Fn(usize, &[u8], usize, usize, &mut [u8]) + Sync,
+{
+    let n_targets = plans.len();
+    let mut out_offsets = Vec::<i32>::with_capacity(n_targets);
+    let mut out_lengths = Vec::<i32>::with_capacity(n_targets);
+    let mut total_bytes = 0usize;
+    for plan in plans {
+        out_offsets.push(total_bytes as i32);
+        out_lengths.push(plan.out_len as i32);
+        total_bytes += plan.out_len;
+    }
+
+    let oo_ref = &out_offsets;
+    let ol_ref = &out_lengths;
+    let out_seqs = unsafe {
+        alloc_vec_with::<u8>(total_bytes, |raw_p| {
+            let dst_all = SendMutPtr(raw_p);
+            parallel_for(n_targets, 16, |ts, te| {
+                for ti in ts..te {
+                    let ln = ol_ref[ti] as usize;
+                    if ln == 0 {
+                        continue;
+                    }
+                    let t_seq = targets.seq_slice_checked(ti).unwrap_or(&[]);
+                    let dst =
+                        core::slice::from_raw_parts_mut(dst_all.ptr().add(oo_ref[ti] as usize), ln);
+                    let mut cur = 0usize;
+                    let mut wp = 0usize;
+                    for &(pos, rl, vi) in &plans[ti].edits {
+                        let chunk = pos.saturating_sub(cur).min(ln.saturating_sub(wp));
+                        if chunk > 0 {
+                            spell_gap(ti, t_seq, cur, cur + chunk, &mut dst[wp..wp + chunk]);
+                            wp += chunk;
+                        }
+                        let alt = alts.record_slice::<u8>(vi);
+                        let al = alt.len().min(ln.saturating_sub(wp));
+                        if al > 0 {
+                            dst[wp..wp + al].copy_from_slice(&alt[..al]);
+                            wp += al;
+                        }
+                        cur = pos + rl;
+                    }
+                    let tail = t_seq.len().saturating_sub(cur).min(ln.saturating_sub(wp));
+                    if tail > 0 {
+                        spell_gap(ti, t_seq, cur, cur + tail, &mut dst[wp..wp + tail]);
+                        wp += tail;
+                    }
+                    if wp < ln {
+                        dst[wp..ln].fill(0);
+                    }
+                }
+            });
+        })
+    };
+    (out_seqs, out_offsets, out_lengths)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_variants_apply(
@@ -617,15 +727,13 @@ pub unsafe extern "C" fn bl_variants_apply(
     let r_bytes = unsafe { refs.data_slice::<u8>() };
     let r_offs = unsafe { refs.offsets_slice() };
     let r_lens = unsafe { refs.lengths_slice() };
-    let a_bytes = unsafe { alts.data_slice::<u8>() };
-    let a_offs = unsafe { alts.offsets_slice() };
     let a_lens = unsafe { alts.lengths_slice() };
     let v_qual = unsafe { slice_or_empty(qualities_ptr, n_vars) };
     let v_freq = unsafe { slice_or_empty(frequencies_ptr, n_vars) };
     let v_adep = unsafe { slice_or_empty(alt_depths_ptr, n_vars) };
     let v_hap = unsafe { slice_or_empty(haplotype_ids_ptr, n_vars) };
 
-    let mut per_target: Vec<Vec<usize>> = vec![Vec::new(); n_targets];
+    let mut keep = vec![false; n_vars];
     let mut total_cand = 0usize;
     for v in 0..n_vars {
         if v_qual[v] < min_qual || v_freq[v] < min_af {
@@ -661,7 +769,7 @@ pub unsafe extern "C" fn bl_variants_apply(
                 return;
             }
         }
-        per_target[ti].push(v);
+        keep[v] = true;
         total_cand += 1;
     }
 
@@ -671,18 +779,17 @@ pub unsafe extern "C" fn bl_variants_apply(
     }
 
     // Greedy consensus selection per target in O(k log k) ranked by (AF, qual, alt_depth)
-    let mut accepted: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n_targets];
-    let mut out_offsets = Vec::<i32>::with_capacity(n_targets);
-    let mut out_lengths = Vec::<i32>::with_capacity(n_targets);
-    let mut total_bytes = 0usize;
-
+    let (indptr, mut order) =
+        csr_bucket_order(n_vars, n_targets, |v| keep[v].then_some(v_seq[v] as usize));
+    let mut plans = Vec::with_capacity(n_targets);
     for ti in 0..n_targets {
         let t_len = unsafe { targets.seq_slice(ti) }.len();
-        let cands = &mut per_target[ti];
+        let cands = &mut order[indptr[ti]..indptr[ti + 1]];
         if cands.is_empty() {
-            out_offsets.push(total_bytes as i32);
-            out_lengths.push(t_len as i32);
-            total_bytes += t_len;
+            plans.push(TargetEditPlan {
+                edits: Vec::new(),
+                out_len: t_len,
+            });
             continue;
         }
         cands.sort_unstable_by(|&a, &b| {
@@ -692,104 +799,19 @@ pub unsafe extern "C" fn bl_variants_apply(
                 .then_with(|| v_adep[b].cmp(&v_adep[a]))
                 .then_with(|| a.cmp(&b))
         });
-
-        let mut ins_pts = BTreeSet::<usize>::new();
-        let mut spans = BTreeMap::<usize, usize>::new();
-        let mut sel = Vec::<(usize, usize, usize)>::with_capacity(cands.len());
-        let mut delta = 0isize;
-
-        for &v in cands.iter() {
-            let p = v_pos[v] as usize;
-            let rl = r_lens[v] as usize;
-            let conflict = if rl == 0 {
-                ins_pts.contains(&p) || spans.range(..p).next_back().is_some_and(|(_, &e)| p < e)
-            } else {
-                let e = p + rl;
-                spans.range(..=p).next_back().is_some_and(|(_, &pe)| p < pe)
-                    || spans.range(p..).next().is_some_and(|(&ns, _)| ns < e)
-                    || (e > p + 1 && ins_pts.range((p + 1)..e).next().is_some())
-            };
-            if conflict {
-                continue;
-            }
-            if rl == 0 {
-                ins_pts.insert(p);
-            } else {
-                spans.insert(p, p + rl);
-            }
-            let al = a_lens[v].max(0) as usize;
-            delta += (al as isize) - (rl as isize);
-            sel.push((p, rl, v));
-        }
-
-        sel.sort_unstable_by_key(|&(p, rl, _)| (p, rl));
-        let new_len = (t_len as isize + delta).max(0) as usize;
-        out_offsets.push(total_bytes as i32);
-        out_lengths.push(new_len as i32);
-        total_bytes += new_len;
-        accepted[ti] = sel;
+        plans.push(resolve_non_overlapping_edits(
+            t_len,
+            cands
+                .iter()
+                .map(|&v| (v_pos[v] as usize, r_lens[v] as usize, v)),
+            |v| a_lens[v].max(0) as usize,
+        ));
     }
 
-    let acc_ref = &accepted;
-    let oo_ref = &out_offsets;
-    let ol_ref = &out_lengths;
-
-    let out_seqs = unsafe {
-        alloc_vec_with::<u8>(total_bytes, |raw_p| {
-            let dst_all = SendMutPtr(raw_p);
-            parallel_for(n_targets, 16, |ts, te| {
-                for ti in ts..te {
-                    let ln = ol_ref[ti] as usize;
-                    if ln == 0 {
-                        continue;
-                    }
-                    let t_seq = targets.seq_slice(ti);
-                    let dst = dst_all.ptr().add(oo_ref[ti] as usize);
-                    let edits = &acc_ref[ti];
-                    if edits.is_empty() {
-                        let n_copy = ln.min(t_seq.len());
-                        core::ptr::copy_nonoverlapping(t_seq.as_ptr(), dst, n_copy);
-                        if n_copy < ln {
-                            core::ptr::write_bytes(dst.add(n_copy), 0, ln - n_copy);
-                        }
-                        continue;
-                    }
-                    let mut cur = 0usize;
-                    let mut wp = 0usize;
-                    for &(pos, rl, vi) in edits {
-                        let chunk = pos.saturating_sub(cur).min(ln.saturating_sub(wp));
-                        if chunk > 0 {
-                            core::ptr::copy_nonoverlapping(
-                                t_seq.as_ptr().add(cur),
-                                dst.add(wp),
-                                chunk,
-                            );
-                            wp += chunk;
-                        }
-                        let ao = a_offs[vi].max(0) as usize;
-                        let al = (a_lens[vi].max(0) as usize).min(ln.saturating_sub(wp));
-                        if al > 0 {
-                            core::ptr::copy_nonoverlapping(
-                                a_bytes.as_ptr().add(ao),
-                                dst.add(wp),
-                                al,
-                            );
-                            wp += al;
-                        }
-                        cur = pos + rl;
-                    }
-                    let tail = t_seq.len().saturating_sub(cur).min(ln.saturating_sub(wp));
-                    if tail > 0 {
-                        core::ptr::copy_nonoverlapping(t_seq.as_ptr().add(cur), dst.add(wp), tail);
-                        wp += tail;
-                    }
-                    if wp < ln {
-                        core::ptr::write_bytes(dst.add(wp), 0, ln - wp);
-                    }
-                }
-            });
-        })
-    };
+    let (out_seqs, out_offsets, out_lengths) =
+        splice_target_edits(targets, &plans, alts, |_, t_seq, s, e, dst| {
+            dst.copy_from_slice(&t_seq[s..e]);
+        });
 
     unsafe {
         *out = BlVariantsApplyResult {

@@ -13,8 +13,8 @@ paired-end overlap reconciliation via `pair_ids`, alignment and
 `min_baseq`, `min_fident`, `edge_trim`), and parsimony indel left-alignment (Tan et al., 2015).
 Strand-separated counts and quality sums across target coordinates (for example on NC_000913.3)
 support allele-frequency and [Shannon entropy](https://en.wikipedia.org/wiki/Entropy_(information_theory))
-analysis, quality-weighted majority-vote consensus
-([`Pileups.consensus`][baclib.seq.align.pileup.Pileups.consensus]), and per-interval coverage
+analysis, fused quality-weighted substitution and indel consensus
+([`ConsensusCaller`][baclib.seq.align.pileup.ConsensusCaller]), and per-interval coverage
 depth and breadth ([`Pileups.interval_coverage`][baclib.seq.align.pileup.Pileups.interval_coverage],
 returning [`IntervalCoverages`][baclib.seq.align.pileup.IntervalCoverages]).
 
@@ -33,7 +33,7 @@ Examples:
     import numpy as np
     from baclib.interval import Interval
     from baclib.seq.align.pairwise import PairwiseAligner
-    from baclib.seq.align.pileup import Pileups
+    from baclib.seq.align.pileup import ConsensusCaller, Pileups
     from baclib.seq.align.score import SubstitutionMatrix
     from baclib.seq.models import Seqs
 
@@ -53,10 +53,10 @@ Examples:
     assert entropy > 0.7
     assert len(pile.indels) == 1 and bool(pile.indels.is_deletion[0])
 
-    cons, mean_d = pile.consensus(targets, min_depth=3)
+    cons = ConsensusCaller(min_depth=3)(pile, targets)
     assert cons[0].seq.tobytes()[9:10] == b"T"
     cov = pile.interval_coverage(Interval(0, len(ref)).to_batch(), min_depth=3)
-    assert float(cov.breadths[0]) == 1.0 and float(cov.mean_depths[0]) >= 3.0 and float(mean_d[0]) >= 3.0
+    assert float(cov.breadths[0]) == 1.0 and float(cov.mean_depths[0]) >= 3.0
     ```
 """
 
@@ -67,10 +67,10 @@ from typing import Any, ClassVar, Self
 import numpy as np
 
 import baclib.seq.align.base
-from baclib._native.loader import Native
 from baclib._native.variants import NativeVariants
 from baclib.arrow import Arrow
 from baclib.interval import Interval, Intervals, LocusBase, Strand
+from baclib.pipeline import Tool
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.models import Seqs
 from baclib.struct import Batch, Column, RaggedBatch, View
@@ -391,17 +391,16 @@ class Pileups(RaggedBatch[Pileup]):
 
         ```python
         import numpy as np
-        from baclib.seq.align.pileup import Pileup
+        from baclib.seq.align.pileup import ConsensusCaller, Pileup
         from baclib.seq.models import Seqs
 
         cf = np.array([[5, 0, 0, 0], [0, 6, 0, 0], [0, 0, 4, 0], [0, 0, 0, 5]], dtype=np.uint32)
         cr = np.array([[5, 0, 0, 0], [0, 4, 0, 0], [0, 0, 6, 0], [0, 0, 0, 5]], dtype=np.uint32)
         pile = Pileup(cf, cr, qual_sums=(cf + cr) * 30).to_batch()
         ref = Seqs.from_parts([b"t0"], [b"AAAA"])
-        cons, mean_d = pile.consensus(ref, min_depth=5)
+        cons = ConsensusCaller(min_depth=5)(pile, ref)
         assert pile.depths.tolist() == [10, 10, 10, 10]
         assert cons[0].seq.tobytes() == b"ACGT"
-        assert float(mean_d[0]) == 10.0
         ```
     """
 
@@ -770,92 +769,122 @@ class Pileups(RaggedBatch[Pileup]):
             IntervalCoverages,
         )
 
-    def consensus(
-        self,
-        targets: Seqs,
-        *,
-        min_depth: int = 3,
-        alphabet: Alphabet = Alphabet.DNA,
-    ) -> tuple[Seqs, Types.Float32Array]:
-        r"""Spell quality-weighted majority-vote consensus sequences and per-target mean depths.
 
-        At every position $i$ whose base-call depth $D_i = \sum_a (c_{i,a}^{+} + c_{i,a}^{-})$
-        meets `max(1, min_depth)`, selects the symbol maximizing
-        $1024 \cdot Q_{i,a} + (c_{i,a}^{+} + c_{i,a}^{-})$ (breaking equal quality sums by count);
-        positions below `min_depth` retain the original reference byte from `targets`. Runs in
-        $O(L_{\mathrm{total}} \cdot K)$ time.
+# Pileup Consensus Caller Tool -----------------------------------------------------------------------------------------
+class ConsensusCaller(Tool[tuple[Pileups, Seqs], Seqs]):
+    r"""Fused [Rayon](https://github.com/rayon-rs/rayon)-parallel substitution and indel consensus engine over `Pileups`.
+
+    Consumes a 1-to-1 `(pileups, targets)` pair and spells polished [`Seqs`][baclib.seq.models.Seqs]
+    in a single [Rust](https://www.rust-lang.org/) pass without intermediate copies:
+
+    - **Substitutions (`substitutions=True`)**: At each non-deleted position $p$ whose base-call
+      depth $D_p = \sum_a (c_{p,a}^{+} + c_{p,a}^{-})$ meets `min_depth`, selects the symbol
+      maximizing $1024 \cdot Q_{p,a} + (c_{p,a}^{+} + c_{p,a}^{-})$; positions below `min_depth`
+      retain the reference byte from `targets`. When `substitutions=False`, non-deleted spans copy
+      directly from `targets`, enabling indels-only homopolymer polishing while preserving sample
+      SNPs.
+    - **Indels (`indels=True`)**: Groups left-aligned `pileups.indels` by anchor position $p$,
+      computes implied no-indel support $R_p = \max(\text{span\_depths}[p], S_p) - S_p$ where
+      $S_p = \sum_{e \text{ at } p} c_e$, and selects the top indel allele by `(count, qual_sum)`
+      when `count >= eff_min_indel_depth`, `count > R_p` (strict plurality over unchanged
+      reference), and `count / max(span_depths[p], S_p) >= min_indel_fraction`. Winning candidates
+      are ranked descending by `(fraction, qual_sum, count)` and greedily spliced as
+      non-overlapping edits.
+
+    Attributes:
+        min_depth: Minimum base-call depth ($\ge 1$) required to override a reference base when
+            `substitutions=True`.
+        substitutions: Whether to apply per-position base substitutions.
+        indels: Whether to splice plurality-supported insertions and deletions from
+            `pileups.indels`.
+        min_indel_depth: Minimum supporting fragment count ($\ge 1$) for an indel allele (`None`
+            inherits `min_depth`).
+        min_indel_fraction: Minimum fraction of spanning fragments in [0, 1] supporting a winning
+            indel allele (0.0 requires strict plurality over unchanged reference alone).
+        alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] mapping column indices
+            back to ASCII bytes.
+
+    Examples:
+        Call joint substitution and indel consensus, and indels-only consensus preserving target
+        SNPs:
+
+        ```python
+        import numpy as np
+        from baclib.seq.align.pileup import ConsensusCaller, Indel, Indels, Pileup
+        from baclib.seq.models import Seqs
+
+        cf = np.array([[0, 5, 0, 0], [5, 0, 0, 0], [0, 0, 1, 0], [0, 0, 0, 5]], dtype=np.uint32)
+        cr = np.zeros_like(cf)
+        indels = Indels.from_list([Indel(0, pos=1, ref_length=1, alt_allele=b"", count_fwd=4, qual_sum=120)])
+        pile = Pileup(cf, cr, qual_sums=cf * 30, span_depths=np.array([5, 5, 5, 5], dtype=np.uint32), indels=indels).to_batch()
+        ref = Seqs.from_parts([b"NC_000913.3"], [b"AAAA"])
+
+        both = ConsensusCaller(min_depth=3)(pile, ref)
+        assert both[0].seq.tobytes() == b"CAT"
+        indel_only = ConsensusCaller(min_depth=3, substitutions=False, indels=True)(pile, ref)
+        assert indel_only[0].seq.tobytes() == b"AAA"
+        ```
+    """
+
+    streamable: ClassVar[bool] = False
+
+    min_depth: int = 3
+    substitutions: bool = True
+    indels: bool = True
+    min_indel_depth: int | None = None
+    min_indel_fraction: float = 0.0
+    alphabet: Alphabet = Alphabet.DNA
+
+    def __post_init__(self) -> None:
+        if int(self.min_depth) < 1:
+            raise ValueError(f"ConsensusCaller min_depth must be >= 1, got {self.min_depth}.")
+        if self.min_indel_depth is not None and int(self.min_indel_depth) < 1:
+            raise ValueError(f"ConsensusCaller min_indel_depth must be >= 1, got {self.min_indel_depth}.")
+        frac = float(self.min_indel_fraction)
+        if not np.isfinite(frac) or not (0.0 <= frac <= 1.0):
+            raise ValueError(
+                f"ConsensusCaller min_indel_fraction must be in [0.0, 1.0], got {self.min_indel_fraction}."
+            )
+        super().__post_init__()
+
+    def __call__(self, pileups: Pileups, targets: Seqs[Any], /) -> Seqs[Any]:
+        r"""Spell consensus sequences from `pileups` aligned 1-to-1 with reference `targets`.
 
         Args:
-            targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch matching `len(self)` and
-                target lengths, providing sequence IDs and low-coverage fallback bases.
-            min_depth: Minimum base-call depth required to override the reference base (clamped to
-                at least 1).
-            alphabet: Biological [`Alphabet`][baclib.seq.alphabet.Alphabet] mapping column indices
-                back to ASCII bytes.
+            pileups: Dense column [`Pileups`][baclib.seq.align.pileup.Pileups] batch (including
+                left-normalized `indels` and `span_depths`).
+            targets: Reference [`Seqs`][baclib.seq.models.Seqs] batch matching `len(pileups)` and
+                `pileups.lengths`, supplying sequence IDs and low-coverage fallback bases.
 
         Returns:
-            Two-tuple `(consensus_seqs, mean_depths)` where `consensus_seqs` is a
-            [`Seqs`][baclib.seq.models.Seqs] batch preserving `targets.ids` and `mean_depths` holds
-            per-target mean base-call depths.
+            Polished [`Seqs`][baclib.seq.models.Seqs] batch preserving `targets.ids`.
 
         Raises:
-            ValueError: If `len(targets) != len(self)` or `targets.lengths` differs from
-                `self.lengths`.
-
-        Examples:
-            Polish a 4 bp reference sequence where positions below `min_depth` keep the reference
-            base:
-
-            ```python
-            import numpy as np
-            from baclib.seq.align.pileup import Pileup
-            from baclib.seq.models import Seqs
-
-            cf = np.array([[0, 5, 0, 0], [0, 0, 1, 0], [0, 0, 0, 4], [5, 0, 0, 0]], dtype=np.uint32)
-            cr = np.zeros_like(cf)
-            pile = Pileup(cf, cr, qual_sums=cf * 30).to_batch()
-            ref = Seqs.from_parts([b"contig_0"], [b"AAAA"])
-            cons, mean_d = pile.consensus(ref, min_depth=3)
-            assert cons[0].seq.tobytes() == b"CATA"
-            assert abs(float(mean_d[0]) - 3.75) < 1e-6
-            ```
+            ValueError: If `len(targets) != len(pileups)`, `targets.lengths` differs from
+                `pileups.lengths`, or `pileups.n_syms` differs from `len(self.alphabet.symbols)`.
         """
-        n_t = len(self)
+        n_t = len(pileups)
         if n_t != len(targets):
             raise ValueError(f"len(targets) ({len(targets)}) must match len(pileups) ({n_t}).")
         if n_t == 0:
-            return Seqs.empty(), np.empty(0, dtype=np.float32)
-        if not np.array_equal(targets.lengths, self.lengths):
+            return Seqs.empty()
+        if not np.array_equal(targets.lengths, pileups.lengths):
             raise ValueError("targets.lengths must match pileups.lengths.")
-        out_offs = self.lengths_to_offsets(self.lengths)
-        total_len = int(out_offs[-1] + self.lengths[-1])
-        if total_len == 0:
-            return Seqs(targets.ids, Types.EMPTY_U8, out_offs, self.lengths), np.zeros(n_t, dtype=np.float32)
-
-        s, e = self.active_bounds
-        if e - s != total_len or not np.array_equal(self.offsets - s, out_offs):
-            idx_all = np.arange(n_t, dtype=np.int32)
-            cf = Native.ragged_gather(self.counts_fwd, self.offsets, out_offs, self.lengths, idx_all, total_len)
-            cr = Native.ragged_gather(self.counts_rev, self.offsets, out_offs, self.lengths, idx_all, total_len)
-            qs = Native.ragged_gather(self.qual_sums, self.offsets, out_offs, self.lengths, idx_all, total_len)
-        else:
-            cf = self.counts_fwd[s:e]
-            cr = self.counts_rev[s:e]
-            qs = self.qual_sums[s:e]
-        tot_sym = cf + cr
-        col_depth = np.add.reduce(tot_sym, axis=1, dtype=np.uint32)
-        best_sym = np.argmax(qs.astype(np.uint64) * np.uint64(1024) + tot_sym.astype(np.uint64), axis=1)
-        called_bytes = alphabet.symbols[best_sym]
-
-        t_s, t_e = targets.active_bounds
-        if t_e - t_s != total_len or not np.array_equal(targets.offsets - t_s, out_offs):
-            ref_slice = Native.ragged_gather(
-                targets.seqs, targets.offsets, out_offs, targets.lengths, np.arange(n_t, dtype=np.int32), total_len
+        if pileups.n_syms != len(self.alphabet.symbols):
+            raise ValueError(
+                f"pileups.n_syms ({pileups.n_syms}) must match len(alphabet.symbols) ({len(self.alphabet.symbols)})."
             )
-        else:
-            ref_slice = targets.seqs[t_s:t_e]
-        out_seqs = np.where(col_depth >= np.uint32(max(1, int(min_depth))), called_bytes, ref_slice).astype(np.uint8)
-        mean_d = Native.ragged_reduce_f64(col_depth.astype(np.float64)[:, None], out_offs, self.lengths, 0)[
-            :, 0
-        ].astype(np.float32)
-        return Seqs(targets.ids, out_seqs, out_offs, self.lengths), mean_d
+        if not self.substitutions and not self.indels:
+            return Seqs(ids=targets.ids, seqs=targets.seqs, offsets=targets.offsets, lengths=targets.lengths)
+        eff_indel_depth = int(self.min_depth) if self.min_indel_depth is None else int(self.min_indel_depth)
+        out_seqs, out_offs, out_lens = NativeVariants.pileup_consensus(
+            pileups,
+            targets,
+            self.alphabet,
+            min_depth=int(self.min_depth),
+            min_indel_depth=eff_indel_depth,
+            min_indel_fraction=float(self.min_indel_fraction),
+            substitutions=bool(self.substitutions),
+            indels=bool(self.indels),
+        )
+        return Seqs(ids=targets.ids, seqs=out_seqs, offsets=out_offs, lengths=out_lens)

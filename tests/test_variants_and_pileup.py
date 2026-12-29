@@ -8,7 +8,7 @@ import pytest
 from baclib.interval import Interval, Intervals, Strand
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.pairwise import PairwiseAligner, PairwiseAlignments
-from baclib.seq.align.pileup import Pileups
+from baclib.seq.align.pileup import ConsensusCaller, Indel, Indels, Pileup, Pileups
 from baclib.seq.align.score import SubstitutionMatrix
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.annotated import AnnotatedSeqs
@@ -66,8 +66,8 @@ def test_pileup_depths_consensus_and_variant_extraction() -> None:
     aln_cov = alns.interval_coverage(targets)
     assert len(aln_cov) == 1 and float(aln_cov.breadths[0]) == 1.0 and float(aln_cov.mean_depths[0]) >= 3.5
 
-    cons, _ = pileups.consensus(targets, min_depth=2)
-    assert cons[0].seq[10] == ord("T")
+    cons = ConsensusCaller(min_depth=2)(pileups, targets)
+    assert cons[0].seq.tobytes() == alt_read
 
     variants = Variants.from_alignments(reads, targets, alns, min_alt_count=2, phasing="micro")
     assert len(variants) == 2 and Variants.from_arrow(variants) == variants
@@ -90,7 +90,7 @@ def test_weighted_pileup_and_mapq_zero_shared_gene() -> None:
     a_col, t_col = int(Alphabet.DNA.kmer_lut[ord("A")]), int(Alphabet.DNA.kmer_lut[ord("T")])
     assert int(pile[0].counts_fwd[8, t_col]) == 3 and int(pile[0].counts_fwd[8, a_col]) == 17
     assert int(pile[0].qual_sums[8, t_col]) == 105 and int(pile[0].qual_sums[8, a_col]) == 595
-    assert pile.consensus(targets, min_depth=3)[0][0].seq[8] == ord("A")
+    assert ConsensusCaller(min_depth=3)(pile, targets)[0].seq[8] == ord("A")
 
     vs_both = Variants.from_alignments(
         reads, targets, alns, weights=weights, mode="continuous", min_alt_count=2.5, min_qual=10.0, phasing="none"
@@ -310,3 +310,39 @@ def test_min_fident_filtering_validation_and_partial_cds_start_lost_guard() -> N
     )
     csq_lost = Variants.from_list([Variant(0, 5, b"T", b"C")]).csq(ann_full)  # ATG -> ACG
     assert len(csq_lost) == 1 and bool(csq_lost[0].kind & ConsequenceKind.START_LOST) and bool(csq_lost.is_lof[0])
+
+
+def test_consensus_caller_modes_and_stutter_plurality() -> None:
+    cf = np.array([[0, 8, 0, 0], [8, 0, 0, 0], [8, 0, 0, 0], [0, 0, 0, 8]], dtype=np.uint32)
+    cr = np.zeros_like(cf)
+    # 9x -1bp, 3x -2bp, 7x unchanged ref out of 19 spanning reads (stutter plurality), plus a +2bp insertion at pos 3
+    ind = Indels.from_list(
+        [
+            Indel(0, pos=1, ref_length=1, alt_allele=b"", count_fwd=9, qual_sum=270),
+            Indel(0, pos=1, ref_length=2, alt_allele=b"", count_fwd=3, qual_sum=90),
+            Indel(0, pos=3, ref_length=0, alt_allele=b"GG", count_fwd=11, qual_sum=330),
+        ]
+    )
+    p0 = Pileup(cf, cr, qual_sums=cf * 30, span_depths=np.full(4, 19, dtype=np.uint32), indels=ind).to_batch()
+    # Target 1: exact 50/50 tie (4x -1bp vs 4x ref out of 8) must keep reference
+    ind_tie = Indels.from_list([Indel(0, pos=1, ref_length=1, alt_allele=b"", count_fwd=4, qual_sum=120)])
+    p1 = Pileup(cf, cr, qual_sums=cf * 30, span_depths=np.full(4, 8, dtype=np.uint32), indels=ind_tie).to_batch()
+    pile = Pileups.concat([p0, p1])
+    refs = Seqs.from_parts([b"p_iso", b"p_tie"], [b"AAAA", b"AAAA"])
+
+    both = ConsensusCaller(min_depth=3, min_indel_depth=4)(pile, refs)
+    assert both[0].seq.tobytes() == b"CAGGT" and both[1].seq.tobytes() == b"CAAT"
+    assert (
+        ConsensusCaller(min_depth=3, substitutions=False, indels=True, min_indel_depth=4)(pile, refs)[0].seq.tobytes()
+        == b"AAGGA"
+    )
+    assert ConsensusCaller(min_depth=3, substitutions=True, indels=False)(pile, refs)[0].seq.tobytes() == b"CAAT"
+    # min_indel_fraction=0.5 blocks 9/19 stutter deletion while keeping 11/19 insertion
+    assert (
+        ConsensusCaller(min_depth=3, min_indel_depth=4, min_indel_fraction=0.5)(pile, refs)[0].seq.tobytes()
+        == b"CAAGGT"
+    )
+    # Bound target and sliced pileup/target round-trip
+    assert ConsensusCaller(min_depth=3).bind_targets(refs[1:])(pile[1:])[0].seq.tobytes() == b"CAAT"
+    with pytest.raises(ValueError, match="min_indel_fraction"):
+        ConsensusCaller(min_indel_fraction=1.5)

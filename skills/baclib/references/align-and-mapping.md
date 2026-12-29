@@ -36,7 +36,7 @@ Columnar sequence alignment, pre-indexed read mapping, profile-HMM search, motif
 
 ## Pileups, Variant Calling, Consequences & Polishing
 
-- **Pileups**: `Pileups.from_alignments(reads, targets, alignments)` handles [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) base-quality filtering, paired-end overlap reconciliation via `pair_ids`, posterior `weights`, and [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf)-style indel left-alignment, exposing `.indels`, `.interval_coverage(...)`, and `.consensus(targets)`.
+- **Pileups & consensus**: `Pileups.from_alignments(reads, targets, alignments)` handles [Phred](https://en.wikipedia.org/wiki/Phred_quality_score) base-quality filtering, paired-end overlap reconciliation via `pair_ids`, posterior `weights`, and [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf)-style indel left-alignment, exposing `.indels` and `.interval_coverage(...)`. Pass `(pile, targets)` to `baclib.seq.align.pileup.ConsensusCaller` for fused substitution and indel consensus (or `substitutions=False, indels=True` for indels-only homopolymer polishing that preserves sample SNPs).
 - **Variants & consequences**: `Variants.from_alignments` accepts `mode="haploid"` (clonal) or `mode="continuous"` (polymorphic mixtures, [breseq](https://barricklab.org/breseq)-style), `phasing="micro"` (read/pair micro-haplotypes), and `error_model="auto"` or an explicit `baclib.seq.reads.error.ErrorModel` (such as `ErrorModel.ILLUMINA` or `ErrorModel.ONT`). Call `variants.csq(annotated_seqs)` or `variants.mutated_proteins(annotated_seqs)` for [BCFtools](https://samtools.github.io/bcftools/) csq-style compound haplotype consequences, and `variants.apply(targets)` to patch non-overlapping edits.
 - **Iterative polishing**: `Polisher(rounds=2)` chains `MapIndexer`, `ReadMapper`, haploid `Variants.from_alignments` ([Polypolish](https://github.com/rrwick/Polypolish)-style multi-mapper weighting), and `Variants.apply` until convergence.
 
@@ -114,7 +114,7 @@ from pathlib import Path
 from baclib.interval import Interval, Intervals
 from baclib.seq.align.chaining import Chainer
 from baclib.seq.align.mapper import MapIndex, MapIndexer, ReadMapper
-from baclib.seq.align.pileup import Pileups
+from baclib.seq.align.pileup import ConsensusCaller, Pileups
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder
@@ -151,7 +151,7 @@ junc = prim.junction_support(Intervals.unstranded([100], [180]), Intervals.unstr
 assert int(junc.spanning_reads[0]) == 3 and len(prim.breakpoints(loci)) == 0
 
 pile = Pileups.from_alignments(reads, loci, prim)
-cons, _ = pile.consensus(loci, min_depth=2)
+cons = ConsensusCaller(min_depth=2)(pile, loci)
 assert cons[0].seq.tobytes()[120:260] == kl1_seq[120:260]
 ```
 

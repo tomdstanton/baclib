@@ -345,7 +345,6 @@ class Native:
             ("bl_ragged_pad_2d_bytes", [vp, sz, sz, vp, vp, sz, sz, vp, vp, vp, vp], None),
             ("bl_seqs_tokenize_2d_u8", [BlSeqsView, vp, sz, u8, vp, vp, vp], None),
             ("bl_bucket_by_u32", [vp, sz, sz, p_buf, p_buf], None),
-            ("bl_ragged_reduce_f64", [vp, sz, sz, vp, vp, sz, i32, vp], None),
             ("bl_ragged_compress_bytes", [vp, sz, sz, vp, vp, sz, vp, sz, u8, p_buf, p_buf, p_buf], None),
             ("bl_arrow_pack_fixed_bytes", [vp, vp, sz, vp, sz, sz, vp], None),
             ("bl_arrow_unpack_fixed_bytes", [vp, sz, sz, u8, p_buf, p_buf, p_buf], None),
@@ -880,28 +879,6 @@ class Native:
         ip_buf, ord_buf = BlBuf(), BlBuf()
         cls.lib().bl_bucket_by_u32(cls.ptr(k_c), len(k_c), nb, ctypes.byref(ip_buf), ctypes.byref(ord_buf))
         return cls.take_array(ip_buf, np.int32), cls.take_array(ord_buf, np.uint32)
-
-    @classmethod
-    def ragged_reduce_f64(
-        cls,
-        values: Types.Float64Array[int, int],
-        offsets: Types.Int32Array,
-        lengths: Types.Int32Array,
-        mode_id: int,
-    ) -> Types.Float64Array[int, int]:
-        r"""Segmented 2D `f64` readout (`0=MEAN`, `1=SUM`, `2=MAX`, `3=MIN`) across `(offsets, lengths)`."""
-        n_items = len(offsets)
-        dim = int(values.shape[1]) if values.ndim == 2 else 0
-        out = np.zeros((n_items, dim), dtype=np.float64)
-        if n_items == 0 or dim == 0 or values.shape[0] == 0:
-            return out
-        v_c = np.ascontiguousarray(values, dtype=np.float64)
-        o_c = np.ascontiguousarray(offsets, dtype=np.int32)
-        l_c = np.ascontiguousarray(lengths, dtype=np.int32)
-        cls.lib().bl_ragged_reduce_f64(
-            cls.ptr(v_c), v_c.shape[0], dim, cls.ptr(o_c), cls.ptr(l_c), n_items, int(mode_id), cls.ptr(out)
-        )
-        return out
 
     @classmethod
     def ragged_compress(

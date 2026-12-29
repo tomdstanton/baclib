@@ -76,6 +76,35 @@ class BlPileupsResult(ctypes.Structure):
     )
 
 
+class BlPileupConsensusInput(ctypes.Structure):
+    r"""C-ABI input struct for `bl_pileup_consensus`."""
+
+    _fields_ = (
+        ("targets", BlSeqsView),
+        ("counts_fwd_ptr", ctypes.c_void_p),
+        ("counts_rev_ptr", ctypes.c_void_p),
+        ("qual_sums_ptr", ctypes.c_void_p),
+        ("span_depths_ptr", ctypes.c_void_p),
+        ("total_rows", ctypes.c_size_t),
+        ("n_syms", ctypes.c_size_t),
+        ("pile_offsets_ptr", ctypes.c_void_p),
+        ("pile_lengths_ptr", ctypes.c_void_p),
+        ("indel_target_indices_ptr", ctypes.c_void_p),
+        ("indel_positions_ptr", ctypes.c_void_p),
+        ("indel_ref_lengths_ptr", ctypes.c_void_p),
+        ("indel_alts", BlRaggedView),
+        ("indel_counts_fwd_ptr", ctypes.c_void_p),
+        ("indel_counts_rev_ptr", ctypes.c_void_p),
+        ("indel_qual_sums_ptr", ctypes.c_void_p),
+        ("symbols_ptr", ctypes.c_void_p),
+        ("min_depth", ctypes.c_uint32),
+        ("min_indel_depth", ctypes.c_uint32),
+        ("min_indel_fraction", ctypes.c_double),
+        ("substitutions", ctypes.c_uint8),
+        ("indels", ctypes.c_uint8),
+    )
+
+
 class BlVariantCallCfg(ctypes.Structure):
     r"""C-ABI configuration struct for `bl_variants_from_alignments`."""
 
@@ -168,6 +197,11 @@ class NativeVariants(_NativeNamespace):
             (
                 "bl_pileup_interval_coverage",
                 [vp, vp, vp, vp, sz, sz, vp, vp, sz, vp, vp, vp, sz, ctypes.c_float, u8, vp, vp, vp],
+                None,
+            ),
+            (
+                "bl_pileup_consensus",
+                [ctypes.POINTER(BlPileupConsensusInput), ctypes.POINTER(BlAllelesResult)],
                 None,
             ),
             (
@@ -459,6 +493,52 @@ class NativeVariants(_NativeNamespace):
             breadths=breadth,
             min_depths=min_d,
         )
+
+    @classmethod
+    def pileup_consensus(
+        cls,
+        pileups: Any,
+        targets: Any,
+        alphabet: Any,
+        *,
+        min_depth: int,
+        min_indel_depth: int,
+        min_indel_fraction: float,
+        substitutions: bool,
+        indels: bool,
+    ) -> tuple[Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
+        total_rows, n_syms = pileups.counts_fwd.shape
+        ind = pileups.indels
+        syms = alphabet.symbols
+        inp = BlPileupConsensusInput(
+            targets=Native.seqs_view(targets),
+            counts_fwd_ptr=Native.ptr(pileups.counts_fwd),
+            counts_rev_ptr=Native.ptr(pileups.counts_rev),
+            qual_sums_ptr=Native.ptr(pileups.qual_sums),
+            span_depths_ptr=Native.ptr(pileups.span_depths),
+            total_rows=int(total_rows),
+            n_syms=int(n_syms),
+            pile_offsets_ptr=Native.ptr(pileups.offsets),
+            pile_lengths_ptr=Native.ptr(pileups.lengths),
+            indel_target_indices_ptr=Native.ptr(ind.target_indices),
+            indel_positions_ptr=Native.ptr(ind.positions),
+            indel_ref_lengths_ptr=Native.ptr(ind.ref_lengths),
+            indel_alts=Native.ragged_view(ind, ind.alt_bytes),
+            indel_counts_fwd_ptr=Native.ptr(ind.counts_fwd),
+            indel_counts_rev_ptr=Native.ptr(ind.counts_rev),
+            indel_qual_sums_ptr=Native.ptr(ind.qual_sums),
+            symbols_ptr=Native.ptr(syms),
+            min_depth=max(1, int(min_depth)),
+            min_indel_depth=max(1, int(min_indel_depth)),
+            min_indel_fraction=float(min_indel_fraction),
+            substitutions=int(bool(substitutions)),
+            indels=int(bool(indels)),
+        )
+        res = BlAllelesResult()
+        cls._lib().bl_pileup_consensus(ctypes.byref(inp), ctypes.byref(res))
+        _keep = (pileups, targets, ind, syms)
+        t = Native.take_array
+        return t(res.values, np.uint8), t(res.offsets, np.int32), t(res.lengths, np.int32)
 
     @classmethod
     def mappings_interval_coverage(

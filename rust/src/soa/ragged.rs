@@ -1,13 +1,9 @@
-//! Generic byte-stride `RaggedBatch` gather/expand/bucket/compress/reduce kernels and `Arrow` binary codecs.
+//! Generic byte-stride `RaggedBatch` gather/expand/bucket/compress kernels and `Arrow` binary codecs.
 
 use crate::soa::buf::{BlBuf, BlSeqsView, alloc_vec_with, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for};
 use crate::soa::simd::{SimdAsciiLut, trimmed_nul_span};
 use std::{ptr, slice};
-
-pub const POOL_MEAN: i32 = 0;
-pub const POOL_MAX: i32 = 2;
-pub const POOL_MIN: i32 = 3;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_ragged_expand_offsets_u32(
@@ -244,101 +240,6 @@ pub unsafe extern "C" fn bl_bucket_by_u32(
         *out_indptr = BlBuf::from_vec(indptr);
         *out_order = BlBuf::from_vec(order);
     }
-}
-
-/// Segmented readout (`MEAN=0 | SUM=1 | MAX=2 | MIN=3`) over 2D `f64` `(total_rows, dim)` ragged spans.
-pub fn ragged_reduce_f64_core(
-    values: &[f64],
-    total_rows: usize,
-    dim: usize,
-    offsets: &[i32],
-    lengths: &[i32],
-    mode: i32,
-    out: &mut [f64],
-) {
-    let n_items = offsets.len().min(lengths.len());
-    if n_items == 0 || dim == 0 {
-        return;
-    }
-    let max_rows = values.len() / dim;
-    let p_out = SendMutPtr(out.as_mut_ptr());
-
-    parallel_for(n_items, 32, |is, ie| {
-        for i in is..ie {
-            let dst = unsafe { std::slice::from_raw_parts_mut(p_out.ptr().add(i * dim), dim) };
-            let s = offsets[i].max(0) as usize;
-            let ln = lengths[i].max(0) as usize;
-            let e = s.saturating_add(ln).min(total_rows).min(max_rows);
-            if e <= s {
-                dst.fill(0.0);
-                continue;
-            }
-            let count = e - s;
-            match mode {
-                POOL_MAX => {
-                    dst.copy_from_slice(&values[s * dim..(s + 1) * dim]);
-                    for r in (s + 1)..e {
-                        let row = &values[r * dim..(r + 1) * dim];
-                        for c in 0..dim {
-                            let v = row[c];
-                            if v.is_nan() || v > dst[c] {
-                                dst[c] = v;
-                            }
-                        }
-                    }
-                }
-                POOL_MIN => {
-                    dst.copy_from_slice(&values[s * dim..(s + 1) * dim]);
-                    for r in (s + 1)..e {
-                        let row = &values[r * dim..(r + 1) * dim];
-                        for c in 0..dim {
-                            let v = row[c];
-                            if v.is_nan() || v < dst[c] {
-                                dst[c] = v;
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    dst.fill(0.0);
-                    for r in s..e {
-                        let row = &values[r * dim..(r + 1) * dim];
-                        for c in 0..dim {
-                            dst[c] += row[c];
-                        }
-                    }
-                    if mode == POOL_MEAN {
-                        let inv = 1.0 / (count as f64);
-                        for v in dst.iter_mut() {
-                            *v *= inv;
-                        }
-                    }
-                }
-            }
-        }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_ragged_reduce_f64(
-    values_ptr: *const f64,
-    total_rows: usize,
-    dim: usize,
-    offsets_ptr: *const i32,
-    lengths_ptr: *const i32,
-    n_items: usize,
-    mode: i32,
-    out_ptr: *mut f64,
-) {
-    if n_items == 0 || dim == 0 || out_ptr.is_null() {
-        return;
-    }
-    let values = unsafe { slice_or_empty(values_ptr, total_rows.saturating_mul(dim)) };
-    let offsets = unsafe { slice_or_empty(offsets_ptr, n_items) };
-    let lengths = unsafe { slice_or_empty(lengths_ptr, n_items) };
-    let out = unsafe { slice_mut_or_empty(out_ptr, n_items.saturating_mul(dim)) };
-    ragged_reduce_f64_core(values, total_rows, dim, offsets, lengths, mode, out);
 }
 
 /// 1-pass boolean mask filter over active ragged elements (`mask.len() == sum(lengths)` or global tape).

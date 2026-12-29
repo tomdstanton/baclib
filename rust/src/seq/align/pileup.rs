@@ -4,6 +4,7 @@
 use crate::soa::buf::BlBuf;
 use crate::soa::pool::{SendMutPtr, parallel_map_init};
 
+pub mod consensus;
 pub mod coverage;
 pub(crate) mod extract;
 
