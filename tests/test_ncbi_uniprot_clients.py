@@ -8,7 +8,14 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-from baclib.client.ncbi import AssemblyLevel, NcbiDatasetsClient, NcbiNuccoreClient, NuccoreQuery
+from baclib.client.ncbi import (
+    AssemblyLevel,
+    AssemblyStatus,
+    NcbiDatasetsClient,
+    NcbiNuccoreClient,
+    NuccoreQuery,
+    TaxonomyCheck,
+)
 from baclib.client.uniprot import UniProtClient, UniProtEntries, UniProtEntry
 from baclib.interval import Strand
 from baclib.io.fasta import FastaReader
@@ -45,6 +52,17 @@ class TestNcbiClients:
         d = "ncbi_dataset/data"
         gff1 = b"##gff-version 3\nc1\t.\tCDS\t1\t9\t.\t+\t0\tID=g1\n##FASTA\n>c1\nACGTACGTA\n"
         gff2 = b"##gff-version 3\nc2\t.\tCDS\t1\t6\t.\t-\t0\tID=g2\n"
+        qc_report = {
+            "accession": g2,
+            "assembly_info": {
+                "assembly_status": "suppressed",
+                "sequencing_tech": "Illumina HiSeq",
+                "atypical": {"is_atypical": True, "warnings": ["many frameshifted proteins", "low gene count"]},
+            },
+            "assembly_stats": {"contig_n50": 125000},
+            "checkm_info": {"completeness": 98.5, "contamination": 1.25},
+            "average_nucleotide_identity": {"taxonomy_check_status": "Failed"},
+        }
 
         stub_client(
             ds,
@@ -59,6 +77,10 @@ class TestNcbiClients:
                     "reports": [{"accession": g1}, {"accession": g2}],
                     "total_count": 2,
                 },
+                (
+                    f"{base}/genome/taxon/511145/dataset_report",
+                    "filters.assembly_source=refseq&filters.exclude_atypical=true&page_size=1000",
+                ): {"reports": [qc_report]},
                 (f"{base}/genome/accession/{g1},{g2}/download", "include_annotation_type=GENOME_FASTA"): _zip_bytes(
                     {f"{d}/{g1}/genomic.fna": b">c1\nACGT\n", f"{d}/{g2}/genomic.fna": b">c2\nTTAA\n"}
                 ),
@@ -82,6 +104,16 @@ class TestNcbiClients:
         assert ds.fetch_reports([g1, g_bad], allow_missing=True).accessions.tolist() == [g1.encode()]
         assert len(ds.search_by_taxon(511145, limit=1)) == 1
         assert len(ds.search_by_taxon(511145, limit=0)) == 0
+        g1_rep = ds.fetch_reports("GCF_000005845")[0]
+        assert g1_rep.assembly_status == AssemblyStatus.UNKNOWN and g1_rep.taxonomy_check == TaxonomyCheck.UNKNOWN
+        assert np.isnan(g1_rep.checkm_completeness) and not g1_rep.is_atypical and g1_rep.contig_n50 == 0
+        qc = ds.search_by_taxon(511145, source="refseq", exclude_atypical=True)[0]
+        assert qc.assembly_status == AssemblyStatus.SUPPRESSED and qc.taxonomy_check == TaxonomyCheck.FAILED
+        assert (qc.checkm_completeness, qc.checkm_contamination) == pytest.approx((98.5, 1.25))
+        assert qc.is_atypical and qc.atypical_warnings == b"many frameshifted proteins; low gene count"
+        assert qc.contig_n50 == 125000 and qc.sequencing_tech == b"Illumina HiSeq"
+        with pytest.raises(ValueError, match="source"):
+            ds.search_by_taxon(511145, source=cast(Any, "ena"))
         assert ds.fetch_seqs(np.array([g1.encode(), g2.encode()], dtype="S")).ids.tolist() == [b"c1", b"c2"]
         assert ds.fetch_seqs(g1, seq_type="protein").ids.tolist() == [b"p1"]
         assert ds.fetch_seqs([g1, g_bad], allow_missing=True).ids.tolist() == [b"c1"]

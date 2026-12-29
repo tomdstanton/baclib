@@ -138,6 +138,47 @@ class AssemblyLevel(IntEnum):
                 return ""
 
 
+class AssemblyStatus(IntEnum):
+    """[NCBI Datasets](https://www.ncbi.nlm.nih.gov/datasets/) v2 `assembly_info.assembly_status` lifecycle state.
+
+    Stored in [`AssemblyReports.assembly_statuses`][baclib.client.ncbi.AssemblyReports]. Suppressed
+    and retired assemblies are withdrawn from the public RefSeq or GenBank sets and should not be
+    used as references.
+    """
+
+    UNKNOWN = 0
+    CURRENT = 1
+    PREVIOUS = 2
+    SUPPRESSED = 3
+    RETIRED = 4
+
+    @classmethod
+    def from_str(cls, raw: str | bytes | None) -> AssemblyStatus:
+        """Parse an `assembly_status` label (for example `"current"` or `"suppressed"`), or return `UNKNOWN`."""
+        norm = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw or "")).strip().upper()
+        return cls.__members__.get(norm, cls.UNKNOWN)
+
+
+class TaxonomyCheck(IntEnum):
+    """[NCBI Datasets](https://www.ncbi.nlm.nih.gov/datasets/) v2 average nucleotide identity `taxonomy_check_status`.
+
+    Stored in [`AssemblyReports.taxonomy_checks`][baclib.client.ncbi.AssemblyReports]. `FAILED`
+    flags assemblies whose submitted species disagrees with their best type-strain ANI match (for
+    example mislabelled members of a species complex).
+    """
+
+    UNKNOWN = 0
+    OK = 1
+    INCONCLUSIVE = 2
+    FAILED = 3
+
+    @classmethod
+    def from_str(cls, raw: str | bytes | None) -> TaxonomyCheck:
+        """Parse a `taxonomy_check_status` label (for example `"OK"` or `"Failed"`), or return `UNKNOWN`."""
+        norm = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw or "")).strip().upper()
+        return cls.__members__.get(norm, cls.UNKNOWN)
+
+
 class AssemblyReport(View["AssemblyReports"]):
     """Row view for an [NCBI Datasets](https://www.ncbi.nlm.nih.gov/datasets/) v2 assembly report in [`AssemblyReports`][baclib.client.ncbi.AssemblyReports].
 
@@ -154,6 +195,15 @@ class AssemblyReport(View["AssemblyReports"]):
         assembly_level: Completeness level as [`AssemblyLevel`][baclib.client.ncbi.AssemblyLevel].
         contig_count: Total contig (or scaffold fallback) count.
         total_length: Total assembly sequence length in base pairs.
+        contig_n50: Contig N50 in base pairs (0 if absent).
+        sequencing_tech: Submitter-reported sequencing technologies, or `b""`.
+        assembly_status: Lifecycle state as [`AssemblyStatus`][baclib.client.ncbi.AssemblyStatus].
+        taxonomy_check: ANI species check as [`TaxonomyCheck`][baclib.client.ncbi.TaxonomyCheck].
+        checkm_completeness: [CheckM](https://github.com/Ecogenomics/CheckM) completeness
+            percentage (NaN if absent).
+        checkm_contamination: CheckM contamination percentage (NaN if absent).
+        is_atypical: Whether NCBI flags the assembly as atypical.
+        atypical_warnings: `b"; "`-joined atypical warnings, or `b""`.
     """
 
     __slots__ = ()
@@ -170,6 +220,14 @@ class AssemblyReport(View["AssemblyReports"]):
     assembly_level = Column("assembly_levels", AssemblyLevel)
     contig_count = Column("contig_counts", int)
     total_length = Column("total_lengths", int)
+    contig_n50 = Column("contig_n50s", int)
+    sequencing_tech = Column("sequencing_techs", bytes)
+    assembly_status = Column("assembly_statuses", AssemblyStatus)
+    taxonomy_check = Column("taxonomy_checks", TaxonomyCheck)
+    checkm_completeness = Column("checkm_completeness", float)
+    checkm_contamination = Column("checkm_contamination", float)
+    is_atypical = Column("is_atypical", bool)
+    atypical_warnings = Column("atypical_warnings", bytes)
 
     def __init__(
         self,
@@ -184,6 +242,14 @@ class AssemblyReport(View["AssemblyReports"]):
         assembly_level: AssemblyLevel | int = AssemblyLevel.UNKNOWN,
         contig_count: int = 0,
         total_length: int = 0,
+        contig_n50: int = 0,
+        sequencing_tech: bytes = b"",
+        assembly_status: AssemblyStatus | int = AssemblyStatus.UNKNOWN,
+        taxonomy_check: TaxonomyCheck | int = TaxonomyCheck.UNKNOWN,
+        checkm_completeness: float = float("nan"),
+        checkm_contamination: float = float("nan"),
+        is_atypical: bool = False,
+        atypical_warnings: bytes = b"",
     ) -> None:
         self._bind_row(
             accessions=bytes(accession),
@@ -197,6 +263,14 @@ class AssemblyReport(View["AssemblyReports"]):
             assembly_levels=int(AssemblyLevel(int(assembly_level))),
             contig_counts=int(contig_count),
             total_lengths=int(total_length),
+            contig_n50s=int(contig_n50),
+            sequencing_techs=bytes(sequencing_tech),
+            assembly_statuses=int(AssemblyStatus(int(assembly_status))),
+            taxonomy_checks=int(TaxonomyCheck(int(taxonomy_check))),
+            checkm_completeness=float(checkm_completeness),
+            checkm_contamination=float(checkm_contamination),
+            is_atypical=bool(is_atypical),
+            atypical_warnings=bytes(atypical_warnings),
         )
 
 
@@ -217,6 +291,15 @@ class AssemblyReports(Batch[AssemblyReport], KeyedBase):
         assembly_levels: [`AssemblyLevel`][baclib.client.ncbi.AssemblyLevel] codes.
         contig_counts: Contig counts.
         total_lengths: Total sequence lengths in base pairs.
+        contig_n50s: Contig N50 values in base pairs (0 if absent).
+        sequencing_techs: Submitter-reported sequencing technologies.
+        assembly_statuses: [`AssemblyStatus`][baclib.client.ncbi.AssemblyStatus] codes.
+        taxonomy_checks: [`TaxonomyCheck`][baclib.client.ncbi.TaxonomyCheck] codes.
+        checkm_completeness: [CheckM](https://github.com/Ecogenomics/CheckM) completeness
+            percentages (NaN if absent).
+        checkm_contamination: CheckM contamination percentages (NaN if absent).
+        is_atypical: NCBI atypical-assembly flags.
+        atypical_warnings: `b"; "`-joined atypical warnings.
     """
 
     BAD_META_VALUES: ClassVar[frozenset[str]] = frozenset(
@@ -252,14 +335,23 @@ class AssemblyReports(Batch[AssemblyReport], KeyedBase):
     assembly_levels: Types.UInt8Array
     contig_counts: Types.Int32Array
     total_lengths: Types.Int64Array
+    contig_n50s: Types.Int64Array
+    sequencing_techs: Types.BytesArray
+    assembly_statuses: Types.UInt8Array
+    taxonomy_checks: Types.UInt8Array
+    checkm_completeness: Types.Float32Array
+    checkm_contamination: Types.Float32Array
+    is_atypical: Types.BoolArray
+    atypical_warnings: Types.BytesArray
 
     @classmethod
     def from_raw_dicts(cls, items: Iterable[Mapping[str, Any]]) -> Self:
         """Pack [NCBI Datasets](https://www.ncbi.nlm.nih.gov/datasets/) v2 report JSON mappings into `AssemblyReports`.
 
         Extracts infraspecific metadata from `organism.infraspecific_names`,
-        `assembly_info.biosample`, and BioSample `attributes`, replacing placeholder tokens in
-        `BAD_META_VALUES` with `b""`.
+        `assembly_info.biosample`, and BioSample `attributes`, assembly QC from `assembly_stats`,
+        `checkm_info`, `average_nucleotide_identity`, and `assembly_info.atypical`, replacing
+        placeholder tokens in `BAD_META_VALUES` with `b""`.
 
         Args:
             items: Report JSON mappings returned by the NCBI Datasets assembly report endpoint.
@@ -269,7 +361,7 @@ class AssemblyReports(Batch[AssemblyReport], KeyedBase):
 
         Examples:
             ```python
-            from baclib.client.ncbi import AssemblyReports
+            from baclib.client.ncbi import AssemblyReports, AssemblyStatus, TaxonomyCheck
 
             batch = AssemblyReports.from_raw_dicts(
                 [
@@ -277,26 +369,25 @@ class AssemblyReports(Batch[AssemblyReport], KeyedBase):
                         "accession": "GCF_000005845.2",
                         "paired_accession": "GCA_000005845.2",
                         "organism": {"tax_id": 511145, "infraspecific_names": {"strain": "K-12"}},
-                        "assembly_info": {"assembly_level": "Complete Genome"},
+                        "assembly_info": {
+                            "assembly_level": "Complete Genome",
+                            "assembly_status": "current",
+                            "atypical": {"is_atypical": True, "warnings": ["genome length too large"]},
+                        },
                         "assembly_stats": {"number_of_contigs": 1, "total_sequence_length": 4641652},
+                        "checkm_info": {"completeness": 99.9, "contamination": 0.1},
+                        "average_nucleotide_identity": {"taxonomy_check_status": "OK"},
                     }
                 ]
             )
             assert batch[0].accession == b"GCF_000005845.2"
             assert batch[0].strain == b"K-12"
+            assert batch[0].assembly_status == AssemblyStatus.CURRENT
+            assert batch[0].taxonomy_check == TaxonomyCheck.OK
+            assert batch[0].is_atypical and batch[0].atypical_warnings == b"genome length too large"
             ```
         """
-        acc_list: list[bytes] = []
-        paired_list: list[bytes] = []
-        tax_name_list: list[bytes] = []
-        taxid_list: list[int] = []
-        strain_list: list[bytes] = []
-        serovar_list: list[bytes] = []
-        isolate_list: list[bytes] = []
-        biosample_list: list[bytes] = []
-        level_list: list[int] = []
-        contig_list: list[int] = []
-        length_list: list[int] = []
+        rows: list[tuple[Any, ...]] = []
 
         def _clean(val: Any) -> bytes:
             return Client.clean_bytes(
@@ -357,33 +448,59 @@ class AssemblyReports(Batch[AssemblyReport], KeyedBase):
                 0,
                 Client.clean_int(stats_map.get("total_sequence_length") or stats_map.get("total_ungapped_length"), 0),
             )
+            checkm_map = checkm if isinstance(checkm := rep.get("checkm_info"), Mapping) else {}
+            ani_map = ani if isinstance(ani := rep.get("average_nucleotide_identity"), Mapping) else {}
+            atyp_map = atyp if isinstance(atyp := asm_map.get("atypical"), Mapping) else {}
+            warnings = atyp_map.get("warnings")
+            warn_parts = [w for w in map(_clean, warnings if isinstance(warnings, list) else ()) if w]
 
-            acc_list.append(acc_b)
-            paired_list.append(paired_b)
-            tax_name_list.append(tax_name_b)
-            taxid_list.append(taxid)
-            strain_list.append(strain_b)
-            serovar_list.append(serovar_b)
-            isolate_list.append(isolate_b)
-            biosample_list.append(biosample_b)
-            level_list.append(level)
-            contig_list.append(contig_cnt)
-            length_list.append(total_len)
+            rows.append(
+                (
+                    acc_b,
+                    paired_b,
+                    tax_name_b,
+                    taxid,
+                    strain_b,
+                    serovar_b,
+                    isolate_b,
+                    biosample_b,
+                    level,
+                    contig_cnt,
+                    total_len,
+                    max(0, Client.clean_int(stats_map.get("contig_n50"), 0)),
+                    _clean(asm_map.get("sequencing_tech")),
+                    int(AssemblyStatus.from_str(asm_map.get("assembly_status"))),
+                    int(TaxonomyCheck.from_str(ani_map.get("taxonomy_check_status"))),
+                    Client.clean_float(checkm_map.get("completeness")),
+                    Client.clean_float(checkm_map.get("contamination")),
+                    bool(atyp_map.get("is_atypical")) or bool(warn_parts),
+                    b"; ".join(warn_parts),
+                )
+            )
 
-        if not acc_list:
+        if not rows:
             return cls.empty()
+        cols = list(zip(*rows, strict=True))
         return cls(
-            accessions=np.array(acc_list, dtype="S"),
-            paired_accessions=np.array(paired_list, dtype="S"),
-            taxon_names=np.array(tax_name_list, dtype="S"),
-            ncbi_taxids=np.array(taxid_list, dtype=np.int32),
-            strains=np.array(strain_list, dtype="S"),
-            serovars=np.array(serovar_list, dtype="S"),
-            isolates=np.array(isolate_list, dtype="S"),
-            biosamples=np.array(biosample_list, dtype="S"),
-            assembly_levels=np.array(level_list, dtype=np.uint8),
-            contig_counts=np.array(contig_list, dtype=np.int32),
-            total_lengths=np.array(length_list, dtype=np.int64),
+            accessions=np.array(cols[0], dtype="S"),
+            paired_accessions=np.array(cols[1], dtype="S"),
+            taxon_names=np.array(cols[2], dtype="S"),
+            ncbi_taxids=np.array(cols[3], dtype=np.int32),
+            strains=np.array(cols[4], dtype="S"),
+            serovars=np.array(cols[5], dtype="S"),
+            isolates=np.array(cols[6], dtype="S"),
+            biosamples=np.array(cols[7], dtype="S"),
+            assembly_levels=np.array(cols[8], dtype=np.uint8),
+            contig_counts=np.array(cols[9], dtype=np.int32),
+            total_lengths=np.array(cols[10], dtype=np.int64),
+            contig_n50s=np.array(cols[11], dtype=np.int64),
+            sequencing_techs=np.array(cols[12], dtype="S"),
+            assembly_statuses=np.array(cols[13], dtype=np.uint8),
+            taxonomy_checks=np.array(cols[14], dtype=np.uint8),
+            checkm_completeness=np.array(cols[15], dtype=np.float32),
+            checkm_contamination=np.array(cols[16], dtype=np.float32),
+            is_atypical=np.array(cols[17], dtype=np.bool_),
+            atypical_warnings=np.array(cols[18], dtype="S"),
         )
 
 
@@ -419,6 +536,7 @@ class NcbiDatasetsClient(Client):
     """
 
     type SeqType = Literal["genome", "protein", "cds", "rna"]
+    type AssemblySource = Literal["all", "refseq", "genbank"]
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.ncbi.nlm.nih.gov/datasets/v2"
     DEFAULT_USER_AGENT: ClassVar[str] = "baclib-ncbi-datasets-client/0.1"
@@ -515,6 +633,8 @@ class NcbiDatasetsClient(Client):
         *,
         reference_only: bool = False,
         assembly_level: AssemblyLevel | Sequence[AssemblyLevel] | None = None,
+        source: AssemblySource = "all",
+        exclude_atypical: bool = False,
         page_size: int = 1000,
         limit: int | None = None,
     ) -> AssemblyReports:
@@ -527,12 +647,20 @@ class NcbiDatasetsClient(Client):
             reference_only: If `True`, return only NCBI reference or representative assemblies.
             assembly_level: One or more [`AssemblyLevel`][baclib.client.ncbi.AssemblyLevel]
                 filters restricting assembly completeness.
+            source: Restrict to `"refseq"` (GCF_) or `"genbank"` (GCA_) assemblies, or keep
+                `"all"`.
+            exclude_atypical: If `True`, drop assemblies NCBI flags as atypical.
             page_size: Reports requested per page (clamped to 1 through 1000).
             limit: Hard cap on total assembly reports returned.
 
         Returns:
             [`AssemblyReports`][baclib.client.ncbi.AssemblyReports] batch.
+
+        Raises:
+            ValueError: If `source` is not `"all"`, `"refseq"`, or `"genbank"`.
         """
+        if source not in ("all", "refseq", "genbank"):
+            raise ValueError(f"source must be 'all', 'refseq', or 'genbank', got {source!r}.")
         if limit is not None and limit <= 0:
             return AssemblyReports.empty()
         if not (taxon_str := str(taxon) if isinstance(taxon, int) else self.to_str(taxon).strip()):
@@ -542,6 +670,10 @@ class NcbiDatasetsClient(Client):
         base_params: list[tuple[str, str]] = [("page_size", str(min(max(1, int(page_size)), 1000)))]
         if reference_only:
             base_params.append(("filters.reference_only", "true"))
+        if source != "all":
+            base_params.append(("filters.assembly_source", source))
+        if exclude_atypical:
+            base_params.append(("filters.exclude_atypical", "true"))
         if assembly_level is not None:
             levels = [assembly_level] if isinstance(assembly_level, AssemblyLevel) else list(assembly_level)
             for lvl in levels:
