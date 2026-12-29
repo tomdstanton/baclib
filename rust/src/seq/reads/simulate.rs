@@ -874,7 +874,7 @@ pub unsafe extern "C" fn bl_reads_simulate(
             cur_off = cur_off.saturating_add(ln);
         }
         if want_truth {
-            for row in ch.truth_rows.chunks_exact(10) {
+            for row in ch.truth_rows.as_chunks::<10>().0 {
                 all_truth.push(cur_q_base + row[0]);
                 all_truth.extend_from_slice(&row[1..]);
             }

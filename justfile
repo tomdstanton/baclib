@@ -284,7 +284,7 @@ bacon job="clippy-all":
 
 # Install required CLI tools & stable Rust components on macOS
 bootstrap:
-    rustup show active-toolchain
+    rustup update stable && rustup show active-toolchain
     rustup target add x86_64-apple-darwin
     command -v cargo-binstall >/dev/null || brew install cargo-binstall
     command -v bacon >/dev/null || brew install bacon

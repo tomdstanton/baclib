@@ -1,0 +1,18 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: v0.2.0
+_src_path: /Users/tsta0015/Programming/python-template
+author_email: tomdstanton@gmail.com
+author_name: Tom Stanton
+author_orcid: https://orcid.org/0000-0002-8898-4432
+cli_mode: none
+description: High-performance Python library for bacterial genomics
+ffi_prefix: bl_
+github_owner: tomdstanton
+license: GPL-3.0-only
+local_sibling_sources: false
+module_name: baclib
+package_name: baclib
+project_name: baclib
+repo_name: baclib
+use_baclib: false
+use_rust: true
