@@ -282,6 +282,20 @@ release version:
 bacon job="clippy-all":
     CARGO_TERM_COLOR=always bacon {{job}}
 
+# Symlink `skills/baclib` into `~/.agents/skills/baclib` for local coding agents
+skill-install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "$HOME/.agents/skills"
+    target="$HOME/.agents/skills/baclib"
+    src="$PWD/skills/baclib"
+    if [ -e "$target" ] && [ ! -L "$target" ]; then
+        echo "ERROR: '$target' already exists and is not a symlink; refusing to overwrite." >&2
+        exit 1
+    fi
+    ln -sfn "$src" "$target"
+    echo "Linked $target -> $src"
+
 # Install required CLI tools & stable Rust components on macOS
 bootstrap:
     rustup update stable && rustup show active-toolchain

@@ -35,3 +35,4 @@ description: Strict baclib 100% class-encapsulated SoA, View/Batch, BitPacked, T
   - Keep all `__init__.py` files `0` bytes (zero `__all__`, shims, or re-exports), zero `if TYPE_CHECKING:` blocks, zero function-local imports, and zero `mod.rs` files in `rust/src/` (use Rust 2024 `parent.rs` + `parent/child.rs` layout).
   - Keep every `rust/src/**/*.rs <= 1,000` non-doc-comment LOC (after `cargo fmt`, excluding `rust/vendor/**`), every `src/baclib/**/*.py <= 1,100` non-docstring LOC, and every `tests/*.py <= 350` total LOC (after `ruff format`), and provide Google-style docstrings on every concrete `Tool`/`Pipeline.__call__`.
   - Enforce all file budgets, FFI liveness, and `sgconfig.yml` AST rules via `just arch` (`scripts/check_architecture.py` + `ast-grep scan`).
+  - Update `skills/baclib/` whenever renaming, moving, or removing any public `baclib` module, class, or method (enforced by `tests/test_skill_examples.py`).

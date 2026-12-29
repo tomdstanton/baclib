@@ -296,3 +296,4 @@ df = pl.from_arrow(reports)
 - **[Machine Learning with baclib](https://tomdstanton.github.io/baclib/tutorials/ml/):** sequence tokenizers, batch data loaders, graph inputs, and zero-copy JAX, PyTorch, and Apple MLX tensor conversion.
 - **[Python API Reference](https://tomdstanton.github.io/baclib/reference/baclib/)** and **[Rust Core API (`baclib_core`)](https://tomdstanton.github.io/baclib/rust/baclib_core/index.html):** full auto-generated module documentation.
 - **[Contributing](https://tomdstanton.github.io/baclib/contributing/)** and **[Releases](https://tomdstanton.github.io/baclib/releases/):** local dev setup and changelog.
+- **Using baclib with AI agents:** the repository ships an agent skill in `skills/baclib/` with verified API maps and runnable idioms; run `just skill-install` from a local checkout to symlink it into `~/.agents/skills/baclib`.
