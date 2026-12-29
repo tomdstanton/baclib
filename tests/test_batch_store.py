@@ -14,6 +14,7 @@ from baclib.graph.walks import Walk, Walks
 from baclib.hashing import KeyedBase
 from baclib.interval import Interval, Intervals, Strand
 from baclib.io.bacz import BaczWriter
+from baclib.io.codec import BaczCodec
 from baclib.io.newick import NewickReader
 from baclib.io.store import BatchStore
 from baclib.seq.align.cigar import Cigars
@@ -262,6 +263,21 @@ def test_batch_store_error_guards_and_seeds_canonical_roundtrip(tmp_path: Path) 
     with pytest.raises(ValueError, match="header magic"):
         BatchStore.open(empty_file, Seqs)
 
+    corrupt_24 = tmp_path / "corrupt_24.bacz"
+    corrupt_24.write_bytes(b"not-a-valid-bacz-archive")
+    with pytest.raises(ValueError, match="header magic"):
+        BatchStore.open(corrupt_24)
+
+    corrupt_magic = tmp_path / "corrupt_magic.bacz"
+    corrupt_magic.write_bytes(BaczCodec.BACZ_MAGIC + b"corrupt-payload-over-24-bytes")
+    with pytest.raises(ValueError):
+        BatchStore.open(corrupt_magic)
+
+    scalar_struct = tmp_path / "scalar_struct.bacz"
+    Alphabet.DNA.save(scalar_struct, compress=False)
+    with pytest.raises(TypeError, match="Struct"):
+        BatchStore.open(scalar_struct)
+
     ivs = Intervals(np.array([0, 10], np.int32), np.array([5, 25], np.int32), np.array([1, -1], np.int8))
     non_seekable = zstd.compress(ivs.to_bytes(compress=False))
     with pytest.raises(ValueError, match="seek table"):
@@ -293,3 +309,10 @@ def test_batch_store_error_guards_and_seeds_canonical_roundtrip(tmp_path: Path) 
             sub = s_store[:2]
             assert full == seeds and full.is_canonical is canonical
             assert sub == seeds[:2] and sub.is_canonical is canonical
+
+    uncomp_seeds = tmp_path / "seeds_uncomp.bacz"
+    seeds.save(uncomp_seeds, compress=False)
+    with pytest.raises(TypeError, match="incompatible"):
+        BatchStore.open(uncomp_seeds, Seqs)
+    with pytest.raises(TypeError, match="incompatible"):
+        BatchStore.from_bytes(bytearray(seeds.to_bytes(compress=False)), Seqs)

@@ -223,33 +223,41 @@ class BatchStore[B: Batch[Any]]:
                 mmap_obj.close()
 
         try:
-            mv_all = memoryview(raw_buf).cast("B") if zstd_rdr is None else None
-            total_sz = zstd_rdr.uncomp_size if zstd_rdr is not None else len(cast(memoryview, mv_all))
+            if zstd_rdr is not None:
+                total_sz = zstd_rdr.uncomp_size
+            elif mmap_obj is not None:
+                total_sz = len(mmap_obj)
+            else:
+                with memoryview(raw_buf).cast("B") as tmp_mv:
+                    total_sz = len(tmp_mv)
 
             def read_at(off: int, nbytes: int) -> Buffer:
                 if zstd_rdr is not None:
                     return NativeZstd.reader_read_at(zstd_rdr, off, nbytes)
-                assert mv_all is not None
-                return mv_all[off : off + nbytes]
+                if mmap_obj is not None:
+                    return mmap_obj[off : off + nbytes]
+                with memoryview(raw_buf).cast("B") as tmp_mv:
+                    return bytes(tmp_mv[off : off + nbytes])
 
             if total_sz < 24 or bytes(read_at(0, 8)) != BaczCodec.BACZ_MAGIC:
                 raise ValueError("Invalid BACZ archive header magic.")
             f_off, f_len = BaczCodec.parse_trailer(total_sz, read_at(total_sz - 16, 16))
-            f_mv = memoryview(read_at(f_off, f_len))
-            mode = int(f_mv[0])
-            if mode == BaczCodec.MODE_STRUCT:
-                raise TypeError(
-                    "BACZ archive contains a scalar Struct snapshot, not a Batch; use Struct.load() instead."
-                )
-            if mode != BaczCodec.TAG_BATCH_FOOTER:
-                raise ValueError(f"Unsupported BACZ archive footer tag {mode}.")
+            with memoryview(read_at(f_off, f_len)) as f_mv:
+                mode = int(f_mv[0])
+                if mode == BaczCodec.MODE_STRUCT:
+                    raise TypeError(
+                        "BACZ archive contains a scalar Struct snapshot, not a Batch; use Struct.load() instead."
+                    )
+                if mode != BaczCodec.TAG_BATCH_FOOTER:
+                    raise ValueError(f"Unsupported BACZ archive footer tag {mode}.")
 
-            n_rows, _, n_streams, hdr_end, rg_starts, tbl = BaczCodec.unpack_batch_footer(f_mv)
+                n_rows, _, n_streams, hdr_end, rg_starts, tbl = BaczCodec.unpack_batch_footer(f_mv)
             if hdr_end < 24 or hdr_end > f_off:
                 raise ValueError("Invalid BACZ inline header bounds.")
-            resolved_cls, schema, shared_vals, extra_vals, parsed_end = BaczCodec.parse_inline_header(
-                memoryview(read_at(0, hdr_end)), expected_streams=n_streams
-            )
+            with memoryview(read_at(0, hdr_end)) as hdr_mv:
+                resolved_cls, schema, shared_vals, extra_vals, parsed_end = BaczCodec.parse_inline_header(
+                    hdr_mv, expected_streams=n_streams
+                )
             if parsed_end != hdr_end:
                 raise ValueError("Corrupt BACZ inline batch header.")
             if batch_cls is not None and not issubclass(resolved_cls, batch_cls):
@@ -310,13 +318,13 @@ class BatchStore[B: Batch[Any]]:
         if not in_path.is_file():
             raise FileNotFoundError(in_path)
         with in_path.open("rb") as fh:
-            hdr4 = fh.read(4)
-            if hdr4 == BaczCodec.ZSTD_MAGIC:
+            hdr8 = fh.read(8)
+            if hdr8[:4] == BaczCodec.ZSTD_MAGIC:
                 rdr = NativeZstd.reader_open_path(in_path)
                 if rdr is None:
                     raise ValueError(f"Zstandard file at {in_path} is missing a 0x8F92EAB1 seek table.")
                 return cls._build_from_sources(in_path, batch_cls, rdr, None, None)
-            if os.fstat(fh.fileno()).st_size < 24:
+            if hdr8 != BaczCodec.BACZ_MAGIC or os.fstat(fh.fileno()).st_size < 24:
                 raise ValueError("Invalid BACZ archive header magic.")
             mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
         return cls._build_from_sources(in_path, batch_cls, None, mm, mm)

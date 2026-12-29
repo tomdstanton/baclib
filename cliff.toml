@@ -37,6 +37,10 @@ split_commits = false
 tag_pattern = "v[0-9].*"
 topo_order = false
 sort_commits = "newest"
+commit_preprocessors = [
+    { pattern = '\bcleanum\b', replace = 'cleanup' },
+    { pattern = ',+\s*$', replace = '' },
+]
 commit_parsers = [
     { message = "^feat", group = "<!-- 0 -->Added" },
     { message = "^(perf|refactor)", group = "<!-- 1 -->Changed" },

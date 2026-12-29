@@ -272,7 +272,9 @@ release version:
     [ -f rust/Cargo.toml ] && files+=(rust/Cargo.toml)
     [ -f rust/Cargo.lock ] && files+=(rust/Cargo.lock)
     git add "${files[@]}"
-    git commit -m "chore(release): v$ver"
+    if ! git diff --cached --quiet; then
+        git commit -m "chore(release): v$ver"
+    fi
     git tag -a "v$ver" -m "Release v$ver"
     echo "Created commit and tag v$ver. Review with 'git show v$ver', then publish with 'git push origin main --follow-tags'."
 
