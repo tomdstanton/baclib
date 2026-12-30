@@ -47,7 +47,7 @@ def test_assemblies_gfa_bioio_filter_edges_gc_and_arrow_roundtrip() -> None:
     asm: Assembly = assemblies[0]
     assert len(asm.contigs) == 2 and asm.contigs.ids.tolist() == [b"c1", b"c2"]
     assert asm.contig_lengths.tolist() == [120, 100] and len(asm.paths) == 1 and asm.paths[0].id == b"scaf_1"
-    assert int(ContigNode.COVERAGE.extract(int(asm.node_types[0]))) == 18
+    np.testing.assert_allclose(asm.depths, np.array([18.0, 19.0], dtype=np.float32))
     assert any(
         not bool(ContigEdge.SRC_REV.extract(et)) and bool(ContigEdge.TGT_REV.extract(et))
         for et in assemblies.active_edge_types.tolist()

@@ -90,18 +90,6 @@ class BlGraphsView(ctypes.Structure):
     )
 
 
-class BlGraphsResult(ctypes.Structure):
-    r"""C-ABI output block matching `Graphs` (`node_offsets`, `node_types`, `edge_indptr`, `edge_targets`, `edge_types`)."""
-
-    _fields_ = (
-        ("node_offsets", BlBuf),
-        ("node_types", BlBuf),
-        ("edge_indptr", BlBuf),
-        ("edge_targets", BlBuf),
-        ("edge_types", BlBuf),
-    )
-
-
 class _NativeNamespace:
     r"""Abstract static namespace base for lazy-bound `_native` C-ABI facade classes."""
 

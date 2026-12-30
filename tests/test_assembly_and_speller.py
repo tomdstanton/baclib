@@ -236,12 +236,15 @@ def test_assembler_bubble_popping_and_sharded_kmer_widths() -> None:
     assert Assembler(k=21, min_count=2)(bub_reads).total_nodes == 4
     popped = Assembler(k=21, min_count=2, max_bubble_len=120)(bub_reads)
     assert popped.total_nodes == 1 and bytes(popped.contigs[0].seq) in (template, rc_template)
+    assert Assembler(k=21, min_count=2, max_bubble_len=120, max_bubble_depth_ratio=0.1)(bub_reads).total_nodes == 4
 
-    # Colored multi-allele bubbles must not be popped across differing colors
+    # Colored multi-allele bubbles must not be popped across differing colors; equal-depth uncolored pops at ratio=1.0
     flank_l, flank_r = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=60, seed=516))
     m1, m2 = (bytes(s.seq) for s in Seqs.random(Alphabet.DNA, n_seqs=2, length=40, seed=517))
     alleles = Seqs.from_parts([b"c1", b"c2"], [flank_l + m1 + flank_r, flank_l + m2 + flank_r])
     assert Assembler(k=21, max_bubble_len=200, color_by="record")(alleles).total_nodes == 4
+    assert Assembler(k=21, max_bubble_len=200)(alleles).total_nodes == 4
+    assert Assembler(k=21, max_bubble_len=200, max_bubble_depth_ratio=1.0)(alleles).total_nodes == 1
 
     # Cross SHARD_THRESHOLD_BP (65,536 bp) to exercise 256-way parallel sharded counting for u64 & u128
     g_batch = Seqs.random(Alphabet.DNA, n_seqs=1, length=4000, seed=518)

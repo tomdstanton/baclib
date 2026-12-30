@@ -556,7 +556,7 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
             if (code is None and len(af := self.active_features) == m)
             else None
         )
-        is_part = GeneNode.IS_PARTIAL.extract_array(self.active_node_types) != np.uint32(0)
+        is_part = GeneNode.IS_PARTIAL.extract_bool(self.active_node_types)
         ivs = self.active_intervals
         return GeneticCode.translate_by_tables(
             nt_seqs,
@@ -580,7 +580,7 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
     @property
     def is_split(self) -> Types.BoolArray:
         r"""Boolean mask of active vertices carrying the `GeneNode.IS_SPLIT` flag."""
-        return GeneNode.IS_SPLIT.extract_array(self.active_node_types).astype(np.bool_)
+        return GeneNode.IS_SPLIT.extract_bool(self.active_node_types)
 
     @property
     def edge_orientations(self) -> Types.UInt8Array:
@@ -593,12 +593,12 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
     def is_sense_edges(self) -> Types.BoolArray:
         r"""Boolean mask of active edges representing $5' \to 3'$ codirectional transcription (`GeneEdge.SRC_3P` set, `GeneEdge.TGT_3P` clear)."""
         et = self.active_edge_types
-        return (GeneEdge.SRC_3P.extract_array(et) != np.uint32(0)) & (GeneEdge.TGT_3P.extract_array(et) == np.uint32(0))
+        return GeneEdge.SRC_3P.extract_bool(et) & ~GeneEdge.TGT_3P.extract_bool(et)
 
     @property
     def is_cross_contig_edges(self) -> Types.BoolArray:
         r"""Boolean mask of active edges bridging across assembly contig links (`GeneEdge.IS_CROSS_CONTIG`)."""
-        return GeneEdge.IS_CROSS_CONTIG.extract_array(self.active_edge_types) != np.uint32(0)
+        return GeneEdge.IS_CROSS_CONTIG.extract_bool(self.active_edge_types)
 
     @property
     def edge_frame_deltas(self) -> Types.UInt8Array:
@@ -610,7 +610,7 @@ class Genomes[T: Genome = Genome](Graphs[T], ColoredBase, KeyedBase):
         r"""Signed intergenic gaps in base pairs (negative for overlaps) across active edges."""
         et = self.active_edge_types
         dist = GeneEdge.DISTANCE.extract_array(et).astype(np.int32)
-        return np.where(GeneEdge.IS_OVERLAP.extract_array(et) != np.uint32(0), -dist, dist)
+        return np.where(GeneEdge.IS_OVERLAP.extract_bool(et), -dist, dist)
 
     @classmethod
     def _coerce_id_array(cls, ids: Any, n_nodes: int, *, assign_singletons: bool = True) -> Types.UInt32Array:

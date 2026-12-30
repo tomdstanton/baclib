@@ -685,6 +685,7 @@ mod tests {
             num_colors: if has_colors { 3 } else { 0 },
             max_tip_len: 0,
             max_bubble_len: 0,
+            max_bubble_depth_ratio: 0.5,
             min_depth: 0.0,
         };
         let ref_res = canonicalize(

@@ -6,7 +6,7 @@ Downstream microbial genomics tools can subclass baclib's immutable [Structure o
 
 - Subclass `baclib.bitfield.BitPacked` (`total_bits=32` or `total_bits=64`), `baclib.graph.models.Node` (32-bit), or `baclib.graph.models.Edge` (64-bit) to pack discrete flags, `IntEnum` values, and compact IDs into a single unsigned word stored in `Types.UInt32Array` or `Types.UInt64Array` columns.
 - Declare non-overlapping slices via `baclib.bitfield.BitField` (`BitField(shift=..., width=...)`). Subclass creation validates bit bounds and disjoint masks automatically and inherits non-overlapping parent fields (such as `Edge.DIRECTED`, `Edge.SOURCE`, and `Edge.TARGET`).
-- Use `BitField.extract` / `BitField.extract_array`, `BitField.pack` / `BitField.pack_array`, `BitField.encode`, and `Cls.pack(**kwargs)` instead of hand-rolled shift/mask literals.
+- Use `BitField.extract` / `BitField.extract_array` / `BitField.extract_bool`, `BitField.pack` / `BitField.pack_array`, `BitField.encode`, and `Cls.pack(**kwargs)` instead of hand-rolled shift/mask literals.
 
 ## Defining Custom `Struct`, `Batch`, `RaggedBatch`, and `Graphs`
 

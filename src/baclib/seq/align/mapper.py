@@ -785,27 +785,27 @@ class ReadMappings(Batch[ReadMapping], MappedBase, AlignedBase):
     @property
     def is_primary(self) -> Types.BoolArray:
         r"""Mask selecting primary placements."""
-        return MappingInfo.IS_PRIMARY.extract_array(self.infos).astype(np.bool_, copy=False)
+        return MappingInfo.IS_PRIMARY.extract_bool(self.infos)
 
     @property
     def is_supplementary(self) -> Types.BoolArray:
         r"""Mask selecting chimeric split-read supplementary placements."""
-        return MappingInfo.IS_SUPPLEMENTARY.extract_array(self.infos).astype(np.bool_, copy=False)
+        return MappingInfo.IS_SUPPLEMENTARY.extract_bool(self.infos)
 
     @property
     def is_proper_pair(self) -> Types.BoolArray:
         r"""Mask selecting concordant paired-end placements."""
-        return MappingInfo.IS_PROPER_PAIR.extract_array(self.infos).astype(np.bool_, copy=False)
+        return MappingInfo.IS_PROPER_PAIR.extract_bool(self.infos)
 
     @property
     def is_mate_rescued(self) -> Types.BoolArray:
         r"""Mask selecting alignments recovered via [SIMD](https://en.wikipedia.org/wiki/Single_instruction,_multiple_data) [Smith-Waterman](https://en.wikipedia.org/wiki/Smith%E2%80%93Waterman_algorithm) mate rescue."""
-        return MappingInfo.IS_MATE_RESCUED.extract_array(self.infos).astype(np.bool_, copy=False)
+        return MappingInfo.IS_MATE_RESCUED.extract_bool(self.infos)
 
     @property
     def is_mate_mapped(self) -> Types.BoolArray:
         r"""Mask selecting mappings whose partner mate also mapped."""
-        return MappingInfo.IS_MATE_MAPPED.extract_array(self.infos).astype(np.bool_, copy=False)
+        return MappingInfo.IS_MATE_MAPPED.extract_bool(self.infos)
 
     def supplementary(self) -> Self:
         r"""Filter `self` to split-read supplementary mappings (`self[self.is_supplementary]`)."""

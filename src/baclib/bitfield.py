@@ -120,8 +120,8 @@ class BitField(Struct):
     def extract_array[D: np.integer[Any]](self, arr: Types.Array[D]) -> Types.Array[D]:
         r"""Extract this bitfield's values elementwise across a [NumPy](https://numpy.org/) integer array.
 
-        Computes `(arr >> shift) & max_val` in $O(N)$ vectorized time, preserving input shape and
-        integer dtype.
+        Computes `(arr >> shift) & max_val` (skipping the shift when `shift == 0`) in $O(N)$
+        vectorized time, preserving input shape and integer dtype.
 
         Args:
             arr: Array of packed integer words.
@@ -129,7 +129,20 @@ class BitField(Struct):
         Returns:
             Array of matching dtype and shape containing extracted field values in $[0, 2^b - 1]$.
         """
-        return cast(Types.Array[D], (arr >> self.shift) & self.max_val)
+        return cast(Types.Array[D], (arr & self.max_val) if self.shift == 0 else ((arr >> self.shift) & self.max_val))
+
+    def extract_bool[D: np.integer[Any]](self, arr: Types.Array[D]) -> Types.BoolArray:
+        r"""Test whether this bitfield is non-zero elementwise across a [NumPy](https://numpy.org/) integer array.
+
+        Computes `(arr & mask) != 0` in $O(N)$ vectorized time without shifting or dtype-casting.
+
+        Args:
+            arr: Array of packed integer words.
+
+        Returns:
+            Boolean array of matching shape (`True` where any bit in `mask` is set).
+        """
+        return cast(Types.BoolArray, (arr & self.mask) != 0)
 
     def encode(self, field_val: int | np.integer[Any]) -> int:
         r"""Mask and left-shift `field_val` into this field's bit position without bounds checking.
@@ -167,8 +180,8 @@ class BitField(Struct):
     def pack_array[D: np.integer[Any]](self, arr: Types.Array[D]) -> Types.Array[D]:
         r"""Mask and left-shift a [NumPy](https://numpy.org/) array of field values into this field's bit position.
 
-        Computes `(arr & max_val) << shift` in $O(N)$ vectorized time. Combine multiple fields by
-        bitwise-ORing their packed arrays.
+        Computes `(arr & max_val) << shift` (skipping the shift when `shift == 0`) in $O(N)$
+        vectorized time. Combine multiple fields by bitwise-ORing their packed arrays.
 
         Args:
             arr: Per-record field values in an integer dtype wide enough to hold bits up to
@@ -177,7 +190,7 @@ class BitField(Struct):
         Returns:
             Array of matching dtype and shape with each value masked and shifted into position.
         """
-        return cast(Types.Array[D], (arr & self.max_val) << self.shift)
+        return cast(Types.Array[D], (arr & self.max_val) if self.shift == 0 else ((arr & self.max_val) << self.shift))
 
     def __get__(self, instance: Any, owner: Any = None) -> Any:
         r"""Return this descriptor on class access or the extracted unsigned integer on instance access."""

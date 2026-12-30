@@ -13,11 +13,9 @@ Encoding & round-trip conventions:
       `taxon_id = index + 1` into the `taxa` byte array returned by
       [`NewickReader.parse_with_taxa`][baclib.io.newick.NewickReader.parse_with_taxa];
       `taxon_id == 0` denotes an unlabeled internal node.
-    - **Branch lengths**: Colon-delimited edge lengths (`:0.05`) are stored on
-      [`PhyloEdge`][baclib.phylo.models.PhyloEdge] in
-      [IEEE 754](https://en.wikipedia.org/wiki/Half-precision_floating-point_format) half
-      precision (preserving ~3-4 significant digits across round-trips), and the root incoming
-      branch length is normalized to 0.0.
+    - **Branch lengths**: Colon-delimited edge lengths (`:0.05`) are stored in
+      `PhyloTrees.branch_lengths` at full double precision, and the root incoming branch
+      length is normalized to 0.0.
     - **Bootstrap support**: Numeric labels on internal nodes not matching an explicit taxon
       name are parsed as support values stored in `PhyloNode.SUPPORT` (0 to 100); fractional
       values containing a decimal point in $[0.0, 1.0]$ (for example, 0.88) are rescaled by
@@ -45,7 +43,7 @@ Examples:
     np.testing.assert_allclose(
         rt_trees.patristic_distances(tips_only=True).to_dense(0),
         trees.patristic_distances(tips_only=True).to_dense(0),
-        atol=1e-2,
+        atol=1e-10,
     )
     ```
 """
@@ -57,7 +55,7 @@ from typing import IO, ClassVar
 import numpy as np
 
 from baclib.io.base import BaseReader, BaseWriter, BioFormat
-from baclib.phylo.models import PhyloEdge, PhyloNode, PhyloTree, PhyloTrees
+from baclib.phylo.models import PhyloNode, PhyloTree, PhyloTrees
 from baclib.types import Types
 
 
@@ -138,9 +136,9 @@ class NewickReader(_BaseNewick, BaseReader[PhyloTree, PhyloTrees]):
     r"""Iterative [Newick](https://en.wikipedia.org/wiki/Newick_format) parser producing [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))-native `PhyloTrees` batches.
 
     Parses one or more `;`-delimited Newick trees without recursion, stripping `[...]` and
-    `[&&NHX:...]` comments outside single-quoted labels, decoding branch lengths into
-    [`PhyloEdge`][baclib.phylo.models.PhyloEdge], and extracting integer (0 to 100) or
-    fractional (0.0 to 1.0) internal-node bootstrap supports into
+    `[&&NHX:...]` comments outside single-quoted labels, storing double-precision branch
+    lengths in `PhyloTrees.branch_lengths`, and extracting integer (0 to 100) or fractional
+    (0.0 to 1.0) internal-node bootstrap supports into
     [`PhyloNode`][baclib.phylo.models.PhyloNode].
 
     Pass a fixed `taxa` sequence to enforce a shared 1-based taxon table across trees, or
@@ -536,7 +534,7 @@ class NewickWriter(_BaseNewick, BaseWriter[PhyloTree, PhyloTrees]):
         *,
         include_branch_lengths: bool = True,
         include_support: bool = True,
-        precision: int = 5,
+        precision: int = 10,
     ) -> None:
         r"""Initialize the stateful [Newick](https://en.wikipedia.org/wiki/Newick_format) stream writer.
 
@@ -581,9 +579,9 @@ class NewickWriter(_BaseNewick, BaseWriter[PhyloTree, PhyloTrees]):
         indptr = batch.edge_indptr[n_s : n_e + 1]
         base_e = int(indptr[0])
         targets = batch.edge_targets[base_e : int(indptr[-1])] - np.uint32(n_s)
-        etypes = batch.edge_types[base_e : int(indptr[-1])]
+        bls = batch.branch_lengths[base_e : int(indptr[-1])]
 
-        roots = np.flatnonzero(PhyloNode.IS_ROOT.extract_array(nt) != 0)
+        roots = np.flatnonzero(PhyloNode.IS_ROOT.extract_bool(nt))
         root = int(roots[0]) if len(roots) > 0 else 0
 
         children: list[list[tuple[int, float]]] = [[] for _ in range(n_v)]
@@ -600,8 +598,7 @@ class NewickWriter(_BaseNewick, BaseWriter[PhyloTree, PhyloTrees]):
                 v = int(targets[ei])
                 if not visited[v]:
                     visited[v] = 1
-                    bl = PhyloEdge.decode_branch_length(PhyloEdge.BRANCH_LENGTH_F16.extract(int(etypes[ei])))
-                    children[u].append((v, bl))
+                    children[u].append((v, float(bls[ei])))
                     bfs.append(v)
 
         sub_strs: list[bytes] = [b""] * n_v

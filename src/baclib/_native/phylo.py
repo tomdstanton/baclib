@@ -5,8 +5,21 @@ from typing import Any, final
 
 import numpy as np
 
-from baclib._native.loader import BlBuf, BlGraphsResult, BlGraphsView, Native, _NativeNamespace
+from baclib._native.loader import BlBuf, BlGraphsView, Native, _NativeNamespace
 from baclib.types import Types
+
+
+class BlPhyloTreesResult(ctypes.Structure):
+    r"""C-ABI output struct matching `PhyloTrees` (`node_offsets`, `node_types`, `edge_indptr`, `edge_targets`, `edge_types`, `branch_lengths`)."""
+
+    _fields_ = (
+        ("node_offsets", BlBuf),
+        ("node_types", BlBuf),
+        ("edge_indptr", BlBuf),
+        ("edge_targets", BlBuf),
+        ("edge_types", BlBuf),
+        ("branch_lengths", BlBuf),
+    )
 
 
 class BlDistMatricesResult(ctypes.Structure):
@@ -31,19 +44,19 @@ class NativePhylo(_NativeNamespace):
     def _specs(cls) -> tuple[tuple[str, list[Any], Any], ...]:
         vp, sz, u8, i32, f64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_int32, ctypes.c_double
         p_buf = ctypes.POINTER(BlBuf)
-        p_gr = ctypes.POINTER(BlGraphsResult)
+        p_tr = ctypes.POINTER(BlPhyloTreesResult)
         p_dm = ctypes.POINTER(BlDistMatricesResult)
         return (
-            ("bl_phylo_build_csr_from_parents", [vp, vp, vp, vp, vp, sz, p_gr], None),
-            ("bl_phylo_euler_tour", [BlGraphsView, sz, vp, vp, vp, vp, vp], None),
+            ("bl_phylo_build_csr_from_parents", [vp, vp, vp, vp, vp, sz, p_tr], None),
+            ("bl_phylo_euler_tour", [BlGraphsView, vp, sz, vp, vp, vp, vp, vp], None),
             ("bl_phylo_mrca", [BlGraphsView, sz, vp, sz], i32),
-            ("bl_phylo_patristic_matrices", [BlGraphsView, vp, sz, u8, p_dm], None),
-            ("bl_phylo_induce_subtree", [BlGraphsView, sz, vp, sz, p_gr], None),
-            ("bl_phylo_reroot_outgroup", [BlGraphsView, vp, p_gr], None),
-            ("bl_phylo_reroot_midpoint", [BlGraphsView, p_gr], None),
-            ("bl_phylo_collapse_to_rank", [BlGraphsView, u8, p_gr], None),
-            ("bl_phylo_upgma", [BlGraphsView, vp, f64, p_gr], i32),
-            ("bl_phylo_neighbor_joining", [BlGraphsView, vp, f64, u8, p_gr], i32),
+            ("bl_phylo_patristic_matrices", [BlGraphsView, vp, vp, sz, u8, p_dm], None),
+            ("bl_phylo_induce_subtree", [BlGraphsView, vp, sz, vp, sz, p_tr], None),
+            ("bl_phylo_reroot_outgroup", [BlGraphsView, vp, vp, p_tr], None),
+            ("bl_phylo_reroot_midpoint", [BlGraphsView, vp, p_tr], None),
+            ("bl_phylo_collapse_to_rank", [BlGraphsView, vp, u8, p_tr], None),
+            ("bl_phylo_upgma", [BlGraphsView, vp, f64, p_tr], i32),
+            ("bl_phylo_neighbor_joining", [BlGraphsView, vp, f64, u8, p_tr], i32),
             ("bl_phylo_robinson_foulds", [BlGraphsView, u8, u8, vp], None),
             ("bl_phylo_annotate_supports", [BlGraphsView, BlGraphsView, u8, p_buf], None),
         )
@@ -55,7 +68,7 @@ class NativePhylo(_NativeNamespace):
         taxon_ids: Types.UInt32Array,
         ranks: Types.UInt8Array,
         supports: Types.UInt8Array,
-        bl_f16: Types.UInt16Array,
+        branch_lengths: Types.Float64Array,
         *,
         out_cls: type[Any],
     ) -> Any:
@@ -64,8 +77,8 @@ class NativePhylo(_NativeNamespace):
         t_c = np.ascontiguousarray(taxon_ids, dtype=np.uint32)
         r_c = np.ascontiguousarray(ranks, dtype=np.uint8)
         s_c = np.ascontiguousarray(supports, dtype=np.uint8)
-        b_c = np.ascontiguousarray(bl_f16, dtype=np.uint16)
-        res = BlGraphsResult()
+        b_c = np.ascontiguousarray(branch_lengths, dtype=np.float64)
+        res = BlPhyloTreesResult()
         cls._lib().bl_phylo_build_csr_from_parents(
             Native.ptr(p_c), Native.ptr(t_c), Native.ptr(r_c), Native.ptr(s_c), Native.ptr(b_c), n, ctypes.byref(res)
         )
@@ -87,6 +100,7 @@ class NativePhylo(_NativeNamespace):
         root_dists = np.zeros(n, dtype=np.float64)
         cls._lib().bl_phylo_euler_tour(
             Native.graphs_view(trees),
+            Native.ptr(trees.branch_lengths),
             int(tree_idx),
             Native.ptr(tin),
             Native.ptr(tout),
@@ -124,6 +138,7 @@ class NativePhylo(_NativeNamespace):
         res = BlDistMatricesResult()
         cls._lib().bl_phylo_patristic_matrices(
             Native.graphs_view(trees),
+            Native.ptr(trees.branch_lengths),
             Native.ptr(idx_c) if has_nodes else 0,
             len(idx_c) if has_nodes else 0,
             int(bool(tips_only)),
@@ -144,9 +159,10 @@ class NativePhylo(_NativeNamespace):
         out_cls: type[Any],
     ) -> Any:
         q_c = np.ascontiguousarray(queries, dtype=np.int32)
-        res = BlGraphsResult()
+        res = BlPhyloTreesResult()
         cls._lib().bl_phylo_induce_subtree(
             Native.graphs_view(trees),
+            Native.ptr(trees.branch_lengths),
             int(tree_idx),
             Native.ptr(q_c),
             len(q_c),
@@ -165,25 +181,30 @@ class NativePhylo(_NativeNamespace):
         if len(trees) == 0:
             return out_cls.empty()
         og_c = np.ascontiguousarray(outgroups, dtype=np.int32).ravel()
-        res = BlGraphsResult()
-        cls._lib().bl_phylo_reroot_outgroup(Native.graphs_view(trees), Native.ptr(og_c), ctypes.byref(res))
+        res = BlPhyloTreesResult()
+        cls._lib().bl_phylo_reroot_outgroup(
+            Native.graphs_view(trees), Native.ptr(trees.branch_lengths), Native.ptr(og_c), ctypes.byref(res)
+        )
         return Native.take_struct(res, out_cls)
 
     @classmethod
     def reroot_midpoint(cls, trees: Any, *, out_cls: type[Any]) -> Any:
         if len(trees) == 0:
             return out_cls.empty()
-        res = BlGraphsResult()
-        cls._lib().bl_phylo_reroot_midpoint(Native.graphs_view(trees), ctypes.byref(res))
+        res = BlPhyloTreesResult()
+        cls._lib().bl_phylo_reroot_midpoint(
+            Native.graphs_view(trees), Native.ptr(trees.branch_lengths), ctypes.byref(res)
+        )
         return Native.take_struct(res, out_cls)
 
     @classmethod
     def collapse_to_rank(cls, trees: Any, target_rank: int, *, out_cls: type[Any]) -> Any:
         if len(trees) == 0:
             return out_cls.empty()
-        res = BlGraphsResult()
+        res = BlPhyloTreesResult()
         cls._lib().bl_phylo_collapse_to_rank(
             Native.graphs_view(trees),
+            Native.ptr(trees.branch_lengths),
             max(0, min(int(target_rank), 255)),
             ctypes.byref(res),
         )
@@ -200,7 +221,7 @@ class NativePhylo(_NativeNamespace):
         if len(distances) == 0:
             return out_cls.empty()
         miss = float("nan") if missing_distance is None else float(missing_distance)
-        res = BlGraphsResult()
+        res = BlPhyloTreesResult()
         status = int(
             cls._lib().bl_phylo_upgma(
                 Native.graphs_view(distances),
@@ -228,7 +249,7 @@ class NativePhylo(_NativeNamespace):
         if len(distances) == 0:
             return out_cls.empty()
         miss = float("nan") if missing_distance is None else float(missing_distance)
-        res = BlGraphsResult()
+        res = BlPhyloTreesResult()
         status = int(
             cls._lib().bl_phylo_neighbor_joining(
                 Native.graphs_view(distances),

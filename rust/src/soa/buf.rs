@@ -454,40 +454,6 @@ impl BlGraphsView {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct BlGraphsResult {
-    pub node_offsets: BlBuf,
-    pub node_types: BlBuf,
-    pub edge_indptr: BlBuf,
-    pub edge_targets: BlBuf,
-    pub edge_types: BlBuf,
-}
-
-impl BlGraphsResult {
-    #[inline]
-    pub fn empty() -> Self {
-        Self::from_vecs(vec![0u32], Vec::new(), vec![0u32], Vec::new(), Vec::new())
-    }
-
-    #[inline]
-    pub fn from_vecs(
-        node_offsets: Vec<u32>,
-        node_types: Vec<u32>,
-        edge_indptr: Vec<u32>,
-        edge_targets: Vec<u32>,
-        edge_types: Vec<u32>,
-    ) -> Self {
-        Self {
-            node_offsets: BlBuf::from_vec(node_offsets),
-            node_types: BlBuf::from_vec(node_types),
-            edge_indptr: BlBuf::from_vec(edge_indptr),
-            edge_targets: BlBuf::from_vec(edge_targets),
-            edge_types: BlBuf::from_vec(edge_types),
-        }
-    }
-}
-
 /// Counting-sort `n_items` into `n_buckets` CSR buckets (`indptr` length `n_buckets + 1`, `order` length `<= n_items`).
 #[inline]
 pub fn csr_bucket_order<F: Fn(usize) -> Option<usize>>(

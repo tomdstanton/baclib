@@ -4,15 +4,13 @@ Extends [`Graphs`][baclib.graph.models.Graphs] with compact, zero-copy
 [Compressed Sparse Row](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
 (CSR) containers for phylogenetics, taxonomy, and pairwise genome distances:
 
-- **Bit-packed tree primitives**: [`PhyloNode`][baclib.phylo.models.PhyloNode] packs
+- **Bit-packed tree vertices**: [`PhyloNode`][baclib.phylo.models.PhyloNode] packs
   leaf/root flags, 6-bit [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank], 7-bit
-  bootstrap support (0 to 100), and a 17-bit `taxon_id` into one 32-bit word;
-  [`PhyloEdge`][baclib.phylo.models.PhyloEdge] packs orientation,
-  [IEEE-754 binary16](https://en.wikipedia.org/wiki/Half-precision_floating-point_format)
-  `branch_length`, and edge weight into one 64-bit word.
+  bootstrap support (0 to 100), and a 17-bit `taxon_id` into one 32-bit word.
 - **Batched phylogenetic trees**: [`PhyloTrees`][baclib.phylo.models.PhyloTrees] (cursor
   [`PhyloTree`][baclib.phylo.models.PhyloTree]) stores rooted or unrooted trees in five
-  contiguous unsigned 32-bit CSR arrays, providing [Rust](https://www.rust-lang.org/)
+  contiguous unsigned 32-bit CSR arrays paired with a double-precision `branch_lengths`
+  edge column, providing [Rust](https://www.rust-lang.org/)
   $O(V)$ [Euler tours](https://en.wikipedia.org/wiki/Euler_tour_technique),
   [Lowest common ancestor](https://en.wikipedia.org/wiki/Lowest_common_ancestor) (LCA)
   and MRCA queries ([`mrca`][baclib.phylo.models.PhyloTrees.mrca]), patristic distance
@@ -40,8 +38,8 @@ Examples:
     assert np.array_equal(trees.lineage(3), [0, 2, 3])
     pat = trees.patristic_distances(tips_only=True).to_dense(0)
     assert pat.shape == (3, 3)
-    assert np.isclose(pat[0, 1], 0.7, atol=1e-3)
-    assert np.isclose(pat[1, 2], 0.4, atol=1e-3)
+    assert np.isclose(pat[0, 1], 0.7, atol=1e-12)
+    assert np.isclose(pat[1, 2], 0.4, atol=1e-12)
     ```
 """
 
@@ -183,99 +181,25 @@ class PhyloNode(Node, total_bits=32):
         return f"PhyloNode({role}, taxon_id={self.taxon_id}, rank={self.rank}{sup_str})"
 
 
-class PhyloEdge(Edge, total_bits=64):
-    """64-bit bit-packed phylogenetic branch (`(source, target)` plus 32-bit evolutionary payload).
-
-    Stores `DIRECTED` (bit 0), an [IEEE-754 binary16](https://en.wikipedia.org/wiki/Half-precision_floating-point_format)
-    evolutionary branch length in `BRANCH_LENGTH_F16` (bits 1 to 16), and a 15-bit integer
-    `WEIGHT` (bits 17 to 31) inside the low 32-bit `edge_type` word.
-
-    Attributes:
-        BRANCH_LENGTH_F16: 16-bit IEEE-754 binary16 bit pattern encoding non-negative
-            evolutionary branch length.
-        WEIGHT: 15-bit unsigned integer edge weight.
-        F16_MAX: Maximum finite binary16 branch length.
-        MAX_WEIGHT: Maximum 15-bit integer weight.
-    """
-
-    __slots__ = ()
-    BRANCH_LENGTH_F16 = BitField(shift=1, width=16)
-    WEIGHT = BitField(shift=17, width=15)
-
-    F16_MAX: ClassVar[float] = 65504.0
-    MAX_WEIGHT: ClassVar[int] = WEIGHT.max_val
-
-    @staticmethod
-    def _encode_branch_length(length: float) -> int:
-        f16 = np.float16(min(max(0.0, float(length)), PhyloEdge.F16_MAX))
-        return int(f16.view(np.uint16))
-
-    @staticmethod
-    def decode_branch_length(bits: int) -> float:
-        """Decode a packed IEEE-754 binary16 `BRANCH_LENGTH_F16` bit field into a float."""
-        return float(np.uint16(bits & PhyloEdge.BRANCH_LENGTH_F16.max_val).view(np.float16))
-
-    def __new__(
-        cls,
-        source: int = 0,
-        target: int | None = None,
-        edge_type: int | None = None,
-        *,
-        branch_length: float = 1.0,
-        directed: bool = True,
-        weight: int = 1,
-    ) -> Self:
-        """Construct a 64-bit packed `PhyloEdge` from a raw word or `(source, target)` branch attributes."""
-        if target is None and edge_type is None:
-            return super().__new__(cls, int(source))
-        src, tgt = int(source), (0 if target is None else int(target))
-        payload = (
-            (int(edge_type) & cls._type_mask) if edge_type is not None else cls.pack(branch_length, directed, weight)
-        )
-        return super().__new__(cls, src, tgt, payload)
-
-    @classmethod
-    def pack(cls, branch_length: float = 1.0, directed: bool | int = True, weight: int = 1, **_kwargs: int) -> int:
-        r"""Pack branch length, orientation, and integer weight into the low 32-bit `edge_type` word.
-
-        Args:
-            branch_length: Non-negative evolutionary branch length (clamped to
-                $[0, \text{F16\_MAX}]$ and encoded as
-                [IEEE-754 binary16](https://en.wikipedia.org/wiki/Half-precision_floating-point_format)).
-            directed: Whether the parent-to-child branch is directed.
-            weight: Non-negative integer weight clamped to $[0, \text{MAX\_WEIGHT}]$.
-
-        Returns:
-            Packed 32-bit unsigned integer payload compatible with `PhyloTrees.edge_types`.
-        """
-        bl_bits = cls._encode_branch_length(branch_length)
-        w_clamped = min(max(int(weight), 0), cls.MAX_WEIGHT)
-        return cls.DIRECTED.pack(int(bool(directed))) | cls.BRANCH_LENGTH_F16.pack(bl_bits) | cls.WEIGHT.pack(w_clamped)
-
-    @property
-    def branch_length(self) -> float:
-        """Decoded evolutionary branch length unpacked from `BRANCH_LENGTH_F16`."""
-        return self.decode_branch_length(PhyloEdge.BRANCH_LENGTH_F16.extract(int(self)))
-
-    def __repr__(self) -> str:
-        arrow = "->" if self.directed else "--"
-        return f"PhyloEdge({self.source}{arrow}{self.target}, branch_length={self.branch_length:.4g}, weight={self.weight})"
-
-
 # Tree Graph View & SoA Batch ------------------------------------------------------------------------------------------
 class PhyloTree[B: PhyloTrees = Any](Graph[B]):
     """Zero-copy [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))-backed cursor view of a single phylogenetic or taxonomic tree in [`PhyloTrees`][baclib.phylo.models.PhyloTrees].
 
     Inherits zero-copy CSR array access (`node_types`, `edge_indptr`, `edge_targets`,
-    `edge_types`) and uses [`PhyloNode`][baclib.phylo.models.PhyloNode] and
-    [`PhyloEdge`][baclib.phylo.models.PhyloEdge] bit layouts.
+    `edge_types`) using the [`PhyloNode`][baclib.phylo.models.PhyloNode] vertex layout and
+    exposes zero-copy double-precision `branch_lengths`.
     """
 
     __slots__ = ()
     _batch: B
     _node_cls: ClassVar[type[Any]] = PhyloNode
-    _edge_cls: ClassVar[type[Edge]] = PhyloEdge
     _type_mask: ClassVar[int] = PhyloNode.TAXONOMIC_MASK
+
+    @property
+    def branch_lengths(self) -> Types.Float64Array:
+        """Zero-copy slice of evolutionary branch lengths for this tree's edges."""
+        _, e_s, e_e = self._edge_span()
+        return self._batch.branch_lengths[e_s:e_e]
 
 
 class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
@@ -283,14 +207,19 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
 
     Stores rooted or unrooted trees (such as core-genome phylogenies, per-ortholog gene-tree
     forests for dnaA, recA, or wzy, or [NCBI Taxonomy](https://www.ncbi.nlm.nih.gov/taxonomy)
-    and [GTDB](https://gtdb.ecogenomic.org/) hierarchies) in the five block-diagonal arrays
-    inherited from [`Graphs`][baclib.graph.models.Graphs]. Node metadata (`is_leaf`,
-    `is_root`, `ranks`, `supports`, `taxon_ids`) unpacks directly from bit-packed words.
+    and [GTDB](https://gtdb.ecogenomic.org/) hierarchies) in the five block-diagonal CSR arrays
+    inherited from [`Graphs`][baclib.graph.models.Graphs] paired with a double-precision
+    `branch_lengths` edge column. Node metadata (`is_leaf`, `is_root`, `ranks`, `supports`,
+    `taxon_ids`) unpacks directly from bit-packed words.
 
     Provides [Rust](https://www.rust-lang.org/)-backed $O(V)$
     [Euler tours](https://en.wikipedia.org/wiki/Euler_tour_technique),
     MRCA queries, batched patristic distance matrices, minimal subtree induction,
     outgroup and midpoint rerooting, and taxonomic rank collapsing.
+
+    Attributes:
+        branch_lengths: Non-negative double-precision evolutionary branch lengths aligned
+            1-to-1 with `edge_targets`.
 
     Examples:
         ```python
@@ -310,17 +239,36 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         ```
     """
 
+    _edge_fields: ClassVar[tuple[str, ...]] = ("branch_lengths",)
     _type_mask: ClassVar[int] = PhyloNode.TAXONOMIC_MASK
+
+    branch_lengths: Types.Float64Array = field(default_factory=lambda: Types.EMPTY_F64)
+
+    def __post_init__(self) -> None:
+        ne = len(self.edge_targets)
+        if ne > 0 and len(self.branch_lengths) == 0:
+            object.__setattr__(self, "branch_lengths", np.ones(ne, dtype=np.float64))
+        elif len(self.branch_lengths) != ne:
+            raise ValueError(f"branch_lengths length ({len(self.branch_lengths)}) must match edge_targets ({ne}).")
+        super().__post_init__()
+
+    @property
+    def active_branch_lengths(self) -> Types.Float64Array:
+        """Zero-copy slice of `branch_lengths` for the active batch span."""
+        if len(self.node_offsets) <= 1:
+            return Types.EMPTY_F64
+        _, _, e_s, e_e = self._spans()
+        return self.branch_lengths[e_s:e_e]
 
     @property
     def is_leaf(self) -> Types.BoolArray:
         """Boolean mask marking leaf/tip vertices across the active batch."""
-        return PhyloNode.IS_LEAF.extract_array(self.active_node_types).astype(np.bool_)
+        return PhyloNode.IS_LEAF.extract_bool(self.active_node_types)
 
     @property
     def is_root(self) -> Types.BoolArray:
         """Boolean mask marking root vertices across the active batch."""
-        return PhyloNode.IS_ROOT.extract_array(self.active_node_types).astype(np.bool_)
+        return PhyloNode.IS_ROOT.extract_bool(self.active_node_types)
 
     @property
     def ranks(self) -> Types.UInt8Array:
@@ -582,7 +530,7 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
         r"""Construct a 1-tree `PhyloTrees` batch from a parent-pointer array in $O(V)$ time.
 
         Sets `IS_ROOT` on vertices with `parents[u] < 0` and `IS_LEAF` on vertices with
-        zero children, packing node attributes and half-precision branch lengths into
+        zero children, packing node attributes and double-precision branch lengths into
         [CSR](https://en.wikipedia.org/wiki/Sparse_matrix#Compressed_sparse_row_(CSR,_CRS_or_Yale_format))
         adjacency lists in [Rust](https://www.rust-lang.org/).
 
@@ -617,11 +565,11 @@ class PhyloTrees[T: PhyloTree = PhyloTree](Graphs[T]):
             else np.ascontiguousarray(supports, dtype=np.uint8).ravel()
         )
         if branch_lengths is None:
-            bl_arr = np.full(n, np.float16(1.0).view(np.uint16), dtype=np.uint16)
-            bl_arr[p_arr < 0] = np.uint16(0)
+            bl_arr = np.ones(n, dtype=np.float64)
+            bl_arr[p_arr < 0] = 0.0
         else:
-            bl_f32 = np.clip(np.asarray(branch_lengths, dtype=np.float32).ravel(), 0.0, PhyloEdge.F16_MAX)
-            bl_arr = np.ascontiguousarray(bl_f32.astype(np.float16).view(np.uint16))
+            bl_raw = np.ascontiguousarray(branch_lengths, dtype=np.float64).ravel()
+            bl_arr = np.where(np.isfinite(bl_raw) & (bl_raw > 0.0), bl_raw, 0.0)
 
         if len(t_arr) != n or len(r_arr) != n or len(s_arr) != n or len(bl_arr) != n:
             raise ValueError(f"All node attribute arrays must match parents length ({n}).")

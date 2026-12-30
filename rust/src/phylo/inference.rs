@@ -2,11 +2,11 @@
 
 use crate::math::prng::splitmix64;
 use crate::phylo::ops::{
-    EulerTourRmq, TreeVecs, UNANNOTATED_SUPPORT, build_csr_from_parents, f64_to_f16_bits,
-    stitch_phylo_batch, unpack_phylo_node, with_phylo_support,
+    BlPhyloTreesResult, EulerTourRmq, TreeVecs, UNANNOTATED_SUPPORT, build_csr_from_parents,
+    empty_tree_vecs, stitch_phylo_batch, unpack_phylo_node, with_phylo_support,
 };
 use crate::phylo::topology::reroot_midpoint_core;
-use crate::soa::buf::{BlBuf, BlGraphsResult, BlGraphsView, slice_mut_or_empty, slice_or_empty};
+use crate::soa::buf::{BlBuf, BlGraphsView, slice_mut_or_empty, slice_or_empty};
 use crate::soa::pool::{SendMutPtr, parallel_for, parallel_map};
 
 // CSR DistanceMatrix Unpacking ----------------------------------------------------------------------------------------
@@ -95,16 +95,22 @@ fn upgma_core(
     leaf_ranks: &[u8],
 ) -> TreeVecs {
     if n_leaves == 0 {
-        return (Vec::new(), vec![0u32], Vec::new(), Vec::new());
+        return empty_tree_vecs();
     }
     if n_leaves == 1 {
-        return build_csr_from_parents(&[-1], leaf_tids, leaf_ranks, &[UNANNOTATED_SUPPORT], &[0]);
+        return build_csr_from_parents(
+            &[-1],
+            leaf_tids,
+            leaf_ranks,
+            &[UNANNOTATED_SUPPORT],
+            &[0.0],
+        );
     }
 
     let total_v = 2 * n_leaves - 1;
     let mut parents = vec![-1i32; total_v];
     let mut heights = vec![0.0f64; total_v];
-    let mut bl_f16 = vec![0u16; total_v];
+    let mut bl = vec![0.0f64; total_v];
     let mut taxon_ids = vec![0u32; total_v];
     let mut ranks = vec![0u8; total_v];
     let supports = vec![UNANNOTATED_SUPPORT; total_v];
@@ -125,11 +131,11 @@ fn upgma_core(
         heights[new_u] = h;
         parents[c1] = new_u as i32;
         parents[c2] = new_u as i32;
-        bl_f16[c1] = f64_to_f16_bits((h - heights[c1]).max(0.0));
-        bl_f16[c2] = f64_to_f16_bits((h - heights[c2]).max(0.0));
+        bl[c1] = (h - heights[c1]).max(0.0);
+        bl[c2] = (h - heights[c2]).max(0.0);
     }
 
-    build_csr_from_parents(&parents, &taxon_ids, &ranks, &supports, &bl_f16)
+    build_csr_from_parents(&parents, &taxon_ids, &ranks, &supports, &bl)
 }
 
 fn neighbor_joining_core(
@@ -146,7 +152,7 @@ fn neighbor_joining_core(
 
     let total_v = 2 * n_leaves - 1;
     let mut parents = vec![-1i32; total_v];
-    let mut bl_f16 = vec![0u16; total_v];
+    let mut bl = vec![0.0f64; total_v];
     let mut taxon_ids = vec![0u32; total_v];
     let mut ranks = vec![0u8; total_v];
     let supports = vec![UNANNOTATED_SUPPORT; total_v];
@@ -204,8 +210,8 @@ fn neighbor_joining_core(
         let lj = (dij - li).max(0.0);
         parents[best_i] = new_u as i32;
         parents[best_j] = new_u as i32;
-        bl_f16[best_i] = f64_to_f16_bits(li);
-        bl_f16[best_j] = f64_to_f16_bits(lj);
+        bl[best_i] = li;
+        bl[best_j] = lj;
 
         active.remove(best_aj);
         active.remove(best_ai);
@@ -228,18 +234,19 @@ fn neighbor_joining_core(
         let rem_a = active[0];
         let rem_b = active[1];
         let root_u = (total_v - 1) as i32;
-        let f16_ab = f64_to_f16_bits((0.5 * d_work[rem_a * total_v + rem_b]).max(0.0));
+        let half_ab = (0.5 * d_work[rem_a * total_v + rem_b]).max(0.0);
         parents[rem_a] = root_u;
         parents[rem_b] = root_u;
-        bl_f16[rem_a] = f16_ab;
-        bl_f16[rem_b] = f16_ab;
+        bl[rem_a] = half_ab;
+        bl[rem_b] = half_ab;
     }
 
-    let (nt, ip, tg, et) = build_csr_from_parents(&parents, &taxon_ids, &ranks, &supports, &bl_f16);
+    let (nt, ip, tg, et, edge_bl) =
+        build_csr_from_parents(&parents, &taxon_ids, &ranks, &supports, &bl);
     if root_midpoint && nt.len() > 2 {
-        reroot_midpoint_core(0, nt.len(), &nt, &ip, &tg, &et)
+        reroot_midpoint_core(0, nt.len(), &nt, &ip, &tg, &et, &edge_bl)
     } else {
-        (nt, ip, tg, et)
+        (nt, ip, tg, et, edge_bl)
     }
 }
 
@@ -282,7 +289,8 @@ impl PreparedTreeTopology {
             };
         }
 
-        let et_info = EulerTourRmq::build(n_s, n_e, edge_indptr, edge_targets, edge_types, false);
+        let et_info =
+            EulerTourRmq::build(n_s, n_e, edge_indptr, edge_targets, edge_types, &[], false);
         let mut visited_u: Vec<usize> = (0..n).filter(|&u| et_info.tin[u] >= 0).collect();
         visited_u.sort_unstable_by(|&a, &b| et_info.tin[b].cmp(&et_info.tin[a]));
 
@@ -489,7 +497,7 @@ pub unsafe extern "C" fn bl_phylo_upgma(
     mats: BlGraphsView,
     dist_ptr: *const f64,
     missing_dist: f64,
-    out: *mut BlGraphsResult,
+    out: *mut BlPhyloTreesResult,
 ) -> i32 {
     if out.is_null() {
         return -1;
@@ -497,7 +505,7 @@ pub unsafe extern "C" fn bl_phylo_upgma(
     let n_mats = mats.n_graphs;
     if n_mats == 0 || mats.node_offsets.is_null() {
         unsafe {
-            *out = BlGraphsResult::empty();
+            *out = BlPhyloTreesResult::empty();
         }
         return 0;
     }
@@ -526,7 +534,7 @@ pub unsafe extern "C" fn bl_phylo_upgma(
             Ok(t) => trees.push(t),
             Err(()) => {
                 unsafe {
-                    *out = BlGraphsResult::empty();
+                    *out = BlPhyloTreesResult::empty();
                 }
                 return -1;
             }
@@ -544,7 +552,7 @@ pub unsafe extern "C" fn bl_phylo_neighbor_joining(
     dist_ptr: *const f64,
     missing_dist: f64,
     root_midpoint: u8,
-    out: *mut BlGraphsResult,
+    out: *mut BlPhyloTreesResult,
 ) -> i32 {
     if out.is_null() {
         return -1;
@@ -552,7 +560,7 @@ pub unsafe extern "C" fn bl_phylo_neighbor_joining(
     let n_mats = mats.n_graphs;
     if n_mats == 0 || mats.node_offsets.is_null() {
         unsafe {
-            *out = BlGraphsResult::empty();
+            *out = BlPhyloTreesResult::empty();
         }
         return 0;
     }
@@ -583,7 +591,7 @@ pub unsafe extern "C" fn bl_phylo_neighbor_joining(
             Ok(t) => trees.push(t),
             Err(()) => {
                 unsafe {
-                    *out = BlGraphsResult::empty();
+                    *out = BlPhyloTreesResult::empty();
                 }
                 return -1;
             }

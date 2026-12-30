@@ -222,6 +222,7 @@ fn pop_simple_bubbles(
     canonical: bool,
     has_colors: bool,
     max_bubble_len: usize,
+    max_bubble_depth_ratio: f32,
 ) -> bool {
     let (out_adj, in_adj, self_loop) = build_pole_adj(unitigs, links, canonical);
     let mut removed = false;
@@ -274,7 +275,7 @@ fn pop_simple_bubbles(
                     std::cmp::Ordering::Equal => (la, usize::MAX - ua) >= (lb, usize::MAX - ub),
                 };
                 let (minor, d_maj, d_min) = if a_wins { (ub, da, db) } else { (ua, db, da) };
-                if d_min <= 0.5 * d_maj {
+                if d_min <= max_bubble_depth_ratio * d_maj {
                     unitigs[minor].alive = false;
                     removed = true;
                     if minor == ua {
@@ -404,6 +405,7 @@ pub(super) fn clean_and_recompact(
     has_colors: bool,
     max_tip_len: usize,
     max_bubble_len: usize,
+    max_bubble_depth_ratio: f32,
     min_depth: f32,
     comp_lut: &[u8; 256],
 ) {
@@ -413,8 +415,14 @@ pub(super) fn clean_and_recompact(
             removed_round |= clip_dead_end_tips(unitigs, links, canonical, max_tip_len);
         }
         if max_bubble_len > 0 && unitigs.len() >= 2 {
-            removed_round |=
-                pop_simple_bubbles(unitigs, links, canonical, has_colors, max_bubble_len);
+            removed_round |= pop_simple_bubbles(
+                unitigs,
+                links,
+                canonical,
+                has_colors,
+                max_bubble_len,
+                max_bubble_depth_ratio,
+            );
         }
         if min_depth > 0.0 {
             for utg in unitigs.iter_mut() {

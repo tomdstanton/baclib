@@ -1,11 +1,11 @@
 //! Phylogenetic subtree induction, outgroup rerooting, and midpoint rerooting.
 
-use crate::graph::{edge_is_directed, local_typed_csr};
+use crate::graph::edge_is_directed;
 use crate::phylo::ops::{
-    EulerTourRmq, TreeVecs, UNANNOTATED_SUPPORT, build_csr_from_parents, f16_bits_to_f64,
-    f64_to_f16_bits, stitch_phylo_batch, unpack_phylo_node,
+    BlPhyloTreesResult, EulerTourRmq, TreeVecs, UNANNOTATED_SUPPORT, build_csr_from_parents,
+    empty_tree_vecs, stitch_phylo_batch, unpack_phylo_node,
 };
-use crate::soa::buf::{BlGraphsResult, BlGraphsView, slice_or_empty};
+use crate::soa::buf::{BlGraphsView, slice_or_empty};
 use crate::soa::pool::parallel_map;
 
 // Unrooted Adjacency Contraction & Rerooting Helpers ------------------------------------------------------------------
@@ -20,6 +20,7 @@ fn merge_support(s1: u8, s2: u8) -> u8 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unrooted_adj_with_contraction(
     n_s: usize,
     n_e: usize,
@@ -27,10 +28,12 @@ fn unrooted_adj_with_contraction(
     edge_indptr: &[u32],
     edge_targets: &[u32],
     edge_types: &[u32],
+    branch_lengths: &[f64],
     preserve_node: i32,
 ) -> (Vec<u32>, Vec<i32>, Vec<i32>, Vec<f64>, Vec<u8>, Vec<i32>) {
     let n = n_e.saturating_sub(n_s);
     let mut orig_parent = vec![-1i32; n];
+    let mut raw_edges: Vec<(u32, u32, f64)> = Vec::with_capacity(n);
     for u in 0..n {
         let gu = n_s + u;
         let ke = (edge_indptr[gu + 1] as usize)
@@ -40,47 +43,53 @@ fn unrooted_adj_with_contraction(
             let gv = edge_targets[k] as usize;
             if gv >= n_s && gv < n_e {
                 let v = gv - n_s;
-                if v != u && edge_is_directed(edge_types[k]) {
-                    orig_parent[v] = u as i32;
+                if v != u {
+                    if edge_is_directed(edge_types[k]) {
+                        orig_parent[v] = u as i32;
+                    }
+                    let d = branch_lengths.get(k).copied().unwrap_or(0.0);
+                    let clean_d = if d.is_finite() && d > 0.0 { d } else { 0.0 };
+                    let (a, b) = if u < v {
+                        (u as u32, v as u32)
+                    } else {
+                        (v as u32, u as u32)
+                    };
+                    raw_edges.push((a, b, clean_d));
                 }
             }
         }
     }
 
-    let raw = local_typed_csr(n_s, n_e, edge_indptr, edge_targets, edge_types, true);
-    let cap = (raw.indptr[n] as usize) / 2 + 1;
-    let mut eu = vec![0i32; cap];
-    let mut ev = vec![0i32; cap];
-    let mut el = vec![0.0f64; cap];
-    let mut esup = vec![UNANNOTATED_SUPPORT; cap];
+    raw_edges.sort_unstable_by_key(|&(a, b, _)| (a, b));
+    let mut eu = Vec::with_capacity(raw_edges.len());
+    let mut ev = Vec::with_capacity(raw_edges.len());
+    let mut el = Vec::with_capacity(raw_edges.len());
+    let mut esup = Vec::with_capacity(raw_edges.len());
     let mut deg = vec![0i32; n];
-    let mut seen = vec![-1i32; n];
-    let mut ne = 0usize;
-
-    for u in 0..n {
-        for k in (raw.indptr[u] as usize)..(raw.indptr[u + 1] as usize) {
-            let v = raw.targets[k] as usize;
-            if v > u && seen[v] != (u as i32) {
-                seen[v] = u as i32;
-                eu[ne] = u as i32;
-                ev[ne] = v as i32;
-                let bl_bits = ((raw.etypes[k] >> 1) & 0xFFFF) as u16;
-                el[ne] = f16_bits_to_f64(bl_bits);
-                let sup_u = unpack_phylo_node(node_types[n_s + u]).1;
-                let sup_v = unpack_phylo_node(node_types[n_s + v]).1;
-                esup[ne] = if orig_parent[v] == u as i32 {
-                    sup_v
-                } else if orig_parent[u] == v as i32 {
-                    sup_u
-                } else {
-                    merge_support(sup_u, sup_v)
-                };
-                deg[u] += 1;
-                deg[v] += 1;
-                ne += 1;
-            }
+    let mut prev: Option<(u32, u32)> = None;
+    for (a, b, d) in raw_edges {
+        if prev == Some((a, b)) {
+            continue;
         }
+        prev = Some((a, b));
+        let ua = a as usize;
+        let ub = b as usize;
+        eu.push(a as i32);
+        ev.push(b as i32);
+        el.push(d);
+        let sup_a = unpack_phylo_node(node_types[n_s + ua]).1;
+        let sup_b = unpack_phylo_node(node_types[n_s + ub]).1;
+        esup.push(if orig_parent[ub] == a as i32 {
+            sup_b
+        } else if orig_parent[ua] == b as i32 {
+            sup_a
+        } else {
+            merge_support(sup_a, sup_b)
+        });
+        deg[ua] += 1;
+        deg[ub] += 1;
     }
+    let ne = eu.len();
 
     let mut drop_r: i32 = -1;
     if n > 2 {
@@ -214,12 +223,12 @@ fn orient_from_root_or_split(
 ) -> TreeVecs {
     let m = nt.len();
     if m == 0 {
-        return (Vec::new(), vec![0u32], Vec::new(), Vec::new());
+        return empty_tree_vecs();
     }
     let split = root_b >= 0 && (root_b as usize) != root_a;
     let out_n = if split { m + 1 } else { m };
     let mut parents = vec![-1i32; out_n];
-    let mut bl_f16 = vec![0u16; out_n];
+    let mut bl = vec![0.0f64; out_n];
     let mut supports = vec![UNANNOTATED_SUPPORT; out_n];
     let mut visited = vec![0u8; m];
     let mut queue = Vec::with_capacity(m);
@@ -238,8 +247,8 @@ fn orient_from_root_or_split(
         visited[rb] = 1;
         parents[root_a] = syn_r;
         parents[rb] = syn_r;
-        bl_f16[root_a] = f64_to_f16_bits(len_a);
-        bl_f16[rb] = f64_to_f16_bits(len_b);
+        bl[root_a] = len_a.max(0.0);
+        bl[rb] = len_b.max(0.0);
         if u_ptr[root_a + 1] - u_ptr[root_a] > 1 {
             supports[root_a] = split_sup;
         }
@@ -262,7 +271,7 @@ fn orient_from_root_or_split(
             if visited[v] == 0 {
                 visited[v] = 1;
                 parents[v] = u as i32;
-                bl_f16[v] = f64_to_f16_bits(u_len[k]);
+                bl[v] = u_len[k].max(0.0);
                 supports[v] = u_sup[k];
                 queue.push(v);
             }
@@ -276,7 +285,7 @@ fn orient_from_root_or_split(
         ranks[i] = rk;
         taxon_ids[i] = tid;
     }
-    build_csr_from_parents(&parents, &taxon_ids, &ranks, &supports, &bl_f16)
+    build_csr_from_parents(&parents, &taxon_ids, &ranks, &supports, &bl)
 }
 
 fn tree_bfs_farthest(
@@ -315,6 +324,7 @@ fn tree_bfs_farthest(
     (far_u, dists, parents)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reroot_outgroup_core(
     n_s: usize,
     n_e: usize,
@@ -322,6 +332,7 @@ fn reroot_outgroup_core(
     ip: &[u32],
     tg: &[u32],
     et: &[u32],
+    bl: &[f64],
     outgroup_loc: i32,
 ) -> TreeVecs {
     let n = n_e.saturating_sub(n_s);
@@ -331,10 +342,16 @@ fn reroot_outgroup_core(
         || n_e > nt_all.len()
         || n_e >= ip.len()
     {
-        return (Vec::new(), vec![0u32], Vec::new(), Vec::new());
+        return empty_tree_vecs();
     }
     if n == 1 {
-        return (vec![nt_all[n_s]], vec![0u32, 0u32], Vec::new(), Vec::new());
+        return (
+            vec![nt_all[n_s]],
+            vec![0u32, 0u32],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
     }
     let og_loc = outgroup_loc as usize;
 
@@ -351,7 +368,7 @@ fn reroot_outgroup_core(
     }
 
     let (nt, u_ptr, u_dst, u_len, u_sup, old_to_new) =
-        unrooted_adj_with_contraction(n_s, n_e, nt_all, ip, tg, et, outgroup_loc);
+        unrooted_adj_with_contraction(n_s, n_e, nt_all, ip, tg, et, bl, outgroup_loc);
     let og = old_to_new[og_loc] as usize;
     let s_og = u_ptr[og] as usize;
     let e_og = u_ptr[og + 1] as usize;
@@ -408,15 +425,17 @@ pub(crate) fn reroot_midpoint_core(
     edge_indptr: &[u32],
     edge_targets: &[u32],
     edge_types: &[u32],
+    branch_lengths: &[f64],
 ) -> TreeVecs {
     let n = n_e.saturating_sub(n_s);
     if n == 0 || n_e > node_types.len() || n_e >= edge_indptr.len() {
-        return (Vec::new(), vec![0u32], Vec::new(), Vec::new());
+        return empty_tree_vecs();
     }
     if n == 1 {
         return (
             vec![node_types[n_s]],
             vec![0u32, 0u32],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -428,6 +447,7 @@ pub(crate) fn reroot_midpoint_core(
         edge_indptr,
         edge_targets,
         edge_types,
+        branch_lengths,
         -1,
     );
     let m = nt.len();
@@ -492,11 +512,12 @@ pub(crate) fn reroot_midpoint_core(
 }
 
 #[inline]
-fn empty_single_tree() -> BlGraphsResult {
-    BlGraphsResult::from_vecs(
+fn empty_single_tree() -> BlPhyloTreesResult {
+    BlPhyloTreesResult::from_vecs(
         vec![0u32, 0u32],
         Vec::new(),
         vec![0u32],
+        Vec::new(),
         Vec::new(),
         Vec::new(),
     )
@@ -505,10 +526,11 @@ fn empty_single_tree() -> BlGraphsResult {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_induce_subtree(
     trees: BlGraphsView,
+    bl_ptr: *const f64,
     tree_idx: usize,
     query_ptr: *const i32,
     n_q: usize,
-    out: *mut BlGraphsResult,
+    out: *mut BlPhyloTreesResult,
 ) {
     if out.is_null() {
         return;
@@ -534,6 +556,7 @@ pub unsafe extern "C" fn bl_phylo_induce_subtree(
     let ip = unsafe { trees.edge_indptr_slice() };
     let tg = unsafe { trees.edge_targets_slice() };
     let et = unsafe { trees.edge_types_slice() };
+    let bl = unsafe { slice_or_empty(bl_ptr, trees.total_edges) };
     let queries = unsafe { slice_or_empty(query_ptr, n_q) };
 
     if n_e > nt.len() || n_e >= ip.len() {
@@ -542,7 +565,7 @@ pub unsafe extern "C" fn bl_phylo_induce_subtree(
         }
         return;
     }
-    let rmq = EulerTourRmq::build(n_s, n_e, ip, tg, et, true);
+    let rmq = EulerTourRmq::build(n_s, n_e, ip, tg, et, bl, true);
     let mut q_keys: Vec<(i32, usize)> = queries
         .iter()
         .filter_map(|&u| {
@@ -585,7 +608,7 @@ pub unsafe extern "C" fn bl_phylo_induce_subtree(
 
     let m = v_list.len();
     let mut new_parents = vec![-1i32; m];
-    let mut bl_f16 = vec![0u16; m];
+    let mut new_bl = vec![0.0f64; m];
     let mut stack: Vec<usize> = Vec::with_capacity(m);
 
     for (i, &(_, u_orig)) in v_list.iter().enumerate() {
@@ -599,7 +622,7 @@ pub unsafe extern "C" fn bl_phylo_induce_subtree(
         if let Some(&p_idx) = stack.last() {
             let p_orig = v_list[p_idx].1;
             new_parents[i] = p_idx as i32;
-            bl_f16[i] = f64_to_f16_bits((rmq.root_dists[u_orig] - rmq.root_dists[p_orig]).max(0.0));
+            new_bl[i] = (rmq.root_dists[u_orig] - rmq.root_dists[p_orig]).max(0.0);
         }
         stack.push(i);
     }
@@ -613,15 +636,16 @@ pub unsafe extern "C" fn bl_phylo_induce_subtree(
         supports.push(sup);
         tids.push(tid);
     }
-    let (out_nt, out_ip, out_tg, out_et) =
-        build_csr_from_parents(&new_parents, &tids, &ranks, &supports, &bl_f16);
+    let (out_nt, out_ip, out_tg, out_et, out_bl) =
+        build_csr_from_parents(&new_parents, &tids, &ranks, &supports, &new_bl);
     unsafe {
-        *out = BlGraphsResult::from_vecs(
+        *out = BlPhyloTreesResult::from_vecs(
             vec![0u32, out_nt.len() as u32],
             out_nt,
             out_ip,
             out_tg,
             out_et,
+            out_bl,
         );
     }
 }
@@ -629,8 +653,9 @@ pub unsafe extern "C" fn bl_phylo_induce_subtree(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_reroot_outgroup(
     trees: BlGraphsView,
+    bl_ptr: *const f64,
     outgroups_ptr: *const i32,
-    out: *mut BlGraphsResult,
+    out: *mut BlPhyloTreesResult,
 ) {
     if out.is_null() {
         return;
@@ -638,7 +663,7 @@ pub unsafe extern "C" fn bl_phylo_reroot_outgroup(
     let n_graphs = trees.n_graphs;
     if n_graphs == 0 || trees.node_offsets.is_null() || outgroups_ptr.is_null() {
         unsafe {
-            *out = BlGraphsResult::empty();
+            *out = BlPhyloTreesResult::empty();
         }
         return;
     }
@@ -647,12 +672,13 @@ pub unsafe extern "C" fn bl_phylo_reroot_outgroup(
     let ip = unsafe { trees.edge_indptr_slice() };
     let tg = unsafe { trees.edge_targets_slice() };
     let et = unsafe { trees.edge_types_slice() };
+    let bl = unsafe { slice_or_empty(bl_ptr, trees.total_edges) };
     let outgroups = unsafe { slice_or_empty(outgroups_ptr, n_graphs) };
 
     let per_tree: Vec<TreeVecs> = parallel_map(n_graphs, |g| {
         let n_s = no[g] as usize;
         let n_e = no[g + 1] as usize;
-        reroot_outgroup_core(n_s, n_e, nt, ip, tg, et, outgroups[g])
+        reroot_outgroup_core(n_s, n_e, nt, ip, tg, et, bl, outgroups[g])
     });
 
     unsafe {
@@ -661,14 +687,18 @@ pub unsafe extern "C" fn bl_phylo_reroot_outgroup(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_phylo_reroot_midpoint(trees: BlGraphsView, out: *mut BlGraphsResult) {
+pub unsafe extern "C" fn bl_phylo_reroot_midpoint(
+    trees: BlGraphsView,
+    bl_ptr: *const f64,
+    out: *mut BlPhyloTreesResult,
+) {
     if out.is_null() {
         return;
     }
     let n_graphs = trees.n_graphs;
     if n_graphs == 0 || trees.node_offsets.is_null() {
         unsafe {
-            *out = BlGraphsResult::empty();
+            *out = BlPhyloTreesResult::empty();
         }
         return;
     }
@@ -677,11 +707,12 @@ pub unsafe extern "C" fn bl_phylo_reroot_midpoint(trees: BlGraphsView, out: *mut
     let ip = unsafe { trees.edge_indptr_slice() };
     let tg = unsafe { trees.edge_targets_slice() };
     let et = unsafe { trees.edge_types_slice() };
+    let bl = unsafe { slice_or_empty(bl_ptr, trees.total_edges) };
 
     let per_tree: Vec<TreeVecs> = parallel_map(n_graphs, |g| {
         let n_s = no[g] as usize;
         let n_e = no[g + 1] as usize;
-        reroot_midpoint_core(n_s, n_e, nt, ip, tg, et)
+        reroot_midpoint_core(n_s, n_e, nt, ip, tg, et, bl)
     });
 
     unsafe {
@@ -692,8 +723,9 @@ pub unsafe extern "C" fn bl_phylo_reroot_midpoint(trees: BlGraphsView, out: *mut
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_phylo_collapse_to_rank(
     trees: BlGraphsView,
+    bl_ptr: *const f64,
     target_rank: u8,
-    out: *mut BlGraphsResult,
+    out: *mut BlPhyloTreesResult,
 ) {
     if out.is_null() {
         return;
@@ -701,7 +733,7 @@ pub unsafe extern "C" fn bl_phylo_collapse_to_rank(
     let n_graphs = trees.n_graphs;
     if n_graphs == 0 || trees.node_offsets.is_null() {
         unsafe {
-            *out = BlGraphsResult::empty();
+            *out = BlPhyloTreesResult::empty();
         }
         return;
     }
@@ -710,15 +742,16 @@ pub unsafe extern "C" fn bl_phylo_collapse_to_rank(
     let ip = unsafe { trees.edge_indptr_slice() };
     let tg = unsafe { trees.edge_targets_slice() };
     let et = unsafe { trees.edge_types_slice() };
+    let bl = unsafe { slice_or_empty(bl_ptr, trees.total_edges) };
 
     let per_tree: Vec<TreeVecs> = parallel_map(n_graphs, |g| {
         let n_s = no[g] as usize;
         let n_e = no[g + 1] as usize;
         let n_v = n_e.saturating_sub(n_s);
         if n_v == 0 || n_e > nt.len() || n_e >= ip.len() {
-            return (Vec::new(), vec![0u32], Vec::new(), Vec::new());
+            return empty_tree_vecs();
         }
-        let tour = EulerTourRmq::build(n_s, n_e, ip, tg, et, false);
+        let tour = EulerTourRmq::build(n_s, n_e, ip, tg, et, &[], false);
         let mut keep = vec![false; n_v];
         for u_loc in 0..n_v {
             let w = nt[n_s + u_loc];
@@ -747,13 +780,14 @@ pub unsafe extern "C" fn bl_phylo_collapse_to_rank(
         }
         let m = kept_u.len();
         if m == 0 {
-            return (Vec::new(), vec![0u32], Vec::new(), Vec::new());
+            return empty_tree_vecs();
         }
         let mut ip_g = Vec::with_capacity(m + 1);
         ip_g.push(0u32);
         let mut in_deg = vec![0u32; m];
         let mut tg_loc = Vec::new();
         let mut et_loc = Vec::new();
+        let mut bl_loc = Vec::new();
         for (new_u, &u_loc) in kept_u.iter().enumerate() {
             let gu = n_s + u_loc;
             let ks = ip[gu] as usize;
@@ -765,6 +799,7 @@ pub unsafe extern "C" fn bl_phylo_collapse_to_rank(
                     if new_v != u32::MAX {
                         tg_loc.push(new_v);
                         et_loc.push(et[k]);
+                        bl_loc.push(bl.get(k).copied().unwrap_or(0.0));
                         if (new_v as usize) != new_u {
                             in_deg[new_v as usize] += 1;
                         }
@@ -779,7 +814,7 @@ pub unsafe extern "C" fn bl_phylo_collapse_to_rank(
             let flags = u32::from(out_d == 0) | (u32::from(in_deg[new_u] == 0) << 1);
             nt_g.push((nt[n_s + u_loc] & !3u32) | flags);
         }
-        (nt_g, ip_g, tg_loc, et_loc)
+        (nt_g, ip_g, tg_loc, et_loc, bl_loc)
     });
 
     unsafe {
@@ -798,6 +833,14 @@ mod tests {
             Vec::new()
         } else {
             unsafe { Vec::from_raw_parts(b.ptr as *mut u32, b.len, b.cap) }
+        }
+    }
+
+    fn take_f64_buf(b: BlBuf) -> Vec<f64> {
+        if b.ptr.is_null() || b.cap == 0 {
+            Vec::new()
+        } else {
+            unsafe { Vec::from_raw_parts(b.ptr as *mut f64, b.len, b.cap) }
         }
     }
 
@@ -871,8 +914,8 @@ mod tests {
         let u = UNANNOTATED_SUPPORT;
         let supports = [u, 82, u, 91, u, u, u, u, 73, u, u];
         let bl = [0.0, 0.2, 0.2, 1.0, 0.2, 0.5, 0.5, 0.2, 0.2, 0.3, 0.3];
-        let bl_f16: Vec<u16> = bl.iter().map(|&x| f64_to_f16_bits(x)).collect();
-        let (nt, ip, tg, et) = build_csr_from_parents(&parents, &tids, &ranks, &supports, &bl_f16);
+        let (nt, ip, tg, et, edge_bl) =
+            build_csr_from_parents(&parents, &tids, &ranks, &supports, &bl);
         let all_leaves = [1u32, 2, 3, 4, 5, 6];
 
         // 1. Outgroup reroot on leaf t1 (index 5) reverses edges along root -> clade123 -> clade12 -> t1.
@@ -888,9 +931,14 @@ mod tests {
             total_edges: tg.len(),
         };
         let outgroups = [5i32];
-        let mut og_res = core::mem::MaybeUninit::<BlGraphsResult>::zeroed();
+        let mut og_res = core::mem::MaybeUninit::<BlPhyloTreesResult>::zeroed();
         unsafe {
-            bl_phylo_reroot_outgroup(view, outgroups.as_ptr(), og_res.as_mut_ptr());
+            bl_phylo_reroot_outgroup(
+                view,
+                edge_bl.as_ptr(),
+                outgroups.as_ptr(),
+                og_res.as_mut_ptr(),
+            );
         }
         let og_res = unsafe { og_res.assume_init() };
         let _ = take_u32_buf(og_res.node_offsets);
@@ -898,6 +946,7 @@ mod tests {
         let og_ip = take_u32_buf(og_res.edge_indptr);
         let og_tg = take_u32_buf(og_res.edge_targets);
         let _ = take_u32_buf(og_res.edge_types);
+        let _ = take_f64_buf(og_res.branch_lengths);
         let og_map = canonical_bipartition_supports(&og_nt, &og_ip, &og_tg, &all_leaves);
         assert_eq!(og_map.get(&vec![1]), Some(&UNANNOTATED_SUPPORT));
         assert_eq!(og_map.get(&vec![1, 2]), Some(&91));
@@ -905,9 +954,9 @@ mod tests {
         assert_eq!(og_map.get(&vec![5, 6]), Some(&73));
 
         // 2. Midpoint reroot splits internal edge (clade12, clade123) carrying support 91.
-        let mut mid_res = core::mem::MaybeUninit::<BlGraphsResult>::zeroed();
+        let mut mid_res = core::mem::MaybeUninit::<BlPhyloTreesResult>::zeroed();
         unsafe {
-            bl_phylo_reroot_midpoint(view, mid_res.as_mut_ptr());
+            bl_phylo_reroot_midpoint(view, edge_bl.as_ptr(), mid_res.as_mut_ptr());
         }
         let mid_res = unsafe { mid_res.assume_init() };
         let _ = take_u32_buf(mid_res.node_offsets);
@@ -915,6 +964,7 @@ mod tests {
         let mid_ip = take_u32_buf(mid_res.edge_indptr);
         let mid_tg = take_u32_buf(mid_res.edge_targets);
         let _ = take_u32_buf(mid_res.edge_types);
+        let _ = take_f64_buf(mid_res.branch_lengths);
         let mid_map = canonical_bipartition_supports(&mid_nt, &mid_ip, &mid_tg, &all_leaves);
         assert_eq!(mid_map.get(&vec![1, 2]), Some(&91));
         assert_eq!(mid_map.get(&vec![1, 2, 3]), Some(&82));

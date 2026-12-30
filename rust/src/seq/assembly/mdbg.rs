@@ -31,6 +31,7 @@ pub struct BlMdbgCfg {
     pub num_colors: i32,
     pub max_tip_len: usize,
     pub max_bubble_len: usize,
+    pub max_bubble_depth_ratio: f32,
     pub min_depth: f32,
 }
 
@@ -627,6 +628,7 @@ fn build_mdbg(
             has_colors,
             cfg.max_tip_len,
             cfg.max_bubble_len,
+            cfg.max_bubble_depth_ratio,
             cfg.min_depth,
             comp_ascii_lut,
         );

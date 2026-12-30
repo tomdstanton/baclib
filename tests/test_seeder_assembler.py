@@ -245,6 +245,8 @@ def test_seeder_assembler_min_base_qual_n_runs_noncanonical_and_bounds() -> None
         {"k": 5, "min_base_qual": 94},
         {"k": 5, "max_tip_len": -1},
         {"k": 5, "max_bubble_len": -1},
+        {"k": 5, "max_bubble_depth_ratio": 0.0},
+        {"k": 5, "max_bubble_depth_ratio": 1.2},
         {"k": 5, "min_depth": -0.1},
         {"k": 5, "color_by": "invalid"},
     )

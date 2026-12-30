@@ -245,7 +245,7 @@ class TestPolymorphicBioIOReadWrite:
         np.testing.assert_allclose(
             trees2.patristic_distances(tips_only=True).to_dense(),
             trees.patristic_distances(tips_only=True).to_dense(),
-            atol=1e-2,
+            atol=1e-10,
         )
         nwk_path = tmp_path / "out.nwk"
         BioIO.write(nwk_path, trees)

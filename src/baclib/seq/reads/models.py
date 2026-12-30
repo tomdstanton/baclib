@@ -263,7 +263,7 @@ class ReadInfo(BitPacked, total_bits=32):
         if len(indices) == 0:
             return Types.EMPTY_U32
         sub = infos[indices]
-        if not bool(np.any(cls.PAIR_TAG.extract_array(sub))):
+        if not bool(np.any(cls.PAIR_TAG.extract_bool(sub))):
             return sub
         clear_mask = np.uint32(~cls.PAIR_TAG.mask & 0xFFFFFFFF)
         if len(sub) == 1:
@@ -803,7 +803,7 @@ class Reads(Seqs[Read]):
     @property
     def is_long_mask(self) -> Types.BoolArray:
         r"""Per-read boolean mask flagging long-read records (`ReadInfo.IS_LONG`)."""
-        return ReadInfo.IS_LONG.extract_array(self.infos) != 0
+        return ReadInfo.IS_LONG.extract_bool(self.infos)
 
     @property
     def pair_mask(self) -> Types.BoolArray:

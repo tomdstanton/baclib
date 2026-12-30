@@ -8,11 +8,11 @@ import pytest
 
 from baclib.interval import Intervals, Strand
 from baclib.io.bacz import BaczWriter
-from baclib.io.newick import NewickWriter
+from baclib.io.newick import NewickReader, NewickWriter
 from baclib.io.store import BatchStore
 from baclib.math.resampling import Bootstrap, Jackknife
 from baclib.phylo.inference import UPGMA, NeighborJoining, PhyloSupport, RobinsonFoulds, SupportAnnotator
-from baclib.phylo.models import DistanceMatrices, PhyloEdge, PhyloNode, PhyloTrees
+from baclib.phylo.models import DistanceMatrices, PhyloNode, PhyloTrees
 from baclib.phylo.ranks import TaxonomicRank
 from baclib.pipeline import Pipeline
 from baclib.seq.alphabet import Alphabet
@@ -64,12 +64,17 @@ def _rf_pair(rf: RobinsonFoulds, a: PhyloTrees, b: PhyloTrees) -> float:
 
 
 class TestPhyloModelsAndInference:
-    def test_phylo_node_edge_mrca_subtree_and_collapse(self) -> None:
+    def test_phylo_node_branch_lengths_mrca_subtree_and_collapse(self) -> None:
         node = PhyloNode(taxon_id=42, rank=TaxonomicRank.SPECIES, support=98, is_leaf=True)
         assert node.taxon_id == 42 and node.rank == TaxonomicRank.SPECIES and node.support == 98 and node.is_leaf
 
-        edge = PhyloEdge(0, 1, branch_length=0.25, weight=3)
-        assert np.isclose(edge.branch_length, 0.25, atol=1e-3) and edge.weight == 3
+        # Exact float64 clonal branch lengths (2.5e-7) survive patristic distances and Newick round-trip
+        clonal = PhyloTrees.from_parents([-1, 0, 0], taxon_ids=[0, 1, 2], branch_lengths=[0.0, 2.5e-7, 7.5e-7])
+        np.testing.assert_allclose(clonal[0].branch_lengths, [2.5e-7, 7.5e-7], atol=1e-12)
+        np.testing.assert_allclose(clonal.active_branch_lengths, [2.5e-7, 7.5e-7], atol=1e-12)
+        np.testing.assert_allclose(clonal.patristic_distances(tips_only=True).to_dense(0)[0, 1], 1.0e-6, atol=1e-12)
+        rt_clonal = NewickReader.parse_bytes(NewickWriter.to_bytes(clonal, taxa=[b"A", b"B"]), taxa=[b"A", b"B"])
+        np.testing.assert_allclose(rt_clonal.patristic_distances(tips_only=True).to_dense(0)[0, 1], 1.0e-6, atol=1e-12)
 
         # Root 0 -> (1 [GENUS] -> (3 [SPECIES], 4 [SPECIES]), 2 [GENUS] -> (5 [SPECIES]))
         ranks = [
@@ -97,7 +102,7 @@ class TestPhyloModelsAndInference:
         pat_u = t_upgma.patristic_distances(tips_only=True)
         order = np.argsort(pat_u[0].taxon_ids)
         assert isinstance(pat_u, DistanceMatrices) and len(pat_u) == 1 and pat_u[0].n_nodes == 4
-        np.testing.assert_allclose(pat_u.to_dense(0)[np.ix_(order, order)], _U_DIST, atol=2e-2)
+        np.testing.assert_allclose(pat_u.to_dense(0)[np.ix_(order, order)], _U_DIST, atol=1e-12)
         assert t_upgma.patristic_distances(tips_only=False)[0].n_nodes == t_upgma.total_nodes
 
         # Additive non-ultrametric 4-taxon quartet: (1:0.1, 2:0.4) --0.3-- (3:0.2, 4:0.5)
@@ -107,7 +112,7 @@ class TestPhyloModelsAndInference:
         t_nj = NeighborJoining(root_midpoint=True)(DistanceMatrices.from_dense(a_dist, taxon_ids=[1, 2, 3, 4]))
         pat_nj = t_nj.patristic_distances(tips_only=True)
         ord_nj = np.argsort(pat_nj[0].taxon_ids)
-        np.testing.assert_allclose(pat_nj.to_dense(0)[np.ix_(ord_nj, ord_nj)], a_dist, atol=2e-2)
+        np.testing.assert_allclose(pat_nj.to_dense(0)[np.ix_(ord_nj, ord_nj)], a_dist, atol=1e-12)
 
         dm_both = DistanceMatrices.from_dense([_U_DIST, a_dist], taxon_ids=[[1, 2, 3, 4], [1, 2, 3, 4]])
         assert len(dm_both) == 2 and len(UPGMA()(dm_both)) == 2 and UPGMA()(dm_both)[0:1] == t_upgma
@@ -118,8 +123,8 @@ class TestPhyloModelsAndInference:
         pat_batch = trees_nj.patristic_distances(tips_only=True)
         assert len(pat_batch) == 2 and pat_batch[0].n_nodes == 4 and pat_batch[1].n_nodes == 4
         o0, o1 = np.argsort(pat_batch[0].taxon_ids), np.argsort(pat_batch[1].taxon_ids)
-        np.testing.assert_allclose(pat_batch.to_dense(0)[np.ix_(o0, o0)], _U_DIST, atol=2e-2)
-        np.testing.assert_allclose(pat_batch.to_dense(1)[np.ix_(o1, o1)], a_dist, atol=2e-2)
+        np.testing.assert_allclose(pat_batch.to_dense(0)[np.ix_(o0, o0)], _U_DIST, atol=1e-12)
+        np.testing.assert_allclose(pat_batch.to_dense(1)[np.ix_(o1, o1)], a_dist, atol=1e-12)
         assert UPGMA()(DistanceMatrices.empty()) == PhyloTrees.empty()
 
         rf = RobinsonFoulds(unrooted=True, normalize=False)

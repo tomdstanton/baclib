@@ -102,61 +102,40 @@ from baclib.types import Types
 class ContigNode(Node, total_bits=32):
     r"""32-bit bit-packed contig vertex word stored in [`Assemblies.node_types`][baclib.seq.assembly.Assemblies].
 
-    Packs rounded integer read coverage together with single-bit assembly topology flags
-    computed from bidirected pole in/out degrees.
+    Packs single-bit assembly topology flags computed from bidirected pole in/out degrees
+    (continuous coverage depths are stored in `Assemblies.depths`).
 
     Attributes:
-        COVERAGE: 20-bit unsigned integer read depth (bits 0-19, clamped to `COVERAGE.max_val`).
-        IS_TIP: 1-bit dead-end tip flag (bit 20), set when exactly one pole has zero degree
+        IS_TIP: 1-bit dead-end tip flag (bit 0), set when exactly one pole has zero degree
             on a non-circular contig.
-        IS_BRANCH: 1-bit repeat/branch flag (bit 21), set when any oriented pole has in- or
+        IS_BRANCH: 1-bit repeat/branch flag (bit 1), set when any oriented pole has in- or
             out-degree greater than 1.
-        IS_CYCLE: 1-bit circular replicon flag (bit 22), set when the contig carries a
+        IS_CYCLE: 1-bit circular replicon flag (bit 2), set when the contig carries a
             same-orientation self-loop.
-        IS_PLACEHOLDER: 1-bit unsequenced gap/placeholder flag (bit 23), set when a contig
+        IS_PLACEHOLDER: 1-bit unsequenced gap/placeholder flag (bit 3), set when a contig
             has declared length $> 0$ but zero stored sequence bytes.
     """
 
     __slots__ = ()
-    COVERAGE = BitField(shift=0, width=20)
-    IS_TIP = BitField(shift=20, width=1)
-    IS_BRANCH = BitField(shift=21, width=1)
-    IS_CYCLE = BitField(shift=22, width=1)
-    IS_PLACEHOLDER = BitField(shift=23, width=1)
+    IS_TIP = BitField(shift=0, width=1)
+    IS_BRANCH = BitField(shift=1, width=1)
+    IS_CYCLE = BitField(shift=2, width=1)
+    IS_PLACEHOLDER = BitField(shift=3, width=1)
 
     def __new__(
         cls,
-        coverage: int | None = None,
+        val: int | np.integer[Any] | None = None,
         *,
         is_tip: bool = False,
         is_branch: bool = False,
         is_cycle: bool = False,
         is_placeholder: bool = False,
     ) -> Self:
-        r"""Pack contig coverage and topology flags (or wrap a raw 32-bit word) into a `ContigNode`.
-
-        Args:
-            coverage: Rounded integer coverage depth (clamped to `COVERAGE.max_val`), or a
-                raw packed 32-bit word when greater than `COVERAGE.max_val` and all flags are
-                `False` (`None` sets coverage to 1).
-            is_tip: Mark contig as a dead-end tip.
-            is_branch: Mark contig as a branching repeat vertex.
-            is_cycle: Mark contig as a circular replicon.
-            is_placeholder: Mark contig as an unsequenced placeholder.
-
-        Returns:
-            A 32-bit bit-packed [`ContigNode`][baclib.seq.assembly.ContigNode] integer.
-        """
-        if (
-            coverage is not None
-            and not (is_tip or is_branch or is_cycle or is_placeholder)
-            and int(coverage) > cls.COVERAGE.max_val
-        ):
-            return super().__new__(cls, int(coverage) & 0xFFFFFFFF)
-        cov = min(max(1 if coverage is None else int(coverage), 0), cls.COVERAGE.max_val)
+        r"""Pack contig topology flags (or wrap a raw 32-bit word) into a `ContigNode`."""
+        if val is not None and not (is_tip or is_branch or is_cycle or is_placeholder):
+            return super().__new__(cls, int(val) & 0xFFFFFFFF)
         word = (
-            cls.COVERAGE.encode(cov)
-            | cls.IS_TIP.encode(int(bool(is_tip)))
+            cls.IS_TIP.encode(int(bool(is_tip)))
             | cls.IS_BRANCH.encode(int(bool(is_branch)))
             | cls.IS_CYCLE.encode(int(bool(is_cycle)))
             | cls.IS_PLACEHOLDER.encode(int(bool(is_placeholder)))
@@ -310,7 +289,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
     paths, optional per-assembly `names` (supporting $O(1)$ [`KeyedBase`][baclib.hashing.KeyedBase]
     lookup), and optional deduplicated color sets.
 
-    Contig topology flags (`COVERAGE`, `IS_TIP`, `IS_BRANCH`, `IS_CYCLE`, `IS_PLACEHOLDER`)
+    Contig topology flags (`IS_TIP`, `IS_BRANCH`, `IS_CYCLE`, `IS_PLACEHOLDER`)
     are bit-packed into `node_types` via [`ContigNode`][baclib.seq.assembly.ContigNode], while
     oriented overlap links (`SRC_REV`, `TGT_REV`, `WEIGHT`) are packed into `edge_types` via
     [`ContigEdge`][baclib.seq.assembly.ContigEdge]. Calling
@@ -415,7 +394,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
     @property
     def is_circular_nodes(self) -> Types.BoolArray:
         r"""Boolean mask indicating which active contig vertices carry a circular self-loop (`ContigNode.IS_CYCLE`)."""
-        return ContigNode.IS_CYCLE.extract_array(self.active_node_types) != np.uint32(0)
+        return ContigNode.IS_CYCLE.extract_bool(self.active_node_types)
 
     @staticmethod
     def _coerce_names(
@@ -454,9 +433,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         if n_v == 0:
             return Types.EMPTY_U32
         seq_lens = self.contigs.lengths[kept_global] if len(self.contigs) > 0 else np.zeros(n_v, dtype=np.int32)
-        return self._encode_node_types(
-            n_v, ip, tg, et, self.depths[kept_global], seq_lens, self.contig_lengths[kept_global]
-        )
+        return self._encode_node_types(n_v, ip, tg, et, seq_lens, self.contig_lengths[kept_global])
 
     @staticmethod
     def _encode_node_types(
@@ -464,13 +441,11 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         ip: Types.UInt32Array,
         tg: Types.UInt32Array,
         et: Types.UInt32Array,
-        depths: Types.Float32Array,
         seq_lengths: Types.Int32Array,
         ctg_lengths: Types.Int32Array,
     ) -> Types.UInt32Array:
         if n_v == 0:
             return Types.EMPTY_U32
-        cov = np.clip(np.rint(depths), 0.0, float(ContigNode.COVERAGE.max_val)).astype(np.uint32)
         is_ph = ((seq_lengths == 0) & (ctg_lengths > 0)).astype(np.uint32)
         out_deg = np.zeros(2 * n_v, dtype=np.uint32)
         in_deg = np.zeros(2 * n_v, dtype=np.uint32)
@@ -491,8 +466,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
         is_tip = ((deg_3p ^ deg_5p) & (is_cyc == 0)).astype(np.uint32)
         is_br = ((d_f_out > 1) | (d_f_in > 1) | (d_r_out > 1) | (d_r_in > 1)).astype(np.uint32)
         return (
-            ContigNode.COVERAGE.pack_array(cov)
-            | ContigNode.IS_TIP.pack_array(is_tip)
+            ContigNode.IS_TIP.pack_array(is_tip)
             | ContigNode.IS_BRANCH.pack_array(is_br)
             | ContigNode.IS_CYCLE.pack_array(is_cyc)
             | ContigNode.IS_PLACEHOLDER.pack_array(is_ph)
@@ -698,7 +672,7 @@ class Assemblies(Graphs[Assembly], ColoredBase, KeyedBase):
             )
             out_cig = in_cig[kept]
 
-        nt = cls._encode_node_types(n_v, ip, tg, et, dp, contigs.lengths, ctg_lens)
+        nt = cls._encode_node_types(n_v, ip, tg, et, contigs.lengths, ctg_lens)
         return cls(
             node_types=nt,
             node_offsets=eff_no,
@@ -1147,8 +1121,8 @@ class AssemblerBase(Tool[Seqs[Any], Assemblies], ABC):
     r"""Abstract base class for compacted (and optionally colored) bidirected assembly graph builders.
 
     Shares filtering thresholds (`min_count`, `min_base_qual`, `max_tip_len`, `max_bubble_len`,
-    `min_depth`), canonicality/coloring configuration (`canonical`, `color_by`), color preparation,
-    empty-input handling, and result assembly construction across
+    `max_bubble_depth_ratio`, `min_depth`), canonicality/coloring configuration (`canonical`,
+    `color_by`), color preparation, empty-input handling, and result assembly construction across
     [`Assembler`][baclib.seq.assembly.Assembler] and
     [`SeederAssembler`][baclib.seq.assembly.SeederAssembler].
     """
@@ -1161,6 +1135,7 @@ class AssemblerBase(Tool[Seqs[Any], Assemblies], ABC):
     min_base_qual: int = 0
     max_tip_len: int = 0
     max_bubble_len: int = 0
+    max_bubble_depth_ratio: float = 0.5
     min_depth: float = 0.0
     canonical: bool = True
     color_by: AssemblerBase.ColorBy = "none"
@@ -1175,6 +1150,11 @@ class AssemblerBase(Tool[Seqs[Any], Assemblies], ABC):
             raise ValueError(f"{owner} max_tip_len must be >= 0, got {self.max_tip_len}.")
         if int(self.max_bubble_len) < 0:
             raise ValueError(f"{owner} max_bubble_len must be >= 0, got {self.max_bubble_len}.")
+        ratio = float(self.max_bubble_depth_ratio)
+        if not (bool(np.isfinite(ratio)) and 0.0 < ratio <= 1.0):
+            raise ValueError(
+                f"{owner} max_bubble_depth_ratio must be in (0.0, 1.0], got {self.max_bubble_depth_ratio}."
+            )
         if float(self.min_depth) < 0.0:
             raise ValueError(f"{owner} min_depth must be >= 0.0, got {self.min_depth}.")
         if self.color_by not in self._COLOR_BY_MODES:
@@ -1330,6 +1310,8 @@ class Assembler(AssemblerBase):
             and re-compaction (0 disables tip clipping; typical read-assembly value is $2k$).
         max_bubble_len: Maximum arm length in base pairs eligible for minor-depth 2-path bubble
             popping (0 disables bubble popping; never collapses differently colored alleles).
+        max_bubble_depth_ratio: Maximum minor-to-major arm coverage ratio in `(0.0, 1.0]`
+            eligible for 2-path bubble popping when `max_bubble_len > 0`.
         min_depth: Minimum mean unitig $k$-mer coverage depth retained before re-compaction
             (0.0 disables depth pruning).
         canonical: If `True`, merge reverse-complement $k$-mers into a bidirected DNA graph; if
@@ -1385,6 +1367,7 @@ class Assembler(AssemblerBase):
             canonical=bool(self.canonical),
             max_tip_len=int(self.max_tip_len),
             max_bubble_len=int(self.max_bubble_len),
+            max_bubble_depth_ratio=float(self.max_bubble_depth_ratio),
             min_depth=float(self.min_depth),
             quals=quals,
             seq_colors=seq_colors,
@@ -1424,6 +1407,8 @@ class SeederAssembler(AssemblerBase):
         max_bubble_len: Maximum uncompressed arm length in base pairs eligible for minor-depth
             2-path bubble popping (0 disables bubble popping; never collapses differently colored
             alleles).
+        max_bubble_depth_ratio: Maximum minor-to-major arm coverage ratio in `(0.0, 1.0]`
+            eligible for 2-path bubble popping when `max_bubble_len > 0`.
         min_depth: Minimum mean unitig tuple coverage depth retained before re-compaction.
         canonical: If `True`, merge reverse-complement tuples into a bidirected DNA graph.
         color_by: Coloring strategy populating `Assemblies.color_sets` (`"none"`, `"record"`, or
@@ -1504,6 +1489,7 @@ class SeederAssembler(AssemblerBase):
             canonical=bool(self.canonical),
             max_tip_len=int(self.max_tip_len),
             max_bubble_len=int(self.max_bubble_len),
+            max_bubble_depth_ratio=float(self.max_bubble_depth_ratio),
             min_depth=float(self.min_depth),
             quals=quals,
             seq_colors=seq_colors,

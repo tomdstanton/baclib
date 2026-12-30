@@ -74,7 +74,7 @@ class Edge(BitPacked, total_bits=64):
     the high 32 bits as local 16-bit endpoint indices (`SOURCE` at bits 32 to 47,
     `TARGET` at bits 48 to 63). Domain subclasses such as
     [`ReactionEdge`][baclib.graph.pathway.ReactionEdge] and
-    [`PhyloEdge`][baclib.phylo.models.PhyloEdge] subdivide the low 32-bit payload while
+    [`ContigEdge`][baclib.seq.assembly.ContigEdge] subdivide the low 32-bit payload while
     preserving `DIRECTED`, `SOURCE`, and `TARGET`.
 
     Attributes:
@@ -461,7 +461,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         *,
         expand_undirected: bool,
     ) -> tuple[Types.UInt32Array, Types.UInt32Array, Types.UInt32Array]:
-        if expand_undirected and np.any(rev := (u != v) & (Edge.DIRECTED.extract_array(et) == 0)):
+        if expand_undirected and np.any(rev := (u != v) & ~Edge.DIRECTED.extract_bool(et)):
             u, v, et = np.concatenate((u, v[rev])), np.concatenate((v, u[rev])), np.concatenate((et, et[rev]))
         order = np.argsort(u, kind="stable")
         ip = np.cumulative_sum(np.bincount(u, minlength=n), dtype=np.uint32, include_initial=True)
@@ -1396,7 +1396,7 @@ class Graphs[T: Graph = Graph](Batch[T]):
         if e_e > e_s:
             u_loc = np.repeat(np.arange(total_v, dtype=np.int32), np.diff(self.edge_indptr[n_s : n_e + 1]))
             v_loc, et = self.edge_targets[e_s:e_e].astype(np.int32) - n_s, self.edge_types[e_s:e_e]
-            keep = (v_loc >= 0) & (v_loc < total_v) & ((Edge.DIRECTED.extract_array(et) != 0) | (u_loc <= v_loc))
+            keep = (v_loc >= 0) & (v_loc < total_v) & (Edge.DIRECTED.extract_bool(et) | (u_loc <= v_loc))
             if np.any(keep):
                 et_k = et[keep]
                 vals = (

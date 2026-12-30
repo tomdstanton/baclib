@@ -21,6 +21,7 @@ class BlAssembleCfg(ctypes.Structure):
         ("num_colors", ctypes.c_int32),
         ("max_tip_len", ctypes.c_size_t),
         ("max_bubble_len", ctypes.c_size_t),
+        ("max_bubble_depth_ratio", ctypes.c_float),
         ("min_depth", ctypes.c_float),
     )
 
@@ -42,6 +43,7 @@ class BlMdbgCfg(ctypes.Structure):
         ("num_colors", ctypes.c_int32),
         ("max_tip_len", ctypes.c_size_t),
         ("max_bubble_len", ctypes.c_size_t),
+        ("max_bubble_depth_ratio", ctypes.c_float),
         ("min_depth", ctypes.c_float),
     )
 
@@ -174,6 +176,7 @@ class NativeAssembly(_NativeNamespace):
         canonical: bool,
         max_tip_len: int,
         max_bubble_len: int = 0,
+        max_bubble_depth_ratio: float = 0.5,
         min_depth: float = 0.0,
         quals: Types.UInt8Array | None = None,
         seq_colors: Types.Int32Array | None = None,
@@ -208,6 +211,7 @@ class NativeAssembly(_NativeNamespace):
             num_colors=int(num_colors),
             max_tip_len=max(0, int(max_tip_len)),
             max_bubble_len=max(0, int(max_bubble_len)),
+            max_bubble_depth_ratio=float(max_bubble_depth_ratio),
             min_depth=float(min_depth),
         )
         res = BlAssembleResult()
@@ -241,6 +245,7 @@ class NativeAssembly(_NativeNamespace):
         canonical: bool,
         max_tip_len: int,
         max_bubble_len: int = 0,
+        max_bubble_depth_ratio: float = 0.5,
         min_depth: float = 0.0,
         quals: Types.UInt8Array | None = None,
         seq_colors: Types.Int32Array | None = None,
@@ -280,6 +285,7 @@ class NativeAssembly(_NativeNamespace):
             num_colors=int(num_colors),
             max_tip_len=max(0, int(max_tip_len)),
             max_bubble_len=max(0, int(max_bubble_len)),
+            max_bubble_depth_ratio=float(max_bubble_depth_ratio),
             min_depth=float(min_depth),
         )
         res = BlAssembleResult()

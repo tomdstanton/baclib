@@ -103,6 +103,7 @@ class TestBitPackedAndHashing:
 
         arr = np.array([w, PackedWord.KIND.pack(7) | PackedWord.PAYLOAD.pack(99)], dtype=np.uint32)
         np.testing.assert_array_equal(PackedWord.FLAG.extract_array(arr), np.array([1, 0], dtype=np.uint32))
+        assert PackedWord.FLAG.extract_bool(arr).tolist() == [True, False]
         np.testing.assert_array_equal(PackedWord.KIND.extract_array(arr), np.array([42, 7], dtype=np.uint32))
         np.testing.assert_array_equal(PackedWord.PAYLOAD.extract_array(arr), np.array([123456, 99], dtype=np.uint32))
 
