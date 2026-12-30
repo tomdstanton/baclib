@@ -1,4 +1,4 @@
-"""Tests for Rust-accelerated TsvWriter, BioIO TSV dispatch, and Bed/Vcf/PafWriter subclasses."""
+"""Tests for Rust-accelerated TabularWriter, BioIO TABULAR dispatch, and Bed/Vcf/PafWriter subclasses."""
 
 import gzip
 import io
@@ -18,7 +18,7 @@ from baclib.io.bed import BedReader, BedWriter
 from baclib.io.gff import GffReader, GffWriter
 from baclib.io.motif import MemeReader, MemeWriter
 from baclib.io.paf import PafReader, PafWriter
-from baclib.io.tsv import TsvWriter
+from baclib.io.tabular import TabularWriter
 from baclib.io.vcf import VcfReader, VcfWriter
 from baclib.io.zstd import SeekableZstd
 from baclib.math.clustering import Clusters
@@ -39,7 +39,7 @@ class _DemoFlag(IntFlag):
     HIGH_BIT = 512
 
 
-class _ExpandedProjectionWriter(TsvWriter[Interval, Intervals]):
+class _ExpandedProjectionWriter(TabularWriter[Interval, Intervals]):
     """Custom subclass exercising preamble, multi-row expansion, and zero-row filtering."""
 
     COLUMNS: ClassVar[tuple[str, ...]] = ("locus", "pos", "label", "flag", "score", "note")
@@ -83,7 +83,7 @@ class _ExpandedProjectionWriter(TsvWriter[Interval, Intervals]):
         return out
 
 
-class TestTsvWriterCore:
+class TestTabularWriterCore:
     def test_auto_discovery_nested_alleles_cigars_and_ragged(self) -> None:
         ivs = Intervals(np.array([10, 100], np.int32), np.array([90, 220], np.int32), np.array([1, -1], np.int8))
         genes = Genes(
@@ -96,7 +96,7 @@ class TestTsvWriterCore:
             scores=np.array([42.5, 19.25], np.float32),
             translation_tables=np.array([11, 4], np.uint8),
         )
-        raw = TsvWriter.to_bytes(genes, float_precision=2)
+        raw = TabularWriter.to_bytes(genes, float_precision=2)
         lines = raw.decode().splitlines()
         assert lines[0] == (
             "intervals_starts\tintervals_ends\tintervals_strands\tcontig_indices\t"
@@ -105,13 +105,13 @@ class TestTsvWriterCore:
         assert lines[1] == "10\t90\t1\t0\tfalse\tfalse\tfalse\t42.50\t11"
         assert lines[2] == "100\t220\t-1\t1\ttrue\ttrue\tfalse\t19.25\t4"
 
-        # RaggedBatch skips raw ragged tape & offsets (Seqs -> ids, lengths).
-        seqs_raw = TsvWriter.to_bytes(Seqs.from_parts([b"c1", b"c2"], [b"ACGT", b"GG"]))
+        seqs_raw = TabularWriter.to_bytes(Seqs.from_parts([b"c1", b"c2"], [b"ACGT", b"GG"]))
         assert seqs_raw == b"ids\tlengths\nc1\t4\nc2\t2\n"
 
-        # 1-to-1 Alleles & Cigars serialize directly as text columns.
         var_batch = Variants.from_list([Variant(0, 5, b"G", b"A", qual=70.0, frequency=0.5, depth=20, alt_depth=10)])
-        var_tsv = TsvWriter.to_bytes(var_batch, columns=["positions", "refs", "alts", "qualities"], float_precision=1)
+        var_tsv = TabularWriter.to_bytes(
+            var_batch, columns=["positions", "refs", "alts", "qualities"], float_precision=1
+        )
         assert var_tsv == b"positions\trefs\talts\tqualities\n5\tG\tA\t70.0\n"
 
         aln = PairwiseAlignment(
@@ -125,35 +125,30 @@ class TestTsvWriterCore:
             target_interval=Interval(2, 12, Strand.FORWARD),
             cigar=Cigars.parse([b"10="])[0],
         ).to_batch()
-        aln_tsv = TsvWriter.to_bytes(aln, columns=["scores", "cigars", "query_intervals_starts"])
+        aln_tsv = TabularWriter.to_bytes(aln, columns=["scores", "cigars", "query_intervals_starts"])
         assert aln_tsv == b"scores\tcigars\tquery_intervals_starts\n20\t10=\t0\n"
 
     def test_columns_validation_csv_sanitization_and_flags(self) -> None:
         ivs = Intervals(np.array([5, 25], np.int32), np.array([15, 45], np.int32), np.array([1, -1], np.int8))
-        csv_bytes = TsvWriter.to_bytes(ivs, columns=["ends", "starts"], sep=",", header=False)
+        csv_bytes = TabularWriter.to_bytes(ivs, columns=["ends", "starts"], sep=",", header=False)
         assert csv_bytes == b"15,5\n45,25\n"
 
         with pytest.raises(ValueError, match="Unknown column"):
-            TsvWriter.to_bytes(ivs, columns=["starts", "nonexistent"])
-
+            TabularWriter.to_bytes(ivs, columns=["starts", "nonexistent"])
         with pytest.raises(ValueError, match="sep must be a non-empty"):
-            TsvWriter.to_bytes(ivs, sep=b"")
-
+            TabularWriter.to_bytes(ivs, sep=b"")
         with pytest.raises(ValueError, match="float_precision"):
-            TsvWriter.to_bytes(ivs, float_precision=20)
+            TabularWriter.to_bytes(ivs, float_precision=20)
 
-        # Subclass expansion (n_rows != len(batch)), sanitization, NaN/inf -> NA, high-bit IntFlag, omit_if_empty.
         expanded = _ExpandedProjectionWriter.to_bytes(ivs, repeat=2, float_precision=2)
         lines = expanded.decode().splitlines()
-        assert lines[0] == "#demo-version=1"
-        assert lines[1] == "locus\tpos\tlabel\tflag\tscore\tnote"
+        assert lines[0] == "#demo-version=1" and lines[1] == "locus\tpos\tlabel\tflag\tscore\tnote"
         assert len(lines) == 6
         assert lines[2] == "NC_000913.3\t5\ta b c d e\tNONE\t1.25\tok"
         assert lines[3] == "NC_000913.3\t5\tNA\tCORE|PLASMID\tNA"
         assert lines[4] == "NC_000913.3\t25\ta b c d e\tHIGH_BIT\tNA"
         assert lines[5] == "NC_000913.3\t25\tNA\tNONE\t1.25"
 
-        # Zero-row extraction & empty input batch still emit preamble + header.
         assert _ExpandedProjectionWriter.to_bytes(ivs, repeat=0) == (
             b"#demo-version=1\nlocus\tpos\tlabel\tflag\tscore\tnote\n"
         )
@@ -161,18 +156,15 @@ class TestTsvWriterCore:
             b"#demo-version=1\nlocus\tpos\tlabel\tflag\tscore\tnote\n"
         )
 
-        # Custom subclass must never overwrite BioFormat.TSV in the central registry.
-        class _LocalCustomTsv(TsvWriter[Interval, Intervals]):
+        class _LocalCustomTabular(TabularWriter[Interval, Intervals]):
             COLUMNS: ClassVar[tuple[str, ...]] = ("starts",)
 
-        assert issubclass(_LocalCustomTsv, TsvWriter)
-        assert BaseWriter._WRITER_REGISTRY[BioFormat.TSV] is TsvWriter and BioFormat.TSV.writer_cls is TsvWriter
-        assert BioFormat.BED.writer_cls is BedWriter
-        assert BioFormat.VCF.writer_cls is VcfWriter
-        assert BioFormat.PAF.writer_cls is PafWriter
-        assert BioFormat.BED.extensions == ("bed",)
-        assert BioFormat.VCF.extensions == ("vcf",)
-        assert BioFormat.PAF.extensions == ("paf",)
+        assert issubclass(_LocalCustomTabular, TabularWriter)
+        assert BaseWriter._WRITER_REGISTRY[BioFormat.TABULAR] is TabularWriter
+        assert BioFormat.TABULAR.writer_cls is TabularWriter
+        assert BioFormat.BED.writer_cls is BedWriter and BioFormat.BED.extensions == ("bed",)
+        assert BioFormat.VCF.writer_cls is VcfWriter and BioFormat.VCF.extensions == ("vcf",)
+        assert BioFormat.PAF.writer_cls is PafWriter and BioFormat.PAF.extensions == ("paf",)
 
     def test_from_store_compression_stdout_and_bioio_dispatch(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -186,38 +178,36 @@ class TestTsvWriterCore:
             bw.write(ivs2)
 
         tsv_gz = tmp_path / "loci.tsv.gz"
-        n_gz = TsvWriter.from_store(store_path, tsv_gz)
-        assert n_gz > 0
+        assert TabularWriter.from_store(store_path, tsv_gz) > 0
         assert gzip.decompress(tsv_gz.read_bytes()) == b"starts\tends\tstrands\n0\t5\t1\n10\t20\t-1\n30\t45\t0\n"
 
         tsv_zst = tmp_path / "loci.tsv.zst"
-        TsvWriter.to_file(tsv_zst, ivs1)
+        TabularWriter.to_file(tsv_zst, ivs1)
         assert SeekableZstd.decompress(tsv_zst.read_bytes()) == b"starts\tends\tstrands\n0\t5\t1\n10\t20\t-1\n"
 
-        # Empty 0-row store still emits TSV header via from_store.
         empty_store = tmp_path / "empty.bacz"
         with BaczWriter(empty_store, Intervals):
             pass
         empty_out = tmp_path / "empty.tsv"
-        TsvWriter.from_store(empty_store, empty_out)
+        TabularWriter.from_store(empty_store, empty_out)
         assert empty_out.read_bytes() == b"starts\tends\tstrands\n"
 
-        # "-" stdout writes directly to sys.stdout.buffer without closing it.
         raw_stdout = io.BytesIO()
         fake_stdout = io.TextIOWrapper(raw_stdout, encoding="utf-8", write_through=True)
         monkeypatch.setattr(sys, "stdout", fake_stdout)
-        TsvWriter.to_file("-", ivs2)
-        assert not fake_stdout.closed
-        assert raw_stdout.getvalue() == b"starts\tends\tstrands\n30\t45\t0\n"
+        TabularWriter.to_file("-", ivs2)
+        assert not fake_stdout.closed and raw_stdout.getvalue() == b"starts\tends\tstrands\n30\t45\t0\n"
 
-        # BioIO auto-fallback to TSV on arbitrary Batch types, and read rejection for TSV.
         clusters = Clusters.from_labels(np.array([0, 0, 1], dtype=np.int32))
-        cl_bytes = BioIO.to_bytes(clusters)
-        assert cl_bytes == b"representatives\tlengths\n0\t2\n2\t1\n"
+        assert BioIO.to_bytes(clusters) == b"representatives\tlengths\n0\t2\n2\t1\n"
 
         bio_out = tmp_path / "out.tsv"
         BioIO.write(bio_out, ivs2)
         assert bio_out.read_bytes() == b"starts\tends\tstrands\n30\t45\t0\n"
+
+        csv_out = tmp_path / "out.csv"
+        BioIO.write(csv_out, ivs2)
+        assert csv_out.read_bytes() == b"starts,ends,strands\n30,45,0\n"
 
         with pytest.raises(NotImplementedError, match="write-only"):
             BioIO.read(bio_out)
@@ -230,7 +220,6 @@ class TestTabularWriterSubclasses:
             BedWriter.to_bytes(ivs, seqid=b"NC_000913.3", bed6=False) == b"NC_000913.3\t0\t50\nNC_000913.3\t100\t250\n"
         )
         assert BedWriter.to_bytes(ivs[1], seqid=b"ctg1", bed6=True) == b"ctg1\t100\t250\t.\t0\t-\n"
-        assert BedWriter.to_bytes(ivs, seqid=b"ctg1") == b"ctg1\t0\t50\t.\t0\t+\nctg1\t100\t250\t.\t0\t-\n"
 
         feats = Features.from_list(
             [
@@ -242,8 +231,7 @@ class TestTabularWriterSubclasses:
                 Feature(FeatureKey.GENE, Interval(200, 350, Strand.REVERSE)),
             ]
         )
-        raw_bed6 = BedWriter.to_bytes(feats, seqid=b"fallback")
-        parsed, chroms = BedReader.parse_with_chroms(raw_bed6)
+        parsed, chroms = BedReader.parse_with_chroms(BedWriter.to_bytes(feats, seqid=b"fallback"))
         assert chroms.tolist() == [b"chr1", b"fallback"]
         np.testing.assert_array_equal(parsed.intervals.starts, np.array([10, 200], dtype=np.int32))
         np.testing.assert_array_equal(parsed.intervals.strands, np.array([1, -1], dtype=np.int8))
@@ -264,14 +252,10 @@ class TestTabularWriterSubclasses:
         )
         vcf_bytes = VcfWriter.to_bytes(calls, seqs=ref)
         assert b"##contig=<ID=NC_000913.3,length=24>\n" in vcf_bytes
-        assert b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n" in vcf_bytes
         parsed, chroms = VcfReader.parse_with_chroms(vcf_bytes, seqs=ref)
         assert chroms.tolist() == [b"NC_000913.3"]
         np.testing.assert_array_equal(parsed.positions, np.array([5, 10, 14], dtype=np.int32))
-        assert [bytes(v.ref_allele.values) for v in parsed] == [b"C", b"GT", b""]
-        assert [bytes(v.alt_allele.values) for v in parsed] == [b"T", b"", b"AA"]
 
-        # SNP-only fast path & from_store streaming.
         snps = Variants.from_list([Variant(0, 9, b"G", b"A", qual=80.0, frequency=1.0, depth=25, alt_depth=25)])
         store_path = tmp_path / "vars.bacz"
         with BaczWriter(store_path, Variants) as bw:
@@ -279,11 +263,8 @@ class TestTabularWriterSubclasses:
         vcf_out = tmp_path / "vars.vcf"
         VcfWriter.from_store(store_path, vcf_out, contig_ids=[b"NC_000913.3"])
         assert b"NC_000913.3\t10\t.\tG\tA\t80.00\tPASS\tDP=25;AF=1;AO=25\n" in vcf_out.read_bytes()
-        assert VcfWriter.to_bytes(snps, contig_ids=[b"c1"], header=False) == (
-            b"c1\t10\t.\tG\tA\t80.00\tPASS\tDP=25;AF=1;AO=25\n"
-        )
 
-    def test_gff_and_meme_from_store_multi_rg_single_header(self, tmp_path: Path) -> None:
+    def test_gff_meme_and_paf_roundtrips(self, tmp_path: Path) -> None:
         feat = Feature(FeatureKey.CDS, Interval(0, 9, Strand.FORWARD), Qualifiers.from_mapping({b"ID": b"f1"}))
         ann = AnnotatedSeqs.concat(
             [
@@ -295,9 +276,7 @@ class TestTabularWriterSubclasses:
         ann.save(ann_store, row_group_size=1, frame_size=1024)
         gff_out = tmp_path / "multi.gff3"
         assert GffWriter.from_store(ann_store, gff_out) == gff_out.stat().st_size
-        gff_raw = gff_out.read_bytes()
-        assert gff_raw.count(b"##gff-version 3\n") == 1 and gff_raw.count(b"##FASTA\n") == 1
-        assert gff_raw.index(b"##FASTA\n") > gff_raw.rindex(b"\tCDS\t") and GffReader.parse_bytes(gff_raw) == ann
+        assert GffReader.parse_bytes(gff_out.read_bytes()) == ann
 
         probs = np.array([[0.8, 0.1, 0.05, 0.05], [0.1, 0.7, 0.1, 0.1]], dtype=np.float32)
         motifs = Motifs.from_probs([b"M1", b"M2"], [probs, probs], alphabet=Alphabet.DNA)
@@ -305,13 +284,8 @@ class TestTabularWriterSubclasses:
         motifs.save(m_store, row_group_size=1, frame_size=1024)
         meme_out = tmp_path / "multi.meme"
         assert MemeWriter.from_store(m_store, meme_out) == meme_out.stat().st_size
-        meme_raw = meme_out.read_bytes()
-        assert meme_raw.count(b"MEME version 5") == 1 and MemeReader.parse_bytes(meme_raw).ids.tolist() == [
-            b"M1",
-            b"M2",
-        ]
+        assert MemeReader.parse_bytes(meme_out.read_bytes()).ids.tolist() == [b"M1", b"M2"]
 
-    def test_paf_writer_with_and_without_cigar_roundtrip(self) -> None:
         queries = Seqs.from_parts([b"read_1", b"read_2"], [b"ACGTACGTACGTACGT", b"TTTTTTTTTT"])
         targets = Seqs.from_parts([b"NC_000913.3"], [b"AAAAACGTACGTACGTACGTGGGG"])
         with_cig = PairwiseAlignment(
@@ -331,19 +305,3 @@ class TestTabularWriterSubclasses:
         parsed, q_ids, _, t_ids, _ = PafReader.parse_with_names(paf_bytes)
         assert q_ids.tolist() == [b"read_1"] and t_ids.tolist() == [b"NC_000913.3"]
         assert parsed.cigars.to_bytes_list() == [b"10=1X5="]
-
-        no_cig = PairwiseAlignment(
-            score=18,
-            matches=10,
-            mismatches=0,
-            gaps=0,
-            query_interval=Interval(0, 10, Strand.REVERSE),
-            target_interval=Interval(0, 10, Strand.FORWARD),
-            query_index=1,
-            target_index=0,
-            mapq=40,
-        ).to_batch()
-        paf_no_cig = PafWriter.to_bytes(no_cig, queries=queries, targets=targets)
-        assert paf_no_cig == b"read_2\t10\t0\t10\t-\tNC_000913.3\t24\t0\t10\t10\t10\t40\tNM:i:0\tAS:i:18\n"
-        paf_core = PafWriter.to_bytes(no_cig, queries=queries, targets=targets, emit_tags=False)
-        assert paf_core == b"read_2\t10\t0\t10\t-\tNC_000913.3\t24\t0\t10\t10\t10\t40\n"

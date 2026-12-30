@@ -262,8 +262,8 @@ class BenchmarkSuite:
         ),
         BenchmarkCase(
             case_id="tsv_bed_writer",
-            name="BedWriter (Rayon TsvWriter)",
-            short_name="BedWriter (Rayon TsvWriter)",
+            name="BedWriter (Rayon TabularWriter)",
+            short_name="BedWriter (Rayon TabularWriter)",
             category="Columnar & Bio I/O",
             description="Rayon-parallel `BedWriter.to_bytes` formatting 25,000 genomic intervals to BED3.",
             work_units=25_000.0,

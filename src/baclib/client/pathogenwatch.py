@@ -1,10 +1,10 @@
 """[Pathogenwatch](https://pathogen.watch/) REST API client and collection metadata models.
 
-Provides [`PathogenwatchClient`][baclib.client.pathogenwatch.PathogenwatchClient],
-[`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections], and
-[`PathogenwatchCollectionBundle`][baclib.client.pathogenwatch.PathogenwatchCollectionBundle]
-for retrieving genome collections, paginated assembly record lists, typing analysis CSV exports,
-isolate metadata tables, pairwise genomic distance matrices, and Newick trees.
+Provides [`PathogenwatchClient`][baclib.client.pathogenwatch.PathogenwatchClient] and
+[`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections] for listing
+genome collections and retrieving pairwise genomic distance matrices
+([`DistanceMatrices`][baclib.phylo.models.DistanceMatrices]) and phylogenetic trees
+([`PhyloTrees`][baclib.phylo.models.PhyloTrees]).
 
 Authentication requires a non-empty `api_key` (or `PW_API_KEY` / `PATHOGENWATCH_API_KEY`
 environment variable), sent via the `X-API-Key` HTTP header.
@@ -13,7 +13,7 @@ Examples:
     Pack collection JSON records offline into `PathogenwatchCollections`:
 
     ```python
-    from baclib.client.pathogenwatch import PathogenwatchCollectionBundle, PathogenwatchCollections
+    from baclib.client.pathogenwatch import PathogenwatchCollections
 
     cols = PathogenwatchCollections.from_dicts(
         [
@@ -32,12 +32,9 @@ Examples:
     assert cols[0].uuid == b"col-001"
     assert cols[0].size == 42
     assert cols[0].showcase is True
-
-    bundle = PathogenwatchCollectionBundle(uuid=b"col-001", name=b"Reference cgMLST panel", collections=cols)
-    assert len(bundle.collections) == 1
     ```
 
-    List collections and download a full in-memory collection bundle over the network:
+    List collections and fetch distance matrices and trees as `Batch` containers over the network:
 
     <!-- live-network -->
     ```python
@@ -46,22 +43,24 @@ Examples:
     with PathogenwatchClient(api_key="YOUR_API_KEY") as client:
         collections = client.list_collections(limit=10)
         if len(collections) > 0:
-            bundle = client.fetch_collection_bundle(collections[0].uuid, with_distances=True)
-            assert bundle.uuid == collections[0].uuid
+            dms = client.fetch_distance_matrices(collections[:1])
+            trees = client.fetch_trees(collections[:1])
+            assert len(dms) == 1 and len(trees) == 1
     ```
 """
 
-import json
-import warnings
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import field
+import urllib.parse
+from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar, Self
 
 import numpy as np
 
 from baclib.client.base import Client
 from baclib.hashing import KeyedBase
-from baclib.struct import Batch, Column, Struct, View
+from baclib.io.newick import NewickReader
+from baclib.io.tabular import TabularReader
+from baclib.phylo.models import DistanceMatrices, PhyloNode, PhyloTrees
+from baclib.struct import Batch, Column, View
 from baclib.types import Types
 
 
@@ -264,38 +263,6 @@ class PathogenwatchCollections(Batch[PathogenwatchCollection], KeyedBase):
         )
 
 
-class PathogenwatchCollectionBundle(Struct):
-    """Immutable bundle of downloaded [Pathogenwatch](https://pathogen.watch/) collection exports.
-
-    Consolidates collection metadata, raw JSON payloads, typing analysis CSVs, isolate metadata
-    CSV, pairwise distance matrix CSV, and an optional fallback Newick tree into a single
-    [`Struct`][baclib.struct.Struct] suitable for caching or downstream parsing.
-
-    Attributes:
-        uuid: Collection UUID.
-        name: Resolved dataset display name.
-        collections: Single-row [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
-            summary for the downloaded collection.
-        details_json: Compact UTF-8 JSON bytes returned by the collection details endpoint.
-        records_json: Compact UTF-8 JSON bytes of the paginated genome records list.
-        analyses: `(analysis_name, csv_bytes)` pairs for requested typing exports.
-        metadata_csv: Raw CSV bytes downloaded from the metadata export endpoint, or `b""`.
-        matrix_csv: Raw CSV bytes downloaded from the distance matrix export endpoint, or `b""`.
-        fallback_newick: First tree's Newick string extracted from collection details when
-            present, or `b""`.
-    """
-
-    uuid: bytes
-    name: bytes
-    collections: PathogenwatchCollections = field(default_factory=PathogenwatchCollections.empty)
-    details_json: bytes = b"{}"
-    records_json: bytes = b"[]"
-    analyses: tuple[tuple[bytes, bytes], ...] = ()
-    metadata_csv: bytes = b""
-    matrix_csv: bytes = b""
-    fallback_newick: bytes = b""
-
-
 class PathogenwatchClient(Client):
     """Authenticated HTTP client for the [Pathogenwatch](https://pathogen.watch/) REST API.
 
@@ -325,27 +292,24 @@ class PathogenwatchClient(Client):
 
     def __init__(
         self,
-        api_key: str | bytes | None = None,
+        api_key: str | None = None,
         *,
-        base_url: str | bytes | None = None,
+        base_url: str | None = None,
         **kwargs: Any,
     ) -> None:
         clean_key = self._resolve_api_key(api_key)
         if not clean_key:
             raise ValueError("A non-empty Pathogenwatch API key is required (pass api_key or set PW_API_KEY).")
-        raw_base = self.DEFAULT_BASE_URL if base_url is None else self.to_str(base_url)
+        raw_base = self.DEFAULT_BASE_URL if base_url is None else base_url
         resolved_url = f"{raw_base.rstrip('/').removesuffix('/api')}/api"
         super().__init__(base_url=resolved_url, api_key=clean_key, **kwargs)
         self._organism_names: dict[int, bytes] | None = None
 
-    def _get_organism_names(self) -> dict[int, bytes]:
+    async def _aget_organism_names(self) -> dict[int, bytes]:
         if self._organism_names is not None:
             return self._organism_names
         mapping: dict[int, bytes] = {}
-        try:
-            res = self.get_json("organisms/supported")
-        except Exception:
-            return mapping
+        res = await self.aget_json("organisms/supported", allow_404=True)
         if isinstance(res, list):
             for item in res:
                 if not isinstance(item, Mapping):
@@ -354,13 +318,14 @@ class PathogenwatchClient(Client):
                 name_str = str(item.get("fullName") or item.get("name") or "").strip()
                 if oid_str.isdigit() and name_str:
                     mapping[int(oid_str)] = name_str.encode("utf-8")
-            self._organism_names = mapping
+        self._organism_names = mapping
         return mapping
 
     def list_collections(
         self,
-        owner: str | bytes | None = None,
-        organism_id: int | str | bytes | None = None,
+        *,
+        owner: str | None = None,
+        organism_id: int | None = None,
         binned: bool | None = False,
         limit: int | None = None,
     ) -> PathogenwatchCollections:
@@ -380,13 +345,8 @@ class PathogenwatchClient(Client):
             [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
             batch.
         """
-        owner_str = self.to_str(owner).strip() if owner is not None else None
-        if organism_id is None:
-            oid_str: str | None = None
-        elif isinstance(organism_id, int):
-            oid_str = str(organism_id)
-        else:
-            oid_str = self.to_str(organism_id).strip() or None
+        owner_str = owner.strip() if owner is not None else None
+        oid_str = str(int(organism_id)) if organism_id is not None else None
 
         list_params: dict[str, str] = {}
         if owner_str:
@@ -394,10 +354,12 @@ class PathogenwatchClient(Client):
         if oid_str:
             list_params["organismId"] = oid_str
         if limit is not None:
-            list_params["limit"] = str(limit)
+            list_params["limit"] = str(int(limit))
 
         binned_params = (
-            {"limit": str(limit)} if (binned is True and limit is not None and not owner_str and not oid_str) else None
+            {"limit": str(int(limit))}
+            if (binned is True and limit is not None and not owner_str and not oid_str)
+            else None
         )
 
         tasks: list[str] = []
@@ -408,14 +370,14 @@ class PathogenwatchClient(Client):
         if self._organism_names is None:
             tasks.append("organisms")
 
-        def _fetch_task(kind: str) -> tuple[str, Any]:
+        async def _fetch_task(kind: str) -> tuple[str, Any]:
             if kind == "list":
-                return kind, self.get_json("collections/list", params=list_params or None)
+                return kind, await self.aget_json("collections/list", params=list_params or None)
             if kind == "binned":
-                return kind, self.get_json("collections/binned", params=binned_params)
-            return kind, self._get_organism_names()
+                return kind, await self.aget_json("collections/binned", params=binned_params)
+            return kind, await self._aget_organism_names()
 
-        results = [_fetch_task(tasks[0])] if len(tasks) == 1 else self.map_concurrent(_fetch_task, tasks)
+        results = self.map_concurrent(_fetch_task, tasks)
         raw_items: list[dict[str, Any]] = []
         org_map: Mapping[int, bytes] | None = self._organism_names
         for kind, payload in results:
@@ -427,8 +389,8 @@ class PathogenwatchClient(Client):
         batch = PathogenwatchCollections.from_dicts(raw_items, organism_names=org_map)
         if binned is not False and len(batch) > 0:
             mask = np.ones(len(batch), dtype=np.bool_)
-            if oid_str and oid_str.isdigit():
-                mask &= batch.organism_ids == int(oid_str)
+            if organism_id is not None:
+                mask &= batch.organism_ids == int(organism_id)
             if owner_str:
                 allowed = [part.strip().encode("utf-8") for part in owner_str.split(",") if part.strip()]
                 if allowed:
@@ -439,350 +401,103 @@ class PathogenwatchClient(Client):
                 batch = batch[:limit]
         return batch
 
-    def get_collection(self, uuid: str | bytes) -> dict[str, Any]:
-        """Fetch full [Pathogenwatch](https://pathogen.watch/) collection metadata, download jobs, and tree records.
+    @classmethod
+    def _extract_uuids(
+        cls, collections: PathogenwatchCollections | Types.BytesArray
+    ) -> tuple[Types.BytesArray, Types.Int32Array]:
+        raw = collections.uuids if isinstance(collections, PathogenwatchCollections) else collections
+        return cls.unique_bytes(raw, label="Pathogenwatch collection UUID")
 
-        Args:
-            uuid: Target collection UUID.
-
-        Returns:
-            Parsed JSON dictionary from collection details, or `{}` if the payload is not a JSON
-            object.
-        """
-        res = self.get_json("collections/details", params={"uuid": self.to_str(uuid)})
-        return res if isinstance(res, dict) else {}
-
-    def get_collection_genomes(
+    def fetch_distance_matrices(
         self,
-        uuid: str | bytes,
-        share_id: str | bytes | None = None,
-        page: int = 1,
-        all_pages: bool = True,
-    ) -> list[dict[str, Any]]:
-        """Fetch paginated genome assembly and typing records for a [Pathogenwatch](https://pathogen.watch/) collection.
+        collections: PathogenwatchCollections | Types.BytesArray,
+        *,
+        matrix_type: str = "difference",
+    ) -> DistanceMatrices:
+        """Concurrently download pairwise genomic distance matrices into `DistanceMatrices`.
+
+        Deduplicates collection UUIDs, parses each CSV distance matrix in parallel via
+        [`TabularReader.parse_grid`][baclib.io.tabular.TabularReader.parse_grid], and scatters
+        matrices back 1-to-1 with `collections`.
 
         Args:
-            uuid: Target collection UUID.
-            share_id: Collection share token passed as `shareId`.
-            page: 1-based starting page index.
-            all_pages: If `True`, keep fetching pages while `hasMore` is truthy; otherwise fetch
-                only `page`.
-
-        Returns:
-            Raw JSON genome record dictionaries.
-        """
-        all_records: list[dict[str, Any]] = []
-        current_page = page
-        uuid_str = self.to_str(uuid)
-        share_str = self.to_str(share_id) if share_id is not None else None
-
-        while True:
-            params: dict[str, str] = {"uuid": uuid_str, "page": str(current_page)}
-            if share_str:
-                params["shareId"] = share_str
-
-            if not isinstance(res := self.get_json("collections/genomes", params=params), dict):
-                break
-
-            records = res.get("genomes") or res.get("genome") or []
-            all_records.extend(records)
-
-            if not all_pages or not res.get("hasMore") or not records:
-                break
-            current_page += 1
-
-        return all_records
-
-    def download_distance_matrix(
-        self,
-        uuid: str | bytes,
-        matrix_type: str | bytes = "difference",
-    ) -> bytes:
-        """Download the pairwise genomic distance matrix CSV for a [Pathogenwatch](https://pathogen.watch/) collection.
-
-        Args:
-            uuid: Target collection UUID.
+            collections: [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
+                batch or 1D `BytesArray` of collection UUIDs.
             matrix_type: Distance matrix variant slug (for example `"difference"` or `"cgmlst"`).
 
         Returns:
-            Raw CSV payload bytes.
-        """
-        m_type = self.to_str(matrix_type)
-        return self.get_bytes(f"downloads/matrix/{m_type}", params={"uuid": self.to_str(uuid)})
-
-    def download_analysis(
-        self,
-        uuid: str | bytes,
-        download_type: str | bytes,
-        job: str | bytes | None = None,
-        genome_ids: Sequence[str | bytes] | None = None,
-        prefix: str | bytes | None = None,
-    ) -> bytes:
-        """Download a typing analysis CSV export for a [Pathogenwatch](https://pathogen.watch/) collection.
-
-        Resolves the server-side `job` identifier automatically via
-        [`get_collection`][baclib.client.pathogenwatch.PathogenwatchClient.get_collection] when
-        `job` is `None`.
-
-        Args:
-            uuid: Target collection UUID.
-            download_type: Case-insensitive analysis export slug matched against the collection's
-                `downloads` list.
-            job: Explicit job identifier bypassing a collection details lookup.
-            genome_ids: Subset of genome IDs to export; uses all genomes in the collection when
-                `None`.
-            prefix: Export filename prefix forwarded as the `prefix` query parameter.
-
-        Returns:
-            Raw analysis CSV payload bytes.
+            [`DistanceMatrices`][baclib.phylo.models.DistanceMatrices] batch aligned 1-to-1 with
+            `collections`.
 
         Raises:
-            ValueError: If `download_type` is not listed in the collection's available downloads
-                or no genome IDs exist for the collection.
+            TypeError: If `collections` is neither `PathogenwatchCollections` nor a 1D `BytesArray`.
+            KeyError: If any collection lacks a valid distance matrix export.
         """
-        uuid_str = self.to_str(uuid)
-        dtype_str = self.to_str(download_type).lower()
-        job_str = self.to_str(job) if job is not None else None
+        uniq, inv = self._extract_uuids(collections)
+        if len(uniq) == 0:
+            return DistanceMatrices.empty()
+        ep = f"downloads/matrix/{urllib.parse.quote(matrix_type.strip())}"
 
-        if job_str is None:
-            details = self.get_collection(uuid_str)
-            downloads = details.get("downloads", [])
-            job_str = next(
-                (str(d.get("job") or "") for d in downloads if str(d.get("name", "")).lower() == dtype_str), ""
+        async def _fetch_one(u: bytes) -> bytes:
+            return await self.aget_bytes(ep, params={"uuid": u.decode("utf-8")}, allow_404=True)
+
+        payloads: list[bytes] = self.map_concurrent(_fetch_one, uniq.tolist())
+        dms: list[DistanceMatrices] = []
+        for u, raw in zip(uniq.tolist(), payloads, strict=True):
+            if not raw or not raw.strip():
+                raise KeyError(f"Pathogenwatch distance matrix ({matrix_type!r}) not found for collection {u!r}.")
+            _, row_ids, mat = TabularReader.parse_grid(
+                raw, sep=b",", comment_prefix=b"", has_header=True, has_row_ids=True, as_float=True
             )
-            if not job_str:
-                raise ValueError(
-                    f"Analysis download '{dtype_str}' not found in collection '{uuid_str}'. "
-                    f"Available downloads: {[d.get('name') for d in downloads]}"
-                )
+            if mat.ndim != 2 or mat.shape[0] == 0 or mat.shape[0] != mat.shape[1]:
+                raise ValueError(f"Malformed Pathogenwatch distance matrix for collection {u!r}: shape {mat.shape}.")
+            tids: Types.UInt32Array | None = None
+            if len(row_ids) == mat.shape[0]:
+                rid_list = row_ids.tolist()
+                if all(tok.isdigit() for tok in rid_list):
+                    parsed_ids = [int(tok) for tok in rid_list]
+                    if parsed_ids and max(parsed_ids) <= PhyloNode.MAX_TAXON_ID:
+                        tids = np.array(parsed_ids, dtype=np.uint32)
+            dms.append(DistanceMatrices.from_dense(mat, taxon_ids=tids))
+        unique_dms = dms[0] if len(dms) == 1 else DistanceMatrices.concat(dms)
+        return unique_dms[inv]
 
-        return self._download_by_ids(
-            f"downloads/{dtype_str}",
-            uuid_str,
-            genome_ids=genome_ids,
-            prefix=prefix,
-            extra_params={"job": job_str},
-        )
+    def fetch_trees(self, collections: PathogenwatchCollections | Types.BytesArray) -> PhyloTrees:
+        """Concurrently download collection phylogenetic trees into `PhyloTrees`.
 
-    def _download_by_ids(
-        self,
-        endpoint: str,
-        uuid: str | bytes,
-        genome_ids: Sequence[str | bytes] | None = None,
-        prefix: str | bytes | None = None,
-        extra_params: dict[str, str] | None = None,
-    ) -> bytes:
-        uuid_str = self.to_str(uuid)
-        if genome_ids is None:
-            records = self.get_collection_genomes(uuid_str, all_pages=True)
-            g_ids = [str(r["id"]) for r in records if "id" in r]
-        else:
-            g_ids = [self.to_str(x) for x in genome_ids]
-        if not g_ids:
-            raise ValueError(f"No genomes found for collection '{uuid_str}'.")
-
-        params: dict[str, str] = {"collection": uuid_str}
-        if extra_params:
-            params.update(extra_params)
-        if prefix is not None:
-            params["prefix"] = self.to_str(prefix)
-
-        return self.post_bytes(
-            endpoint,
-            params=params or None,
-            json={"ids": ",".join(g_ids)},
-        )
-
-    def download_metadata(
-        self,
-        uuid: str | bytes,
-        genome_ids: Sequence[str | bytes] | None = None,
-        prefix: str | bytes | None = None,
-    ) -> bytes:
-        """Download isolate metadata CSV bytes for a [Pathogenwatch](https://pathogen.watch/) collection.
+        Deduplicates collection UUIDs, fetches Newick trees from `collections/details`, parses all
+        unique trees in a single [`NewickReader.parse_bytes`][baclib.io.newick.NewickReader.parse_bytes]
+        pass, and scatters back 1-to-1 with `collections`.
 
         Args:
-            uuid: Target collection UUID.
-            genome_ids: Subset of genome IDs to export; fetches all collection genome IDs when
-                `None`.
-            prefix: Export prefix forwarded as the `prefix` query parameter.
+            collections: [`PathogenwatchCollections`][baclib.client.pathogenwatch.PathogenwatchCollections]
+                batch or 1D `BytesArray` of collection UUIDs.
 
         Returns:
-            Raw metadata CSV payload bytes.
+            [`PhyloTrees`][baclib.phylo.models.PhyloTrees] batch aligned 1-to-1 with `collections`.
 
         Raises:
-            ValueError: If the collection contains no genome IDs.
+            TypeError: If `collections` is neither `PathogenwatchCollections` nor a 1D `BytesArray`.
+            KeyError: If any collection is missing or contains no Newick tree.
         """
-        return self._download_by_ids("downloads/metadata", uuid, genome_ids=genome_ids, prefix=prefix)
+        uniq, inv = self._extract_uuids(collections)
+        if len(uniq) == 0:
+            return PhyloTrees.empty()
 
-    def fetch_collection_bundle(
-        self,
-        uuid: str | bytes,
-        *,
-        with_distances: bool = True,
-        with_metadata: bool = True,
-        matrix_type: str | bytes = "difference",
-        dataset_name: str | bytes | None = None,
-        strict_distances: bool = False,
-        analysis_types: Sequence[str | bytes] | str | bytes | None = None,
-        prefix: str | bytes | None = None,
-    ) -> PathogenwatchCollectionBundle:
-        """Concurrently download [Pathogenwatch](https://pathogen.watch/) collection metadata, typing analyses, and distance matrix.
+        async def _fetch_one(u: bytes) -> Any:
+            return await self.aget_json("collections/details", params={"uuid": u.decode("utf-8")}, allow_404=True)
 
-        Fetches collection details and paginated genome IDs concurrently, then dispatches
-        requested typing analysis CSVs, isolate metadata CSV, and pairwise distance matrix
-        downloads in parallel.
-
-        Args:
-            uuid: Target collection UUID.
-            with_distances: If `True`, download the pairwise distance matrix CSV.
-            with_metadata: If `True`, download the isolate metadata CSV.
-            matrix_type: Distance matrix slug passed to
-                [`download_distance_matrix`][baclib.client.pathogenwatch.PathogenwatchClient.download_distance_matrix].
-            dataset_name: Override for the bundle's `name` field.
-            strict_distances: If `True`, re-raise distance matrix download failures; if `False`,
-                fall back to `fallback_newick` (emitting a `RuntimeWarning` when no tree is
-                available).
-            analysis_types: Analysis slug or slugs to export (only slugs listed in the
-                collection's `downloads` manifest are requested).
-            prefix: Export prefix forwarded to CSV download endpoints.
-
-        Returns:
-            Populated [`PathogenwatchCollectionBundle`][baclib.client.pathogenwatch.PathogenwatchCollectionBundle].
-
-        Raises:
-            ValueError: If the collection contains no genomes or yields no export payloads.
-
-        Examples:
-            <!-- live-network -->
-            ```python
-            from baclib.client.pathogenwatch import PathogenwatchClient
-
-            with PathogenwatchClient(api_key="YOUR_API_KEY") as client:
-                bundle = client.fetch_collection_bundle(
-                    "collection-uuid",
-                    with_distances=True,
-                    with_metadata=True,
-                    analysis_types=["mlst"],
-                )
-                assert bundle.metadata_csv or bundle.matrix_csv
-            ```
-        """
-        uuid_str = self.to_str(uuid)
-        uuid_b = self._to_bytes(uuid)
-        m_type_str = self.to_str(matrix_type)
-
-        stage1 = self.map_concurrent(
-            lambda task: (
-                self.get_collection(uuid_str)
-                if task == "details"
-                else self.get_collection_genomes(uuid_str, all_pages=True)
-            ),
-            ("details", "records"),
-        )
-        details: dict[str, Any] = stage1[0]
-        records: list[dict[str, Any]] = stage1[1]
-
-        resolved_name_str = (
-            self.to_str(dataset_name)
-            if dataset_name is not None
-            else (str(details.get("name") or "") or f"Pathogenwatch {uuid_str}")
-        )
-        genome_ids = [str(r["id"]) for r in records if "id" in r]
-        if not genome_ids:
-            raise ValueError(f"Collection '{resolved_name_str}' ({uuid_str}) contains no genomes.")
-
-        raw_downloads = details.get("downloads", [])
-        available_downloads = {
-            str(d.get("name", "")).strip().lower(): str(d.get("job") or "")
-            for d in raw_downloads
-            if isinstance(d, dict) and d.get("name")
-        }
-
-        match analysis_types:
-            case None:
-                requested_analyses: list[str] = []
-            case str() | bytes():
-                clean_a = self.to_str(analysis_types).strip().lower()
-                requested_analyses = [clean_a] if clean_a in available_downloads else []
-            case _:
-                requested_analyses = list(
-                    dict.fromkeys(
-                        clean_a
-                        for a in analysis_types
-                        if (clean_a := self.to_str(a).strip().lower()) in available_downloads
-                    )
-                )
-
-        trees_list = details.get("trees") or []
-        fallback_newick = (
-            str(trees_list[0].get("newick", "")).strip().encode("utf-8")
-            if (isinstance(trees_list, list) and trees_list and isinstance(trees_list[0], dict))
-            else b""
-        )
-
-        tasks: list[tuple[str, str]] = [("analysis", k) for k in requested_analyses]
-        if with_metadata:
-            tasks.append(("meta", ""))
-        if with_distances:
-            tasks.append(("dist", ""))
-
-        def _execute_task(spec: tuple[str, str]) -> tuple[str, str, bytes]:
-            kind, arg = spec
-            if kind == "analysis":
-                raw = self.download_analysis(
-                    uuid=uuid_str,
-                    download_type=arg,
-                    job=available_downloads[arg],
-                    genome_ids=genome_ids,
-                    prefix=prefix,
-                )
-                return kind, arg, raw
-            if kind == "meta":
-                return kind, arg, self.download_metadata(uuid=uuid_str, genome_ids=genome_ids, prefix=prefix)
-            try:
-                return kind, arg, self.download_distance_matrix(uuid=uuid_str, matrix_type=m_type_str)
-            except Exception as exc:
-                if strict_distances:
-                    raise
-                if not fallback_newick:
-                    warnings.warn(
-                        f"Could not download '{m_type_str}' distance matrix for Pathogenwatch collection "
-                        f"'{uuid_str}' ({exc}); proceeding without pairwise distances.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                return kind, arg, b""
-
-        results = self.map_concurrent(_execute_task, tasks)
-        geno_items: list[tuple[bytes, bytes]] = []
-        meta_csv = b""
-        dist_csv = b""
-        for kind, arg, payload in results:
-            if kind == "analysis":
-                geno_items.append((arg.encode("ascii"), payload))
-            elif kind == "meta":
-                meta_csv = payload
-            else:
-                dist_csv = payload
-
-        if (
-            not geno_items
-            and not meta_csv
-            and not dist_csv
-            and not (with_distances and not strict_distances and fallback_newick)
-        ):
-            raise ValueError(f"Collection '{uuid_str}' has no genotype or metadata exports available.")
-
-        detail_record = {**details, "uuid": uuid_str, "name": resolved_name_str}
-        return PathogenwatchCollectionBundle(
-            uuid=uuid_b,
-            name=resolved_name_str.encode("utf-8"),
-            collections=PathogenwatchCollections.from_dicts([detail_record], organism_names=self._organism_names),
-            details_json=json.dumps(details, separators=(",", ":")).encode("utf-8"),
-            records_json=json.dumps(records, separators=(",", ":")).encode("utf-8"),
-            analyses=tuple(geno_items),
-            metadata_csv=meta_csv,
-            matrix_csv=dist_csv,
-            fallback_newick=fallback_newick,
-        )
+        payloads = self.map_concurrent(_fetch_one, uniq.tolist())
+        newicks: list[bytes] = []
+        for u, details in zip(uniq.tolist(), payloads, strict=True):
+            trees_list = details.get("trees") if isinstance(details, Mapping) else None
+            nwk = (
+                str(trees_list[0].get("newick", "")).strip().encode("utf-8")
+                if (isinstance(trees_list, list) and trees_list and isinstance(trees_list[0], Mapping))
+                else b""
+            )
+            if not nwk:
+                raise KeyError(f"Pathogenwatch tree not found for collection {u!r}.")
+            newicks.append(nwk)
+        unique_trees = NewickReader.parse_bytes(b"\n".join(newicks))
+        return unique_trees[inv]

@@ -270,19 +270,21 @@ print(f"Grouped {len(proteins)} proteins into {len(clusters)} gene families")
 
 ### Public database clients and zero-copy Polars / Arrow tables
 
-Pull bacterial assemblies, plasmids, or annotations directly from [NCBI Datasets](https://www.ncbi.nlm.nih.gov/datasets/), [Entrez](https://www.ncbi.nlm.nih.gov/books/NBK25501/), [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/), [Pathogenwatch](https://pathogen.watch/), [BIGSdb](https://bigsdb.readthedocs.io/), [DSMZ BacDive](https://bacdive.dsmz.de/), [KEGG](https://www.genome.jp/kegg/), [UniProt](https://www.uniprot.org/), [InterPro](https://www.ebi.ac.uk/interpro/), or [PRODORIC](https://www.prodoric.de/) into ready-to-use baclib batches, then convert any batch straight to Polars or PyArrow with zero copies:
+Pull bacterial assemblies, plasmids, or annotations directly from [NCBI Datasets](https://www.ncbi.nlm.nih.gov/datasets/), [Entrez](https://www.ncbi.nlm.nih.gov/books/NBK25501/), [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/), [Pathogenwatch](https://pathogen.watch/), [BIGSdb](https://bigsdb.readthedocs.io/), [DSMZ BacDive](https://bacdive.dsmz.de/), [KEGG](https://www.genome.jp/kegg/), [UniProt](https://www.uniprot.org/), [InterPro](https://www.ebi.ac.uk/interpro/), [PRODORIC](https://www.prodoric.de/), or [SeqHub](https://seqhub.org/) into ready-to-use baclib batches, then convert any batch straight to Polars or PyArrow with zero copies:
 
 ```python
+import numpy as np
 import polars as pl
 from baclib.client.ncbi import NcbiDatasetsClient
 from baclib.client.plsdb import PlsdbClient
 
 with NcbiDatasetsClient() as ncbi:
-    reports = ncbi.fetch_reports("GCF_000005845.2")
-    k12_genome = ncbi.fetch_seqs("GCF_000005845.2")
+    accs = np.array([b"GCF_000005845.2"], dtype="S")
+    reports = ncbi.fetch_reports(accs)
+    k12_genome = ncbi.fetch_seqs(accs)
 
 with PlsdbClient() as plsdb:
-    plasmids = plsdb.fetch_plasmids("NZ_CP031107.1")
+    plasmids = plsdb.fetch_plasmids(np.array([b"NZ_CP031107.1"], dtype="S"))
 
 # Convert any flat or ragged Batch straight to a Polars DataFrame without copying memory
 df = pl.from_arrow(reports)

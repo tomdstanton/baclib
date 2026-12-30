@@ -29,16 +29,17 @@ baclib parses and serializes biological files directly into read-only [NumPy](ht
 | [MEME](https://meme-suite.org/) / [TRANSFAC](https://en.wikipedia.org/wiki/TRANSFAC) | `baclib.io.motif.MemeReader`, `baclib.io.motif.MemeWriter`, `baclib.io.motif.TransfacReader`, `baclib.io.motif.TransfacWriter` | `Motifs` | Position probability and frequency matrices for `MotifScanner`. |
 | [Newick](https://en.wikipedia.org/wiki/Newick_format) | `baclib.io.newick.NewickReader` / `baclib.io.newick.NewickWriter` | `PhyloTrees` | Parenthetic phylogenetic trees with branch lengths and support values. |
 | `.npy` / `.npy.zst` | `baclib.io.array.NpyReader` / `baclib.io.array.NpyWriter` | NumPy `ndarray` | O(1)-RAM streaming axis-0 appends (`compress=True` writes seekable `.npy.zst`) and random access (`read_slice`, `gather_rows`, `iter_chunks`). |
-| Delimited table | `baclib.io.tsv.TsvWriter` (write-only) | Any `Batch` | Rust columnar TSV/CSV formatter for flat and nested `Batch` fields. |
+| Delimited table | `baclib.io.tabular.TabularReader` (abstract) / `baclib.io.tabular.TabularWriter` | Any `Batch` | Rayon-parallel columnar TSV/CSV parser (`parse_columns`, `parse_grid`) and formatter backing `BedReader`/`BedWriter`, `PafReader`/`PafWriter`, and `VcfWriter`. |
 | `.bacz` v2 | `baclib.io.bacz.BaczReader` / `baclib.io.bacz.BaczWriter` | Any columnar `Batch` | Forward-only Row-Group streaming; random access via `baclib.io.store.BatchStore`. |
 
-## Delimited Export with `TsvWriter`
+## Delimited I/O with `TabularReader` & `TabularWriter`
 
-`baclib.io.tsv.TsvWriter` formats any `Batch` or `RaggedBatch` directly in Rust by auto-discovering 1D columns and recursively flattening nested non-ragged `Batch` fields (skipping raw ragged tapes and shared metadata):
+`baclib.io.tabular.TabularWriter` formats any `Batch` or `RaggedBatch` directly in Rust by auto-discovering 1D columns and recursively flattening nested non-ragged `Batch` fields (skipping raw ragged tapes and shared metadata):
 
-- **Classmethod shortcuts**: `TsvWriter.to_bytes(data, ...)`, `TsvWriter.to_file(dest, data, *, compression=None, ...)`, and `TsvWriter.from_store(source, dest, *, compression=None, ...)` (streams a `.bacz` path or open `BatchStore` directly to delimited text in bounded RAM).
+- **Classmethod shortcuts**: `TabularWriter.to_bytes(data, ...)`, `TabularWriter.to_file(dest, data, *, compression=None, ...)`, and `TabularWriter.from_store(source, dest, *, compression=None, ...)` (streams a `.bacz` path or open `BatchStore` directly to delimited text in bounded RAM).
 - **Formatting options**: `columns=` (ordered column subset), `sep=` (default `b"\t"`, accepts `bytes` or `str`), `float_precision=` (0 to 15, default 6), `header=` (default `True`), and `na_rep=` (default `b"NA"`).
-- **Custom domain tables**: Subclass `TsvWriter`, declare `COLUMNS`, override `_extract_columns(batch, names)`, and emit derived columns with `TsvWriter.const_column`, `TsvWriter.ragged_column`, `TsvWriter.optional_trailing`, and `TsvWriter.format_flags`.
+- **Custom domain writers**: Subclass `TabularWriter`, declare `COLUMNS`, override `_extract_columns(batch, names)`, and emit derived columns with `TabularWriter.const_column`, `TabularWriter.ragged_column`, `TabularWriter.optional_trailing`, and `TabularWriter.format_flags`.
+- **Parallel delimited parsing (`TabularReader`)**: Call `TabularReader.parse_columns(raw, specs, sep=b"\t", skip_header=False, min_cols=1, comment_prefixes=(b"#",), limit=None)` with `TabularSpec.col(...)` / `TabularSpec.tag(...)` (including zero-copy `TabularSpec.SPANS`) or `TabularReader.parse_grid(raw, sep=b"\t", has_header=True, has_row_ids=True, as_float=False)` for 2D rectangular matrices. Subclass `TabularReader`, set `SPECS`, and implement `_build_batch(raw_u8, n_rows, cols)` for streaming domain formats.
 
 ## `.bacz` v2 Persistence, `BatchStore` & Seekable Zstandard
 
@@ -63,7 +64,7 @@ from baclib.hashing import BloomFilter
 from baclib.io.auto import BioIO
 from baclib.io.base import BioFormat
 from baclib.io.fastq import FastqReader
-from baclib.io.tsv import TsvWriter
+from baclib.io.tabular import TabularReader, TabularSpec, TabularWriter
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.hashing import NtHash2
 from baclib.seq.kmers.seeds import MinimizerSeeder
@@ -89,10 +90,17 @@ with FastqReader.from_paired(r1_path, r2_path, bloom=bf, seeder=seeder, pair_mod
     recruited = reader.load()
 assert recruited.n_pairs == 1 and recruited[0].id == b"r1"
 
-# Export flat metadata columns to CSV via to_bytes and to_file
-csv_bytes = TsvWriter.to_bytes(recruited, columns=("ids", "lengths"), sep=",", float_precision=3, header=True)
+# Export flat metadata columns to CSV via to_bytes and to_file, then parse back in Rust
+csv_bytes = TabularWriter.to_bytes(recruited, columns=("ids", "lengths"), sep=",", float_precision=3, header=True)
 assert csv_bytes == b"ids,lengths\nr1,20\nr1,20\n"
-TsvWriter.to_file(Path("recruited.tsv"), recruited, columns=("ids", "lengths"), header=False)
+n_rows, _, (parsed_ids, parsed_lens) = TabularReader.parse_columns(
+    csv_bytes,
+    (TabularSpec.col(0, bytes), TabularSpec.col(1, "int32")),
+    sep=b",",
+    skip_header=True,
+)
+assert n_rows == 2 and parsed_ids.tolist() == [b"r1", b"r1"] and parsed_lens.tolist() == [20, 20]
+TabularWriter.to_file(Path("recruited.tsv"), recruited, columns=("ids", "lengths"), header=False)
 assert Path("recruited.tsv").read_bytes() == b"r1\t20\nr1\t20\n"
 ```
 
@@ -104,7 +112,7 @@ import numpy as np
 from baclib.io.array import NpyReader, NpyWriter
 from baclib.io.bacz import BaczReader, BaczWriter
 from baclib.io.store import BatchStore
-from baclib.io.tsv import TsvWriter
+from baclib.io.tabular import TabularWriter
 from baclib.io.zstd import SeekableZstd
 from baclib.seq.models import Seqs
 
@@ -136,7 +144,7 @@ with BatchStore.open(archive, Seqs) as store:
 
     # Stream directly from BatchStore into a compressed TSV file
     tsv_path = Path("contigs.tsv.zst")
-    TsvWriter.from_store(store, tsv_path, columns=("ids", "lengths"))
+    TabularWriter.from_store(store, tsv_path, columns=("ids", "lengths"))
     assert b"dnaA\t12\n" in SeekableZstd.decompress(tsv_path.read_bytes())
 
 # One-shot Struct.save / Batch.load and streaming seekable .npy.zst arrays

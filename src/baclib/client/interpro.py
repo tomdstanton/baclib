@@ -10,15 +10,15 @@ Key capabilities:
 - **Canonical accession parsing and filtering**:
   [`InterProEntries`][baclib.client.interpro.InterProEntries] normalizes versioned accessions
   and filters by source database, entry classification, and exact Gene Ontology (GO) term.
-- **Lazy cursor search and exact counts**:
-  [`InterProClient.count_entries`][baclib.client.interpro.InterProClient.count_entries] and
+- **Lazy cursor search**:
   [`InterProClient.search_entries`][baclib.client.interpro.InterProClient.search_entries]
-  filter entries by keyword, `source_db`, `entry_type`, `go_term`, `signature_in`, or
+  filters entries by keyword, `source_db`, `entry_type`, `go_term`, `signature_in`, or
   `integrated` umbrella ID.
 - **Curated profile-HMM retrieval**:
   [`InterProClient.fetch_hmms`][baclib.client.interpro.InterProClient.fetch_hmms] resolves
-  member or IPR umbrella accessions into prioritized HMMER3 `.hmm` profiles and parses them into
-  [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles].
+  member accessions, IPR umbrella accessions, or pre-fetched
+  [`InterProEntries`][baclib.client.interpro.InterProEntries] into prioritized HMMER3 `.hmm`
+  profiles and parses them into [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles].
 
 No API key is required. Programmatic queries are subject to the
 [EMBL-EBI Terms of Use](https://www.ebi.ac.uk/about/terms-of-use/).
@@ -46,7 +46,7 @@ Examples:
             }
         ]
     )
-    assert len(entries.filter_type(InterProType.DOMAIN).filter_go_term("GO:0005524")) == 1
+    assert len(entries.filter_type(InterProType.DOMAIN).filter_go_term(b"GO:0005524")) == 1
     assert entries[0].member_accessions == b"PF00005"
     ```
 
@@ -54,17 +54,17 @@ Examples:
 
     <!-- live-network -->
     ```python
+    import numpy as np
     from baclib.client.interpro import InterProClient
 
     with InterProClient() as client:
-        entries = client.fetch_entries(["IPR003439", "PF00005"])
-        hmms = client.fetch_hmms(["PF00005"])
+        entries = client.fetch_entries(np.array([b"IPR003439", b"PF00005"], dtype="S"))
+        hmms = client.fetch_hmms(np.array([b"PF00005"], dtype="S"))
         assert len(entries) == 2
         assert len(hmms) == 1
     ```
 """
 
-import re
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
 from enum import IntEnum
@@ -156,26 +156,22 @@ class InterProDb(IntEnum):
                 return ""
 
     @classmethod
-    def from_str(cls, raw: str | bytes | InterProDb | int | None) -> InterProDb:
-        """Parse an [InterPro](https://www.ebi.ac.uk/interpro/) `source_database` slug, alias, or numeric code.
+    def from_str(cls, raw: str | bytes | None) -> InterProDb:
+        """Parse an [InterPro](https://www.ebi.ac.uk/interpro/) `source_database` slug or alias.
 
         Recognizes aliases including `"ipr"`, `"tigrfam"`/`"tigrfams"` (`NCBIFAM`),
         `"gene3d"`/`"cath-gene3d"` (`CATHGENE3D`), `"superfamily"` (`SSF`), and
         `"prosite_profiles"` (`PROFILE`).
 
         Args:
-            raw: Database slug, integer code (0 to 15), existing `InterProDb`, or `None`.
+            raw: Database slug string/bytes, or `None`.
 
         Returns:
             Matching [`InterProDb`][baclib.client.interpro.InterProDb], or `InterProDb.UNKNOWN`.
         """
-        if isinstance(raw, cls):
-            return raw
-        if isinstance(raw, int) and not isinstance(raw, bool):
-            return cls(raw) if 0 <= raw <= 15 else cls.UNKNOWN
-        if not raw:
+        if not raw or not isinstance(raw, (str, bytes)):
             return cls.UNKNOWN
-        norm = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)).strip().lower()
+        norm = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else raw).strip().lower()
         match norm:
             case "interpro" | "ipr":
                 return cls.INTERPRO
@@ -256,25 +252,20 @@ class InterProType(IntEnum):
                 return ""
 
     @classmethod
-    def from_str(cls, raw: str | bytes | InterProType | int | None) -> InterProType:
-        """Parse an [InterPro](https://www.ebi.ac.uk/interpro/) `type` string or numeric code into `InterProType`.
+    def from_str(cls, raw: str | bytes | None) -> InterProType:
+        """Parse an [InterPro](https://www.ebi.ac.uk/interpro/) `type` string into `InterProType`.
 
         Args:
-            raw: Type name (hyphens and spaces normalized to underscores), integer code (0 to 8),
-                existing `InterProType`, or `None`.
+            raw: Type name string/bytes (hyphens and spaces normalized to underscores), or `None`.
 
         Returns:
             Matching [`InterProType`][baclib.client.interpro.InterProType], or
             `InterProType.UNKNOWN`.
         """
-        if isinstance(raw, cls):
-            return raw
-        if isinstance(raw, int) and not isinstance(raw, bool):
-            return cls(raw) if 0 <= raw <= 8 else cls.UNKNOWN
-        if not raw:
+        if not raw or not isinstance(raw, (str, bytes)):
             return cls.UNKNOWN
         norm = (
-            (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw))
+            (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else raw)
             .strip()
             .lower()
             .replace("-", "_")
@@ -355,21 +346,6 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
     """Columnar batch of [InterPro](https://www.ebi.ac.uk/interpro/) and member-database entries.
 
     Attributes:
-        RE_IPR: Pattern matching versioned or unversioned InterPro accessions.
-        RE_PFAM: Pattern matching Pfam accessions.
-        RE_NCBIFAM: Pattern matching NCBIfam and TIGRFAM accessions.
-        RE_PANTHER: Pattern matching PANTHER family and subfamily accessions.
-        RE_PIRSF: Pattern matching PIRSF accessions.
-        RE_SFLD: Pattern matching SFLD accessions.
-        RE_ANTIFAM: Pattern matching AntiFam accessions.
-        RE_CATH: Pattern matching CATH-Gene3D accessions.
-        RE_SSF: Pattern matching SUPERFAMILY accessions.
-        RE_SMART: Pattern matching SMART accessions.
-        RE_CDD: Pattern matching CDD accessions.
-        RE_HAMAP: Pattern matching HAMAP accessions.
-        RE_PRINTS: Pattern matching PRINTS accessions.
-        RE_PROSITE: Pattern matching PROSITE accessions.
-        RE_GENERIC_VER: Fallback pattern stripping trailing version suffixes.
         DEFAULT_MEMBER_PRIORITY: Member-database precedence order used when flattening
             `member_databases` mappings.
         accessions: Canonical entry accessions.
@@ -382,21 +358,27 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
         go_terms: Semicolon-delimited Gene Ontology identifiers.
     """
 
-    RE_IPR: ClassVar[re.Pattern[str]] = re.compile(r"^(IPR\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_PFAM: ClassVar[re.Pattern[str]] = re.compile(r"^(PF\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_NCBIFAM: ClassVar[re.Pattern[str]] = re.compile(r"^((?:NF|TIGR)\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_PANTHER: ClassVar[re.Pattern[str]] = re.compile(r"^(PTHR\d+(?::SF\d+)?)(?:\..+)?$", re.IGNORECASE)
-    RE_PIRSF: ClassVar[re.Pattern[str]] = re.compile(r"^(PIRSF\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_SFLD: ClassVar[re.Pattern[str]] = re.compile(r"^(SFLD[A-Z0-9]\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_ANTIFAM: ClassVar[re.Pattern[str]] = re.compile(r"^(ANF\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_CATH: ClassVar[re.Pattern[str]] = re.compile(r"^G3DSA:([0-9]+(?:\.[0-9]+){3})$", re.IGNORECASE)
-    RE_SSF: ClassVar[re.Pattern[str]] = re.compile(r"^(SSF\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_SMART: ClassVar[re.Pattern[str]] = re.compile(r"^(SM\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_CDD: ClassVar[re.Pattern[str]] = re.compile(r"^((?:cd|COG|PRK|CHL|PLN|PHA|PTZ|sd)\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_HAMAP: ClassVar[re.Pattern[str]] = re.compile(r"^(MF_\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_PRINTS: ClassVar[re.Pattern[str]] = re.compile(r"^(PR\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_PROSITE: ClassVar[re.Pattern[str]] = re.compile(r"^(PS\d+)(?:\.\d+)?$", re.IGNORECASE)
-    RE_GENERIC_VER: ClassVar[re.Pattern[str]] = re.compile(r"^([A-Za-z0-9_:-]+?)\.\d+$")
+    _PREFIX2_DB: ClassVar[dict[str, InterProDb]] = {
+        "PF": InterProDb.PFAM,
+        "NF": InterProDb.NCBIFAM,
+        "SM": InterProDb.SMART,
+        "PR": InterProDb.PRINTS,
+        "PS": InterProDb.PROFILE,
+        "CD": InterProDb.CDD,
+        "SD": InterProDb.CDD,
+    }
+    _PREFIX3_DB: ClassVar[dict[str, InterProDb]] = {
+        "IPR": InterProDb.INTERPRO,
+        "ANF": InterProDb.ANTIFAM,
+        "SSF": InterProDb.SSF,
+        "MF_": InterProDb.HAMAP,
+        "COG": InterProDb.CDD,
+        "PRK": InterProDb.CDD,
+        "CHL": InterProDb.CDD,
+        "PLN": InterProDb.CDD,
+        "PHA": InterProDb.CDD,
+        "PTZ": InterProDb.CDD,
+    }
 
     DEFAULT_MEMBER_PRIORITY: ClassVar[tuple[InterProDb, ...]] = (
         InterProDb.NCBIFAM,
@@ -430,7 +412,7 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
         cls,
         raw: str | bytes,
         *,
-        source_db: InterProDb | str | bytes | int | None = None,
+        source_db: InterProDb | None = None,
     ) -> tuple[InterProDb, str]:
         """Resolve `(InterProDb, canonical_accession)` from a raw or prefixed [InterPro](https://www.ebi.ac.uk/interpro/) token.
 
@@ -440,17 +422,20 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
 
         Args:
             raw: Accession token, optionally prefixed with `"{source_db}:"`.
-            source_db: Explicit database hint overriding prefix inference.
+            source_db: Explicit [`InterProDb`][baclib.client.interpro.InterProDb] hint overriding
+                prefix inference.
 
         Returns:
             Tuple `(InterProDb, canonical_accession)`, or `(InterProDb.UNKNOWN, stripped)` when
             unrecognized.
         """
+        if source_db is not None and not isinstance(source_db, InterProDb):
+            raise TypeError(f"source_db must be an InterProDb or None, got {type(source_db).__name__}.")
         s = (raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)).strip()
         if not s:
             return InterProDb.UNKNOWN, ""
 
-        explicit_db = InterProDb.from_str(source_db) if source_db is not None else InterProDb.UNKNOWN
+        explicit_db = InterProDb.UNKNOWN if source_db is None else source_db
         if ":" in s:
             lhs, _, rhs = s.partition(":")
             cand_db = InterProDb.from_str(lhs)
@@ -459,41 +444,69 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
                     explicit_db = cand_db
                 s = rhs.strip()
 
-        if m := cls.RE_CATH.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.CATHGENE3D), f"G3DSA:{m.group(1)}"
-        if m := cls.RE_PANTHER.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.PANTHER), m.group(1).upper()
-        if m := cls.RE_IPR.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.INTERPRO), m.group(1).upper()
-        if m := cls.RE_PFAM.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.PFAM), m.group(1).upper()
-        if m := cls.RE_NCBIFAM.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.NCBIFAM), m.group(1).upper()
-        if m := cls.RE_PIRSF.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.PIRSF), m.group(1).upper()
-        if m := cls.RE_SFLD.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.SFLD), m.group(1).upper()
-        if m := cls.RE_ANTIFAM.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.ANTIFAM), m.group(1).upper()
-        if m := cls.RE_SSF.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.SSF), m.group(1).upper()
-        if m := cls.RE_SMART.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.SMART), m.group(1).upper()
-        if m := cls.RE_CDD.match(s):
-            tok = m.group(1)
-            canon = tok.lower() if tok[:2].lower() in ("cd", "sd") else tok.upper()
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.CDD), canon
-        if m := cls.RE_HAMAP.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.HAMAP), m.group(1).upper()
-        if m := cls.RE_PRINTS.match(s):
-            return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.PRINTS), m.group(1).upper()
-        if m := cls.RE_PROSITE.match(s):
-            db = explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.PROFILE
-            return db, m.group(1).upper()
+        up = s.upper()
+        if up.startswith("G3DSA:"):
+            parts = up[6:].split(".")
+            if len(parts) == 4 and all(p.isascii() and p.isdigit() for p in parts):
+                return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.CATHGENE3D), up
+
+        if up.startswith("PTHR"):
+            head, dot, tail = up.partition(".")
+            if not dot or tail:
+                rest = head[4:]
+                if ":" in rest:
+                    fam, _, sf = rest.partition(":")
+                    panther_ok = (
+                        fam.isascii()
+                        and fam.isdigit()
+                        and sf.startswith("SF")
+                        and sf[2:].isascii()
+                        and sf[2:].isdigit()
+                    )
+                else:
+                    panther_ok = rest.isascii() and rest.isdigit()
+                if panther_ok:
+                    return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.PANTHER), head
+
+        stem, dot, ver = up.partition(".")
+        if (not dot or (ver.isascii() and ver.isdigit())) and len(stem) >= 3:
+            p2 = stem[:2]
+            if (db2 := cls._PREFIX2_DB.get(p2)) is not None and stem[2:].isascii() and stem[2:].isdigit():
+                canon = stem.lower() if p2 in ("CD", "SD") else stem
+                return (explicit_db if explicit_db != InterProDb.UNKNOWN else db2), canon
+
+            p3 = stem[:3]
+            if (db3 := cls._PREFIX3_DB.get(p3)) is not None and stem[3:].isascii() and stem[3:].isdigit():
+                return (explicit_db if explicit_db != InterProDb.UNKNOWN else db3), stem
+
+            if stem.startswith("TIGR") and stem[4:].isascii() and stem[4:].isdigit():
+                return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.NCBIFAM), stem
+
+            if stem.startswith("PIRSF") and stem[5:].isascii() and stem[5:].isdigit():
+                return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.PIRSF), stem
+
+            if (
+                stem.startswith("SFLD")
+                and len(stem) >= 6
+                and stem[4].isascii()
+                and stem[4].isalnum()
+                and stem[5:].isascii()
+                and stem[5:].isdigit()
+            ):
+                return (explicit_db if explicit_db != InterProDb.UNKNOWN else InterProDb.SFLD), stem
 
         if explicit_db != InterProDb.UNKNOWN:
-            if explicit_db != InterProDb.CATHGENE3D and (mv := cls.RE_GENERIC_VER.match(s)):
-                return explicit_db, mv.group(1)
+            if explicit_db != InterProDb.CATHGENE3D:
+                base, rdot, rver = s.rpartition(".")
+                if (
+                    rdot
+                    and base
+                    and rver.isascii()
+                    and rver.isdigit()
+                    and base.isascii()
+                    and all(ch.isalnum() or ch in "_:-" for ch in base)
+                ):
+                    return explicit_db, base
             return explicit_db, s
         return InterProDb.UNKNOWN, s
 
@@ -637,52 +650,54 @@ class InterProEntries(Batch[InterProEntry], KeyedBase):
             go_terms=np.array(go_list, dtype="S"),
         )
 
-    def filter_source(self, source_db: InterProDb | str | bytes | int) -> Self:
+    def filter_source(self, source_db: InterProDb) -> Self:
         """Return the subset of entries belonging to `source_db`.
 
         Args:
-            source_db: Target [`InterProDb`][baclib.client.interpro.InterProDb] enum, slug, or
-                integer code.
+            source_db: Target [`InterProDb`][baclib.client.interpro.InterProDb] member.
 
         Returns:
             Filtered [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
         """
+        if not isinstance(source_db, InterProDb):
+            raise TypeError(f"source_db must be an InterProDb, got {type(source_db).__name__}.")
         if len(self) == 0:
             return self
-        target = int(InterProDb.from_str(source_db))
-        return self._get_slice(np.flatnonzero(self.source_dbs == target))
+        return self._get_slice(np.flatnonzero(self.source_dbs == int(source_db)))
 
-    def filter_type(self, entry_type: InterProType | str | bytes | int) -> Self:
+    def filter_type(self, entry_type: InterProType) -> Self:
         """Return the subset of entries matching `entry_type`.
 
         Args:
-            entry_type: Target [`InterProType`][baclib.client.interpro.InterProType], slug, or
-                integer code.
+            entry_type: Target [`InterProType`][baclib.client.interpro.InterProType] member.
 
         Returns:
             Filtered [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
         """
+        if not isinstance(entry_type, InterProType):
+            raise TypeError(f"entry_type must be an InterProType, got {type(entry_type).__name__}.")
         if len(self) == 0:
             return self
-        target = int(InterProType.from_str(entry_type))
-        return self._get_slice(np.flatnonzero(self.entry_types == target))
+        return self._get_slice(np.flatnonzero(self.entry_types == int(entry_type)))
 
-    def filter_go_term(self, go_term: str | bytes) -> Self:
+    def filter_go_term(self, go_term: bytes) -> Self:
         """Return the subset of entries annotated with exact Gene Ontology term `go_term`.
 
         Performs vectorized byte-window matching on semicolon-bounded tokens so partial prefix
         collisions cannot match.
 
         Args:
-            go_term: Exact Gene Ontology identifier (for example GO:0005524).
+            go_term: Exact Gene Ontology identifier bytes (for example `b"GO:0005524"`).
 
         Returns:
             Filtered [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
         """
+        if not isinstance(go_term, (bytes, np.bytes_)):
+            raise TypeError(f"go_term must be bytes, got {type(go_term).__name__}.")
         n = len(self)
         if n == 0:
             return self
-        tok = (go_term.encode("ascii") if isinstance(go_term, str) else bytes(go_term)).strip().upper()
+        tok = bytes(go_term).strip().upper()
         w = int(self.go_terms.dtype.itemsize)
         if not tok or b";" in tok or w < len(tok):
             return self.empty()
@@ -713,8 +728,8 @@ class InterProClient(Client):
         from baclib.client.interpro import InterProClient, InterProDb
 
         with InterProClient() as client:
-            n = client.count_entries(query="ATP-binding", source_db=InterProDb.PFAM)
-            assert n >= 1
+            entries = client.search_entries(query="ATP-binding", source_db=InterProDb.PFAM, limit=5)
+            assert len(entries) >= 1
         ```
     """
 
@@ -733,25 +748,25 @@ class InterProClient(Client):
         InterProDb.PANTHER,
     )
 
-    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+    def __init__(self, *, base_url: str | None = None, **kwargs: Any) -> None:
         super().__init__(base_url=base_url, **kwargs)
 
     @classmethod
-    def _normalize_hmm_sources(
-        cls,
-        sources: Sequence[InterProDb | str | bytes | int] | None,
-    ) -> tuple[InterProDb, ...]:
+    def _normalize_hmm_sources(cls, sources: Sequence[InterProDb] | None) -> tuple[InterProDb, ...]:
         """Validate and deduplicate an ordered sequence of HMMER3-capable member databases."""
         if sources is None:
             return cls.DEFAULT_HMM_SOURCES
+        if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence):
+            raise TypeError(f"sources must be a Sequence[InterProDb] or None, got {type(sources).__name__}.")
         resolved: dict[InterProDb, None] = {}
         for s in sources:
-            db = InterProDb.from_str(s)
-            if db == InterProDb.UNKNOWN or not db.has_hmmer3_profile:
+            if not isinstance(s, InterProDb):
+                raise TypeError(f"sources must contain InterProDb members, got {type(s).__name__}.")
+            if s == InterProDb.UNKNOWN or not s.has_hmmer3_profile:
                 raise ValueError(
                     f"Database {s!r} does not provide HMMER3 '.hmm' profiles via InterPro '?annotation=hmm'."
                 )
-            resolved.setdefault(db, None)
+            resolved.setdefault(s, None)
         if not resolved:
             raise ValueError("'sources' must contain at least one HMMER3-backed InterPro member database.")
         return tuple(resolved)
@@ -763,7 +778,7 @@ class InterProClient(Client):
         params: Mapping[str, str] | None = None,
         allow_404: bool = False,
     ) -> dict[str, Any] | None:
-        """Fetch JSON from [InterPro](https://www.ebi.ac.uk/interpro/), returning `None` on HTTP 204 (or 404 when `allow_404=True`)."""
+        """Fetch JSON from [InterPro](https://www.ebi.ac.uk/interpro/), returning `None` on HTTP 204 or 404."""
         raw = self.get_bytes(
             endpoint,
             params=params,
@@ -776,161 +791,99 @@ class InterProClient(Client):
         parsed = json_loads(raw)
         return parsed if isinstance(parsed, dict) else None
 
-    @staticmethod
-    def _build_entry_search_params(
-        *,
-        query: str | bytes | None = None,
-        source_db: InterProDb = InterProDb.INTERPRO,
-        entry_type: InterProType | str | bytes | int | None = None,
-        go_term: str | bytes | None = None,
-        go_category: str | bytes | None = None,
-        signature_in: InterProDb | str | bytes | int | None = None,
-        integrated: str | bytes | None = None,
-        page_size: int = 200,
-        include_short_name: bool = True,
-    ) -> dict[str, str]:
-        params: dict[str, str] = {"page_size": str(max(1, min(int(page_size), 200)))}
-        if include_short_name:
-            params["extra_fields"] = "short_name"
-        if query is not None and (q_str := Client.to_str(query).strip()):
-            params["search"] = q_str
-        if entry_type is not None:
-            t_enum = InterProType.from_str(entry_type)
-            if t_enum == InterProType.UNKNOWN:
-                raise ValueError(f"Unknown InterPro entry_type {entry_type!r}.")
-            params["type"] = t_enum.to_api_str()
-        if go_term is not None and (go_str := Client.to_str(go_term).strip()):
-            params["go_term"] = go_str.upper()
-        if go_category is not None and (cat_str := Client.to_str(go_category).strip()):
-            params["go_category"] = cat_str.lower()
-        if signature_in is not None:
-            sig_db = InterProDb.from_str(signature_in)
-            if sig_db in (InterProDb.UNKNOWN, InterProDb.INTERPRO):
-                raise ValueError(f"signature_in must be a valid member database, got {signature_in!r}.")
-            if source_db != InterProDb.INTERPRO:
-                raise ValueError("signature_in filter is only supported when source_db='interpro'.")
-            params["signature_in"] = sig_db.to_api_str()
-        if integrated is not None and (int_str := Client.to_str(integrated).strip()):
-            if source_db == InterProDb.INTERPRO:
-                raise ValueError("integrated filter is only supported when querying a member database.")
-            params["integrated"] = int_str
-        return params
-
-    def fetch_entries(
+    async def _aget_interpro_json(
         self,
-        accessions: Client.IdInput | Types.BytesArray,
+        endpoint: str,
         *,
-        allow_missing: bool = False,
-    ) -> InterProEntries:
+        params: Mapping[str, str] | None = None,
+        allow_404: bool = False,
+    ) -> dict[str, Any] | None:
+        """Asynchronously fetch JSON from [InterPro](https://www.ebi.ac.uk/interpro/), returning `None` on HTTP 204 or 404."""
+        raw = await self.aget_bytes(
+            endpoint,
+            params=params,
+            headers={"Accept": "application/json"},
+            allow_404=allow_404,
+            decompress=True,
+        )
+        if not raw or not raw.strip():
+            return None
+        parsed = json_loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+
+    def fetch_entries(self, accessions: Types.BytesArray) -> InterProEntries:
         """Concurrently fetch [InterPro](https://www.ebi.ac.uk/interpro/) or member-database entries by accession.
 
-        Routes each accession to its source database endpoint using
-        [`InterProEntries.parse_accession`][baclib.client.interpro.InterProEntries.parse_accession].
+        Routes each unique accession to its source database endpoint using
+        [`InterProEntries.parse_accession`][baclib.client.interpro.InterProEntries.parse_accession]
+        and scatters results 1-to-1 back to input order.
 
         Args:
-            accessions: One or more InterPro or member accessions (for example IPR003439,
-                PF00005.31, or ncbifam:NF000181).
-            allow_missing: If `True`, skip unrecognized or missing accessions instead of raising
-                `KeyError`.
+            accessions: 1D `BytesArray` of InterPro or member accessions (for example
+                `b"IPR003439"`, `b"PF00005.31"`, or `b"ncbifam:NF000181"`).
 
         Returns:
-            [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
+            [`InterProEntries`][baclib.client.interpro.InterProEntries] batch aligned 1-to-1 with
+            `accessions`.
 
         Raises:
-            KeyError: If any accession cannot be parsed or is not found while
-                `allow_missing=False`.
+            TypeError: If `accessions` is not a 1D `BytesArray`.
+            ValueError: If `accessions` contains empty or whitespace-only tokens.
+            KeyError: If any accession cannot be parsed or is not found.
         """
+        uniq, inv = self.unique_bytes(accessions, label="InterPro accession")
+        if len(uniq) == 0:
+            return InterProEntries.empty()
+
         targets: list[tuple[InterProDb, str]] = []
         seen: set[tuple[InterProDb, str]] = set()
+        uniq_canon_list: list[bytes] = []
         invalid: list[str] = []
 
-        for raw_tok in self._normalize_tokens(accessions):
-            db, canon = InterProEntries.parse_accession(raw_tok)
+        for tok in uniq:
+            raw_b = bytes(tok)
+            db, canon = InterProEntries.parse_accession(raw_b)
             if db == InterProDb.UNKNOWN or not canon:
-                invalid.append(raw_tok)
+                invalid.append(raw_b.decode("utf-8", errors="replace"))
                 continue
+            uniq_canon_list.append(canon.encode("ascii", errors="ignore"))
             key = (db, canon)
             if key not in seen:
                 seen.add(key)
                 targets.append(key)
 
-        if invalid and not allow_missing:
+        if invalid:
             raise KeyError(f"Unrecognized InterPro accession(s): {', '.join(invalid)}")
-        if not targets:
-            return InterProEntries.empty()
 
-        valid = self._fetch_optional_items(
-            targets,
-            lambda pair: self._get_interpro_json(
+        async def _fetch_one(pair: tuple[InterProDb, str]) -> dict[str, Any] | None:
+            return await self._aget_interpro_json(
                 f"entry/{pair[0].to_api_str()}/{urllib.parse.quote(pair[1], safe=':')}",
                 allow_404=True,
-            ),
-            label="InterPro entry",
-            allow_missing=allow_missing,
-            format_key=lambda pair: f"{pair[0].to_api_str()}:{pair[1]}",
-        )
-        return InterProEntries.from_raw_dicts(d for _, d in valid) if valid else InterProEntries.empty()
+            )
 
-    def count_entries(
-        self,
-        *,
-        query: str | bytes | None = None,
-        source_db: InterProDb | str | bytes | int = InterProDb.INTERPRO,
-        entry_type: InterProType | str | bytes | int | None = None,
-        go_term: str | bytes | None = None,
-        go_category: str | bytes | None = None,
-        signature_in: InterProDb | str | bytes | int | None = None,
-        integrated: str | bytes | None = None,
-    ) -> int:
-        """Return the exact [InterPro](https://www.ebi.ac.uk/interpro/) entry count matching the search filters.
+        payloads: list[dict[str, Any] | None] = self.map_concurrent(_fetch_one, targets)
+        missing = [
+            f"{db.to_api_str()}:{canon}"
+            for (db, canon), payload in zip(targets, payloads, strict=True)
+            if payload is None
+        ]
+        if missing:
+            raise KeyError(f"InterPro entry not found: {', '.join(missing)}")
 
-        Issues a single request with `page_size=1` and no cursor pagination.
-
-        Args:
-            query: Free-text search string passed as `search`.
-            source_db: Target InterPro or member database.
-            entry_type: Entry classification filter.
-            go_term: Exact Gene Ontology identifier filter.
-            go_category: Gene Ontology aspect (`"biological_process"`, `"molecular_function"`, or
-                `"cellular_component"`).
-            signature_in: Member database filter (valid only when `source_db=InterProDb.INTERPRO`).
-            integrated: Parent InterPro umbrella accession filter (valid only when querying a
-                member database).
-
-        Returns:
-            Count of matching entries (0 on HTTP 204 or 404).
-
-        Raises:
-            ValueError: If `source_db`, `entry_type`, or `signature_in` is invalid or mutually
-                incompatible with `source_db`.
-        """
-        db = InterProDb.from_str(source_db)
-        if db == InterProDb.UNKNOWN:
-            raise ValueError(f"Unknown InterPro source_db {source_db!r}.")
-        params = self._build_entry_search_params(
-            query=query,
-            source_db=db,
-            entry_type=entry_type,
-            go_term=go_term,
-            go_category=go_category,
-            signature_in=signature_in,
-            integrated=integrated,
-            page_size=1,
-            include_short_name=False,
-        )
-        data = self._get_interpro_json(f"entry/{db.to_api_str()}", params=params, allow_404=True)
-        return int(data.get("count", 0)) if data is not None else 0
+        fetched = InterProEntries.from_raw_dicts(p for p in payloads if p is not None)
+        uniq_canon = np.array(uniq_canon_list, dtype="S")
+        return self.scatter_keyed(fetched, uniq_canon, inv, label="InterPro entry")
 
     def search_entries(
         self,
         *,
-        query: str | bytes | None = None,
-        source_db: InterProDb | str | bytes | int = InterProDb.INTERPRO,
-        entry_type: InterProType | str | bytes | int | None = None,
-        go_term: str | bytes | None = None,
-        go_category: str | bytes | None = None,
-        signature_in: InterProDb | str | bytes | int | None = None,
-        integrated: str | bytes | None = None,
+        query: str | None = None,
+        source_db: InterProDb = InterProDb.INTERPRO,
+        entry_type: InterProType | None = None,
+        go_term: bytes | None = None,
+        go_category: str | None = None,
+        signature_in: InterProDb | None = None,
+        integrated: bytes | None = None,
         limit: int | None = 200,
     ) -> InterProEntries:
         """Search [InterPro](https://www.ebi.ac.uk/interpro/) entries with cursor pagination into `InterProEntries`.
@@ -939,42 +892,74 @@ class InterProClient(Client):
 
         Args:
             query: Free-text search term passed as `search`.
-            source_db: Target InterPro or member database.
-            entry_type: Entry classification filter.
-            go_term: Exact Gene Ontology identifier filter.
-            go_category: Gene Ontology aspect filter.
+            source_db: Target [`InterProDb`][baclib.client.interpro.InterProDb].
+            entry_type: Entry [`InterProType`][baclib.client.interpro.InterProType] filter.
+            go_term: Exact Gene Ontology identifier bytes filter (for example `b"GO:0005524"`).
+            go_category: Gene Ontology aspect filter (`"biological_process"`,
+                `"molecular_function"`, or `"cellular_component"`).
             signature_in: Member database filter (valid only with `source_db=InterProDb.INTERPRO`).
-            integrated: Parent InterPro umbrella filter (valid only when querying a member
-                database).
+            integrated: Parent InterPro umbrella accession bytes filter (valid only when querying
+                a member database).
             limit: Maximum entries to retrieve; pass `None` to paginate through all matches.
 
         Returns:
             [`InterProEntries`][baclib.client.interpro.InterProEntries] batch.
 
         Raises:
+            TypeError: If an enum or byte-string argument has an invalid type.
             ValueError: If `source_db`, `entry_type`, or cross-database filter arguments are
                 invalid.
         """
+        if not isinstance(source_db, InterProDb):
+            raise TypeError(f"source_db must be an InterProDb, got {type(source_db).__name__}.")
+        if source_db == InterProDb.UNKNOWN:
+            raise ValueError(f"Unknown InterPro source_db {source_db!r}.")
         if limit is not None and limit <= 0:
             return InterProEntries.empty()
-        db = InterProDb.from_str(source_db)
-        if db == InterProDb.UNKNOWN:
-            raise ValueError(f"Unknown InterPro source_db {source_db!r}.")
 
         init_page_size = min(int(limit), self.DEFAULT_PAGE_SIZE) if limit is not None else self.DEFAULT_PAGE_SIZE
-        params: Mapping[str, str] | None = self._build_entry_search_params(
-            query=query,
-            source_db=db,
-            entry_type=entry_type,
-            go_term=go_term,
-            go_category=go_category,
-            signature_in=signature_in,
-            integrated=integrated,
-            page_size=init_page_size,
-            include_short_name=True,
-        )
+        params: dict[str, str] | None = {
+            "page_size": str(max(1, min(init_page_size, 200))),
+            "extra_fields": "short_name",
+        }
+        if query is not None:
+            if not isinstance(query, str):
+                raise TypeError(f"query must be str or None, got {type(query).__name__}.")
+            if q_str := query.strip():
+                params["search"] = q_str
+        if entry_type is not None:
+            if not isinstance(entry_type, InterProType):
+                raise TypeError(f"entry_type must be an InterProType or None, got {type(entry_type).__name__}.")
+            if entry_type == InterProType.UNKNOWN:
+                raise ValueError(f"Unknown InterPro entry_type {entry_type!r}.")
+            params["type"] = entry_type.to_api_str()
+        if go_term is not None:
+            if not isinstance(go_term, (bytes, np.bytes_)):
+                raise TypeError(f"go_term must be bytes or None, got {type(go_term).__name__}.")
+            if go_str := bytes(go_term).decode("ascii", errors="ignore").strip():
+                params["go_term"] = go_str.upper()
+        if go_category is not None:
+            if not isinstance(go_category, str):
+                raise TypeError(f"go_category must be str or None, got {type(go_category).__name__}.")
+            if cat_str := go_category.strip():
+                params["go_category"] = cat_str.lower()
+        if signature_in is not None:
+            if not isinstance(signature_in, InterProDb):
+                raise TypeError(f"signature_in must be an InterProDb or None, got {type(signature_in).__name__}.")
+            if signature_in in (InterProDb.UNKNOWN, InterProDb.INTERPRO):
+                raise ValueError(f"signature_in must be a valid member database, got {signature_in!r}.")
+            if source_db != InterProDb.INTERPRO:
+                raise ValueError("signature_in filter is only supported when source_db=InterProDb.INTERPRO.")
+            params["signature_in"] = signature_in.to_api_str()
+        if integrated is not None:
+            if not isinstance(integrated, (bytes, np.bytes_)):
+                raise TypeError(f"integrated must be bytes or None, got {type(integrated).__name__}.")
+            if int_str := bytes(integrated).decode("ascii", errors="ignore").strip():
+                if source_db == InterProDb.INTERPRO:
+                    raise ValueError("integrated filter is only supported when querying a member database.")
+                params["integrated"] = int_str
 
-        cur_endpoint: str | None = f"entry/{db.to_api_str()}"
+        cur_endpoint: str | None = f"entry/{source_db.to_api_str()}"
         collected: list[Mapping[str, Any]] = []
 
         while cur_endpoint:
@@ -1006,184 +991,183 @@ class InterProClient(Client):
         ids_arr = np.where(profs.ids == b"", canon_arr, profs.ids)
         return profs.replace(ids=ids_arr, accessions=canon_arr)
 
-    def _fetch_single_hmm_bytes(self, db: InterProDb, canon_acc: str) -> bytes:
-        """Fetch decompressed HMMER3 `.hmm` bytes for a canonical member accession (`b""` on HTTP 404 or 204)."""
-        ep = f"entry/{db.to_api_str()}/{urllib.parse.quote(canon_acc, safe=':')}"
-        raw = self.get_bytes(ep, params={"annotation": "hmm"}, allow_404=True, decompress=True)
-        return raw if (raw and HmmReader.sniff(raw)) else b""
-
-    def resolve_hmm_targets(
-        self,
-        accessions: Client.IdInput | Types.BytesArray,
-        *,
-        sources: Sequence[InterProDb | str | bytes | int] | None = None,
-        prefer_single: bool = False,
-        allow_missing: bool = False,
-    ) -> list[tuple[InterProDb, str]]:
-        """Resolve member and [InterPro](https://www.ebi.ac.uk/interpro/) umbrella accessions into deduplicated HMMER3 targets.
-
-        Expands InterPro umbrella entries into member signatures belonging to `sources`,
-        preserving the precedence order of `sources`.
-
-        Args:
-            accessions: One or more member (PF00005, NF000181) or umbrella (IPR003439) accessions.
-            sources: Ordered HMMER3-capable member databases used to expand umbrella accessions;
-                uses `DEFAULT_HMM_SOURCES` when `None`.
-            prefer_single: If `True`, stop expanding an umbrella entry after the highest-priority
-                source database with at least one signature matches.
-            allow_missing: If `True`, ignore unsupported accessions and unresolved umbrellas
-                instead of raising `KeyError`.
-
-        Returns:
-            Deduplicated list of `(InterProDb, canonical_accession)` pairs ready for HMM download.
-
-        Raises:
-            ValueError: If `sources` contains a non-HMMER3 database.
-            KeyError: If any input accession cannot be resolved while `allow_missing=False`.
-        """
-        resolved_sources = self._normalize_hmm_sources(sources)
-
-        parsed_inputs: list[tuple[InterProDb, str, str]] = []
-        ipr_keys: list[str] = []
-        ipr_seen: set[str] = set()
-        invalid: list[str] = []
-
-        for raw_tok in self._normalize_tokens(accessions):
-            db, canon = InterProEntries.parse_accession(raw_tok)
-            if db == InterProDb.INTERPRO:
-                parsed_inputs.append((db, canon, raw_tok))
-                if canon not in ipr_seen:
-                    ipr_seen.add(canon)
-                    ipr_keys.append(canon)
-            elif db != InterProDb.UNKNOWN and db.has_hmmer3_profile and canon:
-                parsed_inputs.append((db, canon, raw_tok))
-            else:
-                invalid.append(raw_tok)
-
-        if invalid and not allow_missing:
-            raise KeyError(f"Accession(s) do not map to an HMMER3-backed InterPro database: {', '.join(invalid)}")
-
-        ipr_map: dict[str, dict[str, Any] | None] = {}
-        if ipr_keys:
-            ipr_payloads = self.map_concurrent(
-                lambda ipr: self._get_interpro_json(f"entry/interpro/{ipr}", allow_404=True),
-                ipr_keys,
-            )
-            ipr_map = dict(zip(ipr_keys, ipr_payloads, strict=True))
-
-        targets: dict[tuple[InterProDb, str], None] = {}
-        unresolved_iprs: list[str] = []
-
-        for db, canon, _ in parsed_inputs:
-            if db != InterProDb.INTERPRO:
-                targets.setdefault((db, canon), None)
-                continue
-
-            payload = ipr_map.get(canon)
-            meta = payload.get("metadata") if isinstance(payload, Mapping) else None
-            members = meta.get("member_databases") if isinstance(meta, Mapping) else None
-            if not isinstance(members, Mapping):
-                unresolved_iprs.append(canon)
-                continue
-
-            db_to_accs: dict[InterProDb, list[str]] = {}
-            for raw_db_name, sig_map in members.items():
-                m_db = InterProDb.from_str(raw_db_name)
-                if m_db not in resolved_sources or not isinstance(sig_map, Mapping):
-                    continue
-                for raw_sig_acc in sig_map:
-                    _, sig_canon = InterProEntries.parse_accession(str(raw_sig_acc), source_db=m_db)
-                    if sig_canon:
-                        db_to_accs.setdefault(m_db, []).append(sig_canon)
-
-            matched_for_ipr = False
-            for prio_db in resolved_sources:
-                if sig_list := db_to_accs.get(prio_db):
-                    for sig_canon in sig_list:
-                        targets.setdefault((prio_db, sig_canon), None)
-                    matched_for_ipr = True
-                    if prefer_single:
-                        break
-
-            if not matched_for_ipr:
-                unresolved_iprs.append(canon)
-
-        if unresolved_iprs and not allow_missing:
-            src_names = ", ".join(s.to_api_str() for s in resolved_sources)
-            raise KeyError(
-                f"InterPro umbrella accession(s) missing or have no member HMMs in ({src_names}): "
-                f"{', '.join(unresolved_iprs)}"
-            )
-
-        return list(targets)
-
     def fetch_hmms(
         self,
-        accessions: Client.IdInput | Types.BytesArray,
+        entries: InterProEntries | Types.BytesArray,
         *,
-        sources: Sequence[InterProDb | str | bytes | int] | None = None,
+        sources: Sequence[InterProDb] | None = None,
         prefer_single: bool = False,
-        allow_missing: bool = False,
     ) -> HmmProfiles:
         """Concurrently fetch curated [InterPro](https://www.ebi.ac.uk/interpro/) HMMER3 profiles into `HmmProfiles`.
 
-        Accepts direct member accessions (PF00005, NF000181, PANTHER) as well as InterPro
-        umbrella accessions expanded through
-        [`resolve_hmm_targets`][baclib.client.interpro.InterProClient.resolve_hmm_targets].
+        Accepts either pre-fetched [`InterProEntries`][baclib.client.interpro.InterProEntries]
+        (expanding `InterProDb.INTERPRO` umbrella rows directly from `entries.member_accessions`
+        with zero extra metadata HTTP requests) or a 1D `BytesArray` of member/umbrella accessions.
         Canonicalizes `HmmProfiles.accessions` to unversioned accessions while preserving each
         model's `.hmm` NAME field in `HmmProfiles.ids`.
 
         Args:
-            accessions: One or more member or InterPro umbrella accessions.
-            sources: Ordered HMMER3 member databases consulted when expanding umbrella accessions;
-                uses `DEFAULT_HMM_SOURCES` when `None`.
+            entries: Pre-fetched [`InterProEntries`][baclib.client.interpro.InterProEntries] batch
+                or 1D `BytesArray` of member or InterPro umbrella accessions.
+            sources: Ordered HMMER3-backed [`InterProDb`][baclib.client.interpro.InterProDb]
+                members consulted when expanding umbrella entries; uses `DEFAULT_HMM_SOURCES` when
+                `None`.
             prefer_single: If `True`, keep only the highest-priority member database per umbrella.
-            allow_missing: If `True`, skip missing or non-HMMER3 entries instead of raising
-                `KeyError`.
 
         Returns:
             [`HmmProfiles`][baclib.seq.align.hmm.HmmProfiles] batch ready for profile-HMM scanning.
 
         Raises:
-            ValueError: If `sources` contains a non-HMMER3 database.
-            KeyError: If any target fails resolution or returns no valid HMMER3 payload while
-                `allow_missing=False`.
+            TypeError: If `entries` or `sources` has an invalid type.
+            ValueError: If `sources` contains a non-HMMER3 database or `entries` has empty tokens.
+            KeyError: If any entry or accession fails resolution or returns no valid HMMER3 payload.
 
         Examples:
             <!-- live-network -->
             ```python
+            import numpy as np
             from baclib.client.interpro import InterProClient, InterProDb
 
             with InterProClient() as client:
                 hmms = client.fetch_hmms(
-                    ["IPR003439"],
+                    np.array([b"IPR003439"], dtype="S"),
                     sources=[InterProDb.PFAM],
                     prefer_single=True,
                 )
                 assert len(hmms) >= 1
             ```
         """
-        targets = self.resolve_hmm_targets(
-            accessions,
-            sources=sources,
-            prefer_single=prefer_single,
-            allow_missing=allow_missing,
-        )
-        if not targets:
+        resolved_sources = self._normalize_hmm_sources(sources)
+        source_set = frozenset(resolved_sources)
+        targets: dict[tuple[InterProDb, str], None] = {}
+
+        if isinstance(entries, InterProEntries):
+            if len(entries) == 0:
+                return HmmProfiles.empty()
+            unresolved: list[str] = []
+            for sd_code, acc_b, mem_b in zip(
+                entries.source_dbs.tolist(),
+                entries.accessions.tolist(),
+                entries.member_accessions.tolist(),
+                strict=True,
+            ):
+                sd = InterProDb(int(sd_code))
+                acc_str = bytes(acc_b).decode("ascii", errors="ignore").strip()
+                if sd == InterProDb.INTERPRO:
+                    db_to_accs: dict[InterProDb, list[str]] = {}
+                    for raw_tok in bytes(mem_b).split(b";"):
+                        if not (tok := raw_tok.strip()):
+                            continue
+                        m_db, sig_canon = InterProEntries.parse_accession(tok)
+                        if m_db in source_set and sig_canon:
+                            db_to_accs.setdefault(m_db, []).append(sig_canon)
+                    matched = False
+                    for prio_db in resolved_sources:
+                        if sig_list := db_to_accs.get(prio_db):
+                            for sig_canon in sig_list:
+                                targets.setdefault((prio_db, sig_canon), None)
+                            matched = True
+                            if prefer_single:
+                                break
+                    if not matched:
+                        unresolved.append(acc_str or "<empty>")
+                elif sd.has_hmmer3_profile and acc_str:
+                    targets.setdefault((sd, acc_str), None)
+                else:
+                    unresolved.append(acc_str or "<empty>")
+            if unresolved:
+                src_names = ", ".join(s.to_api_str() for s in resolved_sources)
+                raise KeyError(
+                    f"InterPro entries cannot resolve to HMMER3 sources ({src_names}): {', '.join(unresolved)}"
+                )
+        else:
+            uniq, _ = self.unique_bytes(entries, label="InterPro accession")
+            if len(uniq) == 0:
+                return HmmProfiles.empty()
+
+            parsed_inputs: list[tuple[InterProDb, str]] = []
+            ipr_keys: list[str] = []
+            ipr_seen: set[str] = set()
+            invalid: list[str] = []
+
+            for tok in uniq:
+                raw_b = bytes(tok)
+                db, canon = InterProEntries.parse_accession(raw_b)
+                if db == InterProDb.INTERPRO and canon:
+                    parsed_inputs.append((db, canon))
+                    if canon not in ipr_seen:
+                        ipr_seen.add(canon)
+                        ipr_keys.append(canon)
+                elif db != InterProDb.UNKNOWN and db.has_hmmer3_profile and canon:
+                    parsed_inputs.append((db, canon))
+                else:
+                    invalid.append(raw_b.decode("utf-8", errors="replace"))
+
+            if invalid:
+                raise KeyError(f"Accession(s) do not map to an HMMER3-backed InterPro database: {', '.join(invalid)}")
+
+            ipr_map: dict[str, dict[str, Any] | None] = {}
+            if ipr_keys:
+
+                async def _fetch_ipr(ipr: str) -> dict[str, Any] | None:
+                    return await self._aget_interpro_json(f"entry/interpro/{ipr}", allow_404=True)
+
+                ipr_payloads: list[dict[str, Any] | None] = self.map_concurrent(_fetch_ipr, ipr_keys)
+                ipr_map = dict(zip(ipr_keys, ipr_payloads, strict=True))
+
+            unresolved_iprs: list[str] = []
+            for db, canon in parsed_inputs:
+                if db != InterProDb.INTERPRO:
+                    targets.setdefault((db, canon), None)
+                    continue
+                payload = ipr_map.get(canon)
+                meta = payload.get("metadata") if isinstance(payload, Mapping) else None
+                members = meta.get("member_databases") if isinstance(meta, Mapping) else None
+                if not isinstance(members, Mapping):
+                    unresolved_iprs.append(canon)
+                    continue
+                db_to_accs = {}
+                for raw_db_name, sig_map in members.items():
+                    m_db = InterProDb.from_str(raw_db_name)
+                    if m_db not in source_set or not isinstance(sig_map, Mapping):
+                        continue
+                    for raw_sig_acc in sig_map:
+                        _, sig_canon = InterProEntries.parse_accession(str(raw_sig_acc), source_db=m_db)
+                        if sig_canon:
+                            db_to_accs.setdefault(m_db, []).append(sig_canon)
+                matched = False
+                for prio_db in resolved_sources:
+                    if sig_list := db_to_accs.get(prio_db):
+                        for sig_canon in sig_list:
+                            targets.setdefault((prio_db, sig_canon), None)
+                        matched = True
+                        if prefer_single:
+                            break
+                if not matched:
+                    unresolved_iprs.append(canon)
+
+            if unresolved_iprs:
+                src_names = ", ".join(s.to_api_str() for s in resolved_sources)
+                raise KeyError(
+                    f"InterPro umbrella accession(s) missing or have no member HMMs in ({src_names}): "
+                    f"{', '.join(unresolved_iprs)}"
+                )
+
+        target_list = list(targets)
+        if not target_list:
             return HmmProfiles.empty()
 
-        valid = self._fetch_optional_items(
-            targets,
-            lambda pair: self._fetch_single_hmm_bytes(pair[0], pair[1]) or None,
-            label="InterPro HMM",
-            allow_missing=allow_missing,
-            format_key=lambda pair: f"{pair[0].to_api_str()}:{pair[1]}",
-        )
-        if not valid:
-            return HmmProfiles.empty()
-        valid_pairs = [(acc.encode("ascii"), blob) for (_, acc), blob in valid]
+        async def _fetch_hmm(pair: tuple[InterProDb, str]) -> bytes:
+            ep = f"entry/{pair[0].to_api_str()}/{urllib.parse.quote(pair[1], safe=':')}"
+            raw = await self.aget_bytes(ep, params={"annotation": "hmm"}, allow_404=True, decompress=True)
+            return raw if (raw and HmmReader.sniff(raw)) else b""
 
-        # Fast single-FFI parse across the concatenated HMMER3 stream when each blob contains one model
+        blobs: list[bytes] = self.map_concurrent(_fetch_hmm, target_list)
+        missing = [f"{db.to_api_str()}:{acc}" for (db, acc), blob in zip(target_list, blobs, strict=True) if not blob]
+        if missing:
+            raise KeyError(f"InterPro HMM not found: {', '.join(missing)}")
+
+        valid_pairs = [(acc.encode("ascii"), blob) for (_, acc), blob in zip(target_list, blobs, strict=True)]
         joined = b"\n".join(blob.rstrip(b"\r\n") + b"\n" for _, blob in valid_pairs)
         parsed_all = HmmProfiles.from_p7hmm(joined)
         if len(parsed_all) == len(valid_pairs):

@@ -76,13 +76,16 @@ from json import dumps as json_dumps
 from json import loads as json_loads
 from queue import Empty, Full, LifoQueue
 from types import TracebackType
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Self, cast
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urljoin, urlsplit
 
 import numpy as np
 
+from baclib.arrow import Arrow
+from baclib.hashing import BytesIndex, UInt64Index
 from baclib.io.base import BaseReader
+from baclib.struct import Batch
 from baclib.types import Types
 
 
@@ -369,9 +372,6 @@ class Client:
     """
 
     type PoolKey = tuple[str, str, int]
-    type IdLike = str | bytes | np.bytes_
-    type IdInput = IdLike | Sequence[IdLike]
-    type IntIdInput = int | np.integer | Sequence[int | np.integer]
 
     DEFAULT_BASE_URL: ClassVar[str] = ""
     DEFAULT_USER_AGENT: ClassVar[str] = "baclib-client/0.1"
@@ -400,10 +400,10 @@ class Client:
 
     def __init__(
         self,
-        base_url: str | bytes | None = None,
-        api_key_header: str | bytes | None = None,
-        api_key: str | bytes | None = None,
-        user_agent: str | bytes | None = None,
+        base_url: str | None = None,
+        api_key_header: str | None = None,
+        api_key: str | None = None,
+        user_agent: str | None = None,
         timeout: float | None = None,
         *,
         max_concurrency: int | None = None,
@@ -415,11 +415,11 @@ class Client:
         headers: Mapping[str, str] | None = None,
     ) -> None:
         cls = type(self)
-        eff_base = cls.DEFAULT_BASE_URL if base_url is None else self.to_str(base_url)
+        eff_base = cls.DEFAULT_BASE_URL if base_url is None else base_url
         self.base_url: str = eff_base.rstrip("/")
-        self.api_key_header: str | None = cls.API_KEY_HEADER if api_key_header is None else self.to_str(api_key_header)
+        self.api_key_header: str | None = cls.API_KEY_HEADER if api_key_header is None else api_key_header
         self._api_key: str | None = self._resolve_api_key(api_key)
-        self.user_agent: str = cls.DEFAULT_USER_AGENT if user_agent is None else self.to_str(user_agent)
+        self.user_agent: str = cls.DEFAULT_USER_AGENT if user_agent is None else user_agent
         self.timeout: float = float(cls.DEFAULT_TIMEOUT if timeout is None else timeout)
         self.follow_redirects: bool = bool(follow_redirects)
         self.max_concurrency: int = max(
@@ -452,36 +452,22 @@ class Client:
         self.headers: dict[str, str] = req_headers
 
     @classmethod
-    def _resolve_api_key(cls, api_key: str | bytes | None = None) -> str | None:
+    def _resolve_api_key(cls, api_key: str | None = None) -> str | None:
         """Resolve an explicit API key or fall back to the first populated env var in `API_KEY_ENV_VARS`."""
         if api_key is not None:
-            return clean if (clean := cls.to_str(api_key).strip()) else None
+            return clean if (clean := api_key.strip()) else None
         for env_var in cls.API_KEY_ENV_VARS:
             if val := os.environ.get(env_var, "").strip():
                 return val
         return None
 
     @staticmethod
-    def to_str(val: str | bytes | np.bytes_) -> str:
-        """Convert an ASCII/UTF-8 `bytes` or `str` token to `str` for URL and header builders."""
-        return val.decode("utf-8") if isinstance(val, (bytes, np.bytes_)) else val
-
-    @staticmethod
-    def _to_bytes(val: str | Buffer) -> bytes:
-        """Normalize a `str` or buffer object to `bytes` without copying when `val` is already `bytes`."""
-        if isinstance(val, bytes):
-            return val
-        if isinstance(val, str):
-            return val.encode("utf-8")
-        return bytes(val)
-
-    @staticmethod
     def clean_bytes(
         val: Any,
         *,
         collapse_whitespace: bool = False,
-        ignore_values: Collection[str] | None = None,
-        ignore_prefixes: tuple[str, ...] = (),
+        ignore_values: Collection[bytes] | None = None,
+        ignore_prefixes: tuple[bytes, ...] = (),
     ) -> bytes:
         """Normalize an optional JSON scalar (`str` or `bytes`, excluding `None`/`bool`) to stripped UTF-8 `bytes`."""
         if val is None or isinstance(val, bool):
@@ -489,13 +475,16 @@ class Client:
         if isinstance(val, (bytes, bytearray, np.bytes_)):
             raw = bytes(val).strip()
             out = b" ".join(raw.split()) if collapse_whitespace else raw
+        elif isinstance(val, str):
+            s = " ".join(val.split()) if collapse_whitespace else val.strip()
+            out = s.encode("utf-8")
         else:
             s = str(val).strip()
             if collapse_whitespace:
                 s = " ".join(s.split())
             out = s.encode("utf-8")
         if out and (ignore_values or ignore_prefixes):
-            low = out.decode("utf-8", errors="ignore").lower()
+            low = out.lower()
             if (ignore_values and low in ignore_values) or (ignore_prefixes and low.startswith(ignore_prefixes)):
                 return b""
         return out
@@ -509,10 +498,11 @@ class Client:
             return int(val)
         if isinstance(val, (float, np.floating)):
             return default if (math.isnan(val) or math.isinf(val)) else int(val)
-        if isinstance(val, (bytes, bytearray, np.bytes_)):
-            s = bytes(val).decode("utf-8", errors="ignore").strip()
-        else:
-            s = str(val).strip()
+        s = (
+            bytes(val).decode("utf-8", errors="ignore").strip()
+            if isinstance(val, (bytes, bytearray, np.bytes_))
+            else str(val).strip()
+        )
         if not s:
             return default
         try:
@@ -543,149 +533,82 @@ class Client:
         except TypeError, ValueError:
             return default
 
-    @classmethod
-    def _normalize_tokens(cls, values: IdInput | Types.BytesArray, *, deduplicate: bool = True) -> list[str]:
-        """Normalize scalar, sequence, or 1D `BytesArray` string/byte identifiers to stripped strings."""
-        if isinstance(values, (str, bytes, np.bytes_)):
-            raw_iter: Iterable[Any] = (values,)
-        elif isinstance(values, np.ndarray):
-            raw_iter = values.tolist()
-        else:
-            raw_iter = values
-        tokens = [s for item in raw_iter if (s := cls.to_str(item).strip())]
-        return list(dict.fromkeys(tokens)) if deduplicate else tokens
+    @staticmethod
+    def require_bytes_array(values: Types.BytesArray, *, label: str) -> Types.BytesArray:
+        """Validate a 1D fixed-width `BytesArray`, trim whitespace in Rust, and reject empty tokens."""
+        if not (isinstance(values, np.ndarray) and values.ndim == 1 and values.dtype.kind == "S"):
+            raise TypeError(f"{label} must be a 1D NumPy BytesArray, got {type(values).__name__}.")
+        if len(values) == 0:
+            return Types.EMPTY_BYTES
+        offs, lens, tape = Arrow.unpack_fixed_bytes(values, strip=True)
+        if bool(np.any(lens == 0)):
+            raise ValueError(f"{label} contains empty or whitespace-only identifier(s).")
+        return Arrow.pack_bytes(offs, lens, tape)
 
     @classmethod
-    def _normalize_int_ids(
-        cls,
-        values: IntIdInput | Types.Int32Array | Types.UInt32Array,
-        *,
-        positive_only: bool = False,
-        deduplicate: bool = True,
-    ) -> list[int]:
-        """Normalize scalar, sequence, or 1D integer-array IDs to Python integers."""
-        if isinstance(values, bool):
-            raise TypeError("Expected integer ID(s), got bool.")
-        if isinstance(values, (int, np.integer)):
-            raw_iter: Iterable[Any] = (int(values),)
-        elif isinstance(values, np.ndarray):
-            raw_iter = values.tolist()
-        else:
-            raw_iter = values
-        ids: list[int] = []
-        for item in raw_iter:
-            if isinstance(item, bool):
-                raise TypeError("Expected integer ID(s), got bool.")
-            val = int(item)
-            if not positive_only or val > 0:
-                ids.append(val)
-        return list(dict.fromkeys(ids)) if deduplicate else ids
+    def unique_bytes(cls, values: Types.BytesArray, *, label: str) -> tuple[Types.BytesArray, Types.Int32Array]:
+        """Validate, strip, and deduplicate a 1D `BytesArray`, returning `(unique_keys, inverse_idx)`."""
+        clean = cls.require_bytes_array(values, label=label)
+        if len(clean) == 0:
+            return Types.EMPTY_BYTES, Types.EMPTY_I32
+        uniq, inv = np.unique(clean, return_inverse=True)
+        return uniq, inv.astype(np.int32, copy=False)
 
     @staticmethod
-    def _check_missing(missing: Sequence[str], *, label: str, allow_missing: bool) -> None:
-        """Raise `KeyError` when `missing` identifiers exist and `allow_missing` is `False`."""
-        if missing and not allow_missing:
-            raise KeyError(f"{label} identifier(s) not found: {', '.join(missing)}")
+    def unique_i32(
+        values: Types.Int32Array,
+        *,
+        label: str,
+        positive: bool = True,
+    ) -> tuple[Types.Int32Array, Types.Int32Array]:
+        """Validate and deduplicate a 1D integer array, returning `(unique_ids_i32, inverse_idx)`."""
+        if not (
+            isinstance(values, np.ndarray)
+            and values.ndim == 1
+            and np.issubdtype(values.dtype, np.integer)
+            and values.dtype != np.bool_
+        ):
+            raise TypeError(f"{label} must be a 1D integer NumPy array, got {type(values).__name__}.")
+        if len(values) == 0:
+            return Types.EMPTY_I32, Types.EMPTY_I32
+        arr = np.ascontiguousarray(values, dtype=np.int32)
+        if positive and bool(np.any(arr <= 0)):
+            raise ValueError(f"{label} must contain strictly positive integers.")
+        uniq, inv = np.unique(arr, return_inverse=True)
+        return uniq, inv.astype(np.int32, copy=False)
 
     @staticmethod
-    def _expand_key_aliases(
-        raw: Any,
-        *,
-        split_pipe: bool = False,
-        strip_prefix_sep: str | None = None,
-        strip_version: bool = False,
-        strip_isoform: bool = False,
-    ) -> list[str]:
-        """Expand a key token into lowercase canonical matching aliases."""
-        tok = (
-            (raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray, np.bytes_)) else str(raw))
-            .strip()
-            .lower()
-        )
-        if not tok:
-            return []
-        parts = [p for p in tok.split("|") if p] if split_pipe else [tok]
-        aliases: list[str] = []
-        for part in parts:
-            aliases.append(part)
-            if strip_prefix_sep and strip_prefix_sep in part:
-                _, _, tail = part.partition(strip_prefix_sep)
-                if tail := tail.strip():
-                    aliases.append(tail)
-            if strip_version and "." in part:
-                if base := part.partition(".")[0]:
-                    aliases.append(base)
-            if strip_isoform and "-" in part:
-                if base := part.partition("-")[0]:
-                    aliases.append(base)
-        return aliases
-
-    @classmethod
-    def _verify_fetched_keys(
-        cls,
-        requested: Iterable[Any],
-        returned: Iterable[Any],
+    def scatter_keyed[B: Batch[Any]](
+        batch: B,
+        unique_keys: Types.BytesArray,
+        inv: Types.Int32Array,
         *,
         label: str,
-        allow_missing: bool = False,
-        split_pipe: bool = False,
-        strip_prefix_sep: str | None = None,
-        strip_version: bool = False,
-        strip_isoform: bool = False,
-    ) -> list[str]:
-        """Return requested keys absent from `returned`, raising `KeyError` unless `allow_missing=True`."""
-        found: set[str] = set()
-        for item in returned:
-            found.update(
-                cls._expand_key_aliases(
-                    item,
-                    split_pipe=split_pipe,
-                    strip_prefix_sep=strip_prefix_sep,
-                    strip_version=strip_version,
-                    strip_isoform=strip_isoform,
-                )
-            )
-        missing: list[str] = []
-        for req in requested:
-            display = (
-                req.decode("utf-8", errors="ignore").strip()
-                if isinstance(req, (bytes, bytearray, np.bytes_))
-                else str(req).strip()
-            )
-            cands = cls._expand_key_aliases(
-                display,
-                split_pipe=False,
-                strip_prefix_sep=strip_prefix_sep,
-                strip_version=strip_version,
-                strip_isoform=strip_isoform,
-            )
-            if cands and not any(c in found for c in cands):
-                missing.append(display)
-        cls._check_missing(missing, label=label, allow_missing=allow_missing)
-        return missing
+        resolved_keys: Types.BytesArray | None = None,
+    ) -> B:
+        """Verify all `unique_keys` exist in `batch` via Rust `BytesIndex` and scatter 1-to-1 via `inv`."""
+        idx = BytesIndex.build(resolved_keys) if resolved_keys is not None else cast(Any, batch).key_index()
+        pos = idx.resolve_batch(unique_keys, label=label)
+        return cast(B, cast(Any, batch)[pos[inv]])
 
-    def _fetch_optional_items[K, R](
-        self,
-        keys: Sequence[K],
-        fetch_one: Callable[[K], R | None],
+    @staticmethod
+    def scatter_i32[B: Batch[Any]](
+        batch: B,
+        batch_ids: Types.Int32Array,
+        unique_ids: Types.Int32Array,
+        inv: Types.Int32Array,
         *,
         label: str,
-        allow_missing: bool = False,
-        format_key: Callable[[K], str] = str,
-    ) -> list[tuple[K, R]]:
-        """Concurrently fetch one optional result per key, validating missing entries."""
-        if not keys:
-            return []
-        fetched: list[R | None] = self.map_concurrent(fetch_one, keys)
-        missing: list[str] = []
-        valid: list[tuple[K, R]] = []
-        for key, item in zip(keys, fetched, strict=True):
-            if item is None:
-                missing.append(format_key(key))
-            else:
-                valid.append((key, item))
-        self._check_missing(missing, label=label, allow_missing=allow_missing)
-        return valid
+    ) -> B:
+        """Verify all `unique_ids` exist in `batch_ids` via Rust `UInt64Index` and scatter 1-to-1 via `inv`."""
+        if len(unique_ids) == 0:
+            return batch
+        tbl = UInt64Index.build(batch_ids.astype(np.uint64, copy=False))
+        pos = tbl.lookup_batch(unique_ids.astype(np.uint64, copy=False), default=-1)
+        if bool(np.any(pos < 0)):
+            bad = int(unique_ids[int(np.flatnonzero(pos < 0)[0])])
+            raise KeyError(f"{label} {bad} not found.")
+        return cast(B, cast(Any, batch)[pos.astype(np.int32, copy=False)[inv]])
 
     @property
     def api_key(self) -> str | None:
@@ -793,24 +716,25 @@ class Client:
     # Request Construction & Low-Level Dispatch ------------------------------------------------------------------------
     def _prepare_request_args(
         self,
-        method: str | bytes,
-        endpoint: str | bytes,
+        method: str,
+        endpoint: str,
         *,
-        params: Mapping[str, str | bytes] | Sequence[tuple[str, str | bytes]] | None = None,
-        headers: Mapping[str, str | bytes] | Sequence[tuple[str, str | bytes]] | None = None,
+        params: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
         json: Any = None,
-        data: Mapping[str, str | bytes] | Sequence[tuple[str, str | bytes]] | Buffer | None = None,
+        data: Mapping[str, str] | Sequence[tuple[str, str]] | Buffer | None = None,
         content: Buffer | None = None,
         include_default_headers: bool = True,
     ) -> tuple[str, str, dict[str, str], bytes | memoryview | None]:
         """Resolve `(method_str, full_url, headers_dict, body)` for `http.client` dispatch."""
-        method_str = self.to_str(method).upper()
-        ep_str = self.to_str(endpoint)
-        full_url = ep_str if ep_str.startswith(("http://", "https://")) else f"{self.base_url}/{ep_str.lstrip('/')}"
+        method_str = method.upper()
+        full_url = (
+            endpoint if endpoint.startswith(("http://", "https://")) else f"{self.base_url}/{endpoint.lstrip('/')}"
+        )
 
         if params:
             p_items = params.items() if isinstance(params, Mapping) else params
-            if query_str := urlencode([(self.to_str(k), self.to_str(v)) for k, v in p_items], doseq=True):
+            if query_str := urlencode(list(p_items), doseq=True):
                 sep = "&" if "?" in full_url else "?"
                 full_url = f"{full_url}{sep}{query_str}"
 
@@ -818,7 +742,7 @@ class Client:
         if headers:
             h_items = headers.items() if isinstance(headers, Mapping) else headers
             for k, v in h_items:
-                req_headers[self.to_str(k)] = self.to_str(v)
+                req_headers[k] = v
 
         body: bytes | memoryview | None = None
         if json is not None:
@@ -831,7 +755,7 @@ class Client:
                 body = memoryview(data)
             else:
                 d_items = data.items() if isinstance(data, Mapping) else data
-                body = urlencode([(self.to_str(k), self.to_str(v)) for k, v in d_items], doseq=True).encode("utf-8")
+                body = urlencode(list(d_items), doseq=True).encode("utf-8")
                 req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
         elif content is not None:
             body = content if isinstance(content, bytes) else memoryview(content)
@@ -913,8 +837,8 @@ class Client:
 
     def _open_with_retry(
         self,
-        method: str | bytes,
-        endpoint: str | bytes,
+        method: str,
+        endpoint: str,
         *,
         include_default_headers: bool = True,
         **kwargs: Any,
@@ -972,8 +896,8 @@ class Client:
     # 1. Binary Transport Methods (Synchronous & Asyncio) --------------------------------------------------------------
     def request_bytes(
         self,
-        method: str | bytes,
-        endpoint: str | bytes,
+        method: str,
+        endpoint: str,
         *,
         allow_404: bool = False,
         decompress: bool = False,
@@ -1029,8 +953,8 @@ class Client:
 
     async def arequest_bytes(
         self,
-        method: str | bytes,
-        endpoint: str | bytes,
+        method: str,
+        endpoint: str,
         *,
         allow_404: bool = False,
         decompress: bool = False,
@@ -1086,99 +1010,58 @@ class Client:
 
     def get_bytes(
         self,
-        endpoint: str | bytes,
+        endpoint: str,
         *,
         allow_404: bool = False,
         decompress: bool = False,
         **kwargs: Any,
     ) -> bytes:
-        """Perform a synchronous HTTP GET request and return raw response bytes.
-
-        Args:
-            endpoint: Relative path joined against `base_url`, or an absolute URL.
-            allow_404: If `True`, return `b""` on HTTP 404 instead of raising.
-            decompress: If `True`, gunzip gzip-encoded response payloads.
-            **kwargs: Additional arguments forwarded to
-                [`request_bytes`][baclib.client.base.Client.request_bytes].
-
-        Returns:
-            Response payload bytes, or `b""` on HTTP 404 when `allow_404=True`.
-        """
+        """Perform a synchronous HTTP GET request and return raw response bytes."""
         return self.request_bytes("GET", endpoint, allow_404=allow_404, decompress=decompress, **kwargs)
 
     async def aget_bytes(
         self,
-        endpoint: str | bytes,
+        endpoint: str,
         *,
         allow_404: bool = False,
         decompress: bool = False,
         **kwargs: Any,
     ) -> bytes:
-        """Perform an asynchronous HTTP GET request and return raw response bytes.
-
-        Args:
-            endpoint: Relative path joined against `base_url`, or an absolute URL.
-            allow_404: If `True`, return `b""` on HTTP 404 instead of raising.
-            decompress: If `True`, gunzip gzip-encoded response payloads.
-            **kwargs: Additional arguments forwarded to
-                [`arequest_bytes`][baclib.client.base.Client.arequest_bytes].
-
-        Returns:
-            Response payload bytes, or `b""` on HTTP 404 when `allow_404=True`.
-        """
+        """Perform an asynchronous HTTP GET request and return raw response bytes."""
         return await self.arequest_bytes("GET", endpoint, allow_404=allow_404, decompress=decompress, **kwargs)
 
     def post_bytes(
         self,
-        endpoint: str | bytes,
+        endpoint: str,
         *,
         allow_404: bool = False,
         decompress: bool = False,
         **kwargs: Any,
     ) -> bytes:
-        """Perform a synchronous HTTP POST request and return raw response bytes.
-
-        Args:
-            endpoint: Relative path joined against `base_url`, or an absolute URL.
-            allow_404: If `True`, return `b""` on HTTP 404 instead of raising.
-            decompress: If `True`, gunzip gzip-encoded response payloads.
-            **kwargs: Additional arguments forwarded to
-                [`request_bytes`][baclib.client.base.Client.request_bytes] (such as `json`,
-                `data`, or `content`).
-
-        Returns:
-            Response payload bytes, or `b""` on HTTP 404 when `allow_404=True`.
-        """
+        """Perform a synchronous HTTP POST request and return raw response bytes."""
         return self.request_bytes("POST", endpoint, allow_404=allow_404, decompress=decompress, **kwargs)
+
+    async def apost_bytes(
+        self,
+        endpoint: str,
+        *,
+        allow_404: bool = False,
+        decompress: bool = False,
+        **kwargs: Any,
+    ) -> bytes:
+        """Perform an asynchronous HTTP POST request and return raw response bytes."""
+        return await self.arequest_bytes("POST", endpoint, allow_404=allow_404, decompress=decompress, **kwargs)
 
     # 2. JSON Transport Methods (Synchronous & Asyncio) ----------------------------------------------------------------
     def request_json(
         self,
-        method: str | bytes,
-        endpoint: str | bytes,
+        method: str,
+        endpoint: str,
         *,
         allow_404: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Send an HTTP request synchronously and deserialize the JSON response body.
-
-        Automatically enables gzip decompression on the underlying response bytes.
-
-        Args:
-            method: HTTP verb such as `"GET"` or `"POST"`.
-            endpoint: Relative path joined against `base_url`, or an absolute URL.
-            allow_404: If `True`, return `None` instead of raising on HTTP 404.
-            **kwargs: Additional arguments forwarded to
-                [`request_bytes`][baclib.client.base.Client.request_bytes].
-
-        Returns:
-            Parsed Python object produced by `json.loads`, or `None` on HTTP 404 when
-            `allow_404=True`.
-
-        Raises:
-            urllib.error.HTTPError: On HTTP error status codes after exhausting retries.
-            json.JSONDecodeError: If the response body is not valid JSON.
-        """
+        """Send an HTTP request synchronously and deserialize the JSON response body."""
         raw = self.request_bytes(method, endpoint, allow_404=allow_404, decompress=True, **kwargs)
         if not raw and allow_404:
             return None
@@ -1186,77 +1069,39 @@ class Client:
 
     async def arequest_json(
         self,
-        method: str | bytes,
-        endpoint: str | bytes,
+        method: str,
+        endpoint: str,
         *,
         allow_404: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Asynchronously send an HTTP request and deserialize the JSON response body.
-
-        Args:
-            method: HTTP verb such as `"GET"` or `"POST"`.
-            endpoint: Relative path joined against `base_url`, or an absolute URL.
-            allow_404: If `True`, return `None` instead of raising on HTTP 404.
-            **kwargs: Additional arguments forwarded to
-                [`arequest_bytes`][baclib.client.base.Client.arequest_bytes].
-
-        Returns:
-            Parsed Python object produced by `json.loads`, or `None` on HTTP 404 when
-            `allow_404=True`.
-        """
+        """Asynchronously send an HTTP request and deserialize the JSON response body."""
         raw = await self.arequest_bytes(method, endpoint, allow_404=allow_404, decompress=True, **kwargs)
         if not raw and allow_404:
             return None
         return json_loads(raw)
 
-    def get_json(self, endpoint: str | bytes, *, allow_404: bool = False, **kwargs: Any) -> Any:
-        """Perform a synchronous HTTP GET request and return parsed JSON.
-
-        Args:
-            endpoint: Relative path joined against `base_url`, or an absolute URL.
-            allow_404: If `True`, return `None` on HTTP 404 instead of raising.
-            **kwargs: Additional arguments forwarded to
-                [`request_json`][baclib.client.base.Client.request_json].
-
-        Returns:
-            Deserialized JSON payload, or `None` on HTTP 404 when `allow_404=True`.
-        """
+    def get_json(self, endpoint: str, *, allow_404: bool = False, **kwargs: Any) -> Any:
+        """Perform a synchronous HTTP GET request and return parsed JSON."""
         return self.request_json("GET", endpoint, allow_404=allow_404, **kwargs)
 
-    async def aget_json(self, endpoint: str | bytes, *, allow_404: bool = False, **kwargs: Any) -> Any:
-        """Perform an asynchronous HTTP GET request and return parsed JSON.
-
-        Args:
-            endpoint: Relative path joined against `base_url`, or an absolute URL.
-            allow_404: If `True`, return `None` on HTTP 404 instead of raising.
-            **kwargs: Additional arguments forwarded to
-                [`arequest_json`][baclib.client.base.Client.arequest_json].
-
-        Returns:
-            Deserialized JSON payload, or `None` on HTTP 404 when `allow_404=True`.
-        """
+    async def aget_json(self, endpoint: str, *, allow_404: bool = False, **kwargs: Any) -> Any:
+        """Perform an asynchronous HTTP GET request and return parsed JSON."""
         return await self.arequest_json("GET", endpoint, allow_404=allow_404, **kwargs)
 
-    def post_json(self, endpoint: str | bytes, *, allow_404: bool = False, **kwargs: Any) -> Any:
-        """Perform a synchronous HTTP POST request and return parsed JSON.
-
-        Args:
-            endpoint: Relative path joined against `base_url`, or an absolute URL.
-            allow_404: If `True`, return `None` on HTTP 404 instead of raising.
-            **kwargs: Additional arguments forwarded to
-                [`request_json`][baclib.client.base.Client.request_json].
-
-        Returns:
-            Deserialized JSON payload, or `None` on HTTP 404 when `allow_404=True`.
-        """
+    def post_json(self, endpoint: str, *, allow_404: bool = False, **kwargs: Any) -> Any:
+        """Perform a synchronous HTTP POST request and return parsed JSON."""
         return self.request_json("POST", endpoint, allow_404=allow_404, **kwargs)
+
+    async def apost_json(self, endpoint: str, *, allow_404: bool = False, **kwargs: Any) -> Any:
+        """Perform an asynchronous HTTP POST request and return parsed JSON."""
+        return await self.arequest_json("POST", endpoint, allow_404=allow_404, **kwargs)
 
     # 3. Streaming Binary I/O ------------------------------------------------------------------------------------------
     def stream_reader(
         self,
-        method: str | bytes,
-        endpoint: str | bytes,
+        method: str,
+        endpoint: str,
         *,
         chunk_size: int = 65536,
         allow_404: bool = False,
@@ -1296,10 +1141,9 @@ class Client:
                 assert len(seqs) == 1
             ```
         """
-        ep_str = self.to_str(endpoint)
         return HttpStreamReader(
             self,
-            lambda: self._open_with_retry(method, ep_str, **kwargs),
+            lambda: self._open_with_retry(method, endpoint, **kwargs),
             chunk_size=chunk_size,
             allow_404=allow_404,
             decompress=decompress,
@@ -1308,17 +1152,18 @@ class Client:
     # 4. Asyncio & Thread-Pool Concurrency Helpers ---------------------------------------------------------------------
     def map_batches[T, R](
         self,
-        items: Sequence[T],
+        items: Sequence[T] | np.ndarray[Any, Any],
         batch_size: int,
-        fetch_chunk: Callable[[Sequence[T]], Any],
+        fetch_chunk: Callable[[Any], Any],
     ) -> list[R]:
         """Split `items` into fixed-size chunks and dispatch `fetch_chunk` concurrently.
 
         Runs up to `max_concurrency` chunk invocations concurrently while preserving input chunk
-        order.
+        order. Supports both Python sequences and 1D [NumPy](https://numpy.org/) arrays with
+        zero-copy array slicing.
 
         Args:
-            items: Ordered sequence of identifiers or payloads to partition into batches.
+            items: Ordered sequence or 1D array of identifiers or payloads to partition.
             batch_size: Maximum elements per chunk (clamped to at least 1).
             fetch_chunk: Synchronous callable or `async def` coroutine applied to each chunk.
 
@@ -1334,9 +1179,15 @@ class Client:
             assert chunks == [2, 1]
             ```
         """
-        if not items:
+        n = len(items)
+        if n == 0:
             return []
-        chunks = list(batched(items, max(1, int(batch_size)), strict=False))
+        step = max(1, int(batch_size))
+        chunks: list[Any] = (
+            [items[i : i + step] for i in range(0, n, step)]
+            if isinstance(items, np.ndarray)
+            else list(batched(items, step, strict=False))
+        )
         return self.map_concurrent(fetch_chunk, chunks)
 
     async def amap_concurrent[T, R](self, fn: Callable[[T], Any], items: Iterable[T]) -> list[R]:

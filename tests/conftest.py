@@ -51,8 +51,8 @@ def stub_client(
         calls: list[StubCall] = []
 
         def _dispatch(
-            method: str | bytes,
-            endpoint: str | bytes,
+            method: str,
+            endpoint: str,
             *,
             allow_404: bool = False,
             decompress: bool = False,
@@ -100,7 +100,7 @@ def stub_client(
             )
             return client._maybe_gunzip(raw, decompress)
 
-        async def _adispatch(method: str | bytes, endpoint: str | bytes, **kwargs: Any) -> bytes:
+        async def _adispatch(method: str, endpoint: str, **kwargs: Any) -> bytes:
             return _dispatch(method, endpoint, **kwargs)
 
         monkeypatch.setattr(client, "request_bytes", _dispatch)

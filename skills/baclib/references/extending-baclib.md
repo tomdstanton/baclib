@@ -23,12 +23,13 @@ Downstream microbial genomics tools can subclass baclib's immutable [Structure o
 | `baclib.interval.LocusBase` | Mix into genomic locus batches exposing an `intervals: Intervals` field (or `@property`) and optional `_seq_index_field` / `_score_field` to inherit `overlaps`, `overlapping`, and `select_non_overlapping`. |
 | `baclib.coloring.ColoredBase` | Mix into batches pairing `color_ids: Types.UInt32Array` with `color_sets: ColorSets` (in `_shared_fields`) to inherit `is_colored`, `num_colors`, `color_names`, and `active_color_ids`. |
 
-## Authoring Custom `Tool`, `Pipeline`, and `TsvWriter` Subclasses
+## Authoring Custom `Tool`, `Pipeline`, `TabularReader`, and `TabularWriter` Subclasses
 
 - Subclass `baclib.pipeline.Tool` (`Tool[In, Out]`) for configured `Batch`-to-`Batch` engines. `Tool` defaults to `kw_only=True`, frozen, and slotted. Parameterize `In` with a concrete `Batch`, union (`Seqs | Orfs`), or binary 2-tuple (`tuple[QueryBatch, TargetBatch]`), and `Out` with a concrete `Batch`.
 - Implement `__call__` with concrete `Batch` annotations and a Google-style docstring as the single canonical entrypoint (avoid redundant verb aliases). Set `streamable: ClassVar[bool] = False` on global all-vs-all engines.
 - Unary tools chain eagerly via `tool_a | tool_b` (`baclib.pipeline.ChainPipeline`) or declarative `baclib.pipeline.Pipeline` subclasses with ordered `Tool` fields; binary tools bind one side via `.bind_targets(...)` or `.bind_queries(...)` (`baclib.pipeline.BoundTool`) to unlock `|`, `.stream()`, and `.to_store()`.
-- Subclass `baclib.io.tsv.TsvWriter` by setting `COLUMNS: ClassVar[tuple[str, ...]]` and overriding `_extract_columns(self, batch, names)`. Use `baclib.io.tsv.TsvWriter.const_column`, `baclib.io.tsv.TsvWriter.ragged_column`, `baclib.io.tsv.TsvWriter.optional_trailing`, and `baclib.io.tsv.TsvWriter.format_flags` for fast columnar output.
+- Subclass `baclib.io.tabular.TabularReader` by declaring `SPECS: ClassVar[tuple[TabularSpec, ...]]` (plus optional `SEP`, `SKIP_HEADER`, `MIN_COLS`, `COMMENT_PREFIXES`) and implementing `_build_batch(self, raw_u8, n_rows, cols)` to decode streaming delimited files directly in Rust.
+- Subclass `baclib.io.tabular.TabularWriter` by setting `COLUMNS: ClassVar[tuple[str, ...]]` and overriding `_extract_columns(self, batch, names)`. Use `baclib.io.tabular.TabularWriter.const_column`, `baclib.io.tabular.TabularWriter.ragged_column`, `baclib.io.tabular.TabularWriter.optional_trailing`, and `baclib.io.tabular.TabularWriter.format_flags` for fast columnar output.
 - **`.bacz` persistence requirement**: `baclib.io.codec.BaczCodec.resolve_qualname` reconstructs persisted classes via `importlib.import_module` on `f"{cls.__module__}:{cls.__qualname__}"`. Define custom `Struct`, `Batch`, or `Tool` classes saved to `.bacz` at module top level in an importable package module (never inside local closures or ad-hoc `__main__` scripts).
 
 ### Example 1: Custom `BitPacked`, `Batch`, `RaggedBatch`, Mixins, and Pure `View` Cursors
@@ -128,7 +129,7 @@ traces = KmerTraces(
 assert traces[b"u1"].depths.tolist() == [15, 14]
 ```
 
-### Example 2: Custom `Tool`, `.bind_targets()`, `|` Chaining & Custom `TsvWriter`
+### Example 2: Custom `Tool`, `.bind_targets()`, `|` Chaining & Custom `TabularWriter`
 
 ```python
 from collections.abc import Mapping
@@ -136,7 +137,7 @@ from enum import IntFlag
 from typing import Any, ClassVar
 import numpy as np
 from baclib.interval import Intervals, Strand
-from baclib.io.tsv import TsvWriter
+from baclib.io.tabular import TabularWriter
 from baclib.pipeline import Pipeline, Tool
 
 
@@ -181,7 +182,7 @@ class SpanFilterPipeline(Pipeline):
     min_span: MinSpanTool = MinSpanTool(min_bp=100)
 
 
-class LocusReportWriter(TsvWriter):
+class LocusReportWriter(TabularWriter):
     COLUMNS: ClassVar[tuple[str, ...]] = ("accession", "tag", "start", "length", "flags")
 
     def _extract_columns(self, batch: Intervals, names: tuple[str, ...]) -> Mapping[str, Any]:

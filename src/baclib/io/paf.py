@@ -63,8 +63,8 @@ from typing import IO, Any, ClassVar
 import numpy as np
 
 from baclib.interval import Intervals, Strand
-from baclib.io.base import BaseReader, BioFormat
-from baclib.io.tsv import TsvWriter
+from baclib.io.base import BioFormat
+from baclib.io.tabular import TabularReader, TabularSpec, TabularWriter
 from baclib.seq.align.base import AlignedBase, MappedBase, PairMatchBase
 from baclib.seq.align.cigar import Cigars
 from baclib.seq.align.pairwise import PairwiseAlignment, PairwiseAlignments
@@ -73,17 +73,17 @@ from baclib.struct import Batch
 from baclib.types import Types
 
 
-class PafReader(BaseReader[PairwiseAlignment, PairwiseAlignments]):
+class PafReader(TabularReader[PairwiseAlignment, PairwiseAlignments]):
     r"""Streaming and batch [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) ([Minimap2](https://github.com/lh3/minimap2)) reader producing `PairwiseAlignments`.
 
-    Parses 12-column PAF records and optional `cg:Z:`, `NM:i:`, and `AS:i:` tags into
-    [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments] batches with native
-    0-based half-open query and target intervals.
+    Subclasses [`TabularReader`][baclib.io.tabular.TabularReader] to parse 12-column PAF
+    records and optional `cg:Z:`, `NM:i:`, and `AS:i:` tags in parallel via Rust, handing
+    `cg:Z:` spans zero-copy into [`Cigars.parse_spans`][baclib.seq.align.cigar.Cigars.parse_spans].
 
     When `queries` and/or `targets` [`Seqs`][baclib.seq.models.Seqs] batches are supplied,
-    sequence names in columns 1 and 6 are resolved directly to their integer row indices;
-    otherwise, indices are assigned in first-seen order and can be retrieved alongside parsed
-    alignments via [`parse_with_names`][baclib.io.paf.PafReader.parse_with_names].
+    sequence names in columns 1 and 6 are resolved directly via Rust `BytesIndex`; otherwise,
+    indices are assigned in first-seen order and can be retrieved alongside parsed alignments
+    via [`parse_with_names`][baclib.io.paf.PafReader.parse_with_names].
 
     Examples:
         Parse a raw PAF line with a reverse-strand alignment and `cg:Z:`
@@ -103,6 +103,25 @@ class PafReader(BaseReader[PairwiseAlignment, PairwiseAlignments]):
     """
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.PAF
+    MIN_COLS: ClassVar[int] = 12
+    COMMENT_PREFIXES: ClassVar[tuple[bytes, ...]] = (b"#",)
+    SPECS: ClassVar[tuple[TabularSpec, ...]] = (
+        TabularSpec.col(0, bytes),
+        TabularSpec.col(1, np.int32),
+        TabularSpec.col(2, np.int32),
+        TabularSpec.col(3, np.int32),
+        TabularSpec.col(4, bytes),
+        TabularSpec.col(5, bytes),
+        TabularSpec.col(6, np.int32),
+        TabularSpec.col(7, np.int32),
+        TabularSpec.col(8, np.int32),
+        TabularSpec.col(9, np.int32),
+        TabularSpec.col(10, np.int32),
+        TabularSpec.col(11, np.int32),
+        TabularSpec.tag(b"NM:i:", np.int32, start_col=12, default_int=-1),
+        TabularSpec.tag(b"AS:i:", np.int32, start_col=12, default_int=0, track_present=True),
+        TabularSpec.tag(b"cg:Z:", TabularSpec.SPANS, start_col=12),
+    )
 
     __slots__ = ("_queries", "_targets", "_q_map", "_t_map")
 
@@ -218,142 +237,45 @@ class PafReader(BaseReader[PairwiseAlignment, PairwiseAlignments]):
         """
         return cls._parse_with_maps(raw, queries=queries, targets=targets, limit=limit)
 
+    @staticmethod
+    def _resolve_names(
+        names: Types.BytesArray,
+        lens: Types.Int32Array,
+        known: Seqs[Any] | None,
+        name_map: dict[bytes, int],
+    ) -> tuple[Types.UInt32Array, Types.BytesArray, Types.Int32Array]:
+        if known is not None:
+            return known.index(names).astype(np.uint32), known.ids, known.lengths
+        uniq, first_idx, inv = np.unique(names, return_index=True, return_inverse=True)
+        order = np.argsort(first_idx, kind="stable")
+        mapped = np.empty(len(uniq), dtype=np.uint32)
+        new_names: list[bytes] = []
+        new_lens: list[int] = []
+        for u_pos in order.tolist():
+            tok = bytes(uniq[u_pos])
+            idx = name_map.get(tok)
+            if idx is None:
+                idx = len(name_map)
+                name_map[tok] = idx
+                new_names.append(tok)
+                new_lens.append(int(lens[int(first_idx[u_pos])]))
+            mapped[u_pos] = idx
+        out_ids = np.array(new_names, dtype="S") if new_names else Types.EMPTY_BYTES
+        out_lens = np.array(new_lens, dtype=np.int32) if new_lens else Types.EMPTY_I32
+        return mapped[inv], out_ids, out_lens
+
     @classmethod
-    def _parse_with_maps(
+    def _build_with_maps(
         cls,
-        raw: Buffer,
+        raw_u8: Types.UInt8Array,
+        n: int,
+        cols: tuple[Any, ...],
         *,
         queries: Seqs[Any] | None = None,
         targets: Seqs[Any] | None = None,
-        limit: int | None = None,
         q_map: dict[bytes, int] | None = None,
         t_map: dict[bytes, int] | None = None,
     ) -> tuple[PairwiseAlignments, Types.BytesArray, Types.Int32Array, Types.BytesArray, Types.Int32Array]:
-        if limit is not None and limit <= 0:
-            return (
-                PairwiseAlignments.empty(),
-                Types.EMPTY_BYTES,
-                Types.EMPTY_I32,
-                Types.EMPTY_BYTES,
-                Types.EMPTY_I32,
-            )
-
-        text = bytes(raw)
-        if not text.strip():
-            return (
-                PairwiseAlignments.empty(),
-                Types.EMPTY_BYTES,
-                Types.EMPTY_I32,
-                Types.EMPTY_BYTES,
-                Types.EMPTY_I32,
-            )
-
-        q_map = {} if q_map is None else q_map
-        t_map = {} if t_map is None else t_map
-        q_names: list[bytes] = []
-        q_seq_lens: list[int] = []
-        t_names: list[bytes] = []
-        t_seq_lens: list[int] = []
-
-        raw_qnames: list[bytes] = []
-        raw_tnames: list[bytes] = []
-        q_idx_list: list[int] = []
-        t_idx_list: list[int] = []
-        qs_list: list[int] = []
-        qe_list: list[int] = []
-        qst_list: list[int] = []
-        ts_list: list[int] = []
-        te_list: list[int] = []
-        matches_list: list[int] = []
-        alen_list: list[int] = []
-        mapq_list: list[int] = []
-        nm_list: list[int] = []
-        as_list: list[int] = []
-        has_as_list: list[bool] = []
-        cigar_strs: list[bytes] = []
-        any_cigar = False
-
-        for raw_ln in text.splitlines():
-            ln = raw_ln.strip()
-            if not ln or ln.startswith(b"#"):
-                continue
-            cols = ln.split(b"\t")
-            if len(cols) < 12:
-                raise ValueError(f"Malformed PAF line with {len(cols)} columns (expected >= 12).")
-            qname, qlen_b, qs_b, qe_b, strand_b = cols[0], cols[1], cols[2], cols[3], cols[4]
-            tname, tlen_b, ts_b, te_b, nmatch_b, alen_b, mq_b = (
-                cols[5],
-                cols[6],
-                cols[7],
-                cols[8],
-                cols[9],
-                cols[10],
-                cols[11],
-            )
-            if queries is not None:
-                raw_qnames.append(qname)
-            else:
-                qi_opt = q_map.get(qname)
-                if qi_opt is None:
-                    qi = len(q_map)
-                    q_map[qname] = qi
-                    q_names.append(qname)
-                    q_seq_lens.append(int(qlen_b))
-                else:
-                    qi = qi_opt
-                q_idx_list.append(qi)
-
-            if targets is not None:
-                raw_tnames.append(tname)
-            else:
-                ti_opt = t_map.get(tname)
-                if ti_opt is None:
-                    ti = len(t_map)
-                    t_map[tname] = ti
-                    t_names.append(tname)
-                    t_seq_lens.append(int(tlen_b))
-                else:
-                    ti = ti_opt
-                t_idx_list.append(ti)
-
-            qs, qe = int(qs_b), int(qe_b)
-            ts, te = int(ts_b), int(te_b)
-            nmatch, alen = int(nmatch_b), int(alen_b)
-            mq = max(0, min(255, int(mq_b)))
-            st_i = int(Strand.REVERSE) if strand_b == b"-" else int(Strand.FORWARD)
-
-            nm_val = -1
-            as_val = 0
-            has_as = False
-            cg_val = b"*"
-            for tag in cols[12:]:
-                if tag.startswith(b"cg:Z:"):
-                    cg_val = tag[5:] or b"*"
-                    if cg_val != b"*":
-                        any_cigar = True
-                elif tag.startswith(b"NM:i:"):
-                    nm_val = int(tag[5:])
-                elif tag.startswith(b"AS:i:"):
-                    as_val = int(tag[5:])
-                    has_as = True
-
-            qs_list.append(qs)
-            qe_list.append(qe)
-            qst_list.append(st_i)
-            ts_list.append(ts)
-            te_list.append(te)
-            matches_list.append(nmatch)
-            alen_list.append(alen)
-            mapq_list.append(mq)
-            nm_list.append(nm_val)
-            as_list.append(as_val)
-            has_as_list.append(has_as)
-            cigar_strs.append(cg_val)
-
-            if limit is not None and len(qs_list) >= limit:
-                break
-
-        n = len(qs_list)
         if n == 0:
             return (
                 PairwiseAlignments.empty(),
@@ -362,36 +284,34 @@ class PafReader(BaseReader[PairwiseAlignment, PairwiseAlignments]):
                 Types.EMPTY_BYTES,
                 Types.EMPTY_I32,
             )
+        (
+            qnames,
+            qlens,
+            qs_arr,
+            qe_arr,
+            strand_b,
+            tnames,
+            tlens,
+            ts_arr,
+            te_arr,
+            matches_arr,
+            alen_arr,
+            mapq_raw,
+            nm_arr,
+            (as_arr, has_as_arr),
+            (cg_starts, cg_ends),
+        ) = cols
+        q_indices, out_q_ids, out_q_lens = cls._resolve_names(qnames, qlens, queries, {} if q_map is None else q_map)
+        t_indices, out_t_ids, out_t_lens = cls._resolve_names(tnames, tlens, targets, {} if t_map is None else t_map)
+        q_strands = np.where(strand_b == b"-", int(Strand.REVERSE), int(Strand.FORWARD)).astype(np.int8)
+        mapq_arr = np.clip(mapq_raw, 0, 255).astype(np.uint8)
 
-        q_indices = (
-            queries.index(raw_qnames).astype(np.uint32)
-            if queries is not None
-            else np.array(q_idx_list, dtype=np.uint32)
-        )
-        t_indices = (
-            targets.index(raw_tnames).astype(np.uint32)
-            if targets is not None
-            else np.array(t_idx_list, dtype=np.uint32)
-        )
-
-        qs_arr = np.array(qs_list, dtype=np.int32)
-        qe_arr = np.array(qe_list, dtype=np.int32)
-        ts_arr = np.array(ts_list, dtype=np.int32)
-        te_arr = np.array(te_list, dtype=np.int32)
-        matches_arr = np.array(matches_list, dtype=np.int32)
-        alen_arr = np.array(alen_list, dtype=np.int32)
-        nm_arr = np.array(nm_list, dtype=np.int32)
-        as_arr = np.array(as_list, dtype=np.int32)
-        has_as_arr = np.array(has_as_list, dtype=np.bool_)
-
-        cigars = Cigars.parse(cigar_strs) if any_cigar else Cigars.unannotated(n)
-        q_span = qe_arr - qs_arr
-        t_span = te_arr - ts_arr
-        geom_gaps = np.maximum(0, 2 * alen_arr - q_span - t_span)
+        any_cigar = bool(np.any(cg_ends > cg_starts))
+        cigars = Cigars.parse_spans(raw_u8, cg_starts, cg_ends) if any_cigar else Cigars.unannotated(n)
+        geom_gaps = np.maximum(0, 2 * alen_arr - (qe_arr - qs_arr) - (te_arr - ts_arr))
         if any_cigar:
             has_cig = cigars.lengths > 0
-            cig_aln = cigars.alignment_lengths
-            cig_gaps = np.maximum(0, 2 * cig_aln - cigars.query_lengths - cigars.target_lengths)
+            cig_gaps = np.maximum(0, 2 * cigars.alignment_lengths - cigars.query_lengths - cigars.target_lengths)
             gaps_arr = np.where(has_cig, cig_gaps, geom_gaps).astype(np.int32)
         else:
             gaps_arr = geom_gaps.astype(np.int32)
@@ -407,21 +327,37 @@ class PafReader(BaseReader[PairwiseAlignment, PairwiseAlignments]):
             matches=matches_arr,
             mismatches=mismatches_arr,
             gaps=gaps_arr,
-            mapq=np.array(mapq_list, dtype=np.uint8),
-            query_intervals=Intervals(qs_arr, qe_arr, np.array(qst_list, dtype=np.int8)),
+            mapq=mapq_arr,
+            query_intervals=Intervals(qs_arr, qe_arr, q_strands),
             target_intervals=Intervals(ts_arr, te_arr, np.full(n, int(Strand.FORWARD), dtype=np.int8)),
             cigars=cigars,
         )
-
-        out_q_ids = (
-            queries.ids if queries is not None else (np.array(q_names, dtype="S") if q_names else Types.EMPTY_BYTES)
-        )
-        out_q_lens = queries.lengths if queries is not None else np.array(q_seq_lens, dtype=np.int32)
-        out_t_ids = (
-            targets.ids if targets is not None else (np.array(t_names, dtype="S") if t_names else Types.EMPTY_BYTES)
-        )
-        out_t_lens = targets.lengths if targets is not None else np.array(t_seq_lens, dtype=np.int32)
         return alns, out_q_ids, out_q_lens, out_t_ids, out_t_lens
+
+    @classmethod
+    def _parse_with_maps(
+        cls,
+        raw: Buffer,
+        *,
+        queries: Seqs[Any] | None = None,
+        targets: Seqs[Any] | None = None,
+        limit: int | None = None,
+        q_map: dict[bytes, int] | None = None,
+        t_map: dict[bytes, int] | None = None,
+    ) -> tuple[PairwiseAlignments, Types.BytesArray, Types.Int32Array, Types.BytesArray, Types.Int32Array]:
+        n, raw_u8, cols = cls.parse_columns(raw, cls.SPECS, limit=limit)
+        return cls._build_with_maps(raw_u8, n, cols, queries=queries, targets=targets, q_map=q_map, t_map=t_map)
+
+    def _build_batch(self, raw_u8: Types.UInt8Array, n_rows: int, cols: tuple[Any, ...]) -> PairwiseAlignments:
+        return self._build_with_maps(
+            raw_u8,
+            n_rows,
+            cols,
+            queries=self._queries,
+            targets=self._targets,
+            q_map=self._q_map,
+            t_map=self._t_map,
+        )[0]
 
     @classmethod
     def parse_bytes(
@@ -465,25 +401,9 @@ class PafReader(BaseReader[PairwiseAlignment, PairwiseAlignments]):
         """
         return cls.parse_with_names(raw, queries=queries, targets=targets, limit=limit)[0]
 
-    def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> PairwiseAlignments:
-        return self.parse_bytes(raw, queries=self._queries, targets=self._targets, limit=limit)
 
-    def _pull_chunk_batch(self) -> PairwiseAlignments | None:
-        while (block := self._pull_line_chunk_bytes()) is not None:
-            batch = self._parse_with_maps(
-                block,
-                queries=self._queries,
-                targets=self._targets,
-                q_map=self._q_map,
-                t_map=self._t_map,
-            )[0]
-            if len(batch) > 0:
-                return batch
-        return None
-
-
-class PafWriter(TsvWriter[Any, Batch[Any]]):
-    r"""[Rust](https://www.rust-lang.org/)-accelerated [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) writer subclassing `TsvWriter` for `PairMatchBase` mappings and alignments.
+class PafWriter(TabularWriter[Any, Batch[Any]]):
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [PAF](https://github.com/lh3/miniasm/blob/master/PAF.md) writer subclassing `TabularWriter` for `PairMatchBase` mappings and alignments.
 
     Accepts [`PairwiseAlignments`][baclib.seq.align.pairwise.PairwiseAlignments],
     [`ReadMappings`][baclib.seq.align.mapper.ReadMappings],

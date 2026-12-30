@@ -7,6 +7,6 @@ pub mod genbank;
 pub mod gfa;
 pub mod gff;
 pub mod motif;
+pub mod tabular;
 pub mod transfac;
-pub mod tsv;
 pub mod zstd;

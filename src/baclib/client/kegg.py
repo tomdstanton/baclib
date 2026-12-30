@@ -4,7 +4,7 @@ Queries the public KEGG REST API for KEGG Orthology (KO, for example K02847), me
 reactions (R00200), compounds (C00031), pathways (map00010), modules (M00001), organism lists
 (enriched with BRITE br:br08601), gene [FASTA](https://en.wikipedia.org/wiki/FASTA_format)
 sequences, cross-database ID conversions, links, and KGML/Module metabolic graph construction
-into CSR [`Pathways`][baclib.graph.pathway.Pathways].
+directly into CSR [`Pathways`][baclib.graph.pathway.Pathways].
 
 No API key is required for academic REST access. [`KeggClient`][baclib.client.kegg.KeggClient]
 enforces KEGG's documented batch limits (at most 10 entries per get request and 100 per list,
@@ -32,16 +32,17 @@ Examples:
     assert entries[0].names == b"waaL;rfaL"
     ```
 
-    Query KEGG orthology definitions, sequences, and metabolic pathway graphs over the network:
+    Query KEGG orthology definitions, links, and metabolic pathway graphs over the network:
 
     <!-- live-network -->
     ```python
+    import numpy as np
     from baclib.client.kegg import KeggClient
 
     with KeggClient() as client:
-        entries = client.fetch_entries(["K02847"])
-        links = client.link("pathway", ["ko:K02847"])
-        pathways = client.fetch_pathways(["M00001"], include_cofactors=False)
+        entries = client.fetch_entries(np.array([b"K02847"], dtype="S"))
+        links = client.link(b"pathway", np.array([b"ko:K02847"], dtype="S"))
+        pathways = client.fetch_pathways(np.array([b"M00001"], dtype="S"), include_cofactors=False)
         assert len(entries) == 1
         assert len(links) >= 0
         assert len(pathways) == 1
@@ -51,24 +52,25 @@ Examples:
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
+from baclib.arrow import Arrow
 from baclib.client.base import Client
 from baclib.graph.pathway import (
     MetaboliteKind,
     MetaboliteNode,
     MetaboliteRole,
-    Pathway,
     Pathways,
     ReactionCatalog,
     ReactionEdge,
     TransitionRole,
 )
-from baclib.hashing import KeyedBase
+from baclib.hashing import BytesIndex, KeyedBase
 from baclib.io.fasta import FastaReader
+from baclib.io.tabular import TabularReader, TabularSpec
 from baclib.seq.models import Seqs
 from baclib.struct import Batch, Column, View
 from baclib.types import Types
@@ -96,9 +98,12 @@ class KeggPair(View["KeggPairs"]):
 class KeggPairs(Batch[KeggPair]):
     """Columnar batch of 2-column [KEGG](https://www.genome.jp/kegg/) TSV pairs.
 
-    Returned by [`KeggClient.list_entries`][baclib.client.kegg.KeggClient.list_entries],
+    Returned by [`KeggClient.list_database`][baclib.client.kegg.KeggClient.list_database],
+    [`KeggClient.list_entries`][baclib.client.kegg.KeggClient.list_entries],
     [`KeggClient.find`][baclib.client.kegg.KeggClient.find],
-    [`KeggClient.conv`][baclib.client.kegg.KeggClient.conv], and
+    [`KeggClient.conv_database`][baclib.client.kegg.KeggClient.conv_database],
+    [`KeggClient.conv`][baclib.client.kegg.KeggClient.conv],
+    [`KeggClient.link_database`][baclib.client.kegg.KeggClient.link_database], and
     [`KeggClient.link`][baclib.client.kegg.KeggClient.link].
 
     Attributes:
@@ -111,7 +116,7 @@ class KeggPairs(Batch[KeggPair]):
 
     @classmethod
     def from_tsv_bytes(cls, payloads: bytes | Iterable[bytes]) -> Self:
-        """Parse one or more 2-column tab-delimited [KEGG](https://www.genome.jp/kegg/) TSV buffers into `KeggPairs`.
+        """Parse one or more 2-column tab-delimited [KEGG](https://www.genome.jp/kegg/) TSV buffers in Rust into `KeggPairs`.
 
         Args:
             payloads: Single TSV byte buffer or iterable of TSV byte chunks.
@@ -120,22 +125,22 @@ class KeggPairs(Batch[KeggPair]):
             [`KeggPairs`][baclib.client.kegg.KeggPairs] batch (empty when no non-blank rows are
             present).
         """
-        chunks = (payloads,) if isinstance(payloads, bytes) else payloads
-        src_list: list[bytes] = []
-        dst_list: list[bytes] = []
-        for chunk in chunks:
-            if not chunk:
-                continue
-            for line in chunk.splitlines():
-                if not (stripped := line.strip()):
-                    continue
-                col0, sep, col1 = stripped.partition(b"\t")
-                if c0 := col0.strip():
-                    src_list.append(c0)
-                    dst_list.append(col1.strip() if sep else b"")
-        if not src_list:
+        raw = payloads if isinstance(payloads, bytes) else b"\n".join(c for c in payloads if c)
+        if not raw:
             return cls.empty()
-        return cls(sources=np.array(src_list, dtype="S"), targets=np.array(dst_list, dtype="S"))
+        n_rows, _, (srcs, dsts) = TabularReader.parse_columns(
+            raw,
+            (TabularSpec.col(0, bytes), TabularSpec.col(1, bytes, optional=True)),
+            comment_prefixes=(),
+        )
+        if n_rows == 0:
+            return cls.empty()
+        if bool(np.any(empty := srcs == b"")):
+            keep = ~empty
+            if not bool(np.any(keep)):
+                return cls.empty()
+            srcs, dsts = srcs[keep], dsts[keep]
+        return cls(sources=srcs, targets=dsts)
 
 
 # 2. Organism Records (/list/genome + /get/br:br08601) -----------------------------------------------------------------
@@ -207,13 +212,76 @@ class KeggOrganisms(Batch[KeggOrganism], KeyedBase):
                     phylo_map[org_code] = b";".join(lvl for lvl in levels if lvl)
         return phylo_map
 
+    @staticmethod
+    def _strip_gn_prefix(col: Types.BytesArray) -> Types.BytesArray:
+        """Strip a leading `b'gn:'` prefix from a 1D `BytesArray` vectorially."""
+        n = len(col)
+        if n == 0 or int(col.dtype.itemsize) < 3:
+            return col
+        offs, lens, tape = Arrow.unpack_fixed_bytes(col, strip=True)
+        if len(tape) < 3:
+            return col
+        max_i = len(tape) - 1
+        has_gn = (
+            (lens >= 3)
+            & (tape[np.minimum(offs, max_i)] == ord("g"))
+            & (tape[np.minimum(offs + 1, max_i)] == ord("n"))
+            & (tape[np.minimum(offs + 2, max_i)] == ord(":"))
+        )
+        if not bool(np.any(has_gn)):
+            return col
+        shift = has_gn.astype(np.int32) * 3
+        return Arrow.pack_bytes(offs + shift, lens - shift, tape)
+
+    @staticmethod
+    def _split_genome_col1(
+        col1: Types.BytesArray,
+        fallback_codes: Types.BytesArray,
+    ) -> tuple[Types.BytesArray, Types.BytesArray]:
+        """Split 2-column `/list/genome` descriptions (`eco, K-12; Name`) into `(org_codes, species_names)` vectorially."""
+        n = len(col1)
+        w = int(col1.dtype.itemsize)
+        if n == 0 or w == 0:
+            return fallback_codes, col1
+        mat = np.ascontiguousarray(col1).view(np.uint8).reshape(n, w)
+        flat = mat.ravel()
+        row_base = (np.arange(n, dtype=np.int32) * w).astype(np.int32, copy=False)
+        cols = np.arange(w, dtype=np.int32)
+
+        non_nul = mat != 0
+        has_any = np.any(non_nul, axis=1)
+        row_lens = np.where(has_any, w - np.argmax(non_nul[:, ::-1], axis=1), 0).astype(np.int32, copy=False)
+
+        is_semi = mat == ord(";")
+        has_semi = np.any(is_semi, axis=1)
+        semi_pos = np.argmax(is_semi, axis=1).astype(np.int32, copy=False)
+
+        is_comma = (mat == ord(",")) & (cols[None, :] < semi_pos[:, None])
+        has_comma = np.any(is_comma, axis=1)
+        code_end = np.where(has_comma, np.argmax(is_comma, axis=1), semi_pos).astype(np.int32, copy=False)
+
+        raw_codes = Arrow.pack_bytes(row_base, np.where(has_semi, code_end, 0).astype(np.int32, copy=False), flat)
+        c_offs, c_lens, c_tape = Arrow.unpack_fixed_bytes(raw_codes, strip=True)
+        parsed_codes = Arrow.pack_bytes(c_offs, c_lens, c_tape)
+        codes = np.where(has_semi, parsed_codes, fallback_codes)
+
+        sp_start = np.where(has_semi, semi_pos + 1, 0).astype(np.int32, copy=False)
+        sp_lens = np.maximum(row_lens - sp_start, 0).astype(np.int32, copy=False)
+        raw_species = Arrow.pack_bytes(row_base + sp_start, sp_lens, flat)
+        s_offs, s_lens, s_tape = Arrow.unpack_fixed_bytes(raw_species, strip=True)
+        species = Arrow.pack_bytes(s_offs, s_lens, s_tape)
+        return codes, species
+
     @classmethod
     def from_tsv_bytes(cls, raw: bytes, *, brite_raw: bytes = b"") -> Self:
-        r"""Parse [KEGG](https://www.genome.jp/kegg/) genome or organism TSV bytes into `KeggOrganisms`.
+        r"""Parse [KEGG](https://www.genome.jp/kegg/) genome or organism TSV bytes in Rust into `KeggOrganisms`.
+
+        Handles both 2-column `/list/genome` and 3/4-column `/list/organism` layouts vectorially
+        via [`TabularReader.parse_columns`][baclib.io.tabular.TabularReader.parse_columns].
 
         Args:
-            raw: Raw TSV bytes returned by the KEGG genome (2-column) or legacy organism
-                (4-column) list endpoint.
+            raw: Raw TSV bytes returned by the KEGG genome (2-column) or organism (3/4-column)
+                list endpoint.
             brite_raw: Raw bytes from BRITE br:br08601 used to populate `phylogenies` when the
                 primary table omits taxonomic lineage columns.
 
@@ -224,49 +292,57 @@ class KeggOrganisms(Batch[KeggOrganism], KeyedBase):
             ```python
             from baclib.client.kegg import KeggOrganisms
 
-            raw = b"gn:T00007\teco, K-12 MG1655; Escherichia coli K-12 MG1655\n"
+            raw = b"gn:T00007\teco, K-12 MG1655; Taxon 511145\n"
             orgs = KeggOrganisms.from_tsv_bytes(raw)
             assert orgs[0].t_number == b"T00007"
             assert orgs[0].org_code == b"eco"
+            assert orgs[0].species_name == b"Taxon 511145"
             ```
         """
         if not raw:
             return cls.empty()
-        brite_map = cls._parse_brite_phylogenies(brite_raw) if brite_raw else {}
-        t_list, code_list, name_list, phylo_list = [], [], [], []
-        for line in raw.splitlines():
-            if not (stripped := line.strip()):
-                continue
-            match stripped.split(b"\t"):
-                case [col0, col1, col2, *rest]:
-                    t_num = col0.strip().removeprefix(b"gn:")
-                    code, species, phylo = col1.strip(), col2.strip(), (rest[0].strip() if rest else b"")
-                case [col0, col1]:
-                    t_num = col0.strip().removeprefix(b"gn:")
-                    rhs = col1.strip()
-                    if b";" in rhs:
-                        code_part, _, name_part = rhs.partition(b";")
-                        code, species = code_part.partition(b",")[0].strip(), name_part.strip()
-                    else:
-                        code, species = t_num, rhs
-                    phylo = b""
-                case _:
-                    continue
-            if not t_num or not code:
-                continue
-            t_list.append(t_num)
-            code_list.append(code)
-            name_list.append(species)
-            phylo_list.append(phylo or brite_map.get(code, b""))
-
-        if not t_list:
-            return cls.empty()
-        return cls(
-            t_numbers=np.array(t_list, dtype="S"),
-            org_codes=np.array(code_list, dtype="S"),
-            species_names=np.array(name_list, dtype="S"),
-            phylogenies=np.array(phylo_list, dtype="S"),
+        specs = (
+            TabularSpec.col(0, bytes),
+            TabularSpec.col(1, bytes, optional=True),
+            TabularSpec.col(2, bytes, optional=True),
+            TabularSpec.col(3, bytes, optional=True),
         )
+        n_rows, _, (col0, col1, col2, col3) = TabularReader.parse_columns(raw, specs, comment_prefixes=())
+        if n_rows == 0:
+            return cls.empty()
+
+        t_nums = cls._strip_gn_prefix(col0)
+        is_multi = col2 != b""
+        if bool(np.all(is_multi)):
+            codes, species, phylos = col1, col2, col3
+        elif not bool(np.any(is_multi)):
+            codes, species = cls._split_genome_col1(col1, t_nums)
+            phylos = col3
+        else:
+            two_codes, two_species = cls._split_genome_col1(col1, t_nums)
+            codes = np.where(is_multi, col1, two_codes)
+            species = np.where(is_multi, col2, two_species)
+            phylos = np.where(is_multi, col3, b"")
+
+        valid = (t_nums != b"") & (codes != b"") & (col1 != b"")
+        if not bool(np.all(valid)):
+            if not bool(np.any(valid)):
+                return cls.empty()
+            t_nums, codes, species, phylos = t_nums[valid], codes[valid], species[valid], phylos[valid]
+
+        if brite_raw and bool(np.any(empty_p := phylos == b"")):
+            if brite_map := cls._parse_brite_phylogenies(brite_raw):
+                b_keys = np.array(list(brite_map.keys()), dtype="S")
+                b_vals = np.array(list(brite_map.values()), dtype="S")
+                hit = BytesIndex.build(b_keys, skip_empty=True).lookup_batch(codes[empty_p])
+                if bool(np.any(matched := hit >= 0)):
+                    fill = np.where(matched, b_vals[np.maximum(hit, 0)], b"")
+                    out_w = max(int(phylos.dtype.itemsize), int(fill.dtype.itemsize), 1)
+                    phylo_out = phylos.astype(f"|S{out_w}", copy=True)
+                    phylo_out[empty_p] = fill.astype(f"|S{out_w}", copy=False)
+                    phylos = phylo_out
+
+        return cls(t_numbers=t_nums, org_codes=codes, species_names=species, phylogenies=phylos)
 
 
 # 3. Flatfile Entry Records (/get/<dbentries>) -------------------------------------------------------------------------
@@ -431,8 +507,9 @@ class KeggEntries(Batch[KeggEntry], KeyedBase):
 class KeggClient(Client):
     """HTTP client for the [KEGG](https://www.genome.jp/kegg/) REST API.
 
-    Supports raw REST primitives (`info`, `list_entries`, `find`, `get`, `conv`, `link`) as well
-    as higher-level loaders for flatfile records
+    Separates database-wide listing/conversion/link methods (`list_database`, `conv_database`,
+    `link_database`) from entry-batch operations (`list_entries`, `conv`, `link`), and provides
+    strict 1-to-1 aligned loaders for flatfile records
     ([`fetch_entries`][baclib.client.kegg.KeggClient.fetch_entries]), nucleotide and protein
     sequences ([`fetch_seqs`][baclib.client.kegg.KeggClient.fetch_seqs]), and reconstructed
     metabolic graphs ([`fetch_pathways`][baclib.client.kegg.KeggClient.fetch_pathways]).
@@ -443,17 +520,17 @@ class KeggClient(Client):
     Examples:
         <!-- live-network -->
         ```python
+        import numpy as np
         from baclib.client.kegg import KeggClient
 
         with KeggClient() as client:
-            ko_entries = client.fetch_entries(["K02847", "K00844"])
-            seqs = client.fetch_seqs(["eco:b0002"], seq_type="aaseq")
+            ko_entries = client.fetch_entries(np.array([b"K02847", b"K00844"], dtype="S"))
+            seqs = client.fetch_seqs(np.array([b"eco:b0002"], dtype="S"), seq_type="aaseq")
             assert len(ko_entries) == 2
             assert len(seqs) == 1
         ```
     """
 
-    type GetOption = Literal["aaseq", "ntseq", "image", "image2x", "conf", "kgml", "json"]
     type FindOption = Literal["formula", "exact_mass", "mol_weight", "nop"]
 
     DEFAULT_BASE_URL: ClassVar[str] = "https://rest.kegg.jp"
@@ -467,34 +544,69 @@ class KeggClient(Client):
     _MAX_GET_BATCH: ClassVar[int] = 10
     _MAX_QUERY_BATCH: ClassVar[int] = 100
 
-    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+    def __init__(self, *, base_url: str | None = None, **kwargs: Any) -> None:
         super().__init__(base_url=base_url, **kwargs)
 
     @staticmethod
-    def _clean_token(val: Client.IdLike) -> bytes:
-        if isinstance(val, bytes):
-            return val.strip()
-        if isinstance(val, str):
-            return val.strip().encode("utf-8")
-        return bytes(val).strip()
+    def _require_db(database: bytes, *, label: str) -> bytes:
+        if not isinstance(database, (bytes, bytearray, np.bytes_)):
+            raise TypeError(f"{label} must be bytes, got {type(database).__name__}.")
+        if not (clean := bytes(database).strip()):
+            raise ValueError(f"{label} must not be empty.")
+        return clean
 
     @classmethod
-    def _normalize_entries(cls, entries: Client.IdInput | Types.BytesArray) -> list[bytes]:
-        if isinstance(entries, (bytes, str, np.bytes_)):
-            raw_items: Iterable[Any] = (cls._clean_token(entries),)
-        elif isinstance(entries, np.ndarray):
-            raw_items = entries.tolist()
-        else:
-            raw_items = entries
-        return list(
-            dict.fromkeys(
-                clean
-                for item in raw_items
-                if (b_item := cls._clean_token(item))
-                for sub in b_item.split(b"+")
-                if (clean := sub.strip())
-            )
-        )
+    def _extract_ids(
+        cls,
+        entries: Types.BytesArray | KeggPairs | KeggEntries,
+        *,
+        label: str,
+    ) -> Types.BytesArray:
+        if isinstance(entries, KeggPairs):
+            return cls.require_bytes_array(entries.targets, label=label)
+        if isinstance(entries, KeggEntries):
+            return cls.require_bytes_array(entries.entry_ids, label=label)
+        return cls.require_bytes_array(entries, label=label)
+
+    @staticmethod
+    def _strip_prefix_array(arr: Types.BytesArray) -> Types.BytesArray:
+        """Strip leading `<prefix>:` namespaces from a 1D `BytesArray` vectorially."""
+        if len(arr) == 0:
+            return Types.EMPTY_BYTES
+        offs, lens, tape = Arrow.unpack_fixed_bytes(arr, strip=True)
+        if len(tape) == 0:
+            return arr
+        colon_pos = np.flatnonzero(tape == ord(":"))
+        if len(colon_pos) == 0:
+            return Arrow.pack_bytes(offs, lens, tape)
+        idx = np.searchsorted(colon_pos, offs, side="left")
+        in_bounds = idx < len(colon_pos)
+        cand = colon_pos[np.minimum(idx, len(colon_pos) - 1)]
+        ends = offs + lens
+        has_colon = in_bounds & (cand < ends)
+        if not bool(np.any(has_colon)):
+            return Arrow.pack_bytes(offs, lens, tape)
+        new_offs = np.where(has_colon, cand + 1, offs).astype(np.int32, copy=False)
+        new_lens = (ends - new_offs).astype(np.int32, copy=False)
+        packed = Arrow.pack_bytes(new_offs, new_lens, tape)
+        t_offs, t_lens, t_tape = Arrow.unpack_fixed_bytes(packed, strip=True)
+        return Arrow.pack_bytes(t_offs, t_lens, t_tape)
+
+    @staticmethod
+    def _first_token_array(arr: Types.BytesArray) -> Types.BytesArray:
+        """Extract the first whitespace-delimited token from each element of a 1D `BytesArray`."""
+        n = len(arr)
+        if n == 0 or (w := int(arr.dtype.itemsize)) == 0:
+            return Types.EMPTY_BYTES
+        raw = np.ascontiguousarray(arr).view(np.uint8).reshape(n, w)
+        is_ws = (raw == 32) | (raw == 9) | (raw == 10) | (raw == 13)
+        has_ws = np.any(is_ws, axis=1)
+        if not bool(np.any(has_ws)):
+            return arr
+        first_ws = np.argmax(is_ws, axis=1)
+        cols = np.arange(w, dtype=np.int32)
+        keep = (~has_ws[:, None]) | (cols[None, :] < first_ws[:, None])
+        return np.ascontiguousarray(np.where(keep, raw, np.uint8(0))).view(f"|S{w}").reshape(n)
 
     @staticmethod
     def _quote_token(token: bytes) -> str:
@@ -503,80 +615,69 @@ class KeggClient(Client):
     def _batched_get_bytes(
         self,
         op: str,
-        ids: Sequence[bytes],
+        ids: Types.BytesArray,
         *,
         prefix: bytes = b"",
-        suffix: str | bytes = "",
+        suffix: str = "",
         batch_size: int,
     ) -> list[bytes]:
-        if not ids:
+        if len(ids) == 0:
             return []
         prefix_str = self._quote_token(prefix.strip(b"/")) if prefix.strip(b"/") else ""
-        suffix_bytes = self._clean_token(suffix).strip(b"/") if suffix else b""
-        suffix_str = self._quote_token(suffix_bytes) if suffix_bytes else ""
+        suffix_clean = suffix.strip("/")
+        suffix_str = urllib.parse.quote(suffix_clean, safe=":_.-") if suffix_clean else ""
 
-        async def _fetch_chunk(chunk: Sequence[bytes]) -> bytes:
-            joined = "+".join(self._quote_token(x) for x in chunk)
+        async def _fetch_chunk(chunk: Types.BytesArray) -> bytes:
+            joined = "+".join(self._quote_token(bytes(x)) for x in chunk)
             parts = [p for p in (op, prefix_str, joined, suffix_str) if p]
             res = await self.aget_bytes("/".join(parts), allow_404=True)
             return res if res.strip() else b""
 
-        return [raw for raw in self.map_batches(ids, batch_size, _fetch_chunk) if raw]
+        return [raw for raw in self.map_batches(ids, max(1, int(batch_size)), _fetch_chunk) if raw]
 
-    # Core REST Operations (`info`, `list`, `find`, `get`, `conv`, `link`) ---------------------------------------------
-    def info(self, database: Client.IdLike = b"kegg") -> bytes:
-        """Fetch [KEGG](https://www.genome.jp/kegg/) release version and entry statistics.
-
-        Translates legacy `"organism"` requests to `"genome"` automatically.
+    # Core REST Operations (`list`, `find`, `conv`, `link`) ------------------------------------------------------------
+    def list_database(self, database: bytes, *, org: bytes | None = None) -> KeggPairs:
+        """List all entries in a [KEGG](https://www.genome.jp/kegg/) database, optionally scoped to `org`.
 
         Args:
-            database: KEGG database slug (for example `"kegg"`, `"ko"`, `"pathway"`, or `"eco"`).
-
-        Returns:
-            Raw plain-text statistics bytes, or `b""` on HTTP 404.
-
-        Raises:
-            ValueError: If `database` is empty or whitespace-only.
-        """
-        if not (db := self._clean_token(database)):
-            raise ValueError("KEGG database name must not be empty.")
-        return self.get_bytes(f"info/{self._quote_token(b'genome' if db == b'organism' else db)}", allow_404=True)
-
-    def list_entries(
-        self, target: Client.IdInput | Types.BytesArray, *, org: Client.IdLike | None = None, batch_size: int = 100
-    ) -> KeggPairs:
-        """List entries in a [KEGG](https://www.genome.jp/kegg/) database or resolve metadata for explicit entry IDs.
-
-        Args:
-            target: Single KEGG database name (for example `"pathway"`, `"ko"`, or `"eco"`),
-                `+`-joined entry string, or sequence of entry IDs.
-            org: KEGG organism code scoping a pathway or gene list.
-            batch_size: Maximum entry IDs batched per request (capped at 100).
+            database: KEGG database slug (for example `b"pathway"`, `b"ko"`, or `b"eco"`).
+            org: Optional KEGG organism code scoping a pathway or gene listing.
 
         Returns:
             [`KeggPairs`][baclib.client.kegg.KeggPairs] batch of `(entry_id, label)` pairs.
 
         Raises:
-            ValueError: If a single `target` token is empty.
+            TypeError: If `database` or `org` is not `bytes`.
+            ValueError: If `database` or `org` is empty.
         """
-        if isinstance(target, (bytes, str, np.bytes_)):
-            clean_t = self._clean_token(target)
-            if b"+" not in clean_t:
-                if not clean_t:
-                    raise ValueError("KEGG list target must not be empty.")
-                org_b = self._clean_token(org) if org is not None else b""
-                if not org_b and clean_t == b"organism":
-                    clean_t = b"genome"
-                ep = (
-                    f"list/{self._quote_token(clean_t)}/{self._quote_token(org_b)}"
-                    if org_b
-                    else f"list/{self._quote_token(clean_t)}"
-                )
-                return KeggPairs.from_tsv_bytes(self.get_bytes(ep, allow_404=True))
+        db = self._require_db(database, label="KEGG database")
+        if org is not None:
+            org_b = self._require_db(org, label="KEGG organism")
+            ep = f"list/{self._quote_token(db)}/{self._quote_token(org_b)}"
+        else:
+            ep = f"list/{self._quote_token(db)}"
+        return KeggPairs.from_tsv_bytes(self.get_bytes(ep, allow_404=True))
 
-        chunks = self._batched_get_bytes(
-            "list", self._normalize_entries(target), batch_size=min(batch_size, self._MAX_QUERY_BATCH)
-        )
+    def list_entries(
+        self,
+        entries: Types.BytesArray | KeggPairs | KeggEntries,
+        *,
+        batch_size: int = 100,
+    ) -> KeggPairs:
+        """Resolve `(entry_id, label)` metadata for explicit [KEGG](https://www.genome.jp/kegg/) entry IDs.
+
+        Args:
+            entries: 1D `BytesArray`, [`KeggPairs`][baclib.client.kegg.KeggPairs] (uses
+                `targets`), or [`KeggEntries`][baclib.client.kegg.KeggEntries] (uses `entry_ids`).
+            batch_size: Maximum entry IDs batched per request (clamped to 1 through 100).
+
+        Returns:
+            [`KeggPairs`][baclib.client.kegg.KeggPairs] batch of `(entry_id, label)` pairs.
+        """
+        uniq, _ = self.unique_bytes(self._extract_ids(entries, label="KEGG entry"), label="KEGG entry")
+        if len(uniq) == 0:
+            return KeggPairs.empty()
+        chunks = self._batched_get_bytes("list", uniq, batch_size=min(max(1, int(batch_size)), self._MAX_QUERY_BATCH))
         return KeggPairs.from_tsv_bytes(chunks)
 
     def list_organisms(self, *, include_phylogeny: bool = True) -> KeggOrganisms:
@@ -590,18 +691,20 @@ class KeggClient(Client):
             [`KeggOrganisms`][baclib.client.kegg.KeggOrganisms] batch.
         """
         if include_phylogeny:
-            genome_raw, brite_raw = self.map_concurrent(
-                lambda ep: self.get_bytes(ep, allow_404=True), ("list/genome", "get/br:br08601")
-            )
+
+            async def _fetch(ep: str) -> bytes:
+                return await self.aget_bytes(ep, allow_404=True)
+
+            genome_raw, brite_raw = self.map_concurrent(_fetch, ("list/genome", "get/br:br08601"))
             return KeggOrganisms.from_tsv_bytes(genome_raw, brite_raw=brite_raw)
         return KeggOrganisms.from_tsv_bytes(self.get_bytes("list/genome", allow_404=True))
 
-    def find(self, database: Client.IdLike, query: Client.IdLike, *, option: FindOption | None = None) -> KeggPairs:
+    def find(self, database: bytes, query: str, *, option: FindOption | None = None) -> KeggPairs:
         """Search a [KEGG](https://www.genome.jp/kegg/) database by keyword, formula, or molecular mass.
 
         Args:
-            database: Target KEGG database (for example `"ko"`, `"compound"`, `"reaction"`, or
-                `"genes"`).
+            database: Target KEGG database (for example `b"ko"`, `b"compound"`, `b"reaction"`,
+                or `b"genes"`).
             query: Search string, chemical formula, or numeric range.
             option: Search mode qualifier.
 
@@ -609,169 +712,177 @@ class KeggClient(Client):
             [`KeggPairs`][baclib.client.kegg.KeggPairs] batch of matching entries.
 
         Raises:
+            TypeError: If `database` is not `bytes` or `query` is not `str`.
             ValueError: If `database` or `query` is empty.
         """
-        db, q = self._clean_token(database), self._clean_token(query)
-        if not db or not q:
-            raise ValueError("KEGG database and query must not be empty.")
-        endpoint = f"find/{self._quote_token(db)}/{urllib.parse.quote_from_bytes(q)}"
+        db = self._require_db(database, label="KEGG database")
+        if not isinstance(query, str):
+            raise TypeError(f"KEGG find query must be str, got {type(query).__name__}.")
+        if not (q := query.strip()):
+            raise ValueError("KEGG find query must not be empty.")
+        endpoint = f"find/{self._quote_token(db)}/{urllib.parse.quote(q)}"
         if option is not None:
             endpoint = f"{endpoint}/{urllib.parse.quote(option)}"
         return KeggPairs.from_tsv_bytes(self.get_bytes(endpoint, allow_404=True))
 
-    def get(
-        self, dbentries: Client.IdInput | Types.BytesArray, *, option: GetOption | None = None, batch_size: int = 10
-    ) -> bytes:
-        """Fetch raw [KEGG](https://www.genome.jp/kegg/) entry payload bytes in compliant batches.
+    def conv_database(self, target_db: bytes, source_db: bytes) -> KeggPairs:
+        """Convert all identifiers between two [KEGG](https://www.genome.jp/kegg/) or external database namespaces.
 
         Args:
-            dbentries: One or more KEGG entry IDs (or `+`-delimited string).
-            option: Output format qualifier.
-            batch_size: Maximum entry IDs per request (clamped to 1 through 10).
-
-        Returns:
-            Newline-concatenated raw bytes across all batches, or `b""` when `dbentries` is empty.
-        """
-        ids = self._normalize_entries(dbentries)
-        if not ids:
-            return b""
-        eff_batch = min(max(1, int(batch_size)), self._MAX_GET_BATCH)
-        return b"\n".join(self._batched_get_bytes("get", ids, suffix=option or "", batch_size=eff_batch))
-
-    def _pair_operation(
-        self,
-        op: Literal["conv", "link"],
-        target_db: Client.IdLike,
-        source: Client.IdInput | Types.BytesArray,
-        *,
-        batch_size: int = 100,
-    ) -> KeggPairs:
-        if not (t_db := self._clean_token(target_db)):
-            raise ValueError("target_db must not be empty.")
-        if isinstance(source, (bytes, str, np.bytes_)):
-            s_clean = self._clean_token(source)
-            if b"+" not in s_clean:
-                if not s_clean:
-                    return KeggPairs.empty()
-                return KeggPairs.from_tsv_bytes(
-                    self.get_bytes(f"{op}/{self._quote_token(t_db)}/{self._quote_token(s_clean)}", allow_404=True)
-                )
-        chunks = self._batched_get_bytes(
-            op, self._normalize_entries(source), prefix=t_db, batch_size=min(batch_size, self._MAX_QUERY_BATCH)
-        )
-        return KeggPairs.from_tsv_bytes(chunks)
-
-    def conv(
-        self, target_db: Client.IdLike, source: Client.IdInput | Types.BytesArray, *, batch_size: int = 100
-    ) -> KeggPairs:
-        """Convert identifiers between [KEGG](https://www.genome.jp/kegg/) and external databases.
-
-        Args:
-            target_db: Target database namespace (for example `"uniprot"`, `"ncbi-proteinid"`,
-                or `"eco"`).
-            source: Source database namespace or one or more prefixed entry IDs.
-            batch_size: Maximum entry IDs per request (capped at 100).
+            target_db: Target database namespace (for example `b"uniprot"` or `b"ncbi-proteinid"`).
+            source_db: Source database namespace (for example `b"eco"`).
 
         Returns:
             [`KeggPairs`][baclib.client.kegg.KeggPairs] mapping source to target IDs.
-
-        Raises:
-            ValueError: If `target_db` is empty.
         """
-        return self._pair_operation("conv", target_db, source, batch_size=batch_size)
+        t_db = self._require_db(target_db, label="KEGG target_db")
+        s_db = self._require_db(source_db, label="KEGG source_db")
+        return KeggPairs.from_tsv_bytes(
+            self.get_bytes(f"conv/{self._quote_token(t_db)}/{self._quote_token(s_db)}", allow_404=True)
+        )
 
-    def link(
-        self, target_db: Client.IdLike, source: Client.IdInput | Types.BytesArray, *, batch_size: int = 100
+    def conv(
+        self,
+        target_db: bytes,
+        entries: Types.BytesArray | KeggPairs | KeggEntries,
+        *,
+        batch_size: int = 100,
     ) -> KeggPairs:
-        """Retrieve cross-database relationships from [KEGG](https://www.genome.jp/kegg/).
+        """Convert explicit entry identifiers between [KEGG](https://www.genome.jp/kegg/) and external databases.
 
         Args:
-            target_db: Target KEGG database (for example `"pathway"`, `"ko"`, `"reaction"`, or
-                `"enzyme"`).
-            source: Source KEGG database name or one or more entry IDs.
-            batch_size: Maximum entry IDs per request (capped at 100).
+            target_db: Target database namespace (for example `b"uniprot"` or `b"eco"`).
+            entries: 1D `BytesArray`, [`KeggPairs`][baclib.client.kegg.KeggPairs], or
+                [`KeggEntries`][baclib.client.kegg.KeggEntries] of prefixed entry IDs.
+            batch_size: Maximum entry IDs per request (clamped to 1 through 100).
+
+        Returns:
+            [`KeggPairs`][baclib.client.kegg.KeggPairs] mapping source to target IDs.
+        """
+        t_db = self._require_db(target_db, label="KEGG target_db")
+        uniq, _ = self.unique_bytes(self._extract_ids(entries, label="KEGG entry"), label="KEGG entry")
+        if len(uniq) == 0:
+            return KeggPairs.empty()
+        chunks = self._batched_get_bytes(
+            "conv", uniq, prefix=t_db, batch_size=min(max(1, int(batch_size)), self._MAX_QUERY_BATCH)
+        )
+        return KeggPairs.from_tsv_bytes(chunks)
+
+    def link_database(self, target_db: bytes, source_db: bytes) -> KeggPairs:
+        """Retrieve all cross-database relationships between two [KEGG](https://www.genome.jp/kegg/) databases.
+
+        Args:
+            target_db: Target KEGG database (for example `b"pathway"`, `b"ko"`, or `b"reaction"`).
+            source_db: Source KEGG database (for example `b"ko"` or `b"eco"`).
 
         Returns:
             [`KeggPairs`][baclib.client.kegg.KeggPairs] of linked `(source, target)` identifiers.
-
-        Raises:
-            ValueError: If `target_db` is empty.
         """
-        return self._pair_operation("link", target_db, source, batch_size=batch_size)
+        t_db = self._require_db(target_db, label="KEGG target_db")
+        s_db = self._require_db(source_db, label="KEGG source_db")
+        return KeggPairs.from_tsv_bytes(
+            self.get_bytes(f"link/{self._quote_token(t_db)}/{self._quote_token(s_db)}", allow_404=True)
+        )
+
+    def link(
+        self,
+        target_db: bytes,
+        entries: Types.BytesArray | KeggPairs | KeggEntries,
+        *,
+        batch_size: int = 100,
+    ) -> KeggPairs:
+        """Retrieve cross-database relationships from [KEGG](https://www.genome.jp/kegg/) for explicit entry IDs.
+
+        Args:
+            target_db: Target KEGG database (for example `b"pathway"`, `b"ko"`, `b"reaction"`,
+                or `b"enzyme"`).
+            entries: 1D `BytesArray`, [`KeggPairs`][baclib.client.kegg.KeggPairs], or
+                [`KeggEntries`][baclib.client.kegg.KeggEntries] of entry IDs.
+            batch_size: Maximum entry IDs per request (clamped to 1 through 100).
+
+        Returns:
+            [`KeggPairs`][baclib.client.kegg.KeggPairs] of linked `(source, target)` identifiers.
+        """
+        t_db = self._require_db(target_db, label="KEGG target_db")
+        uniq, _ = self.unique_bytes(self._extract_ids(entries, label="KEGG entry"), label="KEGG entry")
+        if len(uniq) == 0:
+            return KeggPairs.empty()
+        chunks = self._batched_get_bytes(
+            "link", uniq, prefix=t_db, batch_size=min(max(1, int(batch_size)), self._MAX_QUERY_BATCH)
+        )
+        return KeggPairs.from_tsv_bytes(chunks)
 
     # High-Level Domain Helpers ----------------------------------------------------------------------------------------
     def fetch_entries(
         self,
-        dbentries: Client.IdInput | Types.BytesArray,
+        entries: Types.BytesArray | KeggPairs,
         *,
-        allow_missing: bool = False,
         batch_size: int = 10,
     ) -> KeggEntries:
-        """Fetch and parse one or more [KEGG](https://www.genome.jp/kegg/) flatfile records into `KeggEntries`.
+        """Fetch and parse [KEGG](https://www.genome.jp/kegg/) flatfile records aligned 1-to-1 into `KeggEntries`.
 
         Args:
-            dbentries: One or more KEGG entry IDs (for example K02847 or R00200).
-            allow_missing: If `True`, skip missing entries instead of raising `KeyError`.
-            batch_size: Maximum entries requested per request (clamped to 1 through 10).
+            entries: 1D `BytesArray` or [`KeggPairs`][baclib.client.kegg.KeggPairs] of KEGG entry
+                IDs (for example `b"K02847"`, `b"ko:K02847"`, or `b"R00200"`).
+            batch_size: Maximum entries requested per call (clamped to 1 through 10).
 
         Returns:
-            [`KeggEntries`][baclib.client.kegg.KeggEntries] batch.
+            [`KeggEntries`][baclib.client.kegg.KeggEntries] batch aligned 1-to-1 with `entries`.
 
         Raises:
-            KeyError: If any entry is missing while `allow_missing=False`.
+            KeyError: If any requested entry is not found.
         """
-        ids = self._normalize_entries(dbentries)
-        if not ids:
+        uniq, inv = self.unique_bytes(self._extract_ids(entries, label="KEGG entry"), label="KEGG entry")
+        if len(uniq) == 0:
             return KeggEntries.empty()
         eff_batch = min(max(1, int(batch_size)), self._MAX_GET_BATCH)
-        entries = KeggEntries.from_flatfile_bytes(self._batched_get_bytes("get", ids, batch_size=eff_batch))
-        if not allow_missing:
-            self._verify_fetched_keys(
-                ids, entries.entry_ids.tolist(), label="KEGG entry", allow_missing=False, strip_prefix_sep=":"
-            )
-        return entries
+        parsed = KeggEntries.from_flatfile_bytes(self._batched_get_bytes("get", uniq, batch_size=eff_batch))
+        return self.scatter_keyed(parsed, self._strip_prefix_array(uniq), inv, label="KEGG entry")
 
     def fetch_seqs(
         self,
-        dbentries: Client.IdInput | Types.BytesArray,
+        entries: Types.BytesArray | KeggPairs | KeggEntries,
         *,
         seq_type: Literal["aaseq", "ntseq"] = "aaseq",
-        allow_missing: bool = False,
         batch_size: int = 10,
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Seqs:
-        """Fetch [KEGG](https://www.genome.jp/kegg/) amino-acid or nucleotide [FASTA](https://en.wikipedia.org/wiki/FASTA_format) sequences into `Seqs`.
+        """Fetch [KEGG](https://www.genome.jp/kegg/) amino-acid or nucleotide [FASTA](https://en.wikipedia.org/wiki/FASTA_format) sequences aligned 1-to-1 into `Seqs`.
 
         Args:
-            dbentries: One or more KEGG gene identifiers (for example eco:b0002).
-            seq_type: Sequence type to retrieve (protein or nucleotide).
-            allow_missing: If `True`, skip identifiers returning no sequence instead of raising
-                `KeyError`.
+            entries: 1D `BytesArray`, [`KeggPairs`][baclib.client.kegg.KeggPairs], or
+                [`KeggEntries`][baclib.client.kegg.KeggEntries] of KEGG gene identifiers (for
+                example `b"eco:b0002"`).
+            seq_type: Sequence type to retrieve (`"aaseq"` or `"ntseq"`).
             batch_size: Maximum entries requested per call (clamped to 1 through 10).
             truncate_id: If `True`, keep only the first whitespace-delimited FASTA header token.
             uppercase: If `True`, normalize sequence bytes to ASCII uppercase.
 
         Returns:
-            [`Seqs`][baclib.seq.models.Seqs] batch.
+            [`Seqs`][baclib.seq.models.Seqs] batch aligned 1-to-1 with `entries`.
 
         Raises:
-            KeyError: If any sequence is missing while `allow_missing=False`.
+            KeyError: If any requested sequence is not found.
         """
-        ids = self._normalize_entries(dbentries)
-        if not ids:
+        uniq, inv = self.unique_bytes(self._extract_ids(entries, label="KEGG sequence"), label="KEGG sequence")
+        if len(uniq) == 0:
             return Seqs.empty()
-        raw_fasta = self.get(ids, option=seq_type, batch_size=batch_size)
+        eff_batch = min(max(1, int(batch_size)), self._MAX_GET_BATCH)
+        chunks = self._batched_get_bytes("get", uniq, suffix=seq_type, batch_size=eff_batch)
         seqs = (
-            Seqs.empty()
-            if not raw_fasta
-            else FastaReader.parse_bytes(raw_fasta, truncate_id=truncate_id, uppercase=uppercase)
+            FastaReader.parse_bytes(b"\n".join(chunks), truncate_id=truncate_id, uppercase=uppercase)
+            if chunks
+            else Seqs.empty()
         )
-        if not allow_missing:
-            self._verify_fetched_keys(
-                ids, seqs.ids.tolist(), label="KEGG sequence", allow_missing=False, strip_prefix_sep=":"
-            )
-        return seqs
+        id_tokens = seqs.ids if truncate_id else self._first_token_array(seqs.ids)
+        return self.scatter_keyed(
+            seqs,
+            self._strip_prefix_array(uniq),
+            inv,
+            label="KEGG sequence",
+            resolved_keys=self._strip_prefix_array(id_tokens),
+        )
 
     # Chemical Structure & Pathway Synthesis Helpers -------------------------------------------------------------------
     @staticmethod
@@ -946,54 +1057,54 @@ class KeggClient(Client):
 
     def fetch_pathways(
         self,
-        pathway_ids: Client.IdInput | Types.BytesArray,
+        pathway_ids: Types.BytesArray | KeggPairs | KeggEntries,
         *,
         include_cofactors: bool = True,
-        allow_missing: bool = False,
         batch_size: int = 10,
     ) -> Pathways:
-        """Fetch and build CSR metabolic `Pathways` graphs from [KEGG](https://www.genome.jp/kegg/) Pathway or Module IDs.
+        """Fetch and build CSR metabolic `Pathways` graphs aligned 1-to-1 with `pathway_ids`.
 
         Combines KEGG flatfile entries, KGML reaction and layout XML (preferring reaction maps
         over KO maps for reference pathways), REACTION equations, RCLASS main reactant pairs, and
-        KO DNF catalyst complexes into [`Pathways`][baclib.graph.pathway.Pathways].
+        KO DNF catalyst complexes directly into CSR [`Pathways`][baclib.graph.pathway.Pathways]
+        arrays without intermediate per-pathway views.
 
         Args:
-            pathway_ids: One or more KEGG pathway (map00010, eco00010) or module (M00001) IDs.
+            pathway_ids: 1D `BytesArray`, [`KeggPairs`][baclib.client.kegg.KeggPairs], or
+                [`KeggEntries`][baclib.client.kegg.KeggEntries] of KEGG pathway (`b"map00010"`)
+                or module (`b"M00001"`) IDs.
             include_cofactors: If `True`, retain ubiquitous cofactors tagged as
                 `TransitionRole.COFACTOR` and expand reactions using full EQUATION stoichiometry;
                 if `False`, filter out ubiquitous cofactors.
-            allow_missing: If `True`, skip missing pathway or module IDs instead of raising
-                `KeyError`.
             batch_size: Maximum entry IDs requested per call (clamped to 1 through 10).
 
         Returns:
-            CSR-backed [`Pathways`][baclib.graph.pathway.Pathways] batch with 2D coordinates,
-            metabolite roles, and DNF reaction-catalyst catalogs.
+            CSR-backed [`Pathways`][baclib.graph.pathway.Pathways] batch aligned 1-to-1 with
+            `pathway_ids`.
 
         Raises:
-            KeyError: If any pathway or module ID is missing while `allow_missing=False`.
+            KeyError: If any requested pathway or module ID is not found.
 
         Examples:
             <!-- live-network -->
             ```python
+            import numpy as np
             from baclib.client.kegg import KeggClient
 
             with KeggClient() as client:
-                pathways = client.fetch_pathways(["map00010"], include_cofactors=False)
+                pathways = client.fetch_pathways(np.array([b"map00010"], dtype="S"), include_cofactors=False)
                 assert len(pathways) == 1
                 assert pathways[0].code == b"map00010"
             ```
         """
-        if not (raw_ids := self._normalize_entries(pathway_ids)) or not (
-            clean_pw_ids := [p for pid in raw_ids if (p := self._strip_kegg_prefix(pid))]
-        ):
+        raw_ids = self._extract_ids(pathway_ids, label="KEGG pathway")
+        if len(raw_ids) == 0:
             return Pathways.empty()
+        uniq, inv = self.unique_bytes(self._strip_prefix_array(raw_ids), label="KEGG pathway")
 
-        pw_entries = self.fetch_entries(clean_pw_ids, allow_missing=allow_missing, batch_size=batch_size)
-        entry_by_id: dict[bytes, KeggEntry] = {self._strip_kegg_prefix(e.entry_id): e for e in pw_entries}
-
-        map_pids = [p for p in clean_pw_ids if not (p.startswith(b"M") and len(p) == 6 and p[1:].isdigit())]
+        pw_entries = self.fetch_entries(uniq, batch_size=batch_size)
+        uniq_list = [bytes(p) for p in uniq]
+        map_pids = [p for p in uniq_list if not (p.startswith(b"M") and len(p) == 6 and p[1:].isdigit())]
 
         async def _fetch_one_kgml(pid: bytes) -> tuple[bytes, bytes]:
             if pid.startswith(b"map"):
@@ -1007,7 +1118,8 @@ class KeggClient(Client):
         kgml_by_pw: dict[
             bytes,
             tuple[
-                dict[bytes, tuple[float, float]], list[tuple[bytes, bool, list[bytes], list[bytes], list[list[bytes]]]]
+                dict[bytes, tuple[float, float]],
+                list[tuple[bytes, bool, list[bytes], list[bytes], list[list[bytes]]]],
             ],
         ] = {}
         seen_rxns: dict[bytes, None] = {}
@@ -1018,32 +1130,43 @@ class KeggClient(Client):
                 for r_code, _, _, _, _ in kgml_rxns:
                     seen_rxns.setdefault(r_code, None)
 
-        for pid in clean_pw_ids:
-            if (ent := entry_by_id.get(pid)) is not None and (rxn_sec := self._raw_section(ent.raw, b"REACTION")):
+        for idx in range(len(pw_entries)):
+            if rxn_sec := self._raw_section(pw_entries[idx].raw, b"REACTION"):
                 for line in rxn_sec.splitlines():
                     if toks := line.strip().split():
                         for r_tok in toks[0].split(b","):
                             if (r_code := self._strip_kegg_prefix(r_tok)).startswith(b"R") and len(r_code) == 6:
                                 seen_rxns.setdefault(r_code, None)
 
-        rxn_entries_map: dict[bytes, KeggEntry] = (
-            {
-                self._strip_kegg_prefix(re_item.entry_id): re_item
-                for re_item in self.fetch_entries(list(seen_rxns), batch_size=batch_size)
-            }
-            if seen_rxns
-            else {}
-        )
+        rxn_entries_map: dict[bytes, KeggEntry] = {}
+        if seen_rxns:
+            eff_batch = min(max(1, int(batch_size)), self._MAX_GET_BATCH)
+            rxn_arr = np.array(list(seen_rxns), dtype="S")
+            rxn_batch = KeggEntries.from_flatfile_bytes(self._batched_get_bytes("get", rxn_arr, batch_size=eff_batch))
+            rxn_entries_map = {self._strip_kegg_prefix(re_item.entry_id): re_item for re_item in rxn_batch}
 
-        built_pathways: list[Pathway] = []
-        for pid in clean_pw_ids:
-            ent = entry_by_id.get(pid)
-            pw_name = ent.names if ent is not None else b""
+        global_cpds: list[bytes] = []
+        global_cpd_map: dict[bytes, int] = {}
+        rxn_dedup: dict[tuple[bytes, tuple[tuple[bytes, ...], ...]], int] = {}
+        global_rxn_codes: list[bytes] = []
+        global_rxn_complexes: list[list[list[bytes]]] = []
+
+        all_node_types: list[int] = []
+        all_coords: list[tuple[float, float]] = []
+        node_offsets_list: list[int] = [0]
+        all_edge_u: list[int] = []
+        all_edge_v: list[int] = []
+        all_edge_et: list[int] = []
+        pw_names: list[bytes] = []
+
+        for pw_i, pid in enumerate(uniq_list):
+            ent = pw_entries[pw_i]
+            pw_names.append(ent.names)
             coords_map, kgml_rxns = kgml_by_pw.get(pid, ({}, []))
 
             mod_dnf_steps = [
                 step_dnf
-                for def_line in (ent.definition.splitlines() if (ent is not None and ent.definition) else ())
+                for def_line in (ent.definition.splitlines() if ent.definition else ())
                 for step_tok in def_line.strip().split()
                 if (step_dnf := ReactionCatalog.parse_dnf_bytes(step_tok))
             ]
@@ -1072,7 +1195,7 @@ class KeggClient(Client):
                         use_equation=include_cofactors,
                     )
                     pw_rxn_records.append((r_code, dir_r, is_spont, subs_r, prods_r, mp, dnf_r))
-            elif ent is not None and (ent_rxn_sec := self._raw_section(ent.raw, b"REACTION")):
+            elif ent_rxn_sec := self._raw_section(ent.raw, b"REACTION"):
                 for step_i, r_line in enumerate(ent_rxn_sec.splitlines()):
                     if not (r_line_clean := r_line.strip()):
                         continue
@@ -1095,14 +1218,13 @@ class KeggClient(Client):
                     if subs_r and prods_r:
                         pw_rxn_records.append((r_code, dir_r, is_spont, subs_r, prods_r, mp, dnf_r))
 
+            node_base = len(all_node_types)
             local_cpds: list[bytes] = []
             cpd_to_local: dict[bytes, int] = {}
             in_rxn_sets: dict[int, set[int]] = {}
             out_rxn_sets: dict[int, set[int]] = {}
             donor_nodes: set[int] = set()
-            rxn_codes_out: list[bytes] = []
-            rxn_complexes_out: list[list[list[bytes]]] = []
-            edges_out: list[ReactionEdge] = []
+            local_rxn_counter = 0
 
             for r_code, is_dir, is_spont, subs_list, prods_list, main_pairs, dnf_list in pw_rxn_records:
                 if not include_cofactors:
@@ -1110,9 +1232,19 @@ class KeggClient(Client):
                     prods_list = [(c, st) for c, st in prods_list if c not in Pathways.UBIQUITOUS_COFACTORS]
                 if not subs_list or not prods_list:
                     continue
-                rxn_idx = len(rxn_codes_out)
-                rxn_codes_out.append(r_code)
-                rxn_complexes_out.append(dnf_list)
+
+                local_rxn_i = local_rxn_counter
+                local_rxn_counter += 1
+                norm_dnf = tuple(grp for g in dnf_list if (grp := tuple(c for c in g if c)))
+                r_key = (r_code, norm_dnf)
+                if r_code and (existing_rid := rxn_dedup.get(r_key)) is not None:
+                    global_rxn_i = existing_rid
+                else:
+                    global_rxn_i = len(global_rxn_codes)
+                    if r_code:
+                        rxn_dedup[r_key] = global_rxn_i
+                    global_rxn_codes.append(r_code)
+                    global_rxn_complexes.append([list(grp) for grp in norm_dnf])
 
                 for c_code, _ in subs_list + prods_list:
                     if c_code not in cpd_to_local:
@@ -1135,13 +1267,13 @@ class KeggClient(Client):
                             t_role = TransitionRole.DONOR
                             donor_nodes.add(u)
                         if t_role != TransitionRole.COFACTOR:
-                            out_rxn_sets[u].add(rxn_idx)
-                            in_rxn_sets[v].add(rxn_idx)
-                        edges_out.append(
-                            ReactionEdge(
-                                u,
-                                v,
-                                reaction_id=rxn_idx,
+                            out_rxn_sets[u].add(local_rxn_i)
+                            in_rxn_sets[v].add(local_rxn_i)
+                        all_edge_u.append(node_base + u)
+                        all_edge_v.append(node_base + v)
+                        all_edge_et.append(
+                            ReactionEdge.pack(
+                                reaction_id=global_rxn_i,
                                 transition_role=t_role,
                                 stoichiometry=s_stoich,
                                 is_spontaneous=is_spont,
@@ -1150,11 +1282,12 @@ class KeggClient(Client):
                             )
                         )
 
-            nodes_out: list[MetaboliteNode] = []
-            coords_arr = np.zeros((len(local_cpds), 2), dtype=np.float32)
             for u, c_code in enumerate(local_cpds):
-                if c_code in coords_map:
-                    coords_arr[u, 0], coords_arr[u, 1] = coords_map[c_code]
+                if (mol_id := global_cpd_map.get(c_code)) is None:
+                    mol_id = len(global_cpds)
+                    global_cpd_map[c_code] = mol_id
+                    global_cpds.append(c_code)
+                all_coords.append(coords_map.get(c_code, (0.0, 0.0)))
                 kind = MetaboliteKind.GLYCAN if c_code.startswith(b"G") else MetaboliteKind.SMALL_MOLECULE
                 n_in, n_out = len(in_rxn_sets[u]), len(out_rxn_sets[u])
                 if c_code in Pathways.UBIQUITOUS_COFACTORS:
@@ -1167,21 +1300,54 @@ class KeggClient(Client):
                     role = MetaboliteRole.PRODUCT
                 else:
                     role = MetaboliteRole.INTERMEDIATE
-                nodes_out.append(MetaboliteNode(u, kind=kind, role=role, is_branch_point=(n_in > 1 or n_out > 1)))
-
-            built_pathways.append(
-                Pathway(
-                    nodes=nodes_out,
-                    edges=edges_out,
-                    code=pid,
-                    name=pw_name,
-                    coords_2d=coords_arr,
-                    compound_codes=local_cpds,
-                    reactions=ReactionCatalog.from_dnf(
-                        reaction_codes=rxn_codes_out,
-                        reaction_complexes=rxn_complexes_out,
-                    ),
+                all_node_types.append(
+                    MetaboliteNode.pack(mol_id=mol_id, kind=kind, role=role, is_branch_point=(n_in > 1 or n_out > 1))
                 )
-            )
+            node_offsets_list.append(len(all_node_types))
 
-        return Pathways.from_list(built_pathways)
+        total_nodes = len(all_node_types)
+        node_offsets = np.array(node_offsets_list, dtype=np.uint32)
+        if total_nodes == 0:
+            node_types = Types.EMPTY_U32
+            edge_indptr = Types.ZERO_INDPTR_U32
+            edge_targets = Types.EMPTY_U32
+            edge_types = Types.EMPTY_U32
+            coords_2d = Types.EMPTY_COORDS_2D
+        else:
+            node_types = np.array(all_node_types, dtype=np.uint32)
+            coords_2d = np.array(all_coords, dtype=np.float32).reshape(total_nodes, 2)
+            if all_edge_u:
+                edge_indptr, edge_targets, edge_types = Pathways._coo_to_csr(
+                    total_nodes,
+                    np.array(all_edge_u, dtype=np.uint32),
+                    np.array(all_edge_v, dtype=np.uint32),
+                    np.array(all_edge_et, dtype=np.uint32),
+                    expand_undirected=True,
+                )
+            else:
+                edge_indptr = np.zeros(total_nodes + 1, dtype=np.uint32)
+                edge_targets = Types.EMPTY_U32
+                edge_types = Types.EMPTY_U32
+
+        names_raw = np.array(pw_names, dtype="S")
+        names_arr = names_raw if names_raw.dtype.itemsize > 0 else names_raw.astype("|S1")
+        cpd_arr = np.array(global_cpds, dtype="S") if global_cpds else Types.EMPTY_BYTES
+        catalog = ReactionCatalog.from_dnf(
+            reaction_codes=global_rxn_codes,
+            reaction_complexes=global_rxn_complexes,
+        )
+        unique_pathways = Pathways(
+            node_types=node_types,
+            node_offsets=node_offsets,
+            edge_indptr=edge_indptr,
+            edge_targets=edge_targets,
+            edge_types=edge_types,
+            coords_2d=coords_2d,
+            codes=uniq,
+            names=names_arr,
+            compound_codes=cpd_arr,
+            reactions=catalog,
+        )
+        if len(inv) == len(uniq) and np.array_equal(inv, np.arange(len(uniq), dtype=np.int32)):
+            return unique_pathways
+        return unique_pathways[inv]

@@ -14,36 +14,33 @@ transcriptional regulatory networks (PRODONET).
 No API key is required.
 
 Examples:
-    Parse PRODORIC matrix catalogs, DNA motifs, and CSR regulatory networks offline:
+    Parse PRODORIC matrix catalogs and CSR regulatory networks offline:
 
     ```python
-    from baclib.client.prodoric import ProdoricCatalog, ProdoricClient, RegulationMode
+    import numpy as np
+    from baclib.client.prodoric import ProdoricCatalog, RegulationMode, Regulons
 
     catalog = ProdoricCatalog.from_raw_dicts(
         [{"accession": "MX000001", "name": "Fur", "regulator": "Fur", "taxid": 511145}]
     )
-    assert len(catalog.filter_regulator(b"fur")) == 1
+    assert len(catalog.filter_regulators(np.array([b"fur"], dtype="S"))) == 1
 
-    motifs = ProdoricClient.parse_motif_dicts(
-        {"accession": "MX000001", "pwm": {"A": [10, 0], "C": [0, 10], "G": [0, 0], "T": [0, 0]}}
-    )
-    assert len(motifs) == 1
-    assert motifs.ids[0] == b"MX000001"
-
-    regulons = ProdoricClient.parse_regulon_dicts(
-        (
-            "MX000001",
-            {
-                "nodes": [
-                    {"id": "b0683", "gene_name": "fur", "role": "tf", "matrix_id": "MX000001"},
-                    {"id": "b2155", "gene_name": "cirA"},
-                ],
-                "edges": [{"from": "b0683", "to": "b2155", "mode": "-"}],
-            },
-        )
+    regulons = Regulons.from_raw_dicts(
+        [
+            (
+                b"MX000001",
+                {
+                    "nodes": [
+                        {"id": "b0683", "gene_name": "fur", "role": "tf", "matrix_id": "MX000001"},
+                        {"id": "b2155", "gene_name": "cirA"},
+                    ],
+                    "edges": [{"from": "b0683", "to": "b2155", "mode": "-"}],
+                },
+            )
+        ]
     )
     assert len(regulons) == 1
-    assert regulons[0].gene_names[0] == b"fur"
+    assert regulons[b"MX000001"].gene_names[0] == b"fur"
     assert RegulationMode.from_token("-") == RegulationMode.REPRESSION
     ```
 
@@ -51,11 +48,12 @@ Examples:
 
     <!-- live-network -->
     ```python
+    import numpy as np
     from baclib.client.prodoric import ProdoricClient
 
     with ProdoricClient() as client:
         catalog = client.fetch_catalog()
-        fur_motifs = client.fetch_regulator_motifs(b"Fur", catalog=catalog)
+        fur_motifs = client.fetch_regulator_motifs(np.array([b"Fur"], dtype="S"), catalog=catalog)
         assert len(fur_motifs) >= 1
     ```
 """
@@ -64,7 +62,7 @@ import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import field
 from enum import IntEnum
-from typing import Any, ClassVar, Self, cast
+from typing import Any, ClassVar, Self
 
 import numpy as np
 
@@ -72,7 +70,7 @@ from baclib.arrow import Arrow
 from baclib.bitfield import BitField
 from baclib.client.base import Client
 from baclib.graph.models import Edge, Graph, Graphs, Node
-from baclib.hashing import KeyedBase
+from baclib.hashing import BytesIndex, KeyedBase
 from baclib.seq.alphabet import Alphabet
 from baclib.seq.motifs import Motifs
 from baclib.struct import Batch, Column, View
@@ -121,7 +119,7 @@ class ProdoricEntry(View["ProdoricCatalog"]):
     """Row view for a matrix record in [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog].
 
     Attributes:
-        accession: Normalized [PRODORIC](https://www.prodoric.de/) matrix accession (for example
+        accession: Canonical [PRODORIC](https://www.prodoric.de/) matrix accession (for example
             MX000001).
         name: Matrix name or title.
         regulator: Associated transcription factor symbol (for example Fur).
@@ -174,24 +172,19 @@ class ProdoricCatalog(Batch[ProdoricEntry], KeyedBase):
     taxids: Types.Int32Array
 
     @staticmethod
-    def _normalize_accession_bytes(val: Any) -> bytes:
-        if val is None or isinstance(val, bool):
-            return b""
-        s = (val.decode("utf-8", errors="ignore") if isinstance(val, bytes) else str(val)).strip()
-        if not s:
-            return b""
-        if s.isdigit():
-            return f"MX{int(s):06d}".encode("ascii")
-        if len(s) > 2 and s[:2].upper() == "MX" and s[2:].isdigit():
-            return f"MX{int(s[2:]):06d}".encode("ascii")
-        return s.encode("utf-8")
+    def _ascii_lower_bytes(arr: Types.BytesArray) -> Types.BytesArray:
+        """Trim and ASCII-lowercase a 1D fixed-width `BytesArray` via Rust unpack/pack."""
+        if len(arr) == 0:
+            return Types.EMPTY_BYTES
+        offs, lens, data = Arrow.unpack_fixed_bytes(arr, strip=True)
+        lowered = data + np.where((data >= 65) & (data <= 90), np.uint8(32), np.uint8(0))
+        return Arrow.pack_bytes(offs, lens, lowered)
 
     @classmethod
     def from_raw_dicts(cls, items: Iterable[Mapping[str, Any]]) -> Self:
         """Pack [PRODORIC](https://www.prodoric.de/) matrix catalog JSON objects into `ProdoricCatalog`.
 
-        Zero-pads purely numeric accession IDs to 6-digit MX accessions and skips mappings
-        lacking any matrix accession field.
+        Skips mappings lacking any matrix accession field.
 
         Args:
             items: JSON mappings returned by the PRODORIC matrix catalog endpoint.
@@ -209,7 +202,7 @@ class ProdoricCatalog(Batch[ProdoricEntry], KeyedBase):
             if not isinstance(raw, Mapping):
                 continue
             raw_acc = raw.get("accession") or raw.get("matrix_id") or raw.get("mx") or raw.get("id")
-            if not (acc_b := cls._normalize_accession_bytes(raw_acc)):
+            if not (acc_b := Client.clean_bytes(raw_acc)):
                 continue
 
             name_b = Client.clean_bytes(raw.get("name") or raw.get("title"))
@@ -263,30 +256,32 @@ class ProdoricCatalog(Batch[ProdoricEntry], KeyedBase):
             taxids=np.array(tax_list, dtype=np.int32),
         )
 
-    def filter_regulator(self, regulator: bytes | str) -> Self:
-        """Return entries whose regulator matches `regulator` case-insensitively.
+    def filter_regulators(self, regulators: Types.BytesArray) -> Self:
+        """Return entries whose regulator matches any symbol in `regulators` case-insensitively.
+
+        Normalizes both `self.regulators` and `regulators` to trimmed lowercase fixed-width byte
+        arrays via [`Arrow.unpack_fixed_bytes`][baclib.arrow.Arrow.unpack_fixed_bytes] and probes
+        membership in Rust via [`BytesIndex`][baclib.hashing.BytesIndex].
 
         Args:
-            regulator: Transcription factor symbol (for example Fur, Zur, or LexA).
+            regulators: 1D `BytesArray` of transcription factor symbols (for example
+                `np.array([b"Fur", b"Zur"], dtype="S")`).
 
         Returns:
-            Sliced [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog] containing only
-            matching entries.
+            Filtered [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog] preserving
+            catalog row order.
+
+        Raises:
+            TypeError: If `regulators` is not a 1D `BytesArray`.
+            ValueError: If `regulators` contains empty or whitespace-only tokens.
         """
-        if len(self) == 0:
-            return self
-        target = (regulator.encode("utf-8") if isinstance(regulator, str) else bytes(regulator)).strip().lower()
-        m = len(target)
-        if m == 0 or int(self.regulators.dtype.itemsize) < m:
+        clean_regs = Client.require_bytes_array(regulators, label="PRODORIC regulator")
+        if len(self) == 0 or len(clean_regs) == 0:
             return self.empty()
-        offs, lens, data = Arrow.unpack_fixed_bytes(self.regulators, strip=True)
-        cand = np.flatnonzero(lens == m)
-        if len(cand) == 0:
-            return self.empty()
-        sub = data[offs[cand, None] + np.arange(m, dtype=np.int32)[None, :]]
-        sub_low = np.where((sub >= 65) & (sub <= 90), sub + np.uint8(32), sub)
-        hits = cand[np.all(sub_low == np.frombuffer(target, dtype=np.uint8), axis=1)]
-        return self._get_slice(hits)
+        cat_lower = self._ascii_lower_bytes(self.regulators)
+        req_lower = self._ascii_lower_bytes(clean_regs)
+        keep = BytesIndex.build(req_lower).lookup_batch(cat_lower) >= 0
+        return self.filter(keep)
 
 
 class RegulonNode(Node, total_bits=32):
@@ -517,20 +512,27 @@ class Regulon(Graph["Regulons"]):
         return self._batch.matrix_ids[n_s:n_e]
 
 
-class Regulons(Graphs[Regulon]):
+class Regulons(Graphs[Regulon], KeyedBase):
     """CSR-backed batch container for [`Regulon`][baclib.client.prodoric.Regulon] networks.
 
-    Extends [`Graphs`][baclib.graph.models.Graphs] with per-network identifiers and
-    node-aligned locus tag, gene symbol, and [PRODORIC](https://www.prodoric.de/) matrix ID
-    arrays.
+    Extends [`Graphs`][baclib.graph.models.Graphs] with per-network identifiers keyed via
+    [`KeyedBase`][baclib.hashing.KeyedBase] and node-aligned locus tag, gene symbol, and
+    [PRODORIC](https://www.prodoric.de/) matrix ID arrays.
 
     Attributes:
+        REGULATOR_ROLES: Lowercase node role tokens recognized as transcriptional regulators when
+            parsing PRODONET network JSON payloads.
         network_ids: Per-network identifiers.
         locus_tags: Per-node locus tags.
         gene_names: Per-node gene symbols.
         matrix_ids: Per-node PRODORIC matrix IDs.
     """
 
+    REGULATOR_ROLES: ClassVar[frozenset[str]] = frozenset(
+        {"tf", "regulator", "sigma", "transcription_factor", "activator", "repressor"}
+    )
+
+    _key_field: ClassVar[str] = "network_ids"
     _type_mask: ClassVar[int] = int(RegulonNode.GENE_ID.mask)
     _node_fields: ClassVar[tuple[str, ...]] = ("locus_tags", "gene_names", "matrix_ids")
     _record_fields: ClassVar[tuple[str, ...]] = ("network_ids",)
@@ -573,6 +575,145 @@ class Regulons(Graphs[Regulon]):
         max_len = max((len(x) for x in seq), default=1)
         return np.array(seq, dtype=f"|S{max(max_len, 1)}")
 
+    @classmethod
+    def from_raw_dicts(cls, items: Iterable[tuple[bytes, Mapping[str, Any]]]) -> Self:
+        """Parse `(network_id, payload)` [PRODORIC](https://www.prodoric.de/) PRODONET JSON payloads into flat CSR `Regulons`.
+
+        Accumulates all network nodes, global COO edge indices, and per-node metadata in a single
+        pass before converting the full batch into block-diagonal CSR arrays.
+
+        Args:
+            items: Iterable of `(network_id_bytes, json_mapping)` tuples.
+
+        Returns:
+            CSR-backed [`Regulons`][baclib.client.prodoric.Regulons] batch.
+        """
+        all_node_types: list[int] = []
+        node_offsets: list[int] = [0]
+        all_edge_src: list[int] = []
+        all_edge_dst: list[int] = []
+        all_edge_types: list[int] = []
+        all_network_ids: list[bytes] = []
+        all_locus_tags: list[bytes] = []
+        all_gene_names: list[bytes] = []
+        all_matrix_ids: list[bytes] = []
+
+        max_gid = RegulonNode.GENE_ID.max_val
+        max_weight = RegulonEdge.WEIGHT.max_val
+
+        for network_id, data in items:
+            if not isinstance(data, Mapping):
+                continue
+            nid_bytes = bytes(network_id).strip()
+            raw_nodes = data.get("nodes") or ()
+            raw_edges = data.get("edges") or data.get("interactions") or data.get("links") or ()
+
+            base_v = len(all_node_types)
+            node_map: dict[Any, int] = {}
+            local_v = 0
+
+            for idx, n in enumerate(raw_nodes):
+                if not isinstance(n, Mapping):
+                    continue
+                raw_key = n.get("id", idx)
+                v_idx = local_v
+                local_v += 1
+                node_map[raw_key] = v_idx
+                node_map[str(raw_key)] = v_idx
+
+                lt_raw = n.get("locus_tag") or n.get("orf") or n.get("locus")
+                if lt_raw is None and isinstance(raw_key, str) and not raw_key.isdigit():
+                    lt_raw = raw_key
+                lt_b = Client.clean_bytes(lt_raw)
+                if lt_b:
+                    node_map.setdefault(lt_b.decode("utf-8", errors="ignore"), v_idx)
+
+                gn_b = Client.clean_bytes(n.get("gene_name") or n.get("gene") or n.get("name") or n.get("label"))
+
+                mx_raw = n.get("matrix_id") or n.get("mx") or n.get("matrix")
+                if isinstance(mx_raw, Sequence) and not isinstance(mx_raw, (str, bytes)):
+                    mx_b = b";".join(b_tok for item in mx_raw if (b_tok := Client.clean_bytes(item)))
+                else:
+                    mx_b = Client.clean_bytes(mx_raw)
+
+                role_tok = str(n.get("type") or n.get("group") or n.get("role") or "").strip().lower()
+                is_reg = bool(n.get("is_regulator")) or bool(mx_b) or (role_tok in cls.REGULATOR_ROLES)
+
+                gid_raw = n.get("gene_id")
+                if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0:
+                    gid = gid_raw & max_gid
+                elif isinstance(raw_key, int) and not isinstance(raw_key, bool) and raw_key >= 0:
+                    gid = raw_key & max_gid
+                elif str(raw_key).isdigit():
+                    gid = int(str(raw_key)) & max_gid
+                else:
+                    gid = v_idx & max_gid
+
+                all_node_types.append(RegulonNode.pack(gene_id=gid, is_regulator=is_reg))
+                all_locus_tags.append(lt_b)
+                all_gene_names.append(gn_b)
+                all_matrix_ids.append(mx_b)
+
+            for e in raw_edges:
+                if not isinstance(e, Mapping):
+                    continue
+                u_key = e.get("from") if "from" in e else e.get("source")
+                v_key = e.get("to") if "to" in e else e.get("target")
+                u_idx = node_map.get(u_key, node_map.get(str(u_key), -1))
+                v_idx = node_map.get(v_key, node_map.get(str(v_key), -1))
+                if u_idx < 0 or v_idx < 0:
+                    continue
+                mode_raw = e.get("mode") if "mode" in e else (e.get("type") or e.get("effect") or e.get("regulation"))
+                mode = RegulationMode.from_token(mode_raw)
+                weight = min(max(1, Client.clean_int(e.get("weight", 1), 1)), max_weight)
+                directed = bool(e.get("directed", True))
+                payload = (
+                    RegulonEdge.DIRECTED.pack(int(directed))
+                    | RegulonEdge.MODE.pack(int(mode))
+                    | RegulonEdge.WEIGHT.pack(weight)
+                )
+                all_edge_src.append(base_v + u_idx)
+                all_edge_dst.append(base_v + v_idx)
+                all_edge_types.append(payload)
+
+            all_network_ids.append(nid_bytes)
+            node_offsets.append(len(all_node_types))
+
+        if not all_network_ids:
+            return cls.empty()
+
+        total_nodes = len(all_node_types)
+        node_types_arr = np.array(all_node_types, dtype=np.uint32) if total_nodes > 0 else Types.EMPTY_U32
+        node_offsets_arr = np.array(node_offsets, dtype=np.uint32)
+        if total_nodes == 0:
+            edge_indptr = Types.ZERO_INDPTR_U32
+            edge_targets = Types.EMPTY_U32
+            edge_types = Types.EMPTY_U32
+        elif not all_edge_src:
+            edge_indptr = np.zeros(total_nodes + 1, dtype=np.uint32)
+            edge_targets = Types.EMPTY_U32
+            edge_types = Types.EMPTY_U32
+        else:
+            edge_indptr, edge_targets, edge_types = cls._coo_to_csr(
+                total_nodes,
+                np.array(all_edge_src, dtype=np.uint32),
+                np.array(all_edge_dst, dtype=np.uint32),
+                np.array(all_edge_types, dtype=np.uint32),
+                expand_undirected=True,
+            )
+
+        return cls(
+            node_types=node_types_arr,
+            node_offsets=node_offsets_arr,
+            edge_indptr=edge_indptr,
+            edge_targets=edge_targets,
+            edge_types=edge_types,
+            network_ids=np.array(all_network_ids, dtype="S"),
+            locus_tags=np.array(all_locus_tags, dtype="S") if total_nodes > 0 else Types.EMPTY_BYTES,
+            gene_names=np.array(all_gene_names, dtype="S") if total_nodes > 0 else Types.EMPTY_BYTES,
+            matrix_ids=np.array(all_matrix_ids, dtype="S") if total_nodes > 0 else Types.EMPTY_BYTES,
+        )
+
 
 class ProdoricClient(Client):
     """HTTP client for the public [PRODORIC](https://www.prodoric.de/) REST API.
@@ -582,16 +723,15 @@ class ProdoricClient(Client):
 
     Attributes:
         DEFAULT_BASE_URL: Default PRODORIC REST API root URL.
-        REGULATOR_ROLES: Lowercase node role tokens recognized as transcriptional regulators when
-            parsing PRODONET network JSON payloads.
 
     Examples:
         <!-- live-network -->
         ```python
+        import numpy as np
         from baclib.client.prodoric import ProdoricClient
 
         with ProdoricClient() as client:
-            motifs = client.fetch_motifs(["MX000001"])
+            motifs = client.fetch_motifs(np.array([b"MX000001"], dtype="S"))
             assert len(motifs) == 1
         ```
     """
@@ -600,23 +740,9 @@ class ProdoricClient(Client):
     DEFAULT_USER_AGENT: ClassVar[str] = "baclib-prodoric-client/0.1"
     DEFAULT_POLITE_DELAY: ClassVar[float] = 0.34
     DEFAULT_HEADERS: ClassVar[dict[str, str]] = {"Accept": "application/json"}
-    REGULATOR_ROLES: ClassVar[frozenset[str]] = frozenset(
-        {"tf", "regulator", "sigma", "transcription_factor", "activator", "repressor"}
-    )
 
-    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+    def __init__(self, *, base_url: str | None = None, **kwargs: Any) -> None:
         super().__init__(base_url=base_url, **kwargs)
-
-    @classmethod
-    def _format_matrix_accession(cls, accession: bytes | str) -> str:
-        clean = cls.to_str(accession).strip()
-        if not clean:
-            raise ValueError("PRODORIC matrix accession must not be empty.")
-        if clean.isdigit():
-            return f"MX{int(clean):06d}"
-        if clean[:2].upper() == "MX" and clean[2:].isdigit():
-            return f"MX{int(clean[2:]):06d}"
-        raise ValueError(f"Invalid PRODORIC matrix accession: {accession!r}")
 
     def fetch_catalog(self) -> ProdoricCatalog:
         """Fetch the full [PRODORIC](https://www.prodoric.de/) binding-matrix catalog into `ProdoricCatalog`.
@@ -699,119 +825,93 @@ class ProdoricClient(Client):
         raise ValueError("Unable to parse PRODORIC PWM counts from JSON dictionary.")
 
     @classmethod
-    def parse_motif_dicts(
+    def _parse_motif_dicts(
         cls,
-        items: Mapping[str, Any] | Iterable[Mapping[str, Any]],
+        items: Sequence[Mapping[str, Any]],
         *,
         pseudocount: float = 0.01,
         background: Types.Float32Array | None = None,
     ) -> Motifs:
-        """Convert one or more [PRODORIC](https://www.prodoric.de/) [position weight matrix](https://en.wikipedia.org/wiki/Position_weight_matrix) JSON payloads into DNA `Motifs`.
-
-        Extracts L x 4 base counts in A, C, G, T order (treating U as T), clamps negative entries
-        to 0, adds `max(pseudocount, 0)`, and normalizes each position to sum to 1.
-
-        Args:
-            items: Single PRODORIC matrix JSON mapping or iterable of matrix mappings.
-            pseudocount: Non-negative additive pseudocount applied before normalization.
-            background: Length-4 nucleotide background distribution forwarded to
-                [`Motifs.from_probs`][baclib.seq.motifs.Motifs.from_probs].
-
-        Returns:
-            DNA [`Motifs`][baclib.seq.motifs.Motifs] batch ready for log-odds motif scanning.
-
-        Raises:
-            ValueError: If a payload lacks valid 4-base A/C/G/T count columns or has inconsistent
-                column lengths.
-        """
-        raw_items: Sequence[Mapping[str, Any]] = (
-            (cast(Mapping[str, Any], items),) if isinstance(items, Mapping) else list(items)
-        )
-        if not raw_items:
+        """Convert [PRODORIC](https://www.prodoric.de/) PWM JSON payloads into DNA `Motifs`."""
+        if not items:
             return Motifs.empty(alphabet=Alphabet.DNA)
         pc = max(float(pseudocount), 0.0)
         ids: list[bytes] = []
         probs_list: list[Types.Float32Array] = []
-        for data in raw_items:
+        for data in items:
             counts = cls._extract_acgt_counts(data)
             shifted = np.maximum(counts, 0.0) + pc
             row_sums = np.sum(shifted, axis=1, keepdims=True)
             probs = np.where(row_sums > 0.0, shifted / np.maximum(row_sums, 1e-12), 0.25).astype(np.float32)
-            raw_id = data.get("accession") or data.get("matrix_id") or data.get("id") or data.get("name") or "motif"
-            ids.append(ProdoricCatalog._normalize_accession_bytes(raw_id) or b"motif")
+            raw_id = data.get("accession") or data.get("matrix_id") or data.get("id") or data.get("name") or b"motif"
+            ids.append(Client.clean_bytes(raw_id) or b"motif")
             probs_list.append(probs)
         return Motifs.from_probs(ids, probs_list, alphabet=Alphabet.DNA, background=background)
 
     def fetch_motifs(
         self,
-        accessions: Client.IdInput | Types.BytesArray,
+        entries: ProdoricCatalog | Types.BytesArray,
         *,
-        allow_missing: bool = False,
         pseudocount: float = 0.01,
         background: Types.Float32Array | None = None,
     ) -> Motifs:
         """Concurrently fetch [PRODORIC](https://www.prodoric.de/) TFBS matrices into a DNA `Motifs` batch.
 
         Args:
-            accessions: One or more PRODORIC accessions (for example MX000001 or numeric 1).
-            allow_missing: If `True`, skip missing or invalid accessions instead of raising.
+            entries: Pre-fetched [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog] or 1D
+                `BytesArray` of canonical PRODORIC accessions (for example `b"MX000001"`).
             pseudocount: Non-negative additive pseudocount applied before row normalization.
             background: Length-4 nucleotide background frequency vector.
 
         Returns:
-            DNA [`Motifs`][baclib.seq.motifs.Motifs] batch.
+            DNA [`Motifs`][baclib.seq.motifs.Motifs] batch aligned 1-to-1 with `entries`.
 
         Raises:
-            ValueError: If any accession fails format validation while `allow_missing=False`.
-            KeyError: If any accession is missing while `allow_missing=False`.
+            TypeError: If `entries` is neither `ProdoricCatalog` nor a 1D `BytesArray`.
+            ValueError: If `entries` contains empty tokens or a matrix payload is malformed.
+            KeyError: If any requested matrix accession is not found.
         """
-        acc_list: list[str] = []
-        for raw_tok in self._normalize_tokens(accessions):
-            try:
-                acc_list.append(self._format_matrix_accession(raw_tok))
-            except ValueError:
-                if not allow_missing:
-                    raise
-        acc_list = list(dict.fromkeys(acc_list))
-        if not acc_list:
+        raw_accs = entries.accessions if isinstance(entries, ProdoricCatalog) else entries
+        uniq, inv = self.unique_bytes(raw_accs, label="PRODORIC matrix")
+        if len(uniq) == 0:
             return Motifs.empty(alphabet=Alphabet.DNA)
+        acc_strs = [bytes(tok).decode("utf-8", errors="ignore") for tok in uniq]
 
-        def _fetch_one(acc_str: str) -> dict[str, Any] | None:
-            data = self.get_json(f"matrix/{acc_str}", allow_404=True)
+        async def _fetch_one(acc_s: str) -> dict[str, Any] | None:
+            data = await self.aget_json(f"matrix/{urllib.parse.quote(acc_s)}", allow_404=True)
             if not isinstance(data, Mapping):
                 return None
             payload = dict(data)
-            payload.setdefault("accession", acc_str)
+            if not Client.clean_bytes(payload.get("accession")):
+                payload["accession"] = acc_s
             return payload
 
-        valid = [
-            p
-            for _, p in self._fetch_optional_items(
-                acc_list, _fetch_one, label="PRODORIC matrix", allow_missing=allow_missing
-            )
-        ]
-        if not valid:
-            return Motifs.empty(alphabet=Alphabet.DNA)
-        return self.parse_motif_dicts(valid, pseudocount=pseudocount, background=background)
+        payloads: list[dict[str, Any] | None] = self.map_concurrent(_fetch_one, acc_strs)
+        missing = [acc_s for acc_s, p in zip(acc_strs, payloads, strict=True) if p is None]
+        if missing:
+            raise KeyError(f"PRODORIC matrix not found: {', '.join(missing)}")
+        motifs = self._parse_motif_dicts(
+            [p for p in payloads if p is not None],
+            pseudocount=pseudocount,
+            background=background,
+        )
+        return self.scatter_keyed(motifs, uniq, inv, label="PRODORIC matrix")
 
     def fetch_regulator_motifs(
         self,
-        regulators: Client.IdInput | Types.BytesArray,
+        regulators: Types.BytesArray,
         *,
         catalog: ProdoricCatalog | None = None,
-        allow_missing: bool = False,
         pseudocount: float = 0.01,
         background: Types.Float32Array | None = None,
     ) -> Motifs:
         """Filter the [PRODORIC](https://www.prodoric.de/) catalog by regulator symbols and fetch DNA `Motifs`.
 
         Args:
-            regulators: One or more case-insensitive transcription factor symbols (for example
-                Fur or IdeR).
+            regulators: 1D `BytesArray` of case-insensitive transcription factor symbols (for
+                example `np.array([b"Fur", b"Zur"], dtype="S")`).
             catalog: Pre-fetched [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog]
                 reused to avoid an extra catalog network call.
-            allow_missing: If `True`, skip missing regulators or matrices instead of raising
-                `KeyError`.
             pseudocount: Non-negative additive pseudocount applied during probability
                 normalization.
             background: Length-4 nucleotide background distribution.
@@ -820,185 +920,65 @@ class ProdoricClient(Client):
             DNA [`Motifs`][baclib.seq.motifs.Motifs] batch.
 
         Raises:
-            KeyError: If any regulator or linked matrix is missing while `allow_missing=False`.
+            TypeError: If `regulators` is not a 1D `BytesArray`.
+            ValueError: If `regulators` contains empty tokens.
+            KeyError: If any requested regulator or linked matrix is missing.
         """
-        if not (reg_list := self._normalize_tokens(regulators)):
+        uniq_regs, _ = self.unique_bytes(regulators, label="PRODORIC regulator")
+        if len(uniq_regs) == 0:
             return Motifs.empty(alphabet=Alphabet.DNA)
         cat = self.fetch_catalog() if catalog is None else catalog
-        accs: list[bytes] = []
-        missing_regs: list[str] = []
-        for reg in reg_list:
-            matched = cat.filter_regulator(reg)
-            if len(matched) == 0:
-                missing_regs.append(reg)
-            else:
-                accs.extend(matched.accessions.tolist())
-        self._check_missing(missing_regs, label="PRODORIC regulator", allow_missing=allow_missing)
-        if not accs:
-            return Motifs.empty(alphabet=Alphabet.DNA)
-        return self.fetch_motifs(accs, allow_missing=allow_missing, pseudocount=pseudocount, background=background)
+        cat_lower = ProdoricCatalog._ascii_lower_bytes(cat.regulators)
+        req_lower = ProdoricCatalog._ascii_lower_bytes(uniq_regs)
+        pos = BytesIndex.build(cat_lower).lookup_batch(req_lower)
+        if bool(np.any(pos < 0)):
+            bad = bytes(uniq_regs[int(np.flatnonzero(pos < 0)[0])])
+            raise KeyError(f"PRODORIC regulator {bad!r} not found.")
+        matched = cat.filter_regulators(uniq_regs)
+        return self.fetch_motifs(matched.accessions, pseudocount=pseudocount, background=background)
 
-    @classmethod
-    def parse_regulon_dicts(
-        cls,
-        items: tuple[bytes | str, Mapping[str, Any]] | Iterable[tuple[bytes | str, Mapping[str, Any]]],
-    ) -> Regulons:
-        """Parse one or more `(network_id, payload)` [PRODORIC](https://www.prodoric.de/) PRODONET JSON payloads into CSR `Regulons`.
-
-        Maps node IDs and locus tags to local vertex indices, infers regulator flags from node
-        roles and attached matrix IDs, encodes interaction signs via
-        [`RegulationMode.from_token`][baclib.client.prodoric.RegulationMode.from_token], and
-        packs each graph into CSR arrays.
+    def fetch_regulons(self, entries: ProdoricCatalog | Types.BytesArray) -> Regulons:
+        """Concurrently fetch [PRODORIC](https://www.prodoric.de/) PRODONET regulatory networks into `Regulons`.
 
         Args:
-            items: Single `(network_id, json_mapping)` tuple or iterable of such tuples.
+            entries: Pre-fetched [`ProdoricCatalog`][baclib.client.prodoric.ProdoricCatalog] or 1D
+                `BytesArray` of canonical PRODORIC network/matrix identifiers (for example
+                `b"MX000001"`).
 
         Returns:
-            Concatenated CSR [`Regulons`][baclib.client.prodoric.Regulons] batch.
-        """
-        raw_pairs: Sequence[tuple[bytes | str, Mapping[str, Any]]] = (
-            (items,)
-            if (
-                isinstance(items, tuple)
-                and len(items) == 2
-                and isinstance(items[0], (bytes, str))
-                and isinstance(items[1], Mapping)
-            )
-            else list(items)
-        )
-        if not raw_pairs:
-            return Regulons.empty()
-
-        batches: list[Regulons] = []
-        for network_id, data in raw_pairs:
-            nid_bytes = cls._to_bytes(network_id).strip()
-            raw_nodes = data.get("nodes") or ()
-            raw_edges = data.get("edges") or data.get("interactions") or data.get("links") or ()
-
-            node_map: dict[Any, int] = {}
-            nodes_packed: list[RegulonNode] = []
-            locus_tags: list[bytes] = []
-            gene_names: list[bytes] = []
-            matrix_ids: list[bytes] = []
-
-            for idx, n in enumerate(raw_nodes):
-                if not isinstance(n, Mapping):
-                    continue
-                raw_key = n.get("id", idx)
-                v_idx = len(nodes_packed)
-                node_map[raw_key] = v_idx
-                node_map[str(raw_key)] = v_idx
-
-                lt_raw = n.get("locus_tag") or n.get("orf") or n.get("locus")
-                if lt_raw is None and isinstance(raw_key, str) and not raw_key.isdigit():
-                    lt_raw = raw_key
-                lt_b = cls.clean_bytes(lt_raw)
-                if lt_b:
-                    node_map.setdefault(lt_b.decode("utf-8", errors="ignore"), v_idx)
-
-                gn_b = cls.clean_bytes(n.get("gene_name") or n.get("gene") or n.get("name") or n.get("label"))
-
-                mx_raw = n.get("matrix_id") or n.get("mx") or n.get("matrix")
-                if isinstance(mx_raw, Sequence) and not isinstance(mx_raw, (str, bytes)):
-                    mx_b = b";".join(
-                        b_tok for item in mx_raw if (b_tok := ProdoricCatalog._normalize_accession_bytes(item))
-                    )
-                else:
-                    mx_b = ProdoricCatalog._normalize_accession_bytes(mx_raw)
-
-                role_tok = str(n.get("type") or n.get("group") or n.get("role") or "").strip().lower()
-                is_reg = bool(n.get("is_regulator")) or bool(mx_b) or (role_tok in cls.REGULATOR_ROLES)
-
-                gid_raw = n.get("gene_id")
-                max_gid = RegulonNode.GENE_ID.max_val
-                if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0:
-                    gid = gid_raw & max_gid
-                elif isinstance(raw_key, int) and not isinstance(raw_key, bool) and raw_key >= 0:
-                    gid = raw_key & max_gid
-                elif str(raw_key).isdigit():
-                    gid = int(str(raw_key)) & max_gid
-                else:
-                    gid = v_idx & max_gid
-
-                nodes_packed.append(RegulonNode(gene_id=gid, is_regulator=is_reg))
-                locus_tags.append(lt_b)
-                gene_names.append(gn_b)
-                matrix_ids.append(mx_b)
-
-            edges_packed: list[RegulonEdge] = []
-            for e in raw_edges:
-                if not isinstance(e, Mapping):
-                    continue
-                u_key = e.get("from") if "from" in e else e.get("source")
-                v_key = e.get("to") if "to" in e else e.get("target")
-                u_idx = node_map.get(u_key, node_map.get(str(u_key), -1))
-                v_idx = node_map.get(v_key, node_map.get(str(v_key), -1))
-                if u_idx < 0 or v_idx < 0:
-                    continue
-                mode_raw = e.get("mode") if "mode" in e else (e.get("type") or e.get("effect") or e.get("regulation"))
-                mode = RegulationMode.from_token(mode_raw)
-                weight = max(1, cls.clean_int(e.get("weight", 1), 1))
-                directed = bool(e.get("directed", True))
-                edges_packed.append(RegulonEdge(u_idx, v_idx, mode=mode, directed=directed, weight=weight))
-
-            node_types, edge_indptr, edge_targets, edge_types = Regulon._pack_nodes_and_edges(
-                nodes_packed, edges_packed
-            )
-            n_v = len(node_types)
-            nid_arr = np.array([nid_bytes], dtype=f"|S{max(len(nid_bytes), 1)}")
-            batches.append(
-                Regulons(
-                    node_types=node_types,
-                    node_offsets=np.array([0, n_v], dtype=np.uint32),
-                    edge_indptr=edge_indptr,
-                    edge_targets=edge_targets,
-                    edge_types=edge_types,
-                    network_ids=nid_arr,
-                    locus_tags=Regulons._normalize_node_bytes(locus_tags, n_v, "locus_tags"),
-                    gene_names=Regulons._normalize_node_bytes(gene_names, n_v, "gene_names"),
-                    matrix_ids=Regulons._normalize_node_bytes(matrix_ids, n_v, "matrix_ids"),
-                )
-            )
-        return batches[0] if len(batches) == 1 else Regulons.concat(batches)
-
-    def fetch_regulons(
-        self,
-        network_ids: Client.IdInput | Types.BytesArray,
-        *,
-        allow_missing: bool = False,
-    ) -> Regulons:
-        """Concurrently fetch one or more [PRODORIC](https://www.prodoric.de/) PRODONET regulatory networks into `Regulons`.
-
-        Args:
-            network_ids: One or more network or matrix identifiers (numeric IDs are zero-padded
-                to 6-digit MX accessions).
-            allow_missing: If `True`, skip missing network IDs instead of raising `KeyError`.
-
-        Returns:
-            CSR-backed [`Regulons`][baclib.client.prodoric.Regulons] batch.
+            CSR-backed [`Regulons`][baclib.client.prodoric.Regulons] batch aligned 1-to-1 with
+            `entries`.
 
         Raises:
-            KeyError: If any regulon ID is missing while `allow_missing=False`.
+            TypeError: If `entries` is neither `ProdoricCatalog` nor a 1D `BytesArray`.
+            ValueError: If `entries` contains empty tokens.
+            KeyError: If any requested regulon ID is missing.
 
         Examples:
             <!-- live-network -->
             ```python
+            import numpy as np
             from baclib.client.prodoric import ProdoricClient
 
             with ProdoricClient() as client:
-                regs = client.fetch_regulons(["MX000001"])
+                regs = client.fetch_regulons(np.array([b"MX000001"], dtype="S"))
                 assert len(regs) == 1
             ```
         """
-        id_list = list(
-            dict.fromkeys(f"MX{int(cid):06d}" if cid.isdigit() else cid for cid in self._normalize_tokens(network_ids))
-        )
-        if not id_list:
+        raw_ids = entries.accessions if isinstance(entries, ProdoricCatalog) else entries
+        uniq, inv = self.unique_bytes(raw_ids, label="PRODORIC regulon")
+        if len(uniq) == 0:
             return Regulons.empty()
+        id_pairs = [(bytes(tok), bytes(tok).decode("utf-8", errors="ignore")) for tok in uniq]
 
-        def _fetch_one(clean_id: str) -> Mapping[str, Any] | None:
-            data = self.get_json(f"prodonet/{urllib.parse.quote(clean_id)}", allow_404=True)
+        async def _fetch_one(pair: tuple[bytes, str]) -> Mapping[str, Any] | None:
+            data = await self.aget_json(f"prodonet/{urllib.parse.quote(pair[1])}", allow_404=True)
             return data if isinstance(data, Mapping) else None
 
-        valid = self._fetch_optional_items(id_list, _fetch_one, label="PRODORIC regulon", allow_missing=allow_missing)
-        return self.parse_regulon_dicts(valid) if valid else Regulons.empty()
+        payloads: list[Mapping[str, Any] | None] = self.map_concurrent(_fetch_one, id_pairs)
+        missing = [cid for (_, cid), p in zip(id_pairs, payloads, strict=True) if p is None]
+        if missing:
+            raise KeyError(f"PRODORIC regulon not found: {', '.join(missing)}")
+        valid_pairs = [(tok_b, p) for (tok_b, _), p in zip(id_pairs, payloads, strict=True) if p is not None]
+        regs = Regulons.from_raw_dicts(valid_pairs)
+        return self.scatter_keyed(regs, uniq, inv, label="PRODORIC regulon")

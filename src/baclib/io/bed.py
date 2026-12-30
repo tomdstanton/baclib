@@ -61,9 +61,11 @@ from typing import IO, Any, ClassVar
 
 import numpy as np
 
+from baclib.arrow import Arrow
+from baclib.hashing import BytesIndex
 from baclib.interval import Interval, Intervals, Strand
-from baclib.io.base import BaseReader, BioFormat
-from baclib.io.tsv import TsvColumn, TsvWriter
+from baclib.io.base import BioFormat
+from baclib.io.tabular import TabularColumn, TabularReader, TabularSpec, TabularWriter
 from baclib.seq.models import Feature, FeatureKey, Features, Qualifiers
 from baclib.types import Types
 
@@ -84,11 +86,13 @@ class _BaseBed:
     __slots__ = ()
 
 
-class BedReader(_BaseBed, BaseReader[Feature, Features]):
+class BedReader(_BaseBed, TabularReader[Feature, Features]):
     r"""Streaming and batch [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) (BED3-BED12) reader producing `Features` or `Intervals`.
 
-    Parses native 0-based half-open [chromStart, chromEnd) rows while skipping `#` comment
-    lines and [UCSC](https://genome.ucsc.edu/) `track`/`browser` directives. Use
+    Subclasses [`TabularReader`][baclib.io.tabular.TabularReader] for
+    [Rayon](https://github.com/rayon-rs/rayon)-parallel column parsing of native 0-based half-open
+    [chromStart, chromEnd) rows while skipping `#` comment lines and
+    [UCSC](https://genome.ucsc.edu/) `track`/`browser` directives. Use
     [`parse_intervals`][baclib.io.bed.BedReader.parse_intervals] to load coordinates directly
     into [`Intervals`][baclib.interval.Intervals], or
     [`parse_with_chroms`][baclib.io.bed.BedReader.parse_with_chroms] /
@@ -115,8 +119,97 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
     """
 
     _FORMAT: ClassVar[BioFormat | None] = BioFormat.BED
+    MIN_COLS: ClassVar[int] = 3
+    COMMENT_PREFIXES: ClassVar[tuple[bytes, ...]] = (b"#", b"track ", b"track\t", b"browser ", b"browser\t")
+    SPECS: ClassVar[tuple[TabularSpec, ...]] = (
+        TabularSpec.col(0, bytes),
+        TabularSpec.col(1, np.int32),
+        TabularSpec.col(2, np.int32),
+        TabularSpec.col(3, bytes, optional=True),
+        TabularSpec.col(4, bytes, optional=True),
+        TabularSpec.col(5, bytes, optional=True),
+    )
+    _INTERVAL_SPECS: ClassVar[tuple[TabularSpec, ...]] = (
+        TabularSpec.col(1, np.int32),
+        TabularSpec.col(2, np.int32),
+        TabularSpec.col(5, bytes, optional=True),
+    )
+    _TYPE_LOOKUP: ClassVar[tuple[BytesIndex, Types.UInt8Array] | None] = None
 
     __slots__ = ()
+
+    @classmethod
+    def _type_lookup(cls) -> tuple[BytesIndex, Types.UInt8Array]:
+        if cls._TYPE_LOOKUP is None:
+            items = list(Features.TYPE_TO_FEATURE_KEY.items())
+            keys = np.array([k for k, _ in items], dtype="S")
+            vals = Types.locked(np.array([int(v) for _, v in items], dtype=np.uint8))
+            cls._TYPE_LOOKUP = (BytesIndex.build(keys), vals)
+        return cls._TYPE_LOOKUP
+
+    @staticmethod
+    def _decode_strands(strand_bytes: Types.BytesArray) -> Types.Int8Array:
+        return np.where(
+            strand_bytes == b"+",
+            int(Strand.FORWARD),
+            np.where(strand_bytes == b"-", int(Strand.REVERSE), int(Strand.UNSTRANDED)),
+        ).astype(np.int8)
+
+    @classmethod
+    def _build_from_cols(cls, n_rows: int, cols: tuple[Any, ...]) -> tuple[Features, Types.BytesArray]:
+        if n_rows == 0:
+            return Features.empty(), Types.EMPTY_BYTES
+        chroms, starts, ends, names, scores, strand_b = cols
+        if bool(np.any((starts < 0) | (ends < starts))):
+            bad = int(np.flatnonzero((starts < 0) | (ends < starts))[0])
+            raise ValueError(f"Invalid 0-based BED interval [{int(starts[bad])}, {int(ends[bad])}).")
+
+        has_name = (names != b"") & (names != b".")
+        has_score = (scores != b"") & (scores != b".")
+        f_keys = np.full(n_rows, int(FeatureKey.REGION), dtype=np.uint8)
+        if bool(np.any(has_name)):
+            valid_names = names[has_name]
+            width = max(int(valid_names.dtype.itemsize), 1)
+            u8 = np.ascontiguousarray(valid_names).view(np.uint8).copy()
+            lower_m = (u8 >= 97) & (u8 <= 122)
+            u8[lower_m] -= 32
+            u8[(u8 == 45) | (u8 == 32)] = 95
+            norm_names = u8.view(f"|S{width}").reshape(len(valid_names))
+            type_idx, type_vals = cls._type_lookup()
+            hits = type_idx.lookup_batch(norm_names)
+            f_keys[has_name] = np.where(hits >= 0, type_vals[np.maximum(hits, 0)], int(FeatureKey.REGION))
+
+        q_counts = 1 + has_name.astype(np.int32) + has_score.astype(np.int32)
+        f_offs = Features.lengths_to_offsets(q_counts)
+        total_q = int(q_counts.sum())
+        c_pos = f_offs
+        n_pos = f_offs[has_name] + 1
+        s_pos = f_offs[has_score] + 1 + has_name[has_score].astype(np.int32)
+
+        q_keys = np.empty(total_q, dtype="|S5")
+        q_keys[c_pos] = cls.CHROM_KEY
+        q_keys[n_pos] = cls.ID_KEY
+        q_keys[s_pos] = cls.SCORE_KEY
+
+        max_w = max(int(chroms.dtype.itemsize), int(names.dtype.itemsize), int(scores.dtype.itemsize), 1)
+        q_packed = np.empty(total_q, dtype=f"|S{max_w}")
+        q_packed[c_pos] = chroms
+        q_packed[n_pos] = names[has_name]
+        q_packed[s_pos] = scores[has_score]
+        q_offs, q_lens, q_vals = Arrow.unpack_fixed_bytes(q_packed)
+
+        feats = Features(
+            keys=f_keys,
+            intervals=Intervals(starts=starts, ends=ends, strands=cls._decode_strands(strand_b)),
+            qualifiers=Qualifiers(keys=q_keys, values=q_vals, offsets=q_offs, lengths=q_lens),
+            offsets=f_offs,
+            lengths=q_counts,
+        )
+        return feats, chroms
+
+    def _build_batch(self, raw_u8: Types.UInt8Array, n_rows: int, cols: tuple[Any, ...]) -> Features:
+        del raw_u8
+        return self._build_from_cols(n_rows, cols)[0]
 
     @classmethod
     def sniff(cls, peek: bytes) -> bool:
@@ -184,76 +277,8 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
             assert chroms.tolist() == [b"ctg1", b"ctg2"]
             ```
         """
-        if limit is not None and limit <= 0:
-            return Features.empty(), Types.EMPTY_BYTES
-        text = bytes(raw)
-        if not text.strip():
-            return Features.empty(), Types.EMPTY_BYTES
-
-        chroms: list[bytes] = []
-        starts: list[int] = []
-        ends: list[int] = []
-        strands: list[int] = []
-        f_keys: list[int] = []
-        q_pairs: list[tuple[bytes, bytes]] = []
-        q_lens: list[int] = []
-
-        for raw_ln in text.splitlines():
-            ln = raw_ln.strip()
-            if not ln or ln.startswith((b"#", b"track ", b"track\t", b"browser ", b"browser\t")):
-                continue
-            cols = ln.split(b"\t")
-            if len(cols) < 3:
-                raise ValueError(f"Malformed BED line with {len(cols)} columns (expected >= 3).")
-            chrom = cols[0]
-            st = int(cols[1])
-            en = int(cols[2])
-            if st < 0 or en < st:
-                raise ValueError(f"Invalid 0-based BED interval [{st}, {en}).")
-
-            name = cols[3].strip() if len(cols) >= 4 else b""
-            score = cols[4].strip() if len(cols) >= 5 else b""
-            strand = Strand.parse_bytes(cols[5].strip()) if len(cols) >= 6 else Strand.UNSTRANDED
-
-            fk = FeatureKey.REGION
-            cnt = 1
-            q_pairs.append((cls.CHROM_KEY, chrom))
-            if name and name != b".":
-                norm = name.upper().replace(b"-", b"_").replace(b" ", b"_")
-                fk = Features.TYPE_TO_FEATURE_KEY.get(norm, FeatureKey.REGION)
-                q_pairs.append((cls.ID_KEY, name))
-                cnt += 1
-            if score and score != b".":
-                q_pairs.append((cls.SCORE_KEY, score))
-                cnt += 1
-
-            chroms.append(chrom)
-            starts.append(st)
-            ends.append(en)
-            strands.append(int(strand))
-            f_keys.append(int(fk))
-            q_lens.append(cnt)
-
-            if limit is not None and len(starts) >= limit:
-                break
-
-        if not starts:
-            return Features.empty(), Types.EMPTY_BYTES
-
-        lens_arr = np.array(q_lens, dtype=np.int32)
-        offs_arr = Features.lengths_to_offsets(lens_arr)
-        feats = Features(
-            keys=np.array(f_keys, dtype=np.uint8),
-            intervals=Intervals(
-                starts=np.array(starts, dtype=np.int32),
-                ends=np.array(ends, dtype=np.int32),
-                strands=np.array(strands, dtype=np.int8),
-            ),
-            qualifiers=Qualifiers.from_mapping(q_pairs),
-            offsets=offs_arr,
-            lengths=lens_arr,
-        )
-        return feats, np.array(chroms, dtype="S")
+        n_rows, _, cols = cls.parse_columns(raw, cls.SPECS, limit=limit)
+        return cls._build_from_cols(n_rows, cols)
 
     @classmethod
     def parse_bytes(cls, raw: Buffer, *, limit: int | None = None) -> Features:
@@ -308,17 +333,18 @@ class BedReader(_BaseBed, BaseReader[Feature, Features]):
             assert (int(ivs.starts[1]), int(ivs.ends[1]), int(ivs.strands[1])) == (50, 90, 0)
             ```
         """
-        return cls.parse_with_chroms(raw, limit=limit)[0].intervals
+        n_rows, _, cols = cls.parse_columns(raw, cls._INTERVAL_SPECS, limit=limit)
+        if n_rows == 0:
+            return Intervals.empty()
+        starts, ends, strand_b = cols
+        if bool(np.any((starts < 0) | (ends < starts))):
+            bad = int(np.flatnonzero((starts < 0) | (ends < starts))[0])
+            raise ValueError(f"Invalid 0-based BED interval [{int(starts[bad])}, {int(ends[bad])}).")
+        return Intervals(starts=starts, ends=ends, strands=cls._decode_strands(strand_b))
 
-    def _pull_chunk_batch(self) -> Features | None:
-        while (block := self._pull_line_chunk_bytes()) is not None:
-            if len(batch := self.parse_bytes(block)) > 0:
-                return batch
-        return None
 
-
-class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
-    r"""[Rust](https://www.rust-lang.org/)-accelerated [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) (BED3/BED6) writer subclassing `TsvWriter` for `Features` and `Intervals`.
+class BedWriter(_BaseBed, TabularWriter[Feature | Interval, Features | Intervals]):
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [BED](https://samtools.github.io/hts-specs/BEDv1.pdf) (BED3/BED6) writer subclassing `TabularWriter` for `Features` and `Intervals`.
 
     Writes native 0-based half-open [start, end) intervals through the
     [Rayon](https://github.com/rayon-rs/rayon)-parallel TSV formatter. In BED6 mode
@@ -421,7 +447,7 @@ class BedWriter(_BaseBed, TsvWriter[Feature | Interval, Features | Intervals]):
         fallback_buf: Types.UInt8Array,
         fallback_offs: Types.Int32Array | int,
         fallback_lens: Types.Int32Array | int,
-    ) -> TsvColumn:
+    ) -> TabularColumn:
         hits = np.flatnonzero(mask & (q_lens > 0) if first else mask)
         if len(hits) == 0:
             if isinstance(fallback_offs, int) or isinstance(fallback_lens, int):

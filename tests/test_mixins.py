@@ -6,11 +6,12 @@ from typing import ClassVar
 import numpy as np
 import pytest
 
-from baclib.client.bigsdb import AlleleHit, AlleleHits
+from baclib.client.bigsdb import AlleleHit, AlleleHits, SchemeProfiles
 from baclib.client.kegg import KeggEntries, KeggEntry, KeggOrganism, KeggOrganisms
 from baclib.client.ncbi import AssemblyReports
 from baclib.client.pathogenwatch import PathogenwatchCollection, PathogenwatchCollections
 from baclib.client.plsdb import PlsdbPlasmids
+from baclib.client.prodoric import Regulons
 from baclib.client.uniprot import UniProtEntries, UniProtEntry
 from baclib.graph.matching import GraphMatching, GraphMatchings
 from baclib.graph.pathway import Pathway, Pathways
@@ -244,8 +245,16 @@ def test_keyed_base_archetypes_custom_key_and_batch_store(tmp_path: Path) -> Non
     )
     k_org = KeggOrganisms.from_list([KeggOrganism(b"T00007", b"eco", b"K-12", b"Prokaryotes")])
     k_ent = KeggEntries.from_list([KeggEntry(b"K02847", b"KO", b"waaL", b"O-antigen ligase", b"", b"", b"", b"", b"")])
+    sp = SchemeProfiles.from_tsv_bytes(b"ST\tadk\n10\t1\n")
+    rg = Regulons.from_raw_dicts([(b"MX000001", {"nodes": [{"id": "b1"}], "edges": []})])
     assert (
-        pw_col[b"uuid_01"].name == b"SL39" and k_org[b"eco"].t_number == b"T00007" and k_ent[b"K02847"].names == b"waaL"
+        pw_col[b"uuid_01"].name == b"SL39"
+        and k_org[b"eco"].t_number == b"T00007"
+        and k_ent[b"K02847"].names == b"waaL"
+        and isinstance(sp, KeyedBase)
+        and sp[b"10"].alleles.tolist() == [b"1"]
+        and isinstance(rg, KeyedBase)
+        and rg[b"MX000001"].network_id == b"MX000001"
     )
 
 

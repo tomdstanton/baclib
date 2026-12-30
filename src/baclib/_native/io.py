@@ -153,8 +153,8 @@ class BlMotifsParseResult(ctypes.Structure):
     )
 
 
-class BlTsvCol(ctypes.Structure):
-    r"""C-ABI descriptor for one columnar TSV field passed to `bl_tsv_format_batch`."""
+class BlTabularCol(ctypes.Structure):
+    r"""C-ABI descriptor for one columnar field passed to `bl_tabular_format_batch`."""
 
     _fields_ = (
         ("kind", ctypes.c_uint8),
@@ -166,6 +166,49 @@ class BlTsvCol(ctypes.Structure):
         ("data_len", ctypes.c_size_t),
         ("offs_ptr", ctypes.c_void_p),
         ("lens_ptr", ctypes.c_void_p),
+    )
+
+
+class BlTabularParseSpec(ctypes.Structure):
+    r"""C-ABI column extraction descriptor passed to `bl_tabular_parse`."""
+
+    _fields_ = (
+        ("kind", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+        ("_pad", ctypes.c_uint8 * 2),
+        ("col_idx", ctypes.c_uint32),
+        ("prefix_ptr", ctypes.c_void_p),
+        ("prefix_len", ctypes.c_size_t),
+        ("default_i64", ctypes.c_int64),
+        ("default_f64", ctypes.c_double),
+    )
+
+
+class BlTabularParsedCol(ctypes.Structure):
+    r"""C-ABI decoded column output populated by `bl_tabular_parse`."""
+
+    _fields_ = (
+        ("data", BlBuf),
+        ("offsets", BlBuf),
+        ("lengths", BlBuf),
+        ("present", BlBuf),
+        ("stride", ctypes.c_size_t),
+    )
+
+
+class BlTabularGridResult(ctypes.Structure):
+    r"""C-ABI output struct for `bl_tabular_parse_grid`."""
+
+    _fields_ = (
+        ("status", ctypes.c_uint8),
+        ("n_rows", ctypes.c_size_t),
+        ("n_cols", ctypes.c_size_t),
+        ("header_stride", ctypes.c_size_t),
+        ("row_id_stride", ctypes.c_size_t),
+        ("val_stride", ctypes.c_size_t),
+        ("headers", BlBuf),
+        ("row_ids", BlBuf),
+        ("values", BlBuf),
     )
 
 
@@ -200,6 +243,9 @@ class NativeIO(_NativeNamespace):
         p_fq = ctypes.POINTER(BlFastqParseResult)
         p_rcfg = ctypes.POINTER(BlFastqReadCfg)
         p_mot = ctypes.POINTER(BlMotifsParseResult)
+        p_tspec = ctypes.POINTER(BlTabularParseSpec)
+        p_tcol = ctypes.POINTER(BlTabularParsedCol)
+        p_tgrid = ctypes.POINTER(BlTabularGridResult)
         p_sz = ctypes.POINTER(sz)
         return (
             ("bl_fastq_read_chunk", [vp, sz, u8, p_rcfg, p_sz, p_fq], None),
@@ -219,29 +265,7 @@ class NativeIO(_NativeNamespace):
             ),
             (
                 "bl_gff_format_annotated",
-                [
-                    vp,
-                    sz,
-                    u8,
-                    u8,
-                    u8,
-                    sz,
-                    vp,
-                    sz,
-                    BlSeqsView,
-                    vp,
-                    vp,
-                    vp,
-                    sz,
-                    *[vp] * 6,
-                    sz,
-                    vp,
-                    sz,
-                    vp,
-                    sz,
-                    vp,
-                    vp,
-                ],
+                [vp, sz, *[u8] * 3, sz, vp, sz, BlSeqsView, *[vp] * 3, sz, *[vp] * 6, sz, vp, sz, vp, sz, vp, vp],
                 BlBuf,
             ),
             ("bl_gfa_parse_block", [vp, sz, u8, ctypes.POINTER(BlGfaParseResult)], None),
@@ -256,9 +280,7 @@ class NativeIO(_NativeNamespace):
                     vp,
                     sz,
                     BlSeqsView,
-                    vp,
-                    vp,
-                    vp,
+                    *[vp] * 3,
                     u8,
                     vp,
                     vp,
@@ -276,9 +298,7 @@ class NativeIO(_NativeNamespace):
                     sz,
                     vp,
                     sz,
-                    vp,
-                    vp,
-                    vp,
+                    *[vp] * 3,
                 ],
                 BlBuf,
             ),
@@ -286,7 +306,9 @@ class NativeIO(_NativeNamespace):
             ("bl_meme_format", [vp, sz, sz, vp, sz, vp, vp, vp, sz, vp, u8, u8], BlBuf),
             ("bl_transfac_parse", [vp, sz, f32, sz, p_mot], None),
             ("bl_transfac_format", [vp, sz, sz, vp, sz, vp, vp, vp, sz, f32], BlBuf),
-            ("bl_tsv_format_batch", [ctypes.POINTER(BlTsvCol), sz, sz, vp, sz, vp, sz], BlBuf),
+            ("bl_tabular_format_batch", [ctypes.POINTER(BlTabularCol), sz, sz, vp, sz, vp, sz], BlBuf),
+            ("bl_tabular_parse", [vp, sz, u8, u8, sz, sz, vp, sz, p_tspec, sz, p_tcol, p_sz], u8),
+            ("bl_tabular_parse_grid", [vp, sz, *[u8] * 5, p_tgrid], None),
         )
 
     # FASTQ & FASTA ----------------------------------------------------------------------------------------------------
@@ -295,11 +317,8 @@ class NativeIO(_NativeNamespace):
         res: BlFastqParseResult,
     ) -> tuple[int, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
         t = Native.take_array
-        ids = t(res.ids, np.uint8)
-        seqs = t(res.seqs, np.uint8)
-        quals = t(res.quals, np.uint8)
-        offs = t(res.offsets, np.int32)
-        lens = t(res.lengths, np.int32)
+        ids, seqs, quals = t(res.ids, np.uint8), t(res.seqs, np.uint8), t(res.quals, np.uint8)
+        offs, lens = t(res.offsets, np.int32), t(res.lengths, np.int32)
         status, n_recs = int(res.ok), int(res.n_records)
         if status != NativeIO.FASTQ_OK or n_recs == 0:
             e_u8, e_i32 = Types.EMPTY_U8, Types.EMPTY_I32
@@ -364,14 +383,9 @@ class NativeIO(_NativeNamespace):
         tuple[int, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array],
         int,
     ]:
-        res, consumed = BlFastqParseResult(), ctypes.c_size_t(0)
+        res, consumed, byref = BlFastqParseResult(), ctypes.c_size_t(0), ctypes.byref
         cls._lib().bl_fastq_read_chunk(
-            Native.ptr(u8_buf),
-            len(u8_buf),
-            int(bool(eof)),
-            ctypes.byref(cfg),
-            ctypes.byref(consumed),
-            ctypes.byref(res),
+            Native.ptr(u8_buf), len(u8_buf), int(bool(eof)), byref(cfg), byref(consumed), byref(res)
         )
         return cls._unpack_fastq_result(res), int(consumed.value)
 
@@ -379,25 +393,19 @@ class NativeIO(_NativeNamespace):
     def fastq_read_file(
         cls, path_bytes: bytes, cfg: BlFastqReadCfg
     ) -> tuple[int, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array]:
-        pb = np.frombuffer(path_bytes, dtype=np.uint8)
-        res = BlFastqParseResult()
+        pb, res = np.frombuffer(path_bytes, dtype=np.uint8), BlFastqParseResult()
         cls._lib().bl_fastq_read_file(Native.ptr(pb), len(pb), ctypes.byref(cfg), ctypes.byref(res))
         return cls._unpack_fastq_result(res)
 
     @classmethod
     def fastq_read_paired_chunk(
-        cls,
-        u8_buf1: Types.UInt8Array,
-        eof1: bool,
-        u8_buf2: Types.UInt8Array,
-        eof2: bool,
-        cfg: BlFastqReadCfg,
+        cls, u8_buf1: Types.UInt8Array, eof1: bool, u8_buf2: Types.UInt8Array, eof2: bool, cfg: BlFastqReadCfg
     ) -> tuple[
         tuple[int, int, int, Types.UInt8Array, Types.UInt8Array, Types.UInt8Array, Types.Int32Array, Types.Int32Array],
         int,
         int,
     ]:
-        res, c1, c2 = BlFastqParseResult(), ctypes.c_size_t(0), ctypes.c_size_t(0)
+        res, c1, c2, byref = BlFastqParseResult(), ctypes.c_size_t(0), ctypes.c_size_t(0), ctypes.byref
         cls._lib().bl_fastq_read_paired_chunk(
             Native.ptr(u8_buf1),
             len(u8_buf1),
@@ -405,10 +413,10 @@ class NativeIO(_NativeNamespace):
             Native.ptr(u8_buf2),
             len(u8_buf2),
             int(bool(eof2)),
-            ctypes.byref(cfg),
-            ctypes.byref(c1),
-            ctypes.byref(c2),
-            ctypes.byref(res),
+            byref(cfg),
+            byref(c1),
+            byref(c2),
+            byref(res),
         )
         return cls._unpack_fastq_result(res), int(c1.value), int(c2.value)
 
@@ -516,33 +524,7 @@ class NativeIO(_NativeNamespace):
 
     # GenBank & GFF3 ---------------------------------------------------------------------------------------------------
     @staticmethod
-    def _unpack_annotated_result(
-        res: BlAnnotatedParseResult,
-    ) -> tuple[
-        int,
-        int,
-        int,
-        Types.UInt8Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.BoolArray,
-        Types.Int32Array,
-        Types.Int32Array,
-        int,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        Types.Int8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-        int,
-        int,
-        Types.UInt8Array,
-        Types.UInt8Array,
-        Types.Int32Array,
-        Types.Int32Array,
-    ]:
+    def _unpack_annotated_result(res: BlAnnotatedParseResult) -> tuple[Any, ...]:
         t = Native.take_array
         return (
             int(res.status),
@@ -638,31 +620,32 @@ class NativeIO(_NativeNamespace):
         qk_stride = max(int(quals.keys.dtype.itemsize), 1) if n_q > 0 else 0
         qk_u8 = np.ascontiguousarray(quals.keys).view(np.uint8) if n_q > 0 else Types.EMPTY_U8
         ivs = features.intervals
+        p = Native.ptr
         buf = cls._lib().bl_gff_format_features(
-            Native.ptr(seq_arr),
+            p(seq_arr),
             len(seq_arr),
-            Native.ptr(src_arr),
+            p(src_arr),
             len(src_arr),
             int(score_override is not None),
-            Native.ptr(sc_arr),
+            p(sc_arr),
             len(sc_arr),
             int(phase_override is not None),
-            Native.ptr(ph_arr),
+            p(ph_arr),
             len(ph_arr),
             n_f,
-            Native.ptr(features.keys),
-            Native.ptr(ivs.starts),
-            Native.ptr(ivs.ends),
-            Native.ptr(ivs.strands),
-            Native.ptr(features.offsets),
-            Native.ptr(features.lengths),
+            p(features.keys),
+            p(ivs.starts),
+            p(ivs.ends),
+            p(ivs.strands),
+            p(features.offsets),
+            p(features.lengths),
             n_q,
-            Native.ptr(qk_u8),
+            p(qk_u8),
             qk_stride,
-            Native.ptr(quals.values),
+            p(quals.values),
             len(quals.values),
-            Native.ptr(quals.offsets),
-            Native.ptr(quals.lengths),
+            p(quals.offsets),
+            p(quals.lengths),
         )
         return Native.take_buffer(buf) if as_buffer else Native.take_bytes(buf)
 
@@ -682,40 +665,38 @@ class NativeIO(_NativeNamespace):
         sid_stride = max(int(ann.seqs.ids.dtype.itemsize), 1) if n_s > 0 else 0
         sids_u8 = np.ascontiguousarray(ann.seqs.ids).view(np.uint8) if n_s > 0 else Types.EMPTY_U8
         circ_u8 = np.ascontiguousarray(ann.circular, dtype=np.uint8)
-        feats = ann.features
-        n_f = len(feats)
-        quals = feats.qualifiers
-        n_q = len(quals.keys)
+        feats, quals, ivs = ann.features, ann.features.qualifiers, ann.features.intervals
+        n_f, n_q = len(feats), len(quals.keys)
         qk_stride = max(int(quals.keys.dtype.itemsize), 1) if n_q > 0 else 0
         qk_u8 = np.ascontiguousarray(quals.keys).view(np.uint8) if n_q > 0 else Types.EMPTY_U8
-        ivs = feats.intervals
+        p = Native.ptr
         buf = cls._lib().bl_gff_format_annotated(
-            Native.ptr(src_arr),
+            p(src_arr),
             len(src_arr),
             int(bool(include_header)),
             int(bool(include_fasta)),
             int(bool(emit_region_features)),
             n_s,
-            Native.ptr(sids_u8),
+            p(sids_u8),
             sid_stride,
             Native.seqs_view(ann.seqs),
-            Native.ptr(circ_u8),
-            Native.ptr(ann.offsets),
-            Native.ptr(ann.lengths),
+            p(circ_u8),
+            p(ann.offsets),
+            p(ann.lengths),
             n_f,
-            Native.ptr(feats.keys),
-            Native.ptr(ivs.starts),
-            Native.ptr(ivs.ends),
-            Native.ptr(ivs.strands),
-            Native.ptr(feats.offsets),
-            Native.ptr(feats.lengths),
+            p(feats.keys),
+            p(ivs.starts),
+            p(ivs.ends),
+            p(ivs.strands),
+            p(feats.offsets),
+            p(feats.lengths),
             n_q,
-            Native.ptr(qk_u8),
+            p(qk_u8),
             qk_stride,
-            Native.ptr(quals.values),
+            p(quals.values),
             len(quals.values),
-            Native.ptr(quals.offsets),
-            Native.ptr(quals.lengths),
+            p(quals.offsets),
+            p(quals.lengths),
         )
         return Native.take_buffer(buf) if as_buffer else Native.take_bytes(buf)
 
@@ -789,111 +770,77 @@ class NativeIO(_NativeNamespace):
         segs = g.contigs
         sid_stride = max(int(segs.ids.dtype.itemsize), 1)
         sids_u8 = np.ascontiguousarray(segs.ids).view(np.uint8)
-        seg_lens = np.ascontiguousarray(g.contig_lengths, dtype=np.int32)
-        kcs = np.ascontiguousarray(g.kmer_counts, dtype=np.uint32)
-        dps = np.ascontiguousarray(g.depths, dtype=np.float32)
-
         colored = bool(g._batch.is_colored)
         if colored:
-            cids = np.ascontiguousarray(g.color_ids, dtype=np.uint32)
             cs = g._batch.color_sets
-            cs_ip = np.ascontiguousarray(cs.indptr, dtype=np.int32)
-            cs_idx = np.ascontiguousarray(cs.active_colors, dtype=np.int32)
+            cids, cs_ip, cs_idx = (
+                g.color_ids,
+                np.ascontiguousarray(cs.indptr, dtype=np.int32),
+                np.ascontiguousarray(cs.active_colors, dtype=np.int32),
+            )
         else:
-            cids = Types.EMPTY_U32
-            cs_ip = Types.EMPTY_I32
-            cs_idx = Types.EMPTY_I32
-
-        ip = np.ascontiguousarray(g.edge_indptr, dtype=np.uint32)
-        tg = np.ascontiguousarray(g.edge_targets, dtype=np.uint32)
-        et = np.ascontiguousarray(g.edge_types, dtype=np.uint32)
-        cigs = g.edge_cigars
-        c_ops = np.ascontiguousarray(cigs.ops, dtype=np.uint32)
-        c_offs = np.ascontiguousarray(cigs.offsets, dtype=np.int32)
-        c_lens = np.ascontiguousarray(cigs.lengths, dtype=np.int32)
-
-        paths = g.paths
+            cids, cs_ip, cs_idx = Types.EMPTY_U32, Types.EMPTY_I32, Types.EMPTY_I32
+        cigs, paths = g.edge_cigars, g.paths
         n_p = len(paths)
-        if n_p > 0:
-            pid_stride = max(int(paths.ids.dtype.itemsize), 1)
-            pids_u8 = np.ascontiguousarray(paths.ids).view(np.uint8)
-            p_nodes = np.ascontiguousarray(paths.nodes, dtype=np.int32)
-            p_strands = np.ascontiguousarray(paths.strands, dtype=np.int8)
-            p_offs = np.ascontiguousarray(paths.offsets, dtype=np.int32)
-            p_lens = np.ascontiguousarray(paths.lengths, dtype=np.int32)
-        else:
-            pid_stride = 0
-            pids_u8 = Types.EMPTY_U8
-            p_nodes = Types.EMPTY_I32
-            p_strands = Types.EMPTY_I8
-            p_offs = Types.EMPTY_I32
-            p_lens = Types.EMPTY_I32
+        pid_stride = max(int(paths.ids.dtype.itemsize), 1) if n_p > 0 else 0
+        pids_u8 = np.ascontiguousarray(paths.ids).view(np.uint8) if n_p > 0 else Types.EMPTY_U8
+        p_nodes = paths.nodes if n_p > 0 else Types.EMPTY_I32
+        p_strands = paths.strands if n_p > 0 else Types.EMPTY_I8
+        p_offs = paths.offsets if n_p > 0 else Types.EMPTY_I32
+        p_lens = paths.lengths if n_p > 0 else Types.EMPTY_I32
 
+        p = Native.ptr
         buf = cls._lib().bl_gfa_format_graph(
-            Native.ptr(ver_arr),
+            p(ver_arr),
             len(ver_arr),
             int(bool(deduplicate_twins)),
             int(bool(write_walks)),
             n_v,
-            Native.ptr(sids_u8),
+            p(sids_u8),
             sid_stride,
             Native.seqs_view(segs),
-            Native.ptr(seg_lens),
-            Native.ptr(kcs),
-            Native.ptr(dps),
+            p(g.contig_lengths),
+            p(g.kmer_counts),
+            p(g.depths),
             int(colored),
-            Native.ptr(cids),
-            Native.ptr(cs_ip),
+            p(cids),
+            p(cs_ip),
             len(cs_ip),
-            Native.ptr(cs_idx),
+            p(cs_idx),
             len(cs_idx),
-            Native.ptr(ip),
-            len(tg),
-            Native.ptr(tg),
-            Native.ptr(et),
-            Native.ptr(c_ops),
-            len(c_ops),
-            Native.ptr(c_offs),
-            Native.ptr(c_lens),
+            p(g.edge_indptr),
+            len(g.edge_targets),
+            p(g.edge_targets),
+            p(g.edge_types),
+            p(cigs.ops),
+            len(cigs.ops),
+            p(cigs.offsets),
+            p(cigs.lengths),
             n_p,
-            Native.ptr(pids_u8),
+            p(pids_u8),
             pid_stride,
-            Native.ptr(p_nodes),
+            p(p_nodes),
             len(p_nodes),
-            Native.ptr(p_strands),
-            Native.ptr(p_offs),
-            Native.ptr(p_lens),
+            p(p_strands),
+            p(p_offs),
+            p(p_lens),
         )
         return Native.take_buffer(buf) if as_buffer else Native.take_bytes(buf)
 
     # MEME & TRANSFAC Motif Codecs -------------------------------------------------------------------------------------
     @staticmethod
     def _unpack_motifs_result(res: BlMotifsParseResult) -> tuple[Any, ...]:
-        t = Native.take_array
-        k = max(int(res.k_alpha), 1)
-        n_m = int(res.n_motifs)
-        ids = t(res.ids, np.uint8)
-        p_flat = t(res.probs, np.float32)
-        lo_flat = t(res.log_odds, np.float32)
-        offs = t(res.offsets, np.int32)
-        lens = t(res.lengths, np.int32)
-        syms = t(res.symbols, np.uint8)
-        bg = t(res.background, np.float32)
+        t, k, n_m = Native.take_array, max(int(res.k_alpha), 1), int(res.n_motifs)
+        ids, p_flat, lo_flat = t(res.ids, np.uint8), t(res.probs, np.float32), t(res.log_odds, np.float32)
+        offs, lens, syms, bg = (
+            t(res.offsets, np.int32),
+            t(res.lengths, np.int32),
+            t(res.symbols, np.uint8),
+            t(res.background, np.float32),
+        )
         if n_m == 0:
             z2 = Types.EMPTY_F32.reshape(0, k)
-            return (
-                int(res.status),
-                0,
-                k,
-                1,
-                Types.EMPTY_U8,
-                z2,
-                z2,
-                Types.EMPTY_I32,
-                Types.EMPTY_I32,
-                syms,
-                bg,
-            )
+            return int(res.status), 0, k, 1, Types.EMPTY_U8, z2, z2, Types.EMPTY_I32, Types.EMPTY_I32, syms, bg
         tot_len = len(p_flat) // k
         return (
             int(res.status),
@@ -972,26 +919,48 @@ class NativeIO(_NativeNamespace):
         )
         return Native.take_buffer(buf) if as_buffer else Native.take_bytes(buf)
 
-    # Columnar Delimited Text (`TSV` / `BED` / `VCF` / `PAF`) ----------------------------------------------------------
-    TSV_KIND_BOOL: ClassVar[int] = 0
-    TSV_KIND_I8: ClassVar[int] = 1
-    TSV_KIND_I16: ClassVar[int] = 2
-    TSV_KIND_I32: ClassVar[int] = 3
-    TSV_KIND_I64: ClassVar[int] = 4
-    TSV_KIND_U8: ClassVar[int] = 5
-    TSV_KIND_U16: ClassVar[int] = 6
-    TSV_KIND_U32: ClassVar[int] = 7
-    TSV_KIND_U64: ClassVar[int] = 8
-    TSV_KIND_F32: ClassVar[int] = 9
-    TSV_KIND_F64: ClassVar[int] = 10
-    TSV_KIND_FIXED_BYTES: ClassVar[int] = 11
-    TSV_KIND_RAGGED_BYTES: ClassVar[int] = 12
-    TSV_KIND_CONST_BYTES: ClassVar[int] = 13
+    # Columnar Delimited Text (`TSV` / `CSV` / `BED` / `VCF` / `PAF`) --------------------------------------------------
+    TABULAR_KIND_BOOL: ClassVar[int] = 0
+    TABULAR_KIND_I8: ClassVar[int] = 1
+    TABULAR_KIND_I16: ClassVar[int] = 2
+    TABULAR_KIND_I32: ClassVar[int] = 3
+    TABULAR_KIND_I64: ClassVar[int] = 4
+    TABULAR_KIND_U8: ClassVar[int] = 5
+    TABULAR_KIND_U16: ClassVar[int] = 6
+    TABULAR_KIND_U32: ClassVar[int] = 7
+    TABULAR_KIND_U64: ClassVar[int] = 8
+    TABULAR_KIND_F32: ClassVar[int] = 9
+    TABULAR_KIND_F64: ClassVar[int] = 10
+    TABULAR_KIND_FIXED_BYTES: ClassVar[int] = 11
+    TABULAR_KIND_RAGGED_BYTES: ClassVar[int] = 12
+    TABULAR_KIND_CONST_BYTES: ClassVar[int] = 13
+    TABULAR_KIND_SPANS: ClassVar[int] = 14
 
-    TSV_FLAG_OMIT_IF_EMPTY: ClassVar[int] = 1 << 0
+    TABULAR_FLAG_OMIT_IF_EMPTY: ClassVar[int] = 1 << 0
+    TABULAR_PARSE_PREFIX: ClassVar[int] = 1 << 0
+    TABULAR_PARSE_OPTIONAL: ClassVar[int] = 1 << 1
+    TABULAR_PARSE_TRACK_PRESENT: ClassVar[int] = 1 << 2
+    TABULAR_PARSE_UPPER: ClassVar[int] = 1 << 3
+    TABULAR_PARSE_FIRST_TOKEN: ClassVar[int] = 1 << 4
+    TABULAR_STATUS_OK: ClassVar[int] = 0
+    TABULAR_STATUS_MIN_COLS: ClassVar[int] = 1
+    TABULAR_STATUS_PARSE_ERR: ClassVar[int] = 2
+    _TABULAR_PRIM_DTYPES: ClassVar[tuple[Any, ...]] = (
+        np.bool_,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.float32,
+        np.float64,
+    )
 
     @classmethod
-    def tsv_format_batch(
+    def tabular_format_batch(
         cls,
         col_specs: Sequence[tuple[int, int, int, int, Any, Any, Any]],
         n_rows: int,
@@ -1003,50 +972,132 @@ class NativeIO(_NativeNamespace):
         n_cols = len(col_specs)
         if n_rows <= 0 or n_cols == 0:
             return b""
-        sep_arr = np.frombuffer(sep, dtype=np.uint8)
-        na_arr = np.frombuffer(na_rep, dtype=np.uint8)
-        c_cols = (BlTsvCol * n_cols)()
+        sep_arr, na_arr = np.frombuffer(sep, dtype=np.uint8), np.frombuffer(na_rep, dtype=np.uint8)
+        c_cols = (BlTabularCol * n_cols)()
         keepalive: list[Any] = [sep_arr, na_arr]
+        p = Native.ptr
         for idx, (kind, flags, prec, stride, data_arr, offs_arr, lens_arr) in enumerate(col_specs):
-            if data_arr is not None:
-                data_c = np.ascontiguousarray(data_arr)
-                keepalive.append(data_c)
-                d_ptr = Native.ptr(data_c) if data_c.size > 0 else 0
-                d_len = int(data_c.nbytes)
-            else:
-                d_ptr = 0
-                d_len = 0
-            if offs_arr is not None:
-                offs_c = np.ascontiguousarray(offs_arr, dtype=np.int32)
-                keepalive.append(offs_c)
-                o_ptr = Native.ptr(offs_c) if offs_c.size > 0 else 0
-            else:
-                o_ptr = 0
-            if lens_arr is not None:
-                lens_c = np.ascontiguousarray(lens_arr, dtype=np.int32)
-                keepalive.append(lens_c)
-                l_ptr = Native.ptr(lens_c) if lens_c.size > 0 else 0
-            else:
-                l_ptr = 0
-            c_cols[idx] = BlTsvCol(
-                kind=int(kind),
-                flags=int(flags),
-                precision=int(prec),
-                _pad=0,
-                stride=int(stride),
-                data_ptr=d_ptr,
-                data_len=d_len,
-                offs_ptr=o_ptr,
-                lens_ptr=l_ptr,
+            d_c = np.ascontiguousarray(data_arr) if data_arr is not None else None
+            o_c = np.ascontiguousarray(offs_arr, dtype=np.int32) if offs_arr is not None else None
+            l_c = np.ascontiguousarray(lens_arr, dtype=np.int32) if lens_arr is not None else None
+            keepalive.extend((d_c, o_c, l_c))
+            c_cols[idx] = BlTabularCol(
+                int(kind),
+                int(flags),
+                int(prec),
+                0,
+                int(stride),
+                p(d_c) if (d_c is not None and d_c.size > 0) else 0,
+                int(d_c.nbytes) if d_c is not None else 0,
+                p(o_c) if (o_c is not None and o_c.size > 0) else 0,
+                p(l_c) if (l_c is not None and l_c.size > 0) else 0,
             )
-        buf = cls._lib().bl_tsv_format_batch(
-            c_cols,
-            n_cols,
-            int(n_rows),
-            Native.ptr(sep_arr),
-            len(sep_arr),
-            Native.ptr(na_arr),
-            len(na_arr),
+        buf = cls._lib().bl_tabular_format_batch(
+            c_cols, n_cols, int(n_rows), p(sep_arr), len(sep_arr), p(na_arr), len(na_arr)
         )
         del keepalive
         return Native.take_buffer(buf) if as_buffer else Native.take_bytes(buf)
+
+    @classmethod
+    def tabular_parse(
+        cls,
+        u8_buf: Types.UInt8Array,
+        sep: int,
+        skip_header: bool,
+        min_cols: int,
+        max_rows: int,
+        comments: bytes,
+        specs: Sequence[tuple[int, int, int, bytes, int, float]],
+    ) -> tuple[int, int, tuple[Any, ...]]:
+        n_specs = len(specs)
+        c_specs, c_out = (BlTabularParseSpec * n_specs)(), (BlTabularParsedCol * n_specs)()
+        c_buf = np.frombuffer(comments, dtype=np.uint8) if comments else Types.EMPTY_U8
+        keepalive: list[Any] = [c_buf]
+        p = Native.ptr
+        for idx, (kind, flags, col_idx, prefix, def_i, def_f) in enumerate(specs):
+            p_arr = np.frombuffer(prefix, dtype=np.uint8) if prefix else Types.EMPTY_U8
+            keepalive.append(p_arr)
+            c_specs[idx] = BlTabularParseSpec(
+                int(kind),
+                int(flags),
+                (0, 0),
+                int(col_idx),
+                p(p_arr) if len(p_arr) > 0 else 0,
+                len(p_arr),
+                int(def_i),
+                float(def_f),
+            )
+        out_n = ctypes.c_size_t(0)
+        status = int(
+            cls._lib().bl_tabular_parse(
+                p(u8_buf),
+                len(u8_buf),
+                int(sep),
+                int(bool(skip_header)),
+                max(0, int(min_cols)),
+                max(0, int(max_rows)),
+                p(c_buf) if len(c_buf) > 0 else 0,
+                len(c_buf),
+                c_specs,
+                n_specs,
+                c_out,
+                ctypes.byref(out_n),
+            )
+        )
+        del keepalive
+        n_rows, t, decoded = int(out_n.value), Native.take_array, []
+        for idx, (kind, flags, _, _, _, _) in enumerate(specs):
+            col = c_out[idx]
+            pres = t(col.present, np.bool_)
+            if kind < len(cls._TABULAR_PRIM_DTYPES):
+                val: Any = t(col.data, cls._TABULAR_PRIM_DTYPES[kind])
+            elif kind == cls.TABULAR_KIND_FIXED_BYTES:
+                raw, stride = t(col.data, np.uint8), max(int(col.stride), 1)
+                val = raw.view(f"|S{stride}").reshape(n_rows) if n_rows > 0 else Types.EMPTY_BYTES
+            elif kind == cls.TABULAR_KIND_RAGGED_BYTES:
+                val = (t(col.data, np.uint8), t(col.offsets, np.int32), t(col.lengths, np.int32))
+            else:
+                val = (t(col.offsets, np.int32), t(col.lengths, np.int32))
+            decoded.append((val, pres) if (flags & cls.TABULAR_PARSE_TRACK_PRESENT) else val)
+        return status, n_rows, tuple(decoded)
+
+    @classmethod
+    def tabular_parse_grid(
+        cls,
+        u8_buf: Types.UInt8Array,
+        sep: int,
+        comment_prefix: int,
+        has_header: bool,
+        has_row_ids: bool,
+        as_float: bool,
+    ) -> tuple[Types.BytesArray, Types.BytesArray, np.ndarray[Any, Any]]:
+        res = BlTabularGridResult()
+        cls._lib().bl_tabular_parse_grid(
+            Native.ptr(u8_buf),
+            len(u8_buf),
+            int(sep),
+            int(comment_prefix),
+            int(bool(has_header)),
+            int(bool(has_row_ids)),
+            int(bool(as_float)),
+            ctypes.byref(res),
+        )
+        t, n_rows, n_cols = Native.take_array, int(res.n_rows), int(res.n_cols)
+        h_u8, r_u8 = t(res.headers, np.uint8), t(res.row_ids, np.uint8)
+        h_s, r_s = max(int(res.header_stride), 1), max(int(res.row_id_stride), 1)
+        headers = h_u8.view(f"|S{h_s}").reshape(n_cols) if (has_header and n_cols > 0) else Types.EMPTY_BYTES
+        row_ids = r_u8.view(f"|S{r_s}").reshape(n_rows) if (has_row_ids and n_rows > 0) else Types.EMPTY_BYTES
+        if as_float:
+            vals = (
+                t(res.values, np.float64).reshape(n_rows, n_cols)
+                if (n_rows > 0 and n_cols > 0)
+                else np.empty((n_rows, n_cols), dtype=np.float64)
+            )
+        else:
+            v_s, v_u8 = max(int(res.val_stride), 1), t(res.values, np.uint8)
+            vals = (
+                v_u8.view(f"|S{v_s}").reshape(n_rows, n_cols)
+                if (n_rows > 0 and n_cols > 0)
+                else np.empty((n_rows, n_cols), dtype="|S1")
+            )
+        return headers, row_ids, vals

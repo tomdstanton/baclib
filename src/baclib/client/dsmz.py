@@ -37,17 +37,18 @@ Examples:
 
     <!-- live-network -->
     ```python
+    import numpy as np
     from baclib.client.dsmz import StrainInfoClient
 
     with StrainInfoClient() as client:
-        si_ids = client.search_by_cc_no(b"DSM 30083")
+        si_ids = client.search_by_cc_no(np.array([b"DSM 30083"], dtype="S"))
         passports = client.fetch_passports(si_ids)
         assert len(passports) >= 1
     ```
 """
 
 import urllib.parse
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from typing import Any, ClassVar, Self
 
 import numpy as np
@@ -274,10 +275,11 @@ class StrainInfoClient(Client):
     Examples:
         <!-- live-network -->
         ```python
+        import numpy as np
         from baclib.client.dsmz import StrainInfoClient
 
         with StrainInfoClient() as client:
-            ids = client.search_by_cc_no(b"ATCC 25238")
+            ids = client.search_by_cc_no(np.array([b"ATCC 25238"]))
             passports = client.fetch_passports(ids)
             assert len(passports) >= 1
         ```
@@ -288,120 +290,116 @@ class StrainInfoClient(Client):
     DEFAULT_POLITE_DELAY: ClassVar[float] = 0.05
     DEFAULT_HEADERS: ClassVar[dict[str, str]] = {"Accept": "application/json"}
 
-    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+    def __init__(self, *, base_url: str | None = None, **kwargs: Any) -> None:
         super().__init__(base_url=base_url, **kwargs)
 
-    def _search_ids(self, path: str) -> Types.Int32Array:
-        if isinstance(raw_ids := self.get_json(path, allow_404=True), list) and raw_ids:
-            return np.array([v for x in raw_ids if (v := int(x)) > 0], dtype=np.int32)
-        return Types.EMPTY_I32
+    def _search_ids_batch(self, prefix: str, queries: Types.BytesArray, *, label: str) -> Types.Int32Array:
+        uniq, _ = self.unique_bytes(queries, label=label)
+        if len(uniq) == 0:
+            return Types.EMPTY_I32
 
-    def search_by_taxon(self, taxon_name: str | bytes) -> Types.Int32Array:
-        """Search [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs matching a species or genus name.
+        async def _fetch_one(tok: bytes) -> list[int]:
+            path = f"{prefix}/{urllib.parse.quote(tok.decode('utf-8'))}"
+            if isinstance(raw_ids := await self.aget_json(path, allow_404=True), list):
+                return [int(x) for x in raw_ids]
+            return []
 
-        Args:
-            taxon_name: Taxonomic name queried against the StrainInfo taxon search endpoint.
+        chunks: list[list[int]] = self.map_concurrent(_fetch_one, uniq.tolist())
+        flat = [v for chunk in chunks for v in chunk if v > 0]
+        if not flat:
+            return Types.EMPTY_I32
+        return np.unique(np.array(flat, dtype=np.int32))
 
-        Returns:
-            [NumPy](https://numpy.org/) array of matching positive SI-IDs (empty on HTTP 404 or
-            no match).
-        """
-        return self._search_ids(f"search/strain/tax_name/{urllib.parse.quote(self.to_str(taxon_name).strip())}")
-
-    def search_by_cc_no(self, cc_no: str | bytes) -> Types.Int32Array:
-        """Search [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs matching a culture collection number.
-
-        Args:
-            cc_no: Culture collection catalog identifier such as DSM 30083 or ATCC 25238.
-
-        Returns:
-            [NumPy](https://numpy.org/) array of matching positive SI-IDs.
-        """
-        return self._search_ids(f"search/strain/cc_no/{urllib.parse.quote(self.to_str(cc_no).strip())}")
-
-    def search_by_designation(self, designation: str | bytes) -> Types.Int32Array:
-        """Search [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs matching a strain designation.
+    def search_by_taxon(self, taxon_names: Types.BytesArray) -> Types.Int32Array:
+        """Search [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs matching a batch of taxon names.
 
         Args:
-            designation: Strain designation queried against the StrainInfo designation endpoint.
+            taxon_names: 1D `BytesArray` of taxonomic names queried concurrently.
 
         Returns:
-            [NumPy](https://numpy.org/) array of matching positive SI-IDs.
+            Sorted unique [NumPy](https://numpy.org/) array of matching positive SI-IDs.
         """
-        return self._search_ids(f"search/strain/des/{urllib.parse.quote(self.to_str(designation).strip())}")
+        return self._search_ids_batch("search/strain/tax_name", taxon_names, label="StrainInfo taxon name")
 
-    def search_by_collection(self, collection_code: str | bytes) -> Types.Int32Array:
-        """List all [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs deposited in a culture collection.
+    def search_by_cc_no(self, cc_nos: Types.BytesArray) -> Types.Int32Array:
+        """Search [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs matching culture collection numbers.
 
         Args:
-            collection_code: Acronym of the culture collection (for example DSM, NCTC, ATCC, or
-                CNCTC).
+            cc_nos: 1D `BytesArray` of culture collection numbers (for example `b"DSM 30083"`).
 
         Returns:
-            [NumPy](https://numpy.org/) array of positive SI-IDs held by that collection.
+            Sorted unique [NumPy](https://numpy.org/) array of matching positive SI-IDs.
         """
-        return self._search_ids(f"search/strain/cc/{urllib.parse.quote(self.to_str(collection_code).strip())}")
+        return self._search_ids_batch("search/strain/cc_no", cc_nos, label="StrainInfo culture collection number")
+
+    def search_by_designation(self, designations: Types.BytesArray) -> Types.Int32Array:
+        """Search [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs matching strain designations.
+
+        Args:
+            designations: 1D `BytesArray` of strain designations queried concurrently.
+
+        Returns:
+            Sorted unique [NumPy](https://numpy.org/) array of matching positive SI-IDs.
+        """
+        return self._search_ids_batch("search/strain/des", designations, label="StrainInfo designation")
+
+    def search_by_collection(self, collection_codes: Types.BytesArray) -> Types.Int32Array:
+        """List all [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs deposited in culture collections.
+
+        Args:
+            collection_codes: 1D `BytesArray` of collection acronyms (for example `b"DSM"`,
+                `b"NCTC"`, `b"ATCC"`).
+
+        Returns:
+            Sorted unique [NumPy](https://numpy.org/) array of positive SI-IDs.
+        """
+        return self._search_ids_batch("search/strain/cc", collection_codes, label="StrainInfo collection code")
 
     def fetch_passports(
         self,
-        si_ids: Client.IntIdInput | Types.Int32Array | Types.UInt32Array,
+        si_ids: Types.Int32Array,
         *,
-        allow_missing: bool = False,
         batch_size: int = 50,
     ) -> StrainPassports:
-        """Batch-fetch strain passports for one or more [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs.
+        """Batch-fetch strain passports for positive [DSMZ](https://bacdive.dsmz.de/) StrainInfo SI-IDs.
 
-        Deduplicates positive SI-IDs, partitions them into chunks of `batch_size`, dispatches
-        chunks concurrently via [`Client.map_batches`][baclib.client.base.Client.map_batches],
-        and packs all responses into a single batch.
+        Deduplicates `si_ids`, partitions unique IDs into chunks of `batch_size`, dispatches
+        chunks concurrently, and scatters results back 1-to-1 with `si_ids`.
 
         Args:
-            si_ids: One or more positive StrainInfo SI-IDs.
-            allow_missing: If `True`, skip missing SI-IDs instead of raising `KeyError`.
+            si_ids: 1D integer array of positive StrainInfo SI-IDs.
             batch_size: Maximum SI-IDs combined into a single HTTP request.
 
         Returns:
-            [`StrainPassports`][baclib.client.dsmz.StrainPassports] batch.
+            [`StrainPassports`][baclib.client.dsmz.StrainPassports] batch aligned 1-to-1 with
+            `si_ids`.
 
         Raises:
-            KeyError: If any requested SI-ID is missing while `allow_missing=False`.
+            TypeError: If `si_ids` is not a 1D integer NumPy array.
+            ValueError: If `si_ids` contains non-positive integers.
+            KeyError: If any requested SI-ID is missing from the server response.
 
         Examples:
             <!-- live-network -->
             ```python
+            import numpy as np
             from baclib.client.dsmz import StrainInfoClient
 
             with StrainInfoClient() as client:
-                passports = client.fetch_passports([104, 105], batch_size=25)
-                assert len(passports) >= 1
+                passports = client.fetch_passports(np.array([104, 105], dtype=np.int32), batch_size=25)
+                assert len(passports) == 2
             ```
         """
-        if not (unique_ids := self._normalize_int_ids(si_ids, positive_only=True)):
+        uniq, inv = self.unique_i32(si_ids, label="StrainInfo SI-ID", positive=True)
+        if len(uniq) == 0:
             return StrainPassports.empty()
 
-        async def _fetch_chunk(chunk: Sequence[int]) -> list[dict[str, Any]]:
-            joined = ",".join(str(x) for x in chunk)
+        async def _fetch_chunk(chunk: Types.Int32Array) -> list[dict[str, Any]]:
+            joined = ",".join(str(x) for x in chunk.tolist())
             if isinstance(items := await self.aget_json(f"data/strain/max/{joined}", allow_404=True), list):
                 return [item for item in items if isinstance(item, dict)]
             return []
 
-        batches = self.map_batches(unique_ids, batch_size, _fetch_chunk)
+        batches = self.map_batches(uniq, batch_size, _fetch_chunk)
         passports = StrainPassports.from_raw_dicts(d for res in batches for d in res)
-        if not allow_missing:
-            self._verify_fetched_keys(
-                unique_ids, passports.si_ids.tolist(), label="StrainInfo SI-ID", allow_missing=False
-            )
-        return passports
-
-    def fetch_taxon_passports(self, taxon_name: str | bytes, *, batch_size: int = 50) -> StrainPassports:
-        """Search all strains for `taxon_name` and batch-fetch their full strain passports.
-
-        Args:
-            taxon_name: Species or genus name passed to
-                [`search_by_taxon`][baclib.client.dsmz.StrainInfoClient.search_by_taxon].
-            batch_size: Maximum SI-IDs fetched per HTTP request.
-
-        Returns:
-            [`StrainPassports`][baclib.client.dsmz.StrainPassports] batch for all matching strains.
-        """
-        return self.fetch_passports(self.search_by_taxon(taxon_name), allow_missing=True, batch_size=batch_size)
+        return self.scatter_i32(passports, passports.si_ids, uniq, inv, label="StrainInfo SI-ID")

@@ -56,7 +56,7 @@ from typing import IO, Any, ClassVar
 import numpy as np
 
 from baclib.io.base import BaseReader, BioFormat
-from baclib.io.tsv import TsvWriter
+from baclib.io.tabular import TabularWriter
 from baclib.seq.models import Seqs
 from baclib.seq.variants import Alleles, Variant, Variants
 from baclib.types import Types
@@ -507,8 +507,8 @@ class VcfReader(_BaseVcf, BaseReader[Variant, Variants]):
         return None
 
 
-class VcfWriter(_BaseVcf, TsvWriter[Variant, Variants]):
-    r"""[Rust](https://www.rust-lang.org/)-accelerated [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) v4.3 writer subclassing `TsvWriter` for `Variants`.
+class VcfWriter(_BaseVcf, TabularWriter[Variant, Variants]):
+    r"""[Rust](https://www.rust-lang.org/)-accelerated [VCF](https://samtools.github.io/hts-specs/VCFv4.3.pdf) v4.3 writer subclassing `TabularWriter` for `Variants`.
 
     Emits VCF v4.3 meta-information headers via `_preamble()` (including
     `##contig=<ID=...,length=...>` when `seqs` is provided), re-anchors anchor-free indels using

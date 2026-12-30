@@ -72,8 +72,9 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
 
     Implements a subset of the INSDC GenBank flat-file specification in Rust:
 
-    - **Multi-record streaming**: Delimited by column-0 `//` terminators with transparent
-      `.gz`/`.bz2`/`.xz`/`.zst` decompression via [`BaseReader`][baclib.io.base.BaseReader].
+    - **Multi-record streaming**: Splits records on any horizontal-whitespace-trimmed `//`
+      terminator line as well as subsequent column-0 `LOCUS ` / `LOCUS\t` headers, with
+      transparent `.gz`/`.bz2`/`.xz`/`.zst` decompression via [`BaseReader`][baclib.io.base.BaseReader].
     - **Header & topology parsing**: Tokenized `LOCUS` (`circular` vs. `linear`; rejects
       protein (aa) GenPept records with `ValueError`), identifier priority
       (`VERSION` $\to$ `ACCESSION` $\to$ `LOCUS`), and `ORGANISM` / taxonomy lineage /
@@ -211,8 +212,60 @@ class GenBankReader(BaseReader[AnnotatedSeq, AnnotatedSeqs]):
     def _parse_raw_bytes(self, raw: Buffer, *, limit: int | None = None) -> AnnotatedSeqs:
         return self.parse_bytes(raw, uppercase=self._uppercase, limit=limit)
 
+    @staticmethod
+    def _find_first_locus(buf: bytearray) -> int:
+        if buf.startswith((b"LOCUS ", b"LOCUS\t")):
+            return 0
+        p_sp = buf.find(b"\nLOCUS ")
+        p_tb = buf.find(b"\nLOCUS\t")
+        if p_sp >= 0 and p_tb >= 0:
+            return min(p_sp, p_tb) + 1
+        return (p_sp + 1) if p_sp >= 0 else ((p_tb + 1) if p_tb >= 0 else -1)
+
+    def _pull_genbank_chunk_bytes(self) -> bytes | None:
+        r"""Read complete GenBank record block(s) split on `//` or subsequent column-0 `LOCUS` lines."""
+        buf = self._chunk_buf
+        while not self._chunk_eof:
+            last_slash = -1
+            rec_end, next_pos = self._find_slash_terminator(buf, self._chunk_scan_pos)
+            if rec_end >= 0:
+                last_slash = rec_end
+                scan = next_pos
+                while True:
+                    nxt_end, scan = self._find_slash_terminator(buf, scan)
+                    if nxt_end < 0:
+                        break
+                    last_slash = nxt_end
+
+            last_locus = -1
+            first_locus = self._find_first_locus(buf)
+            if first_locus >= 0:
+                search_from = max(first_locus + 6, self._chunk_scan_pos - 7)
+                last_nl = max(buf.rfind(b"\nLOCUS ", search_from), buf.rfind(b"\nLOCUS\t", search_from))
+                if last_nl >= 0:
+                    last_locus = last_nl + 1
+
+            cut = max(last_slash, last_locus)
+            if cut > 0:
+                block = bytes(buf[:cut])
+                del buf[:cut]
+                self._chunk_scan_pos = 0
+                return block
+            self._chunk_scan_pos = next_pos
+            chunk = self._handle.read(self._chunk_size)
+            if not chunk:
+                self._chunk_eof = True
+                break
+            buf.extend(chunk)
+        if buf:
+            tail = bytes(buf)
+            buf.clear()
+            self._chunk_scan_pos = 0
+            return tail if tail.strip() else None
+        return None
+
     def _pull_chunk_batch(self) -> AnnotatedSeqs | None:
-        while (block := self._pull_slash_chunk_bytes()) is not None:
+        while (block := self._pull_genbank_chunk_bytes()) is not None:
             if len(batch := self._parse_raw_bytes(block)) > 0:
                 return batch
         return None

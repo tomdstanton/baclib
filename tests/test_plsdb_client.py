@@ -13,7 +13,7 @@ from baclib.client.plsdb import PlsdbClient, PlsdbHits, PlsdbMobility, PlsdbPlas
 from baclib.interval import Strand
 from baclib.phylo.ranks import TaxonomicRank
 from baclib.seq.annotated import AnnotatedSeqs
-from baclib.seq.models import FeatureKey, Seq, Seqs
+from baclib.seq.models import FeatureKey, Seqs
 
 type _StubFn = Callable[[Any, Mapping[Any, Any]], list[Any]]
 
@@ -41,14 +41,8 @@ def _sample_summary(acc: str = "NZ_CP031107.1", *, circular: bool = True) -> dic
                 "ECOSYSTEM_tags": "fecal,host_associated",
                 "DISEASE_ontid": None,
             },
-            "ASSEMBLY": {
-                "ASSEMBLY_ACC": "GCF_003336405.1",
-            },
-            "TAXONOMY": {
-                "TAXONOMY_UID": 562,
-                "TAXONOMY_taxon_name": "Taxon_562",
-                "TAXONOMY_taxon_rank": "species",
-            },
+            "ASSEMBLY": {"ASSEMBLY_ACC": "GCF_003336405.1"},
+            "TAXONOMY": {"TAXONOMY_UID": 562, "TAXONOMY_taxon_name": "Taxon_562", "TAXONOMY_taxon_rank": "species"},
             "Typing": {
                 "rep_type": "IncFIA,IncFIB",
                 "relaxase_type": "MOBF",
@@ -97,13 +91,7 @@ def _sample_summary(acc: str = "NZ_CP031107.1", *, circular: bool = True) -> dic
                 },
             ],
             "BGC": [
-                {
-                    "start": 1,
-                    "end": 50,
-                    "strand": "1",
-                    "bgc_type": "NI-siderophore",
-                    "completeness": "Complete",
-                }
+                {"start": 1, "end": 50, "strand": "1", "bgc_type": "NI-siderophore", "completeness": "Complete"},
             ],
         },
     }
@@ -149,21 +137,9 @@ _MASH_PAYLOAD: dict[str, Any] = {
         "params": {"search_type": "mash_dist"},
         "sketch_size": 1000,
         "result": [
-            {
-                "NUCCORE_ACC": "CP006002.1",
-                "query": "q1",
-                "distance": 0.002,
-                "pvalue": 0.0,
-                "shared_hashes": 950,
-            }
+            {"NUCCORE_ACC": "CP006002.1", "query": "q1", "distance": 0.002, "pvalue": 0.0, "shared_hashes": 950},
         ],
-        "table_result": [
-            {
-                "NUCCORE_ACC": "CP006002.1",
-                "Length": 78167,
-                "NUCCORE_Topology": "circular",
-            }
-        ],
+        "table_result": [{"NUCCORE_ACC": "CP006002.1", "Length": 78167, "NUCCORE_Topology": "circular"}],
     },
 }
 
@@ -221,7 +197,7 @@ class TestPlsdbClient:
         stub_client(
             client,
             {
-                (f"{prefix}/filter_nuccore", q_nuc): {"NUCCORE_ACC": ["NZ_A.1", "NZ_B.1", "NZ_C.1"]},
+                (f"{prefix}/filter_nuccore", q_nuc): {"NUCCORE_ACC": ["NZ_A.1", "NZ_B.1", "NZ_C.1", "NZ_C.1"]},
                 (f"{prefix}/filter_biosample", q_bio): {"NUCCORE_ACC": ["NZ_C.1", "NZ_A.1"]},
                 (f"{prefix}/filter_taxonomy", "TAXONOMY_species_id=562"): {"NUCCORE_ACC": ["NZ_B.1", "NZ_C.1"]},
             },
@@ -229,17 +205,19 @@ class TestPlsdbClient:
         accs = client.filter_accessions(
             source=PlsdbSource.REFSEQ,
             circular=True,
-            amr_genes=["iucA", "iroN"],
-            ecosystem_tags="fecal",
-            host_taxon=9606,
+            amr_genes=np.array([b"iucA", b"iroN"], dtype="S"),
+            ecosystem_tags=np.array([b"fecal"], dtype="S"),
+            host_taxid=9606,
             disease="DOID:13250",
-            taxon=562,
+            taxids=562,
         )
         assert accs.tolist() == [b"NZ_C.1"]
         with pytest.raises(ValueError, match="at least one"):
             client.filter_accessions()
         with pytest.raises(ValueError, match="taxonomic rank"):
-            client.filter_accessions(taxon="x", taxon_rank=TaxonomicRank.SEROVAR)
+            client.filter_accessions(taxon_names="Taxon_562", taxon_rank=TaxonomicRank.SEROVAR)
+        with pytest.raises(TypeError, match="BytesArray"):
+            client.filter_accessions(amr_genes=cast(Any, ["iucA"]))
 
     def test_fetch_plasmids_seqs_annotated_polling_and_search_multipart(self, stub_client: _StubFn) -> None:
         prefix = "/plsdb2025/api"
@@ -251,31 +229,56 @@ class TestPlsdbClient:
                 (f"{prefix}/summary", "NUCCORE_ACC=NZ_CP031107.1"): _sample_summary("NZ_CP031107.1"),
                 (f"{prefix}/summary", "NUCCORE_ACC=BAD_ACC"): {"searched": "BAD_ACC", "count": 0, "matches": 0},
                 (f"{prefix}/summary", "NUCCORE_ACC=MISSING_404"): 404,
-                ("POST", f"{prefix}/fasta"): deque([{"job_id": "f1"}, {"job_id": "f2"}, {"job_id": "f3"}]),
+                ("POST", f"{prefix}/fasta"): deque(
+                    [{"job_id": "f1"}, {"job_id": "f2"}, {"job_id": "f3"}, {"job_id": "f4"}]
+                ),
                 (f"{prefix}/fasta", "job_id=f1"): deque(
                     [{"label": "running"}, {"label": "notfound", "notfound": ["BAD_ACC"]}]
                 ),
                 (f"{prefix}/fasta", "job_id=f2"): fasta_gz,
                 (f"{prefix}/fasta", "job_id=f3"): fasta_gz,
+                (f"{prefix}/fasta", "job_id=f4"): fasta_gz,
                 ("POST", f"{prefix}/sequence"): {"label": "started", "job_id": "seq__1"},
                 (f"{prefix}/sequence", "job_id=seq__1"): deque(
                     [{"label": "running", "job_id": "seq__1"}, copy.deepcopy(_BLAST_PAYLOAD)]
                 ),
             },
         )
+        acc1 = np.array([b"NZ_CP031107.1"], dtype="S")
+        acc_dup = np.array([b"NZ_CP031107.1", b"NZ_CP031107.1"], dtype="S")
         with pytest.raises(KeyError, match="BAD_ACC"):
-            client.fetch_plasmids(["NZ_CP031107.1", "BAD_ACC"])
-        found = client.fetch_plasmids(["NZ_CP031107.1", "BAD_ACC", "MISSING_404"], allow_missing=True)
-        assert found.accessions.tolist() == [b"NZ_CP031107.1"]
+            client.fetch_plasmids(np.array([b"NZ_CP031107.1", b"BAD_ACC"], dtype="S"))
+        with pytest.raises(KeyError, match="MISSING_404"):
+            client.fetch_plasmids(np.array([b"MISSING_404"], dtype="S"))
+        with pytest.raises(TypeError, match="BytesArray"):
+            client.fetch_plasmids(cast(Any, "NZ_CP031107.1"))
 
-        seqs = client.fetch_seqs(["NZ_CP031107.1", "BAD_ACC"], allow_missing=True, poll_interval=0.0)
-        assert seqs.ids.tolist() == [b"NZ_CP031107.1"] and len(seqs[0].seq) == 80
-        ann = client.fetch_annotated_seqs("NZ_CP031107.1", poll_interval=0.0)
+        summary_before = sum(1 for c in calls if c.path.endswith("/summary"))
+        plasmids = client.fetch_plasmids(acc_dup)
+        assert plasmids.accessions.tolist() == [b"NZ_CP031107.1", b"NZ_CP031107.1"]
+        assert sum(1 for c in calls if c.path.endswith("/summary")) == summary_before + 1
+
+        with pytest.raises(KeyError, match="BAD_ACC"):
+            client.fetch_seqs(np.array([b"NZ_CP031107.1", b"BAD_ACC"], dtype="S"), poll_interval=0.0)
+        seqs = client.fetch_seqs(acc_dup, poll_interval=0.0)
+        assert seqs.ids.tolist() == [b"NZ_CP031107.1", b"NZ_CP031107.1"] and len(seqs[0].seq) == 80
+
+        # Overlapped BytesArray path submits POST /fasta before /summary calls
+        call_start = len(calls)
+        ann = client.fetch_annotated_seqs(acc1, poll_interval=0.0)
         assert isinstance(ann, AnnotatedSeqs) and len(ann) == 1
         assert ann[0].is_circular is True and len(ann[0].features) == 4
+        assert calls[call_start].method == "POST" and calls[call_start].path == f"{prefix}/fasta"
 
-        q_seq = Seq(id=b"q1", seq=np.frombuffer(b"ACGT" * 30, dtype=np.uint8))
-        hits = client.search_seqs(q_seq, search_type=PlsdbSearchType.BLASTN, blastn_min_i=90.0, poll_interval=0.0)
+        # Passing pre-fetched PlsdbPlasmids skips /summary completely
+        summary_mid = sum(1 for c in calls if c.path.endswith("/summary"))
+        ann_reuse = client.fetch_annotated_seqs(plasmids[:1], poll_interval=0.0)
+        assert len(ann_reuse) == 1 and sum(1 for c in calls if c.path.endswith("/summary")) == summary_mid
+
+        q_seqs = Seqs.from_parts([b"q1"], [b"ACGT" * 30])
+        with pytest.raises(TypeError, match="Seqs"):
+            client.search_seqs(cast(Any, q_seqs[0]), poll_interval=0.0)
+        hits = client.search_seqs(q_seqs, search_type=PlsdbSearchType.BLASTN, blastn_min_i=90.0, poll_interval=0.0)
         h0, iv = hits[0], hits[0].target_interval
         assert len(hits) == 1 and h0.search_type is PlsdbSearchType.BLASTN and h0.query_id == b"q1"
         assert h0.accession == b"CP006002.1" and pytest.approx(h0.identity, abs=1e-4) == 0.985
@@ -290,6 +293,5 @@ class TestPlsdbClient:
         assert all(f in seq_post.body for f in fields)
 
         mh = PlsdbHits.from_search_response(copy.deepcopy(_MASH_PAYLOAD))[0]
-        assert mh.search_type is PlsdbSearchType.MASH_DIST
-        assert pytest.approx(mh.distance, abs=1e-6) == 0.002
+        assert mh.search_type is PlsdbSearchType.MASH_DIST and pytest.approx(mh.distance, abs=1e-6) == 0.002
         assert mh.shared_hashes == 950 and mh.sketch_size == 1000

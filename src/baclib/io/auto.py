@@ -480,6 +480,10 @@ class BioIO:
             raise NotImplementedError(
                 f"BioFormat.{resolved_fmt.name} is read-only; serialize AnnotatedSeqs via BioFormat.GFF instead."
             )
+        if resolved_fmt is BioFormat.TABULAR and "sep" not in kwargs and isinstance(dest, (str, Path)):
+            stem, _ = _BaseIO.strip_compression(Path(dest).name)
+            if stem.lower().endswith(".csv"):
+                kwargs = {**kwargs, "sep": b","}
         return writer_cls.from_file(dest, compression=compression, **kwargs)
 
     @overload
@@ -1002,7 +1006,7 @@ class BioIO:
             ((PairwiseAlignment, PairwiseAlignments), BioFormat.PAF),
             ((Variant, Variants), BioFormat.VCF),
             ((PhyloTree, PhyloTrees), BioFormat.NEWICK),
-            ((Batch, View), BioFormat.TSV),
+            ((Batch, View), BioFormat.TABULAR),
         ):
             if isinstance(probe, types_t):
                 return inferred
@@ -1025,7 +1029,7 @@ class BioIO:
         `AnnotatedSeqs` / `Features` to `BioFormat.GFF`, `Assemblies` to `BioFormat.GFA`,
         `Motifs` to `BioFormat.MEME`, `HmmProfiles` to `BioFormat.HMM`, `PairwiseAlignments`
         to `BioFormat.PAF`, `Variants` to `BioFormat.VCF`, `PhyloTrees` to `BioFormat.NEWICK`,
-        and any other `Batch` / `View` to `BioFormat.TSV`).
+        and any other `Batch` / `View` to `BioFormat.TABULAR`).
 
         Args:
             dest: Destination file path, `"-"` (stdout), or writable binary handle.

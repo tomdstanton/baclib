@@ -8,7 +8,7 @@ Institut Pasteur instances, for database catalogs
 [FASTA](https://en.wikipedia.org/wiki/FASTA_format) files ([`Seqs`][baclib.seq.models.Seqs]),
 2D allelic profile matrices ([`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles]), isolate
 provenance and genome contigs ([`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates]), and
-server-side sequence or allele-designation typing ([`AlleleHits`][baclib.client.bigsdb.AlleleHits]).
+server-side sequence or profile typing ([`AlleleHits`][baclib.client.bigsdb.AlleleHits]).
 
 No API key is required for public BIGSdb REST endpoints.
 
@@ -21,7 +21,7 @@ Examples:
     tsv = b"ST\tadk\tfumC\tgyrB\tclonal_complex\n1\t10\t11\t4\tST10 Cplx\n"
     profiles = SchemeProfiles.from_tsv_bytes(tsv)
     assert len(profiles) == 1
-    assert profiles[0].profile_id == b"1"
+    assert profiles[b"1"].profile_id == b"1"
     assert list(profiles.loci) == [b"adk", b"fumC", b"gyrB"]
     assert profiles[0].field_values[0] == b"ST10 Cplx"
 
@@ -38,15 +38,15 @@ Examples:
     assert (hits[0].interval.start, hits[0].interval.end) == (0, 536)
     ```
 
-    Query PubMLST typing schemes, loci, and allele profiles over the network:
+    Query PubMLST typing schemes and loci over the network:
 
     <!-- live-network -->
     ```python
     from baclib.client.bigsdb import BIGSdbClient
 
     with BIGSdbClient.pubmlst() as client:
-        schemes = client.list_schemes("pubmlst_rmlst_seqdef")
-        loci = client.list_loci("pubmlst_rmlst_seqdef", scheme_id=1, page_size=10)
+        schemes = client.list_schemes(b"pubmlst_rmlst_seqdef")
+        loci = client.list_loci(b"pubmlst_rmlst_seqdef", scheme_id=1, page_size=10)
         assert len(schemes) >= 1
         assert len(loci) >= 1
     ```
@@ -59,10 +59,11 @@ from typing import Any, ClassVar, Self
 import numpy as np
 
 from baclib.client.base import Client
-from baclib.hashing import KeyedBase
+from baclib.hashing import BytesIndex, KeyedBase
 from baclib.interval import Interval, Intervals, LocusBase, Strand
 from baclib.io.fasta import FastaReader, FastaWriter
-from baclib.seq.models import Seq, Seqs
+from baclib.io.tabular import TabularReader
+from baclib.seq.models import Seqs
 from baclib.struct import Batch, Column, View
 from baclib.types import Types
 
@@ -178,18 +179,6 @@ class BigsdbDatabases(Batch[BigsdbDatabase], KeyedBase):
             np.array(type_list, dtype="S"),
             np.array(href_list, dtype="S"),
         )
-
-    @classmethod
-    def from_raw_payload(cls, payload: Any) -> Self:
-        """Parse a raw [BIGSdb](https://bigsdb.readthedocs.io/) database catalog JSON payload.
-
-        Args:
-            payload: Raw JSON payload returned by the database catalog endpoint.
-
-        Returns:
-            [`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases] batch.
-        """
-        return cls.from_raw_dicts(cls._extract_payload_items(payload, "databases"))
 
 
 class BigsdbScheme(View["BigsdbSchemes"]):
@@ -307,18 +296,6 @@ class BigsdbSchemes(Batch[BigsdbScheme]):
             has_primary_key=np.array(pk_list, dtype=np.bool_),
         )
 
-    @classmethod
-    def from_raw_payload(cls, payload: Any) -> Self:
-        """Parse a raw [BIGSdb](https://bigsdb.readthedocs.io/) schemes JSON response into `BigsdbSchemes`.
-
-        Args:
-            payload: Raw JSON object or list returned by a BIGSdb schemes endpoint.
-
-        Returns:
-            [`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes] batch.
-        """
-        return cls.from_raw_dicts(BigsdbDatabases._extract_payload_items(payload, "schemes"))
-
 
 class BigsdbLocus(View["BigsdbLoci"]):
     """Row view for a locus definition in [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci].
@@ -416,18 +393,6 @@ class BigsdbLoci(Batch[BigsdbLocus], KeyedBase):
             np.array([r[4] for r in rows], dtype=np.bool_),
         )
 
-    @classmethod
-    def from_raw_payload(cls, payload: Any) -> Self:
-        """Parse a [BIGSdb](https://bigsdb.readthedocs.io/) loci JSON payload into `BigsdbLoci`.
-
-        Args:
-            payload: Raw JSON response returned by a BIGSdb loci endpoint.
-
-        Returns:
-            [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch.
-        """
-        return cls.from_raw_items(BigsdbDatabases._extract_payload_items(payload, "loci"))
-
 
 class SchemeProfile(View["SchemeProfiles"]):
     """Row view for a single allelic profile in [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles].
@@ -495,8 +460,8 @@ class SchemeProfile(View["SchemeProfiles"]):
         return self._batch.field_keys
 
 
-class SchemeProfiles(Batch[SchemeProfile]):
-    """Columnar allelic profile matrix with shared `loci` and `field_keys` headers.
+class SchemeProfiles(Batch[SchemeProfile], KeyedBase):
+    """Columnar allelic profile matrix keyed by `profile_ids` with shared `loci` and `field_keys` headers.
 
     Stores N sequence types across L typing loci and F associated scheme metadata fields
     (such as clonal complex or lineage).
@@ -512,10 +477,13 @@ class SchemeProfiles(Batch[SchemeProfile]):
         field_keys: Shared metadata column names of length F.
     """
 
+    _key_field: ClassVar[str] = "profile_ids"
+    _key_skip_empty: ClassVar[bool] = True
     _shared_fields: ClassVar[tuple[str, ...]] = ("loci", "field_keys")
     KNOWN_SCHEME_FIELDS: ClassVar[frozenset[bytes]] = frozenset(
         b"clonal_complex cc lineage sublineage clonal_group cg complex species clade mlst_clade group ebg serogroup serovar comments".split()
     )
+    _KNOWN_FIELDS_ARRAY: ClassVar[Types.BytesArray] = Types.locked(np.array(sorted(KNOWN_SCHEME_FIELDS), dtype="S"))
 
     profile_ids: Types.BytesArray
     alleles: Types.BytesArray[int, int]
@@ -540,104 +508,101 @@ class SchemeProfiles(Batch[SchemeProfile]):
             return np.ascontiguousarray(vals.ravel()) if vals.dtype.itemsize > 0 else vals.ravel().astype("|S1")
         b_list = [v.encode("utf-8") if isinstance(v, str) else bytes(v) for v in vals]
         if not b_list:
-            return np.empty(0, dtype="S1")
+            return Types.EMPTY_BYTES
         return np.array(b_list, dtype=f"|S{max(max(len(x) for x in b_list), 1)}")
 
     @classmethod
-    def from_tsv_bytes(cls, raw: bytes, *, loci: Sequence[bytes | str] | Types.BytesArray | None = None) -> Self:
-        """Parse a [BIGSdb](https://bigsdb.readthedocs.io/) tab-delimited profile table into `SchemeProfiles`.
+    def from_tsv_bytes(
+        cls,
+        raw: bytes,
+        *,
+        loci: Types.BytesArray | BigsdbLoci | None = None,
+    ) -> Self:
+        """Parse a [BIGSdb](https://bigsdb.readthedocs.io/) tab-delimited profile table in Rust into `SchemeProfiles`.
 
-        Treats column 0 as `profile_ids` and partitions remaining columns into `loci` versus
-        `field_keys` using `loci` when supplied, or `KNOWN_SCHEME_FIELDS` otherwise.
+        Uses [`TabularReader.parse_grid`][baclib.io.tabular.TabularReader.parse_grid] to parse
+        column 0 into `profile_ids` and the remaining matrix into a 2D `BytesArray`, then
+        partitions headers into `loci` versus `field_keys` vectorially via `BytesIndex`.
 
         Args:
             raw: Raw tab-delimited profile table bytes (`#` comment lines and blank lines are
                 ignored).
-            loci: Explicit locus names used to separate allele columns from scheme metadata
-                columns.
+            loci: Optional [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch or 1D
+                `BytesArray` of explicit locus names used to separate allele columns from scheme
+                metadata columns.
 
         Returns:
             [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles] batch.
+
+        Raises:
+            TypeError: If `loci` is provided and is neither `BigsdbLoci` nor a 1D `BytesArray`.
+            ValueError: If `loci` contains empty or whitespace-only entries.
         """
-        if not raw:
-            if loci is None:
-                return cls.empty()
-            loc_arr = cls._to_1d_bytes_array(loci)
-            return cls(
-                np.empty(0, dtype="S1"),
-                np.empty((0, len(loc_arr)), dtype="S1"),
-                np.empty((0, 0), dtype="S1"),
-                loc_arr,
-                np.empty(0, dtype="S1"),
-            )
-
-        lines = [ln.rstrip(b"\r") for ln in raw.splitlines() if ln.strip() and not ln.lstrip().startswith(b"#")]
-        if not lines or not (headers := [h.strip() for h in lines[0].split(b"\t")]):
-            return cls.empty()
-
-        explicit_loci: set[bytes] | None = None
+        loci_arr_in: Types.BytesArray | None = None
         if loci is not None:
-            raw_loci = loci.tolist() if isinstance(loci, np.ndarray) else loci
-            explicit_loci = {
-                tok for x in raw_loci if (tok := (x.encode("utf-8") if isinstance(x, str) else bytes(x)).strip())
-            }
+            raw_loci = loci.ids if isinstance(loci, BigsdbLoci) else loci
+            loci_arr_in = Client.require_bytes_array(raw_loci, label="BIGSdb locus")
 
-        locus_cols: list[int] = []
-        locus_names: list[bytes] = []
-        field_cols: list[int] = []
-        field_names: list[bytes] = []
-        for col_idx in range(1, len(headers)):
-            if not (col_name := headers[col_idx]):
-                continue
-            is_loc = (
-                (col_name in explicit_loci)
-                if explicit_loci is not None
-                else (col_name.lower() not in cls.KNOWN_SCHEME_FIELDS)
-            )
-            if is_loc:
-                locus_cols.append(col_idx)
-                locus_names.append(col_name)
-            else:
-                field_cols.append(col_idx)
-                field_names.append(col_name)
-
-        loci_arr, fields_arr = cls._to_1d_bytes_array(locus_names), cls._to_1d_bytes_array(field_names)
-        n_l, n_f = len(locus_cols), len(field_cols)
-        pid_list: list[bytes] = []
-        allele_rows: list[list[bytes]] = []
-        field_rows: list[list[bytes]] = []
-
-        for line in lines[1:]:
-            parts = line.split(b"\t")
-            n_parts = len(parts)
-            if n_parts == 0 or not (pid := parts[0].strip()):
-                continue
-            pid_list.append(pid)
-            allele_rows.append([parts[c].strip() if c < n_parts else b"" for c in locus_cols])
-            field_rows.append([parts[c].strip() if c < n_parts else b"" for c in field_cols])
-
-        n_rows = len(pid_list)
-        if n_rows == 0:
+        if not raw:
+            if loci_arr_in is None:
+                return cls.empty()
             return cls(
-                np.empty(0, dtype="S1"),
-                np.empty((0, n_l), dtype="S1"),
-                np.empty((0, n_f), dtype="S1"),
-                loci_arr,
-                fields_arr,
+                Types.EMPTY_BYTES,
+                np.empty((0, len(loci_arr_in)), dtype="|S1"),
+                np.empty((0, 0), dtype="|S1"),
+                loci_arr_in,
+                Types.EMPTY_BYTES,
             )
 
-        alleles_arr = (
-            np.array(allele_rows, dtype="S").reshape(n_rows, n_l) if n_l > 0 else np.empty((n_rows, 0), dtype="S1")
+        headers, row_ids, grid = TabularReader.parse_grid(
+            raw,
+            sep=b"\t",
+            comment_prefix=b"#",
+            has_header=True,
+            has_row_ids=True,
+            as_float=False,
         )
-        fvals_arr = (
-            np.array(field_rows, dtype="S").reshape(n_rows, n_f) if n_f > 0 else np.empty((n_rows, 0), dtype="S1")
+        n_rows = len(row_ids)
+        if len(headers) == 0:
+            if n_rows == 0:
+                return cls.empty()
+            return cls(
+                profile_ids=row_ids,
+                alleles=np.empty((n_rows, 0), dtype="|S1"),
+                field_values=np.empty((n_rows, 0), dtype="|S1"),
+                loci=Types.EMPTY_BYTES,
+                field_keys=Types.EMPTY_BYTES,
+            )
+
+        non_empty_hdr = headers != b""
+        if loci_arr_in is not None:
+            loc_idx = BytesIndex.build(loci_arr_in, skip_empty=True)
+            locus_mask = non_empty_hdr & (loc_idx.lookup_batch(headers) >= 0)
+        else:
+            n_h, w_h = len(headers), int(headers.dtype.itemsize)
+            h_u8 = np.ascontiguousarray(headers).view(np.uint8).reshape(n_h, w_h)
+            is_upper = (h_u8 >= 65) & (h_u8 <= 90)
+            low_headers = (
+                np.ascontiguousarray(np.where(is_upper, h_u8 | np.uint8(32), h_u8)).view(f"|S{w_h}").reshape(n_h)
+            )
+            known_idx = BytesIndex.build(cls._KNOWN_FIELDS_ARRAY)
+            locus_mask = non_empty_hdr & (known_idx.lookup_batch(low_headers) < 0)
+
+        field_mask = non_empty_hdr & ~locus_mask
+        loci_out = headers[locus_mask] if bool(np.any(locus_mask)) else Types.EMPTY_BYTES
+        fields_out = headers[field_mask] if bool(np.any(field_mask)) else Types.EMPTY_BYTES
+        alleles_out = (
+            np.ascontiguousarray(grid[:, locus_mask]) if len(loci_out) > 0 else np.empty((n_rows, 0), dtype="|S1")
+        )
+        fvals_out = (
+            np.ascontiguousarray(grid[:, field_mask]) if len(fields_out) > 0 else np.empty((n_rows, 0), dtype="|S1")
         )
         return cls(
-            profile_ids=cls._to_1d_bytes_array(pid_list),
-            alleles=alleles_arr if alleles_arr.dtype.itemsize > 0 else alleles_arr.astype("|S1"),
-            field_values=fvals_arr if fvals_arr.dtype.itemsize > 0 else fvals_arr.astype("|S1"),
-            loci=loci_arr,
-            field_keys=fields_arr,
+            profile_ids=row_ids,
+            alleles=alleles_out,
+            field_values=fvals_out,
+            loci=loci_out,
+            field_keys=fields_out,
         )
 
 
@@ -779,18 +744,6 @@ class BigsdbIsolates(Batch[BigsdbIsolate]):
             np.array([r[5] for r in rows], dtype=np.int32),
             np.array([r[6] for r in rows], dtype=np.int64),
         )
-
-    @classmethod
-    def from_raw_payload(cls, payload: Any) -> Self:
-        """Parse a [BIGSdb](https://bigsdb.readthedocs.io/) isolates JSON payload into `BigsdbIsolates`.
-
-        Args:
-            payload: Raw JSON response from an isolate listing or search endpoint.
-
-        Returns:
-            [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
-        """
-        return cls.from_raw_items(BigsdbDatabases._extract_payload_items(payload, "isolates"))
 
 
 class AlleleHit(View["AlleleHits"]):
@@ -1007,7 +960,7 @@ class BIGSdbClient(Client):
     DEFAULT_POLITE_DELAY: ClassVar[float] = 0.34
     DEFAULT_HEADERS: ClassVar[dict[str, str]] = {"Accept": "application/json"}
 
-    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+    def __init__(self, *, base_url: str | None = None, **kwargs: Any) -> None:
         super().__init__(base_url=base_url, **kwargs)
 
     @classmethod
@@ -1034,10 +987,13 @@ class BIGSdbClient(Client):
         """
         return cls(base_url=cls.PASTEUR_URL, **kwargs)
 
-    def _quote_token(self, token: bytes | str, label: str) -> str:
-        if not (clean := self.to_str(token).strip()):
+    @staticmethod
+    def _quote_bytes(token: bytes, label: str) -> str:
+        if not isinstance(token, (bytes, bytearray, np.bytes_)):
+            raise TypeError(f"BIGSdb {label} must be bytes, got {type(token).__name__}.")
+        if not (clean := bytes(token).strip()):
             raise ValueError(f"BIGSdb {label} must not be empty.")
-        return urllib.parse.quote(clean, safe="")
+        return urllib.parse.quote_from_bytes(clean, safe=b"")
 
     @staticmethod
     def _paging_params(
@@ -1045,13 +1001,8 @@ class BIGSdbClient(Client):
         page: int | None = None,
         page_size: int | None = None,
         return_all: bool = False,
-        extra: Mapping[str, Any] | None = None,
     ) -> dict[str, str] | None:
         p: dict[str, str] = {}
-        if extra:
-            for k, v in extra.items():
-                if v is not None:
-                    p[str(k)] = ("1" if v else "0") if isinstance(v, bool) else str(v)
         if page is not None:
             p["page"] = str(int(page))
         if page_size is not None:
@@ -1059,6 +1010,20 @@ class BIGSdbClient(Client):
         if return_all:
             p["return_all"] = "1"
         return p or None
+
+    @staticmethod
+    def _prefix_ids(ids: Types.BytesArray, prefix: bytes) -> Types.BytesArray:
+        """Prepend `prefix` to every fixed-width byte identifier in `ids` vectorially."""
+        n = len(ids)
+        if n == 0 or not prefix:
+            return ids
+        w = int(ids.dtype.itemsize)
+        p_len = len(prefix)
+        out = np.zeros((n, p_len + w), dtype=np.uint8)
+        out[:, :p_len] = np.frombuffer(prefix, dtype=np.uint8)
+        if w > 0:
+            out[:, p_len:] = np.ascontiguousarray(ids).view(np.uint8).reshape(n, w)
+        return out.view(f"|S{p_len + w}").reshape(n)
 
     def _stream_fasta(
         self, endpoint: str, *, params: dict[str, str] | None = None, truncate_id: bool = True, uppercase: bool = True
@@ -1070,30 +1035,6 @@ class BIGSdbClient(Client):
             stream.close()
             raise
 
-    def _fetch_fasta_batch(
-        self,
-        items: Sequence[tuple[str, str]],
-        *,
-        label: str,
-        params: dict[str, str] | None = None,
-        allow_missing: bool = False,
-        truncate_id: bool = True,
-        uppercase: bool = True,
-    ) -> Seqs:
-        if not items:
-            return Seqs.empty()
-        hdrs = {"Accept": "text/plain"}
-
-        def _fetch_one(pair: tuple[str, str]) -> bytes | None:
-            raw = self.get_bytes(pair[1], params=params, headers=hdrs, allow_404=True, decompress=True)
-            return raw if raw.strip() else None
-
-        valid = self._fetch_optional_items(
-            items, _fetch_one, label=label, allow_missing=allow_missing, format_key=lambda p: p[0]
-        )
-        joined = b"\n".join(raw for _, raw in valid)
-        return FastaReader.parse_bytes(joined, truncate_id=truncate_id, uppercase=uppercase) if joined else Seqs.empty()
-
     # Databases & Schemes ----------------------------------------------------------------------------------------------
     def list_databases(self) -> BigsdbDatabases:
         """List all [BIGSdb](https://bigsdb.readthedocs.io/) databases hosted on this server.
@@ -1101,41 +1042,26 @@ class BIGSdbClient(Client):
         Returns:
             [`BigsdbDatabases`][baclib.client.bigsdb.BigsdbDatabases] batch.
         """
-        return BigsdbDatabases.from_raw_payload(self.get_json("db"))
+        return BigsdbDatabases.from_raw_dicts(BigsdbDatabases._extract_payload_items(self.get_json("db"), "databases"))
 
-    def get_database_info(self, database: bytes | str) -> dict[str, Any]:
-        """Fetch top-level resource URIs and summary counts for a [BIGSdb](https://bigsdb.readthedocs.io/) database.
-
-        Args:
-            database: BIGSdb database slug (for example pubmlst_rmlst_seqdef).
-
-        Returns:
-            Parsed JSON dictionary, or `{}` if the response is not a JSON object.
-
-        Raises:
-            ValueError: If `database` is empty.
-        """
-        res = self.get_json(f"db/{self._quote_token(database, 'database')}")
-        return dict(res) if isinstance(res, Mapping) else {}
-
-    def list_schemes(self, database: bytes | str, *, with_pk: bool = False) -> BigsdbSchemes:
+    def list_schemes(self, database: bytes, *, with_pk: bool = False) -> BigsdbSchemes:
         """List typing schemes defined in a [BIGSdb](https://bigsdb.readthedocs.io/) database.
 
         Args:
-            database: BIGSdb database slug.
+            database: BIGSdb database slug (`bytes`).
             with_pk: If `True`, request only schemes that define a primary key (`with_pk=1`).
 
         Returns:
             [`BigsdbSchemes`][baclib.client.bigsdb.BigsdbSchemes] batch.
         """
+        db_q = self._quote_bytes(database, "database")
         params = {"with_pk": "1"} if with_pk else None
-        return BigsdbSchemes.from_raw_payload(
-            self.get_json(f"db/{self._quote_token(database, 'database')}/schemes", params=params)
-        )
+        payload = self.get_json(f"db/{db_q}/schemes", params=params)
+        return BigsdbSchemes.from_raw_dicts(BigsdbDatabases._extract_payload_items(payload, "schemes"))
 
     def list_loci(
         self,
-        database: bytes | str,
+        database: bytes,
         *,
         scheme_id: int | None = None,
         page: int | None = None,
@@ -1145,7 +1071,7 @@ class BIGSdbClient(Client):
         """List loci defined in a [BIGSdb](https://bigsdb.readthedocs.io/) database, optionally restricted to `scheme_id`.
 
         Args:
-            database: BIGSdb database slug.
+            database: BIGSdb database slug (`bytes`).
             scheme_id: Scheme ID restricting results to a single scheme.
             page: 1-based page number.
             page_size: Number of records per page.
@@ -1154,52 +1080,53 @@ class BIGSdbClient(Client):
         Returns:
             [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch.
         """
-        db_q = self._quote_token(database, "database")
+        db_q = self._quote_bytes(database, "database")
         params = self._paging_params(page=page, page_size=page_size, return_all=return_all)
         endpoint = f"db/{db_q}/schemes/{int(scheme_id)}/loci" if scheme_id is not None else f"db/{db_q}/loci"
-        return BigsdbLoci.from_raw_payload(self.get_json(endpoint, params=params))
+        payload = self.get_json(endpoint, params=params)
+        return BigsdbLoci.from_raw_items(BigsdbDatabases._extract_payload_items(payload, "loci"))
 
-    def fetch_loci(
-        self,
-        database: bytes | str,
-        loci: Client.IdInput | Types.BytesArray,
-        *,
-        allow_missing: bool = False,
-    ) -> BigsdbLoci:
-        """Concurrently fetch detailed [BIGSdb](https://bigsdb.readthedocs.io/) locus metadata for one or more loci.
+    def fetch_loci(self, database: bytes, loci: BigsdbLoci | Types.BytesArray) -> BigsdbLoci:
+        """Concurrently fetch detailed [BIGSdb](https://bigsdb.readthedocs.io/) locus metadata aligned 1-to-1 with `loci`.
 
         Args:
-            database: BIGSdb seqdef database slug.
-            loci: One or more locus names.
-            allow_missing: If `True`, skip missing loci instead of raising `KeyError`.
+            database: BIGSdb seqdef database slug (`bytes`).
+            loci: [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch or 1D `BytesArray` of
+                locus names.
 
         Returns:
-            [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch populated with per-locus
-            `data_type`, `allele_count`, and length fields.
+            [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch aligned 1-to-1 with `loci`.
 
         Raises:
-            KeyError: If any locus is missing while `allow_missing=False`.
+            TypeError: If `database` is not `bytes` or `loci` is not `BigsdbLoci` / `BytesArray`.
+            KeyError: If any requested locus is not found.
         """
-        if not (clean_loci := self._normalize_tokens(loci)):
+        db_q = self._quote_bytes(database, "database")
+        raw_loci = loci.ids if isinstance(loci, BigsdbLoci) else loci
+        uniq, inv = self.unique_bytes(raw_loci, label="BIGSdb locus")
+        if len(uniq) == 0:
             return BigsdbLoci.empty()
-        db_q = self._quote_token(database, "database")
 
-        def _fetch_one(loc: str) -> Mapping[str, Any] | None:
-            data = self.get_json(f"db/{db_q}/loci/{self._quote_token(loc, 'locus')}", allow_404=True)
-            return data if isinstance(data, Mapping) else None
+        async def _fetch_one(loc_b: bytes) -> Mapping[str, Any]:
+            loc_q = urllib.parse.quote_from_bytes(loc_b, safe=b"")
+            data = await self.aget_json(f"db/{db_q}/loci/{loc_q}", allow_404=True)
+            if not isinstance(data, Mapping):
+                raise KeyError(f"BIGSdb locus {loc_b!r} not found")
+            return data
 
-        valid = self._fetch_optional_items(clean_loci, _fetch_one, label="BIGSdb locus", allow_missing=allow_missing)
-        return BigsdbLoci.from_raw_items(p for _, p in valid)
+        payloads = self.map_concurrent(_fetch_one, [bytes(x) for x in uniq])
+        batch = BigsdbLoci.from_raw_items(payloads)
+        return self.scatter_keyed(batch, uniq, inv, label="BIGSdb locus")
 
     # Allele FASTA & Profile Matrices ----------------------------------------------------------------------------------
     def stream_locus_alleles(
-        self, database: bytes | str, locus: bytes | str, *, truncate_id: bool = True, uppercase: bool = True
+        self, database: bytes, locus: bytes, *, truncate_id: bool = True, uppercase: bool = True
     ) -> FastaReader:
         """Open a streaming [`FastaReader`][baclib.io.fasta.FastaReader] over a [BIGSdb](https://bigsdb.readthedocs.io/) locus's [FASTA](https://en.wikipedia.org/wiki/FASTA_format) alleles.
 
         Args:
-            database: BIGSdb seqdef database slug.
-            locus: Target locus name.
+            database: BIGSdb seqdef database slug (`bytes`).
+            locus: Target locus name (`bytes`).
             truncate_id: If `True`, keep only the first whitespace-delimited FASTA header token.
             uppercase: If `True`, normalize bases or residues to ASCII uppercase.
 
@@ -1207,25 +1134,23 @@ class BIGSdbClient(Client):
             Context-managed [`FastaReader`][baclib.io.fasta.FastaReader] streaming allele
             sequences directly from the HTTP socket.
         """
-        ep = f"db/{self._quote_token(database, 'database')}/loci/{self._quote_token(locus, 'locus')}/alleles_fasta"
+        ep = f"db/{self._quote_bytes(database, 'database')}/loci/{self._quote_bytes(locus, 'locus')}/alleles_fasta"
         return self._stream_fasta(ep, truncate_id=truncate_id, uppercase=uppercase)
 
     def fetch_locus_alleles(
         self,
-        database: bytes | str,
-        loci: Client.IdInput | Types.BytesArray,
+        database: bytes,
+        loci: BigsdbLoci | Types.BytesArray,
         *,
-        allow_missing: bool = False,
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Seqs:
         """Download [BIGSdb](https://bigsdb.readthedocs.io/) allele [FASTA](https://en.wikipedia.org/wiki/FASTA_format) sequences for one or more loci.
 
         Args:
-            database: BIGSdb seqdef database slug.
-            loci: One or more locus names (for example BACT000001 or adk).
-            allow_missing: If `True`, skip loci returning no FASTA payload instead of raising
-                `KeyError`.
+            database: BIGSdb seqdef database slug (`bytes`).
+            loci: [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch or 1D `BytesArray` of
+                locus names (for example `b"BACT000001"` or `b"adk"`).
             truncate_id: If `True`, truncate FASTA IDs at the first whitespace character.
             uppercase: If `True`, uppercase sequence bytes.
 
@@ -1233,110 +1158,88 @@ class BIGSdbClient(Client):
             [`Seqs`][baclib.seq.models.Seqs] batch of allele sequences.
 
         Raises:
-            KeyError: If any locus is missing while `allow_missing=False`.
+            KeyError: If any requested locus returns no FASTA payload.
         """
-        if not (clean_loci := self._normalize_tokens(loci)):
+        db_q = self._quote_bytes(database, "database")
+        raw_loci = loci.ids if isinstance(loci, BigsdbLoci) else loci
+        uniq, _ = self.unique_bytes(raw_loci, label="BIGSdb locus")
+        if len(uniq) == 0:
             return Seqs.empty()
-        db_q = self._quote_token(database, "database")
-        items = [(loc, f"db/{db_q}/loci/{self._quote_token(loc, 'locus')}/alleles_fasta") for loc in clean_loci]
-        return self._fetch_fasta_batch(
-            items,
-            label="BIGSdb locus alleles",
-            allow_missing=allow_missing,
-            truncate_id=truncate_id,
-            uppercase=uppercase,
-        )
+        hdrs = {"Accept": "text/plain"}
 
-    def fetch_scheme_alleles(
-        self, database: bytes | str, scheme_id: int, *, truncate_id: bool = True, uppercase: bool = True
-    ) -> dict[bytes, Seqs]:
-        """Concurrently download [FASTA](https://en.wikipedia.org/wiki/FASTA_format) alleles for every locus in a [BIGSdb](https://bigsdb.readthedocs.io/) scheme.
+        async def _fetch_one(loc_b: bytes) -> bytes:
+            loc_q = urllib.parse.quote_from_bytes(loc_b, safe=b"")
+            raw = await self.aget_bytes(
+                f"db/{db_q}/loci/{loc_q}/alleles_fasta", headers=hdrs, allow_404=True, decompress=True
+            )
+            if not raw.strip():
+                raise KeyError(f"BIGSdb locus alleles {loc_b!r} not found")
+            return raw
 
-        Args:
-            database: BIGSdb seqdef database slug.
-            scheme_id: Scheme identifier.
-            truncate_id: If `True`, truncate FASTA IDs at whitespace.
-            uppercase: If `True`, uppercase sequence bytes.
-
-        Returns:
-            Mapping from each locus name to its [`Seqs`][baclib.seq.models.Seqs] batch.
-        """
-        loci_names = [bytes(loc) for loc in self.list_loci(database, scheme_id=int(scheme_id)).ids]
-        if not loci_names:
-            return {}
-        db_q = self._quote_token(database, "database")
-
-        def _fetch_raw(loc_b: bytes) -> tuple[bytes, bytes]:
-            ep = f"db/{db_q}/loci/{self._quote_token(loc_b, 'locus')}/alleles_fasta"
-            return loc_b, self.get_bytes(ep, headers={"Accept": "text/plain"}, allow_404=True, decompress=True)
-
-        pairs = self.map_concurrent(_fetch_raw, loci_names)
-        return {
-            loc_b: FastaReader.parse_bytes(raw_fa, truncate_id=truncate_id, uppercase=uppercase)
-            for loc_b, raw_fa in pairs
-        }
+        chunks = self.map_concurrent(_fetch_one, [bytes(x) for x in uniq])
+        return FastaReader.parse_bytes(b"\n".join(chunks), truncate_id=truncate_id, uppercase=uppercase)
 
     def fetch_scheme_profiles(
         self,
-        database: bytes | str,
+        database: bytes,
         scheme_id: int,
         *,
-        loci: Sequence[bytes | str] | Types.BytesArray | None = None,
-        **filters: Any,
+        loci: BigsdbLoci | Types.BytesArray | None = None,
     ) -> SchemeProfiles:
         """Download allelic profiles for a [BIGSdb](https://bigsdb.readthedocs.io/) scheme into `SchemeProfiles`.
 
         Args:
-            database: BIGSdb seqdef database slug.
+            database: BIGSdb seqdef database slug (`bytes`).
             scheme_id: Scheme identifier.
-            loci: Explicit locus names used to distinguish allele columns from scheme metadata
-                columns.
-            **filters: Additional query parameters forwarded to the profiles endpoint (such as
-                `added_after`).
+            loci: Optional [`BigsdbLoci`][baclib.client.bigsdb.BigsdbLoci] batch or 1D
+                `BytesArray` of explicit locus names used to distinguish allele columns from
+                scheme metadata columns.
 
         Returns:
             [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles] batch.
         """
-        ep = f"db/{self._quote_token(database, 'database')}/schemes/{int(scheme_id)}/profiles_csv"
+        db_q = self._quote_bytes(database, "database")
+        loci_checked: Types.BytesArray | None = None
+        if loci is not None:
+            loci_checked = self.require_bytes_array(
+                loci.ids if isinstance(loci, BigsdbLoci) else loci, label="BIGSdb locus"
+            )
         raw = self.get_bytes(
-            ep,
-            params=self._paging_params(extra=filters),
+            f"db/{db_q}/schemes/{int(scheme_id)}/profiles_csv",
             headers={"Accept": "text/plain"},
             allow_404=True,
             decompress=True,
         )
-        return SchemeProfiles.from_tsv_bytes(raw, loci=loci)
+        return SchemeProfiles.from_tsv_bytes(raw, loci=loci_checked)
 
     # Isolates & Contig Assemblies -------------------------------------------------------------------------------------
     def list_isolates(
         self,
-        database: bytes | str,
+        database: bytes,
         *,
         page: int | None = None,
         page_size: int | None = None,
         return_all: bool = False,
-        **filters: Any,
     ) -> BigsdbIsolates:
         """List isolate records in a [BIGSdb](https://bigsdb.readthedocs.io/) isolate database.
 
         Args:
-            database: BIGSdb isolates database slug.
+            database: BIGSdb isolates database slug (`bytes`).
             page: 1-based page number.
             page_size: Number of isolates per page.
             return_all: If `True`, pass `return_all=1` to request all isolates in one response.
-            **filters: Additional BIGSdb query filters (such as `added_after` or `updated_after`).
 
         Returns:
             [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
         """
-        params = self._paging_params(page=page, page_size=page_size, return_all=return_all, extra=filters)
-        return BigsdbIsolates.from_raw_payload(
-            self.get_json(f"db/{self._quote_token(database, 'database')}/isolates", params=params)
-        )
+        db_q = self._quote_bytes(database, "database")
+        params = self._paging_params(page=page, page_size=page_size, return_all=return_all)
+        payload = self.get_json(f"db/{db_q}/isolates", params=params)
+        return BigsdbIsolates.from_raw_items(BigsdbDatabases._extract_payload_items(payload, "isolates"))
 
     def search_isolates(
         self,
-        database: bytes | str,
+        database: bytes,
         query: Mapping[str, Any],
         *,
         page: int | None = None,
@@ -1346,7 +1249,7 @@ class BIGSdbClient(Client):
         """Search isolates in a [BIGSdb](https://bigsdb.readthedocs.io/) isolate database.
 
         Args:
-            database: BIGSdb isolates database slug.
+            database: BIGSdb isolates database slug (`bytes`).
             query: BIGSdb JSON search body mapping (for example `{"filters": [...]}`).
             page: 1-based page number.
             page_size: Number of isolates per page.
@@ -1355,46 +1258,47 @@ class BIGSdbClient(Client):
         Returns:
             [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
         """
+        db_q = self._quote_bytes(database, "database")
         params = self._paging_params(page=page, page_size=page_size, return_all=return_all)
-        res = self.post_json(
-            f"db/{self._quote_token(database, 'database')}/isolates/search", params=params, json=dict(query)
-        )
-        return BigsdbIsolates.from_raw_payload(res)
+        res = self.post_json(f"db/{db_q}/isolates/search", params=params, json=dict(query))
+        return BigsdbIsolates.from_raw_items(BigsdbDatabases._extract_payload_items(res, "isolates"))
 
-    def fetch_isolates(
-        self,
-        database: bytes | str,
-        isolate_ids: Client.IntIdInput | Types.Int32Array | Types.UInt32Array,
-        *,
-        allow_missing: bool = False,
-    ) -> BigsdbIsolates:
-        """Concurrently fetch provenance and assembly statistics for [BIGSdb](https://bigsdb.readthedocs.io/) isolates.
+    def fetch_isolates(self, database: bytes, isolates: BigsdbIsolates | Types.Int32Array) -> BigsdbIsolates:
+        """Concurrently fetch provenance and assembly statistics aligned 1-to-1 with `isolates`.
 
         Args:
-            database: BIGSdb isolates database slug.
-            isolate_ids: One or more numeric isolate IDs.
-            allow_missing: If `True`, skip missing isolates instead of raising `KeyError`.
+            database: BIGSdb isolates database slug (`bytes`).
+            isolates: [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch or 1D
+                `Int32Array` of positive isolate IDs.
 
         Returns:
-            [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch.
+            [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch aligned 1-to-1 with
+            `isolates`.
 
         Raises:
-            KeyError: If any isolate is missing while `allow_missing=False`.
+            TypeError: If `database` is not `bytes` or `isolates` is not `BigsdbIsolates` /
+                1D integer array.
+            KeyError: If any requested isolate is not found.
         """
-        if not (id_list := self._normalize_int_ids(isolate_ids)):
+        db_q = self._quote_bytes(database, "database")
+        raw_ids = isolates.isolate_ids if isinstance(isolates, BigsdbIsolates) else isolates
+        uniq, inv = self.unique_i32(raw_ids, label="BIGSdb isolate")
+        if len(uniq) == 0:
             return BigsdbIsolates.empty()
-        db_q = self._quote_token(database, "database")
 
-        def _fetch_one(iid: int) -> Mapping[str, Any] | None:
-            data = self.get_json(f"db/{db_q}/isolates/{iid}", allow_404=True)
-            return data if isinstance(data, Mapping) else None
+        async def _fetch_one(iid: int) -> Mapping[str, Any]:
+            data = await self.aget_json(f"db/{db_q}/isolates/{iid}", allow_404=True)
+            if not isinstance(data, Mapping):
+                raise KeyError(f"BIGSdb isolate {iid} not found")
+            return data
 
-        valid = self._fetch_optional_items(id_list, _fetch_one, label="BIGSdb isolate", allow_missing=allow_missing)
-        return BigsdbIsolates.from_raw_items(p for _, p in valid)
+        payloads = self.map_concurrent(_fetch_one, [int(x) for x in uniq])
+        batch = BigsdbIsolates.from_raw_items(payloads)
+        return self.scatter_i32(batch, batch.isolate_ids, uniq, inv, label="BIGSdb isolate")
 
     def stream_isolate_contigs(
         self,
-        database: bytes | str,
+        database: bytes,
         isolate_id: int,
         *,
         header: str | None = None,
@@ -1404,8 +1308,8 @@ class BIGSdbClient(Client):
         """Open a streaming [`FastaReader`][baclib.io.fasta.FastaReader] over a [BIGSdb](https://bigsdb.readthedocs.io/) isolate's [FASTA](https://en.wikipedia.org/wiki/FASTA_format) contigs.
 
         Args:
-            database: BIGSdb isolates database slug.
-            isolate_id: Numeric isolate identifier.
+            database: BIGSdb isolates database slug (`bytes`).
+            isolate_id: Positive numeric isolate identifier.
             header: BIGSdb `header` query mode (for example `"original_designation"`).
             truncate_id: If `True`, keep only the first whitespace-delimited FASTA header token.
             uppercase: If `True`, uppercase nucleotide bases.
@@ -1413,73 +1317,100 @@ class BIGSdbClient(Client):
         Returns:
             Context-managed [`FastaReader`][baclib.io.fasta.FastaReader] streaming assembled
             contigs.
+
+        Raises:
+            TypeError: If `database` is not `bytes` or `isolate_id` is a `bool`.
+            ValueError: If `isolate_id <= 0`.
         """
-        ep = f"db/{self._quote_token(database, 'database')}/isolates/{int(isolate_id)}/contigs_fasta"
+        if isinstance(isolate_id, bool):
+            raise TypeError("BIGSdb isolate_id must be an integer, not bool.")
+        iid = int(isolate_id)
+        if iid <= 0:
+            raise ValueError(f"BIGSdb isolate_id must be strictly positive, got {iid}.")
+        ep = f"db/{self._quote_bytes(database, 'database')}/isolates/{iid}/contigs_fasta"
         return self._stream_fasta(
             ep, params={"header": header} if header is not None else None, truncate_id=truncate_id, uppercase=uppercase
         )
 
     def fetch_isolate_contigs(
         self,
-        database: bytes | str,
-        isolate_ids: Client.IntIdInput | Types.Int32Array | Types.UInt32Array,
+        database: bytes,
+        isolates: BigsdbIsolates | Types.Int32Array,
         *,
-        allow_missing: bool = False,
         header: str | None = None,
         truncate_id: bool = True,
         uppercase: bool = True,
     ) -> Seqs:
         """Download assembled [FASTA](https://en.wikipedia.org/wiki/FASTA_format) contigs for one or more [BIGSdb](https://bigsdb.readthedocs.io/) isolates.
 
+        Prefixes each isolate's contig IDs with `b"{isolate_id}|"` vectorially so contig names
+        never collide across isolates.
+
         Args:
-            database: BIGSdb isolates database slug.
-            isolate_ids: One or more numeric isolate IDs.
-            allow_missing: If `True`, skip isolates returning no contigs instead of raising
-                `KeyError`.
+            database: BIGSdb isolates database slug (`bytes`).
+            isolates: [`BigsdbIsolates`][baclib.client.bigsdb.BigsdbIsolates] batch or 1D
+                `Int32Array` of positive isolate IDs.
             header: BIGSdb FASTA header format query parameter.
             truncate_id: If `True`, truncate FASTA header IDs at whitespace.
             uppercase: If `True`, uppercase nucleotide bases.
 
         Returns:
-            [`Seqs`][baclib.seq.models.Seqs] batch of assembled contigs.
+            [`Seqs`][baclib.seq.models.Seqs] batch of assembled contigs with `b"{iso_id}|"`
+            prefixed IDs.
 
         Raises:
-            KeyError: If any isolate is missing while `allow_missing=False`.
+            KeyError: If any requested isolate returns no contigs.
         """
-        if not (id_list := self._normalize_int_ids(isolate_ids)):
+        db_q = self._quote_bytes(database, "database")
+        raw_ids = isolates.isolate_ids if isinstance(isolates, BigsdbIsolates) else isolates
+        uniq, _ = self.unique_i32(raw_ids, label="BIGSdb isolate")
+        if len(uniq) == 0:
             return Seqs.empty()
-        db_q = self._quote_token(database, "database")
-        items = [(str(iid), f"db/{db_q}/isolates/{iid}/contigs_fasta") for iid in id_list]
-        return self._fetch_fasta_batch(
-            items,
-            label="BIGSdb isolate contigs",
-            params={"header": header} if header is not None else None,
-            allow_missing=allow_missing,
-            truncate_id=truncate_id,
-            uppercase=uppercase,
-        )
+        params = {"header": header} if header is not None else None
+        hdrs = {"Accept": "text/plain"}
+
+        async def _fetch_one(iid: int) -> tuple[int, bytes]:
+            raw = await self.aget_bytes(
+                f"db/{db_q}/isolates/{iid}/contigs_fasta",
+                params=params,
+                headers=hdrs,
+                allow_404=True,
+                decompress=True,
+            )
+            if not raw.strip():
+                raise KeyError(f"BIGSdb isolate contigs {iid} not found")
+            return iid, raw
+
+        fetched = self.map_concurrent(_fetch_one, [int(x) for x in uniq])
+        parts: list[Seqs] = []
+        for iid, raw in fetched:
+            seqs = FastaReader.parse_bytes(raw, truncate_id=truncate_id, uppercase=uppercase)
+            if len(seqs) == 0:
+                raise KeyError(f"BIGSdb isolate contigs {iid} not found")
+            parts.append(seqs.replace(ids=self._prefix_ids(seqs.ids, f"{iid}|".encode("ascii"))))
+        return parts[0] if len(parts) == 1 else Seqs.concat(parts)
 
     # Sequence & Profile Designation Queries ---------------------------------------------------------------------------
     def query_sequence(
         self,
-        database: bytes | str,
-        sequence: Seqs | Seq | bytes | str,
+        database: bytes,
+        seqs: Seqs[Any],
         *,
-        locus: bytes | str | None = None,
+        locus: bytes | None = None,
         scheme_id: int | None = None,
         details: bool = True,
         partial_matches: bool = False,
     ) -> AlleleHits:
-        """Query nucleotide or peptide sequences against [BIGSdb](https://bigsdb.readthedocs.io/) to call matching alleles.
+        """Query nucleotide or peptide `Seqs` against [BIGSdb](https://bigsdb.readthedocs.io/) to call matching alleles.
 
         Routes to the locus, scheme, or whole-database sequence endpoint depending on whether
         `locus` or `scheme_id` is specified.
 
         Args:
-            database: BIGSdb seqdef database slug.
-            sequence: [`Seqs`][baclib.seq.models.Seqs], [`Seq`][baclib.seq.models.Seq], or raw
-                [FASTA](https://en.wikipedia.org/wiki/FASTA_format) or bare sequence text.
-            locus: Single locus name restricting the search (mutually exclusive with `scheme_id`).
+            database: BIGSdb seqdef database slug (`bytes`).
+            seqs: Query [`Seqs`][baclib.seq.models.Seqs] batch.
+            locus: Single locus name (`bytes`) restricting the search (mutually exclusive with
+                `scheme_id`).
             scheme_id: Scheme ID restricting the search (mutually exclusive with `locus`).
             details: If `True`, request alignment coordinates, strand, and contig metadata.
             partial_matches: If `True` with `scheme_id`, include nearest partial allele matches.
@@ -1488,89 +1419,142 @@ class BIGSdbClient(Client):
             [`AlleleHits`][baclib.client.bigsdb.AlleleHits] batch.
 
         Raises:
+            TypeError: If `database` or `locus` is not `bytes`, or `seqs` is not `Seqs`.
             ValueError: If both `locus` and `scheme_id` are specified simultaneously.
         """
+        if not isinstance(seqs, Seqs):
+            raise TypeError(f"query_sequence expects a Seqs batch, got {type(seqs).__name__}.")
         if locus is not None and scheme_id is not None:
             raise ValueError("Specify at most one of locus or scheme_id in BIGSdbClient.query_sequence().")
-        if isinstance(sequence, Seqs) and len(sequence) == 0:
-            return AlleleHits.empty()
-        if isinstance(sequence, (Seqs, Seq)):
-            seq_str = FastaWriter.to_bytes(sequence).decode("ascii")
-        elif not (seq_str := self.to_str(sequence).strip()):
-            return AlleleHits.empty()
-
-        db_q = self._quote_token(database, "database")
-        body: dict[str, Any] = {"sequence": seq_str, "details": bool(details)}
+        db_q = self._quote_bytes(database, "database")
         default_loc_b = b""
         if locus is not None:
-            default_loc_b = self._to_bytes(locus).strip()
-            endpoint = f"db/{db_q}/loci/{self._quote_token(locus, 'locus')}/sequence"
+            loc_q = self._quote_bytes(locus, "locus")
+            default_loc_b = bytes(locus).strip()
+            endpoint = f"db/{db_q}/loci/{loc_q}/sequence"
         elif scheme_id is not None:
-            body["partial_matches"] = bool(partial_matches)
             endpoint = f"db/{db_q}/schemes/{int(scheme_id)}/sequence"
         else:
             endpoint = f"db/{db_q}/sequence"
+        if len(seqs) == 0:
+            return AlleleHits.empty()
+
+        body: dict[str, Any] = {"sequence": FastaWriter.to_bytes(seqs).decode("ascii"), "details": bool(details)}
+        if scheme_id is not None:
+            body["partial_matches"] = bool(partial_matches)
         return AlleleHits.from_query_payload(self.post_json(endpoint, json=body), default_locus=default_loc_b)
 
-    def query_designations(
-        self,
-        database: bytes | str,
-        scheme_id: int,
-        designations: Mapping[bytes | str, bytes | str | int | Sequence[bytes | str | int | Mapping[str, Any]]],
-    ) -> dict[bytes, bytes]:
-        """Resolve [BIGSdb](https://bigsdb.readthedocs.io/) scheme fields (such as ST or clonal complex) from allele designations.
+    @staticmethod
+    def _parse_designation_response(res: Any) -> tuple[bytes, dict[bytes, bytes]]:
+        """Extract resolved `(profile_id, scheme_fields)` from a BIGSdb `/designations` JSON payload."""
+        fields: dict[bytes, bytes] = {}
+        pk_key = b""
+        pid = b""
+        if isinstance(res, Mapping):
+            if isinstance(fields_obj := res.get("fields"), Mapping):
+                for fk, fv in fields_obj.items():
+                    if fv is not None and (k_b := Client.clean_bytes(fk)):
+                        v_raw = fv[0] if isinstance(fv, list) and fv else fv
+                        fields[k_b] = Client.clean_bytes(v_raw)
+            if isinstance(exact_list := res.get("exact_matches"), list) and exact_list:
+                first = exact_list[0]
+                if isinstance(first, Mapping):
+                    for fk, fv in first.items():
+                        if fk != "href" and fv is not None and (k_b := Client.clean_bytes(fk)):
+                            v_raw = fv[0] if isinstance(fv, list) and fv else fv
+                            v_b = Client.clean_bytes(v_raw)
+                            if not pk_key and v_b:
+                                pk_key, pid = k_b, v_b
+                            fields.setdefault(k_b, v_b)
+                elif isinstance(first, (str, bytes, int)) and not isinstance(first, bool):
+                    pid = Client.clean_bytes(first)
+        if not pid and fields:
+            for cand_k in fields:
+                if cand_k.lower() in (b"profile_id", b"st", b"rst", b"cgst", b"id"):
+                    pk_key, pid = cand_k, fields[cand_k]
+                    break
+            if not pid:
+                for cand_k in fields:
+                    if cand_k.lower() not in SchemeProfiles.KNOWN_SCHEME_FIELDS:
+                        pk_key, pid = cand_k, fields[cand_k]
+                        break
+        if pk_key:
+            fields.pop(pk_key, None)
+        elif pid:
+            for cand_k in list(fields):
+                if cand_k.lower() in (b"profile_id", b"st", b"rst", b"cgst", b"id") and fields[cand_k] == pid:
+                    fields.pop(cand_k, None)
+                    break
+        return pid, fields
 
-        Posts allele numbers to the scheme designations endpoint and flattens returned `fields`
-        and first `exact_matches` entries into a byte mapping.
+    def query_profiles(
+        self,
+        database: bytes,
+        scheme_id: int,
+        profiles: SchemeProfiles,
+    ) -> SchemeProfiles:
+        """Resolve [BIGSdb](https://bigsdb.readthedocs.io/) primary keys and scheme fields for every row in `profiles`.
+
+        Concurrently posts each row's non-empty allele designations to
+        `POST db/{database}/schemes/{scheme_id}/designations` and returns a new
+        [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles] aligned 1-to-1 with `profiles`
+        (preserving `profiles.alleles` and `profiles.loci`).
 
         Args:
-            database: BIGSdb seqdef database slug.
+            database: BIGSdb seqdef database slug (`bytes`).
             scheme_id: Scheme identifier.
-            designations: Mapping of locus name to one or more allele IDs or `{"allele": ...}`
-                dicts.
+            profiles: Input [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles] matrix whose
+                `alleles` and `loci` define per-row allele designations.
 
         Returns:
-            Mapping of resolved scheme field names to values (empty when no profile matches).
+            [`SchemeProfiles`][baclib.client.bigsdb.SchemeProfiles] batch with resolved
+            `profile_ids`, `field_keys`, and `field_values` aligned 1-to-1 with `profiles`.
+
+        Raises:
+            TypeError: If `database` is not `bytes` or `profiles` is not `SchemeProfiles`.
         """
-        if not designations:
-            return {}
-        formatted: dict[str, list[dict[str, str]]] = {}
-        for loc_key, raw_val in designations.items():
-            if not (loc_str := self.to_str(loc_key).strip()):
-                continue
-            if isinstance(raw_val, (str, bytes, int)) and not isinstance(raw_val, bool):
-                tok = str(raw_val) if isinstance(raw_val, int) else self.to_str(raw_val).strip()
-                formatted[loc_str] = [{"allele": tok}]
-            elif isinstance(raw_val, Sequence):
-                entries: list[dict[str, str]] = []
-                for elem in raw_val:
-                    if isinstance(elem, Mapping):
-                        a_val = elem.get("allele") if elem.get("allele") is not None else elem.get("allele_id")
-                        if a_val is not None:
-                            entries.append({"allele": str(a_val).strip()})
-                    elif tok := (str(elem) if isinstance(elem, int) else self.to_str(elem).strip()):
-                        entries.append({"allele": tok})
-                if entries:
-                    formatted[loc_str] = entries
+        db_q = self._quote_bytes(database, "database")
+        if not isinstance(profiles, SchemeProfiles):
+            raise TypeError(f"query_profiles expects a SchemeProfiles batch, got {type(profiles).__name__}.")
+        n_rows = len(profiles)
+        if n_rows == 0:
+            return SchemeProfiles(
+                profile_ids=Types.EMPTY_BYTES,
+                alleles=profiles.alleles,
+                field_values=np.empty((0, 0), dtype="|S1"),
+                loci=profiles.loci,
+                field_keys=Types.EMPTY_BYTES,
+            )
 
-        if not formatted:
-            return {}
-        ep = f"db/{self._quote_token(database, 'database')}/schemes/{int(scheme_id)}/designations"
-        res = self.post_json(ep, json={"designations": formatted})
-        if not isinstance(res, Mapping):
-            return {}
+        loci_strs = [bytes(loc).decode("utf-8") for loc in profiles.loci]
+        endpoint = f"db/{db_q}/schemes/{int(scheme_id)}/designations"
 
-        out: dict[bytes, bytes] = {}
-        if isinstance(fields_obj := res.get("fields"), Mapping):
-            for fk, fv in fields_obj.items():
-                if fv is not None:
-                    out[self._to_bytes(str(fk))] = self._to_bytes(str(fv[0] if isinstance(fv, list) and fv else fv))
-        if isinstance(exact_list := res.get("exact_matches"), list) and exact_list:
-            first = exact_list[0]
-            if isinstance(first, Mapping):
-                for fk, fv in first.items():
-                    if fk != "href" and fv is not None:
-                        out.setdefault(self._to_bytes(str(fk)), self._to_bytes(str(fv)))
-            elif isinstance(first, (str, int)):
-                out.setdefault(b"profile_id", self._to_bytes(str(first)))
-        return out
+        async def _query_row(row_idx: int) -> tuple[bytes, dict[bytes, bytes]]:
+            desig: dict[str, list[dict[str, str]]] = {}
+            row_alleles = profiles.alleles[row_idx]
+            for col_j, loc_s in enumerate(loci_strs):
+                if loc_s and (val_b := bytes(row_alleles[col_j]).strip()):
+                    desig[loc_s] = [{"allele": val_b.decode("utf-8")}]
+            if not desig:
+                return b"", {}
+            res = await self.apost_json(endpoint, json={"designations": desig}, allow_404=True)
+            return self._parse_designation_response(res)
+
+        parsed = self.map_concurrent(_query_row, range(n_rows))
+        all_fkeys = list(dict.fromkeys(k for _, row_f in parsed for k in row_f))
+        pid_arr = SchemeProfiles._to_1d_bytes_array([pid for pid, _ in parsed])
+        fk_arr = SchemeProfiles._to_1d_bytes_array(all_fkeys)
+        if all_fkeys:
+            fv_raw = np.array([[row_f.get(k, b"") for k in all_fkeys] for _, row_f in parsed], dtype="S").reshape(
+                n_rows, len(all_fkeys)
+            )
+            fv_arr = fv_raw if fv_raw.dtype.itemsize > 0 else fv_raw.astype("|S1")
+        else:
+            fv_arr = np.empty((n_rows, 0), dtype="|S1")
+        return SchemeProfiles(
+            profile_ids=pid_arr,
+            alleles=profiles.alleles,
+            field_values=fv_arr,
+            loci=profiles.loci,
+            field_keys=fk_arr,
+        )

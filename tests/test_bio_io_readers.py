@@ -202,6 +202,57 @@ class TestSlashTerminatorsGenBankMetaAndPafStreaming:
         assert src1.qualifiers[b"pubmed"].value.tobytes() == b"87654321"
         assert src1.qualifiers[b"biosample"].value.tobytes() == b"SAMN99887766"
 
+    def test_genbank_relaxed_slash_whitespace_and_missing_terminator_boundaries(self) -> None:
+        def _rec(locus: bytes, seq: bytes, gene: bytes, term: bytes) -> bytes:
+            return (
+                b"LOCUS       "
+                + locus
+                + f"                 {len(seq)} bp    DNA     linear   BCT 01-JAN-2026\n".encode()
+                + b"FEATURES             Location/Qualifiers\n"
+                + f"     CDS             1..{len(seq)}\n".encode()
+                + b'                     /gene="'
+                + gene
+                + b'"\n'
+                + b"ORIGIN\n        1 "
+                + seq
+                + b"\n"
+                + term
+            )
+
+        payload = (
+            _rec(b"OL2", b"aagtcatga", b"wzy", b"//\t\n")
+            + _rec(b"OL3", b"atgcgtacgtag", b"wzx", b"  //\n")
+            + _rec(b"OL4", b"aagtcatga", b"galF", b"")
+            + _rec(b"OL5", b"atggctgctgcttaa", b"ugd", b"\t//  \r\n")
+        )
+        batch = GenBankReader.parse_bytes(payload)
+        assert len(batch) == 4
+        assert batch.seqs.ids.tolist() == [b"OL2", b"OL3", b"OL4", b"OL5"]
+        assert batch.seqs.lengths.tolist() == [9, 12, 9, 15]
+        assert [batch[i].seq.seq.tobytes() for i in range(4)] == [
+            b"AAGTCATGA",
+            b"ATGCGTACGTAG",
+            b"AAGTCATGA",
+            b"ATGGCTGCTGCTTAA",
+        ]
+        assert [len(batch[i].features) for i in range(4)] == [1, 1, 1, 1]
+        assert [batch[i].features[0].qualifiers[b"gene"].value.tobytes() for i in range(4)] == [
+            b"wzy",
+            b"wzx",
+            b"galF",
+            b"ugd",
+        ]
+        assert [int(batch[i].features[0].interval.end) for i in range(4)] == [9, 12, 9, 15]
+
+        limited = GenBankReader.parse_bytes(payload, limit=3)
+        assert limited.seqs.ids.tolist() == [b"OL2", b"OL3", b"OL4"]
+
+        with GenBankReader.from_bytes(payload, chunk_size=37) as rdr:
+            streamed = AnnotatedSeqs.concat([r.to_batch() for r in rdr])
+        assert streamed == batch
+        iter_batch = AnnotatedSeqs.concat(list(BioIO.iter_batches(payload, AnnotatedSeqs, batch_size=2, chunk_size=37)))
+        assert iter_batch == batch
+
     def test_paf_reader_single_side_multi_chunk_id_stability(self) -> None:
         queries = Seqs.from_parts([b"qA", b"qB"], [b"A" * 50, b"C" * 50])
         targets = Seqs.from_parts([b"tA", b"tB"], [b"A" * 100, b"C" * 100])

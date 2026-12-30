@@ -1,4 +1,6 @@
-//! Rayon-parallel columnar delimited-text (`TSV` / `BED` / `VCF` / `PAF`) formatter (`bl_tsv_format_batch`).
+//! Rayon-parallel columnar delimited-text (`TSV` / `CSV` / `BED` / `VCF` / `PAF`) formatter & parser.
+
+pub mod parse;
 
 use std::io::Write;
 
@@ -6,29 +8,30 @@ use crate::soa::ascii::write_u64_decimal;
 use crate::soa::buf::{BlBuf, slice_or_empty};
 use crate::soa::pool::parallel_map_chunks;
 
-/// Column type tags synchronized with `BlTsvCol` in `src/baclib/_native/io.py`.
-pub const TSV_KIND_BOOL: u8 = 0;
-pub const TSV_KIND_I8: u8 = 1;
-pub const TSV_KIND_I16: u8 = 2;
-pub const TSV_KIND_I32: u8 = 3;
-pub const TSV_KIND_I64: u8 = 4;
-pub const TSV_KIND_U8: u8 = 5;
-pub const TSV_KIND_U16: u8 = 6;
-pub const TSV_KIND_U32: u8 = 7;
-pub const TSV_KIND_U64: u8 = 8;
-pub const TSV_KIND_F32: u8 = 9;
-pub const TSV_KIND_F64: u8 = 10;
-pub const TSV_KIND_FIXED_BYTES: u8 = 11;
-pub const TSV_KIND_RAGGED_BYTES: u8 = 12;
-pub const TSV_KIND_CONST_BYTES: u8 = 13;
+/// Column type tags synchronized with `NativeIO.TABULAR_KIND_*` in `src/baclib/_native/io.py`.
+pub const TABULAR_KIND_BOOL: u8 = 0;
+pub const TABULAR_KIND_I8: u8 = 1;
+pub const TABULAR_KIND_I16: u8 = 2;
+pub const TABULAR_KIND_I32: u8 = 3;
+pub const TABULAR_KIND_I64: u8 = 4;
+pub const TABULAR_KIND_U8: u8 = 5;
+pub const TABULAR_KIND_U16: u8 = 6;
+pub const TABULAR_KIND_U32: u8 = 7;
+pub const TABULAR_KIND_U64: u8 = 8;
+pub const TABULAR_KIND_F32: u8 = 9;
+pub const TABULAR_KIND_F64: u8 = 10;
+pub const TABULAR_KIND_FIXED_BYTES: u8 = 11;
+pub const TABULAR_KIND_RAGGED_BYTES: u8 = 12;
+pub const TABULAR_KIND_CONST_BYTES: u8 = 13;
+pub const TABULAR_KIND_SPANS: u8 = 14;
 
-/// Per-column flag: omit both preceding separator and cell when a byte cell is empty or missing.
-pub const TSV_FLAG_OMIT_IF_EMPTY: u8 = 1 << 0;
+/// Per-column formatter flag: omit both preceding separator and cell when a byte cell is empty or missing.
+pub const TABULAR_FLAG_OMIT_IF_EMPTY: u8 = 1 << 0;
 
-/// C-ABI descriptor for one columnar TSV field passed to `bl_tsv_format_batch`.
+/// C-ABI descriptor for one columnar field passed to `bl_tabular_format_batch`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct BlTsvCol {
+pub struct BlTabularCol {
     pub kind: u8,
     pub flags: u8,
     pub precision: u8,
@@ -288,8 +291,8 @@ fn format_cell(
 
 /// Format `n_rows` rows across `n_cols` typed columnar buffers into a single zero-copy `BlBuf`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_tsv_format_batch(
-    cols_ptr: *const BlTsvCol,
+pub unsafe extern "C" fn bl_tabular_format_batch(
+    cols_ptr: *const BlTabularCol,
     n_cols: usize,
     n_rows: usize,
     sep_ptr: *const u8,
@@ -307,10 +310,10 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
     let mut specs = Vec::with_capacity(n_cols);
     let mut est_row_bytes = 2usize;
     for col in raw_cols {
-        let omit_if_empty = (col.flags & TSV_FLAG_OMIT_IF_EMPTY) != 0;
+        let omit_if_empty = (col.flags & TABULAR_FLAG_OMIT_IF_EMPTY) != 0;
         let prec = usize::from(col.precision).min(15);
         let data = match col.kind {
-            TSV_KIND_BOOL => {
+            TABULAR_KIND_BOOL => {
                 est_row_bytes += 6;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<u8>(col.data_ptr, col.data_len, n_rows) })
@@ -319,7 +322,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::Bool(b)
             }
-            TSV_KIND_I8 => {
+            TABULAR_KIND_I8 => {
                 est_row_bytes += 5;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<i8>(col.data_ptr, col.data_len, n_rows) })
@@ -328,7 +331,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::I8(b)
             }
-            TSV_KIND_I16 => {
+            TABULAR_KIND_I16 => {
                 est_row_bytes += 7;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<i16>(col.data_ptr, col.data_len, n_rows) })
@@ -337,7 +340,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::I16(b)
             }
-            TSV_KIND_I32 => {
+            TABULAR_KIND_I32 => {
                 est_row_bytes += 11;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<i32>(col.data_ptr, col.data_len, n_rows) })
@@ -346,7 +349,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::I32(b)
             }
-            TSV_KIND_I64 => {
+            TABULAR_KIND_I64 => {
                 est_row_bytes += 14;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<i64>(col.data_ptr, col.data_len, n_rows) })
@@ -355,7 +358,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::I64(b)
             }
-            TSV_KIND_U8 => {
+            TABULAR_KIND_U8 => {
                 est_row_bytes += 4;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<u8>(col.data_ptr, col.data_len, n_rows) })
@@ -364,7 +367,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::U8(b)
             }
-            TSV_KIND_U16 => {
+            TABULAR_KIND_U16 => {
                 est_row_bytes += 6;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<u16>(col.data_ptr, col.data_len, n_rows) })
@@ -373,7 +376,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::U16(b)
             }
-            TSV_KIND_U32 => {
+            TABULAR_KIND_U32 => {
                 est_row_bytes += 10;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<u32>(col.data_ptr, col.data_len, n_rows) })
@@ -382,7 +385,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::U32(b)
             }
-            TSV_KIND_U64 => {
+            TABULAR_KIND_U64 => {
                 est_row_bytes += 14;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<u64>(col.data_ptr, col.data_len, n_rows) })
@@ -391,7 +394,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::U64(b)
             }
-            TSV_KIND_F32 => {
+            TABULAR_KIND_F32 => {
                 est_row_bytes += prec + 6;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<f32>(col.data_ptr, col.data_len, n_rows) })
@@ -400,7 +403,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::F32(b, prec)
             }
-            TSV_KIND_F64 => {
+            TABULAR_KIND_F64 => {
                 est_row_bytes += prec + 6;
                 let Some(b) =
                     (unsafe { checked_num_bytes::<f64>(col.data_ptr, col.data_len, n_rows) })
@@ -409,13 +412,13 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                 };
                 ColData::F64(b, prec)
             }
-            TSV_KIND_FIXED_BYTES => {
+            TABULAR_KIND_FIXED_BYTES => {
                 let stride = col.stride as usize;
                 est_row_bytes += stride.min(32) + 1;
                 let total = n_rows.saturating_mul(stride).min(col.data_len);
                 ColData::FixedBytes(unsafe { slice_or_empty(col.data_ptr, total) }, stride)
             }
-            TSV_KIND_RAGGED_BYTES => {
+            TABULAR_KIND_RAGGED_BYTES => {
                 let avg = (col.data_len / n_rows).clamp(4, 64);
                 est_row_bytes += avg + 1;
                 let buf = unsafe { slice_or_empty(col.data_ptr, col.data_len) };
@@ -436,7 +439,7 @@ pub unsafe extern "C" fn bl_tsv_format_batch(
                     .flatten();
                 ColData::RaggedBytes(buf, offs, lens)
             }
-            TSV_KIND_CONST_BYTES => {
+            TABULAR_KIND_CONST_BYTES => {
                 let cleaned =
                     sanitize_to_vec(unsafe { slice_or_empty(col.data_ptr, col.data_len) });
                 est_row_bytes += cleaned.len() + 1;

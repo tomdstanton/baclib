@@ -711,6 +711,58 @@ fn extract_origin_seq(origin_raw: &[u8], uppercase: bool) -> Vec<u8> {
     out
 }
 
+#[inline]
+fn is_locus_header_line(line: &[u8]) -> bool {
+    line.starts_with(b"LOCUS ") || line.starts_with(b"LOCUS\t")
+}
+
+#[inline]
+fn is_slash_terminator_line(line: &[u8]) -> bool {
+    trim_ascii_ws(line) == b"//"
+}
+
+fn truncate_origin_body(body: &[u8]) -> &[u8] {
+    const HEADERS: [&[u8]; 7] = [
+        b"LOCUS",
+        b"CONTIG",
+        b"COMMENT",
+        b"FEATURES",
+        b"DEFINITION",
+        b"ACCESSION",
+        b"VERSION",
+    ];
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let (line_end, next_pos) = match find_newline(&body[pos..]) {
+            Some(rel) => (pos + rel, pos + rel + 1),
+            None => (body.len(), body.len()),
+        };
+        let ln = body[pos..line_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&body[pos..line_end]);
+        if is_slash_terminator_line(ln)
+            || HEADERS.iter().any(|kw| {
+                ln.strip_prefix(*kw)
+                    .is_some_and(|r| r.first().is_some_and(|&b| b == b' ' || b == b'\t'))
+            })
+        {
+            return &body[..pos];
+        }
+        pos = next_pos;
+    }
+    body
+}
+
+#[inline]
+fn push_genbank_slice(raw_rec: &[u8], upper: bool, records: &mut Vec<RawRecord>) -> Result<(), ()> {
+    if !trim_ascii_ws(raw_rec).is_empty()
+        && let Some(rec) = parse_single_genbank_record(raw_rec, upper)?
+    {
+        records.push(rec);
+    }
+    Ok(())
+}
+
 fn parse_single_genbank_record(rec_raw: &[u8], uppercase: bool) -> Result<Option<RawRecord>, ()> {
     let rec = if rec_raw.starts_with(b"LOCUS") {
         rec_raw
@@ -723,7 +775,7 @@ fn parse_single_genbank_record(rec_raw: &[u8], uppercase: bool) -> Result<Option
     let (meta_block, seq_bytes) = if let Some(orig_idx) = find_origin_header(rec) {
         let meta = &rec[..orig_idx];
         let body = match find_newline(&rec[orig_idx + 1..]) {
-            Some(rel_nl) => &rec[orig_idx + 1 + rel_nl + 1..],
+            Some(rel_nl) => truncate_origin_body(&rec[orig_idx + 1 + rel_nl + 1..]),
             None => &[][..],
         };
         (meta, extract_origin_seq(body, uppercase))
@@ -897,52 +949,48 @@ pub unsafe extern "C" fn bl_genbank_parse(
     let upper = uppercase != 0;
     let mut records: Vec<RawRecord> = Vec::new();
     let mut rec_start = 0usize;
-    let mut scan_pos = 0usize;
+    let mut pos = 0usize;
+    let mut seen_locus = false;
     let n = buf.len();
 
-    while rec_start < n && (max_records == 0 || records.len() < max_records) {
-        let Some(slash) = find_subslice_simd(&buf[scan_pos..], b"\n//").map(|p| scan_pos + p)
-        else {
-            let mut rem = trim_ascii_ws(&buf[rec_start..]);
-            if let Some(stripped) = rem.strip_suffix(b"//") {
-                rem = stripped;
-            }
-            if !rem.is_empty() {
-                match parse_single_genbank_record(rem, upper) {
-                    Ok(Some(rec)) => records.push(rec),
-                    Ok(None) => {}
-                    Err(()) => {
-                        unsafe { *out = BlAnnotatedParseResult::empty(1) };
-                        return;
-                    }
-                }
-            }
-            break;
-        };
-
-        let after = slash + 3;
-        let (end_line, next_pos) = match find_newline(&buf[after..]) {
-            Some(rel) => (after + rel, after + rel + 1),
+    while pos < n && (max_records == 0 || records.len() < max_records) {
+        let (line_end, next_pos) = match find_newline(&buf[pos..]) {
+            Some(rel) => (pos + rel, pos + rel + 1),
             None => (n, n),
         };
-        let trailing_ok = buf[after..end_line]
-            .iter()
-            .all(|&b| b == b'\r' || b == b' ');
-        if trailing_ok {
-            let raw_rec = &buf[rec_start..slash];
+        let line = &buf[pos..line_end];
+        if is_slash_terminator_line(line) {
+            if push_genbank_slice(&buf[rec_start..pos], upper, &mut records).is_err() {
+                unsafe { *out = BlAnnotatedParseResult::empty(1) };
+                return;
+            }
             rec_start = next_pos;
-            scan_pos = next_pos;
-            match parse_single_genbank_record(raw_rec, upper) {
-                Ok(Some(rec)) => records.push(rec),
-                Ok(None) => {}
-                Err(()) => {
+            seen_locus = false;
+            pos = next_pos;
+            continue;
+        }
+        if is_locus_header_line(line) {
+            if seen_locus {
+                if push_genbank_slice(&buf[rec_start..pos], upper, &mut records).is_err() {
                     unsafe { *out = BlAnnotatedParseResult::empty(1) };
                     return;
                 }
+                rec_start = pos;
+                pos = next_pos;
+                continue;
             }
-        } else {
-            scan_pos = end_line;
+            seen_locus = true;
         }
+        pos = next_pos;
+    }
+
+    if seen_locus
+        && rec_start < n
+        && (max_records == 0 || records.len() < max_records)
+        && push_genbank_slice(&buf[rec_start..n], upper, &mut records).is_err()
+    {
+        unsafe { *out = BlAnnotatedParseResult::empty(1) };
+        return;
     }
 
     if records.is_empty() {

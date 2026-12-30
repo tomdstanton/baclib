@@ -113,8 +113,10 @@ class BioFormat(StrEnum):
         HMM: [HMMER](http://hmmer.org/) profile hidden Markov models (`.hmm`).
         NEWICK: [Newick](https://en.wikipedia.org/wiki/Newick_format) parenthetic phylogenetic
             tree strings (`.nwk`, `.newick`, `.nhx`, `.tree`, `.tre`).
-        TSV: Tab-separated or custom-delimited columnar tables (`.tsv`, `.tab`). Write-only
-            via `BioIO`; serialize any `Batch` with [`TsvWriter`][baclib.io.tsv.TsvWriter].
+        TABULAR: Tab-separated, comma-separated, or custom-delimited columnar tables (`.tsv`,
+            `.tab`, `.csv`). Serialize any `Batch` with
+            [`TabularWriter`][baclib.io.tabular.TabularWriter], or subclass
+            [`TabularReader`][baclib.io.tabular.TabularReader] for Rayon-parallel reading.
         BACZ: Binary columnar `.bacz` v2 archives (`.bacz`) supporting both sequential Row-Group
             streaming via [`BaczReader`][baclib.io.bacz.BaczReader] /
             [`BaczWriter`][baclib.io.bacz.BaczWriter] and random access via
@@ -133,7 +135,7 @@ class BioFormat(StrEnum):
     VCF = "vcf"
     HMM = "hmm"
     NEWICK = "newick"
-    TSV = "tsv"
+    TABULAR = "tabular"
     BACZ = "bacz"
 
     @property
@@ -476,7 +478,7 @@ class _BaseIO:
         BioFormat.VCF: ("vcf",),
         BioFormat.HMM: ("hmm",),
         BioFormat.NEWICK: ("nwk", "newick", "nhx", "tree", "tre"),
-        BioFormat.TSV: ("tsv", "tab"),
+        BioFormat.TABULAR: ("tsv", "tab", "csv"),
         BioFormat.BACZ: ("bacz",),
     }
     EXT_TO_FORMAT: ClassVar[dict[str, BioFormat]] = {
@@ -1024,25 +1026,31 @@ class BaseReader[T: View, B: Batch[Any]](_BaseIO, Iterator[T], ABC):
 
     @staticmethod
     def _find_slash_terminator(buf: bytearray | bytes, scan_pos: int = 0) -> tuple[int, int]:
-        r"""Locate the next column-0 `//` terminator line in `buf`.
+        r"""Locate the next horizontal-whitespace-trimmed `//` terminator line in `buf`.
 
         Returns `(rec_end_exclusive, next_scan_pos)` where `rec_end_exclusive >= 0` is `nl + 1`
-        after a `\n//` line with only trailing `[ \t\r]`, or `(-1, next_scan_pos)` advancing
-        past interior `\n// <non-ws>` lines while keeping trailing partial `\n//` sequences
-        resumable across chunk boundaries.
+        after a `[ \t]*//[ \t\r]*\n` line, or `(-1, next_scan_pos)` advancing past non-terminator
+        `//` lines while keeping trailing partial lines resumable across chunk boundaries.
         """
         pos = max(0, scan_pos)
         while True:
-            sep = buf.find(b"\n//", pos)
+            sep = buf.find(b"//", pos)
             if sep < 0:
-                return -1, max(pos, len(buf) - 2)
-            after = sep + 3
-            nl = buf.find(b"\n", after)
+                tail_nl = buf.rfind(b"\n", pos)
+                return -1, (tail_nl + 1 if tail_nl >= 0 else pos)
+            line_start = buf.rfind(b"\n", 0, sep) + 1
+            if buf[line_start:sep].strip(b" \t") != b"":
+                nl = buf.find(b"\n", sep + 2)
+                if nl < 0:
+                    return -1, sep + 2
+                pos = nl + 1
+                continue
+            nl = buf.find(b"\n", sep + 2)
             if nl < 0:
-                return -1, sep
-            if buf[after:nl].strip(b" \t\r") == b"":
+                return -1, line_start
+            if buf[sep + 2 : nl].strip(b" \t\r") == b"":
                 return nl + 1, nl + 1
-            pos = nl
+            pos = nl + 1
 
     def _pull_slash_chunk_bytes(self) -> bytes | None:
         r"""Read complete column-0 `//`-terminated record block(s) from `self._handle`, or `None` at EOF."""

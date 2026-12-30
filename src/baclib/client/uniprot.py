@@ -42,15 +42,15 @@ Examples:
     ```
 """
 
-import io
-from collections.abc import Sequence
 from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 
+from baclib.arrow import Arrow
 from baclib.client.base import Client
 from baclib.hashing import KeyedBase
 from baclib.io.fasta import FastaReader
+from baclib.io.tabular import TabularReader, TabularSpec
 from baclib.seq.models import Seq, Seqs
 from baclib.struct import Batch, Column, View
 from baclib.types import Types
@@ -156,13 +156,23 @@ class UniProtEntries(Batch[UniProtEntry], KeyedBase):
     is_fragment: Types.BoolArray
     sequences: Seqs
 
+    @staticmethod
+    def _lower_bytes_array(arr: Types.BytesArray) -> Types.BytesArray:
+        if len(arr) == 0:
+            return arr
+        w = max(int(arr.dtype.itemsize), 1)
+        u8 = np.ascontiguousarray(arr).view(np.uint8).copy()
+        upper = (u8 >= 65) & (u8 <= 90)
+        u8[upper] += 32
+        return u8.view(f"|S{w}").reshape(len(arr))
+
     @classmethod
     def from_tsv_bytes(cls, raw: bytes, *, limit: int | None = None) -> Self:
         r"""Parse a [UniProt](https://www.uniprot.org/) TSV byte buffer directly into `UniProtEntries`.
 
-        Maps standard column headers across UniProtKB, UniRef, and UniParc TSV exports,
-        uppercases embedded sequences, and parses directly from bytes without intermediate Python
-        string decoding.
+        Uses [`TabularReader.parse_columns`][baclib.io.tabular.TabularReader.parse_columns] in
+        [Rust](https://www.rust-lang.org/) to parse standard columns across UniProtKB, UniRef,
+        and UniParc exports and construct embedded [`Seqs`][baclib.seq.models.Seqs] zero-copy.
 
         Args:
             raw: Raw tab-delimited response bytes including the header row.
@@ -185,34 +195,25 @@ class UniProtEntries(Batch[UniProtEntry], KeyedBase):
         if not raw or (limit is not None and limit <= 0):
             return cls.empty()
 
-        lines = raw.splitlines()
-        if len(lines) < 2:
+        hdr_line, sep, body = raw.partition(b"\n")
+        if not sep or not body.strip():
             return cls.empty()
 
-        headers = [h.strip().lower() for h in lines[0].split(b"\t")]
+        headers = [h.strip().lower() for h in hdr_line.rstrip(b"\r").split(b"\t")]
         col_map: dict[bytes, int] = {h: idx for idx, h in enumerate(headers)}
 
         acc_col = next(
             (col_map[k] for k in (b"entry", b"cluster id", b"uniparc id", b"accession", b"upi") if k in col_map),
             0,
         )
-        id_col = next(
-            (col_map[k] for k in (b"entry name", b"id", b"cluster id", b"uniparc id") if k in col_map),
-            acc_col,
-        )
+        id_col = next((col_map[k] for k in (b"entry name", b"id", b"cluster id", b"uniparc id") if k in col_map), -1)
         rev_col = col_map.get(b"reviewed", -1)
         pname_col = next(
             (col_map[k] for k in (b"protein names", b"cluster name", b"protein_name", b"name") if k in col_map),
             -1,
         )
-        gene_col = next(
-            (col_map[k] for k in (b"gene names", b"gene_names", b"genes") if k in col_map),
-            -1,
-        )
-        org_col = next(
-            (col_map[k] for k in (b"organism", b"organisms", b"organism_name") if k in col_map),
-            -1,
-        )
+        gene_col = next((col_map[k] for k in (b"gene names", b"gene_names", b"genes") if k in col_map), -1)
+        org_col = next((col_map[k] for k in (b"organism", b"organisms", b"organism_name") if k in col_map), -1)
         tax_col = next(
             (col_map[k] for k in (b"organism (id)", b"organism ids", b"organism_id", b"taxid") if k in col_map),
             -1,
@@ -221,75 +222,91 @@ class UniProtEntries(Batch[UniProtEntry], KeyedBase):
         frag_col = col_map.get(b"fragment", -1)
         seq_col = col_map.get(b"sequence", -1)
 
-        acc_list: list[bytes] = []
-        id_list: list[bytes] = []
-        pname_list: list[bytes] = []
-        gene_list: list[bytes] = []
-        org_list: list[bytes] = []
-        tax_list: list[int] = []
-        len_list: list[int] = []
-        rev_list: list[bool] = []
-        frag_list: list[bool] = []
-        seq_parts: list[bytes] = []
+        specs: list[TabularSpec] = [TabularSpec.col(acc_col, bytes, optional=True)]
+        slots: dict[str, int] = {}
+        for name, c_idx, spec_fn in (
+            ("id", id_col, lambda c: TabularSpec.col(c, bytes, optional=True)),
+            ("pname", pname_col, lambda c: TabularSpec.col(c, bytes, optional=True)),
+            ("gene", gene_col, lambda c: TabularSpec.col(c, bytes, optional=True)),
+            ("org", org_col, lambda c: TabularSpec.col(c, bytes, optional=True)),
+            ("tax", tax_col, lambda c: TabularSpec.col(c, np.int32, optional=True, default_int=0, first_token=True)),
+            ("len", len_col, lambda c: TabularSpec.col(c, np.int32, optional=True, default_int=-1, first_token=True)),
+            ("rev", rev_col, lambda c: TabularSpec.col(c, bytes, optional=True)),
+            ("frag", frag_col, lambda c: TabularSpec.col(c, bytes, optional=True)),
+            ("seq", seq_col, lambda c: TabularSpec.col(c, TabularSpec.RAGGED, optional=True, upper=True)),
+        ):
+            if c_idx >= 0:
+                slots[name] = len(specs)
+                specs.append(spec_fn(c_idx))
 
-        data_lines = lines[1 : 1 + int(limit)] if limit is not None else lines[1:]
-
-        for line in data_lines:
-            if not line.strip():
-                continue
-            cols = line.split(b"\t")
-            if acc_col >= (n_cols := len(cols)) or not (acc := cols[acc_col].strip()):
-                continue
-            ent_id = cols[id_col].strip() if 0 <= id_col < n_cols else acc
-            pname = cols[pname_col].strip() if 0 <= pname_col < n_cols else b""
-            gnames = b" ".join(dict.fromkeys(cols[gene_col].split())) if 0 <= gene_col < n_cols else b""
-            oname = cols[org_col].strip() if 0 <= org_col < n_cols else b""
-            tax_id = max(0, Client.clean_int(cols[tax_col].split(b";", 1)[0], 0)) if 0 <= tax_col < n_cols else 0
-
-            seq_raw = Seqs.normalize_seq_bytes(cols[seq_col], uppercase=True) if 0 <= seq_col < n_cols else b""
-            seq_len = (
-                Client.clean_int(cols[len_col].split(b";", 1)[0], len(seq_raw))
-                if 0 <= len_col < n_cols
-                else len(seq_raw)
-            )
-            if seq_len < 0:
-                seq_len = len(seq_raw)
-
-            is_rev = 0 <= rev_col < n_cols and cols[rev_col].strip().lower() in (b"reviewed", b"true", b"1")
-            is_frag = 0 <= frag_col < n_cols and cols[frag_col].strip().lower() in (
-                b"fragment",
-                b"fragments",
-                b"true",
-                b"1",
-            )
-
-            acc_list.append(acc)
-            id_list.append(ent_id or acc)
-            pname_list.append(pname)
-            gene_list.append(gnames)
-            org_list.append(oname)
-            tax_list.append(tax_id)
-            len_list.append(seq_len)
-            rev_list.append(is_rev)
-            frag_list.append(is_frag)
-            seq_parts.append(seq_raw)
-
-        if not acc_list:
+        n_rows, _, cols = TabularReader.parse_columns(
+            body, specs, sep=b"\t", skip_header=False, min_cols=1, comment_prefixes=(), limit=limit
+        )
+        if n_rows == 0:
             return cls.empty()
 
-        acc_arr = np.array(acc_list, dtype="S")
-        return cls(
-            accessions=acc_arr,
-            ids=np.array(id_list, dtype="S"),
-            protein_names=np.array(pname_list, dtype="S"),
-            gene_names=np.array(gene_list, dtype="S"),
-            organism_names=np.array(org_list, dtype="S"),
-            organism_ids=np.array(tax_list, dtype=np.int32),
-            lengths=np.array(len_list, dtype=np.int32),
-            reviewed=np.array(rev_list, dtype=np.bool_),
-            is_fragment=np.array(frag_list, dtype=np.bool_),
-            sequences=Seqs.from_parts(acc_arr, seq_parts),
+        acc_arr: Types.BytesArray = cols[0]
+        keep = acc_arr != b""
+        if not bool(np.any(keep)):
+            return cls.empty()
+
+        empty_b = np.full(n_rows, b"", dtype="|S1")
+        id_arr = cols[slots["id"]] if "id" in slots else acc_arr
+        if "id" in slots:
+            id_arr = np.where(id_arr != b"", id_arr, acc_arr)
+        pname_arr = cols[slots["pname"]] if "pname" in slots else empty_b
+        if "gene" in slots:
+            raw_genes = cols[slots["gene"]]
+            gene_arr = np.array([b" ".join(dict.fromkeys(g.split())) for g in raw_genes.tolist()], dtype="S")
+        else:
+            gene_arr = empty_b
+        org_arr = cols[slots["org"]] if "org" in slots else empty_b
+        tax_arr = (
+            np.maximum(cols[slots["tax"]], 0).astype(np.int32) if "tax" in slots else np.zeros(n_rows, dtype=np.int32)
         )
+
+        if "seq" in slots:
+            s_tape, s_offs, s_lens = cols[slots["seq"]]
+            seqs = Seqs(ids=acc_arr, seqs=s_tape, offsets=s_offs, lengths=s_lens)
+        else:
+            seqs = Seqs(
+                ids=acc_arr,
+                seqs=Types.EMPTY_U8,
+                offsets=np.zeros(n_rows, dtype=np.int32),
+                lengths=np.zeros(n_rows, dtype=np.int32),
+            )
+        if "len" in slots:
+            raw_len = cols[slots["len"]]
+            len_arr = np.where(raw_len >= 0, raw_len, seqs.lengths).astype(np.int32)
+        else:
+            len_arr = seqs.lengths
+
+        if "rev" in slots:
+            low_rev = cls._lower_bytes_array(cols[slots["rev"]])
+            rev_arr = (low_rev == b"reviewed") | (low_rev == b"true") | (low_rev == b"1")
+        else:
+            rev_arr = np.zeros(n_rows, dtype=np.bool_)
+        if "frag" in slots:
+            low_frag = cls._lower_bytes_array(cols[slots["frag"]])
+            frag_arr = (
+                (low_frag == b"fragment") | (low_frag == b"fragments") | (low_frag == b"true") | (low_frag == b"1")
+            )
+        else:
+            frag_arr = np.zeros(n_rows, dtype=np.bool_)
+
+        batch = cls(
+            accessions=acc_arr,
+            ids=id_arr,
+            protein_names=pname_arr,
+            gene_names=gene_arr,
+            organism_names=org_arr,
+            organism_ids=tax_arr,
+            lengths=len_arr,
+            reviewed=rev_arr,
+            is_fragment=frag_arr,
+            sequences=seqs,
+        )
+        return batch if bool(np.all(keep)) else batch[keep]
 
 
 class UniProtClient(Client):
@@ -331,18 +348,17 @@ class UniProtClient(Client):
     }
     _MAX_SEARCH_SIZE: ClassVar[int] = 500
 
-    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+    def __init__(self, *, base_url: str | None = None, **kwargs: Any) -> None:
         super().__init__(base_url=base_url, **kwargs)
 
-    @classmethod
+    @staticmethod
     def _format_query(
-        cls,
-        query: str | bytes,
+        query: str,
         database: Database,
         include_fragments: bool,
     ) -> str:
         """Normalize a [UniProt](https://www.uniprot.org/) query, appending `AND fragment:false` for UniProtKB when requested."""
-        if not (q := cls.to_str(query).strip()):
+        if not (q := query.strip()):
             raise ValueError("UniProt query must not be empty.")
         if database == "uniprotkb" and not include_fragments and "fragment:" not in q.lower():
             return f"({q}) AND fragment:false"
@@ -350,7 +366,7 @@ class UniProtClient(Client):
 
     def _build_fasta_request(
         self,
-        query: str | bytes,
+        query: str,
         *,
         database: Database,
         limit: int | None,
@@ -386,7 +402,7 @@ class UniProtClient(Client):
 
     def stream_seqs(
         self,
-        query: str | bytes,
+        query: str,
         *,
         database: Database = "uniprotkb",
         include_fragments: bool = False,
@@ -454,7 +470,7 @@ class UniProtClient(Client):
 
     def search_seqs(
         self,
-        query: str | bytes,
+        query: str,
         *,
         database: Database = "uniprotkb",
         limit: int | None = 200,
@@ -514,88 +530,104 @@ class UniProtClient(Client):
         ) as reader:
             return reader.load(limit=limit)
 
+    @staticmethod
+    def _normalize_fasta_ids(ids: Types.BytesArray) -> Types.BytesArray:
+        if len(ids) == 0:
+            return ids
+        offs, lens, tape = Arrow.unpack_fixed_bytes(ids, strip=True)
+        if not bool(np.any(tape == 124)):
+            return Arrow.pack_bytes(offs, lens, tape)
+        out_offs = offs.copy()
+        out_lens = lens.copy()
+        for i in range(len(offs)):
+            s, ln = int(offs[i]), int(lens[i])
+            seg = tape[s : s + ln]
+            pipes = np.flatnonzero(seg == 124)
+            if len(pipes) >= 2:
+                out_offs[i] = s + int(pipes[0]) + 1
+                out_lens[i] = int(pipes[1]) - int(pipes[0]) - 1
+            elif len(pipes) == 1:
+                out_offs[i] = s + int(pipes[0]) + 1
+                out_lens[i] = ln - int(pipes[0]) - 1
+        return Arrow.pack_bytes(out_offs, out_lens, tape)
+
     def fetch_seqs(
         self,
-        accessions: Client.IdInput | Types.BytesArray,
+        accessions: Types.BytesArray | UniProtEntries,
         *,
         database: Database = "uniprotkb",
-        allow_missing: bool = False,
-        compressed: bool = False,
-        include_isoform: bool = False,
-        truncate_id: bool = True,
+        batch_size: int = 200,
         uppercase: bool = True,
     ) -> Seqs:
-        """Batch-fetch [UniProt](https://www.uniprot.org/) [FASTA](https://en.wikipedia.org/wiki/FASTA_format) sequences by accession into `Seqs`.
+        """Batch-fetch [UniProt](https://www.uniprot.org/) protein sequences aligned 1-to-1 with `accessions`.
 
-        Deduplicates accessions and queries chunks of 100 using OR-joined accession predicates,
-        retaining fragments so explicitly requested accessions are not dropped.
+        Returns `accessions.sequences` directly when passed an existing
+        [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] batch. Otherwise deduplicates
+        accessions, fetches grouped FASTA chunks concurrently, normalizes `sp|ACC|NAME` headers
+        to canonical accessions, and scatters 1-to-1 back to input order.
 
         Args:
-            accessions: One or more accessions.
+            accessions: 1D `BytesArray` of accessions or a [`UniProtEntries`][baclib.client.uniprot.UniProtEntries]
+                batch.
             database: Target UniProt database.
-            allow_missing: If `True`, skip missing accessions instead of raising `KeyError`.
-            compressed: If `True`, request gzip-compressed responses.
-            include_isoform: If `True` on UniProtKB, include isoform sequences.
-            truncate_id: If `True`, truncate FASTA headers at the first whitespace character.
+            batch_size: Maximum unique accessions per grouped search request.
             uppercase: If `True`, convert residue bytes to ASCII uppercase.
 
         Returns:
-            [`Seqs`][baclib.seq.models.Seqs] batch.
+            [`Seqs`][baclib.seq.models.Seqs] batch aligned 1-to-1 with `accessions`.
 
         Raises:
-            KeyError: If any accession is missing while `allow_missing=False`.
+            TypeError: If `accessions` is neither `UniProtEntries` nor a 1D `BytesArray`.
+            KeyError: If any accession is missing from the UniProt response.
         """
-        if not (clean_accs := self._normalize_tokens(accessions)):
+        if isinstance(accessions, UniProtEntries):
+            return accessions.sequences
+        uniq, inv = self.unique_bytes(accessions, label="UniProt accession")
+        if len(uniq) == 0:
             return Seqs.empty()
 
         key_field = self._accession_field(database)
 
-        def _fetch_chunk(chunk: Sequence[str]) -> Seqs:
-            query = " OR ".join(f"{key_field}:{acc}" for acc in chunk)
-            return self.search_seqs(
-                query,
-                database=database,
-                limit=None if include_isoform else len(chunk),
-                include_fragments=True,
-                compressed=compressed,
-                include_isoform=include_isoform,
-                truncate_id=truncate_id,
-                uppercase=uppercase,
+        async def _fetch_chunk(chunk: Types.BytesArray) -> bytes:
+            clause = " OR ".join(tok.decode("utf-8") for tok in chunk.tolist())
+            params = {
+                "query": f"{key_field}:({clause})",
+                "format": "fasta",
+                "size": str(self._MAX_SEARCH_SIZE),
+                "compressed": "true",
+            }
+            return await self.aget_bytes(
+                f"{database}/search",
+                params=params,
+                headers={"Accept": "text/plain; format=fasta"},
+                allow_404=True,
+                decompress=True,
             )
 
-        batches = [b for b in self.map_batches(clean_accs, 100, _fetch_chunk) if len(b) > 0]
-        result = batches[0] if len(batches) == 1 else (Seqs.concat(batches) if batches else Seqs.empty())
-        if not allow_missing:
-            self._verify_fetched_keys(
-                clean_accs,
-                result.ids.tolist(),
-                label="UniProt",
-                allow_missing=False,
-                split_pipe=True,
-                strip_version=True,
-                strip_isoform=True,
-            )
-        return result
+        raw_chunks = [c for c in self.map_batches(uniq, min(max(1, int(batch_size)), 250), _fetch_chunk) if c.strip()]
+        if not raw_chunks:
+            raise KeyError(f"UniProt sequence {bytes(uniq[0])!r} not found.")
+        seqs = FastaReader.parse_bytes(b"\n".join(raw_chunks), truncate_id=True, uppercase=uppercase)
+        seqs = seqs.replace(ids=self._normalize_fasta_ids(seqs.ids))
+        return self.scatter_keyed(seqs, uniq, inv, label="UniProt")
 
     def search_entries(
         self,
-        query: str | bytes,
+        query: str,
         *,
         database: Database = "uniprotkb",
-        limit: int = 25,
+        limit: int | None = 25,
         include_fragments: bool = False,
         compressed: bool = False,
-        fields: Sequence[str | bytes] | None = None,
     ) -> UniProtEntries:
         """Search [UniProt](https://www.uniprot.org/) metadata records via TSV into `UniProtEntries`.
 
         Args:
             query: UniProt query expression.
             database: Target UniProt database.
-            limit: Maximum number of records to return.
+            limit: Maximum number of records to return (`None` streams all matches).
             include_fragments: If `False` on UniProtKB, appends `AND fragment:false`.
             compressed: If `True`, request gzip-compressed TSV payloads.
-            fields: UniProt return-field names overriding `DEFAULT_TSV_FIELDS[database]`.
 
         Returns:
             [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] batch containing metadata
@@ -609,15 +641,10 @@ class UniProtClient(Client):
         formatted_query = self._format_query(query, database, include_fragments)
         use_search = limit is not None and limit <= self._MAX_SEARCH_SIZE
         endpoint = f"{database}/search" if use_search else f"{database}/stream"
-        resolved_fields = (
-            ",".join(s for f in fields if (s := self.to_str(f).strip()))
-            if fields
-            else self.DEFAULT_TSV_FIELDS.get(database, self.DEFAULT_TSV_FIELDS["uniprotkb"])
-        )
         params: dict[str, str] = {
             "query": formatted_query,
             "format": "tsv",
-            "fields": resolved_fields,
+            "fields": self.DEFAULT_TSV_FIELDS[database],
         }
         if use_search and limit is not None:
             params["size"] = str(limit)
@@ -626,7 +653,9 @@ class UniProtClient(Client):
 
         headers = {"Accept": "text/plain; format=tsv"}
         if not use_search and limit is not None:
-            collected: list[bytes] = []
+            buf = bytearray()
+            newlines = 0
+            need = int(limit) + 1
             with self.stream_reader(
                 "GET",
                 endpoint,
@@ -635,26 +664,12 @@ class UniProtClient(Client):
                 allow_404=True,
                 decompress=True,
             ) as raw_stream:
-                reader: Any = io.BufferedReader(raw_stream) if isinstance(raw_stream, io.RawIOBase) else raw_stream
-                try:
-                    has_header = False
-                    for raw_line in reader:
-                        if raw_line.strip():
-                            collected.append(raw_line)
-                            has_header = True
-                            break
-                    if has_header:
-                        n_rows = 0
-                        for raw_line in reader:
-                            if raw_line.strip():
-                                collected.append(raw_line)
-                                n_rows += 1
-                                if n_rows >= limit:
-                                    break
-                finally:
-                    if reader is not raw_stream:
-                        reader.detach()
-            raw = b"".join(collected)
+                while chunk := raw_stream.read(65536):
+                    buf.extend(chunk)
+                    newlines += chunk.count(b"\n")
+                    if newlines >= need:
+                        break
+            raw = bytes(buf)
         else:
             raw = self.get_bytes(
                 endpoint,
@@ -667,65 +682,67 @@ class UniProtClient(Client):
 
     def fetch_entries(
         self,
-        accessions: Client.IdInput | Types.BytesArray,
+        accessions: Types.BytesArray,
         *,
         database: Database = "uniprotkb",
-        fields: Sequence[str | bytes] | None = None,
-        allow_missing: bool = False,
+        batch_size: int = 200,
     ) -> UniProtEntries:
-        """Batch-fetch [UniProt](https://www.uniprot.org/) entries by accession into `UniProtEntries`.
+        """Batch-fetch [UniProt](https://www.uniprot.org/) entries aligned 1-to-1 with `accessions`.
 
-        Deduplicates accessions and queries chunks of 100 using OR-joined accession predicates,
-        retaining fragments so explicitly requested accessions are never silently dropped.
+        Deduplicates accessions, queries grouped chunks concurrently with gzip compression, and
+        scatters entries back 1-to-1 with `accessions`.
 
         Args:
-            accessions: One or more accessions.
+            accessions: 1D `BytesArray` of accessions.
             database: Target UniProt database.
-            fields: UniProt TSV return-field names overriding `DEFAULT_TSV_FIELDS[database]`.
-            allow_missing: If `True`, skip missing accessions instead of raising `KeyError`.
+            batch_size: Maximum unique accessions per grouped request.
 
         Returns:
-            Concatenated [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] batch.
+            [`UniProtEntries`][baclib.client.uniprot.UniProtEntries] batch aligned 1-to-1 with
+            `accessions`.
 
         Raises:
-            KeyError: If any accession is missing while `allow_missing=False`.
+            TypeError: If `accessions` is not a 1D `BytesArray`.
+            KeyError: If any accession is missing from the UniProt response.
 
         Examples:
             <!-- live-network -->
             ```python
+            import numpy as np
             from baclib.client.uniprot import UniProtClient
 
             with UniProtClient() as client:
-                entries = client.fetch_entries(["P0A7V0", "P0A7V3"])
+                entries = client.fetch_entries(np.array([b"P0A7V0", b"P0A7V3"]))
                 assert len(entries) == 2
             ```
         """
-        if not (clean_accs := self._normalize_tokens(accessions)):
+        uniq, inv = self.unique_bytes(accessions, label="UniProt accession")
+        if len(uniq) == 0:
             return UniProtEntries.empty()
 
         key_field = self._accession_field(database)
+        tsv_fields = self.DEFAULT_TSV_FIELDS[database]
 
-        def _fetch_chunk(chunk: Sequence[str]) -> UniProtEntries:
-            query = " OR ".join(f"{key_field}:{acc}" for acc in chunk)
-            return self.search_entries(
-                query,
-                database=database,
-                limit=len(chunk),
-                include_fragments=True,
-                fields=fields,
+        async def _fetch_chunk(chunk: Types.BytesArray) -> UniProtEntries:
+            clause = " OR ".join(tok.decode("utf-8") for tok in chunk.tolist())
+            params = {
+                "query": f"{key_field}:({clause})",
+                "format": "tsv",
+                "fields": tsv_fields,
+                "size": str(self._MAX_SEARCH_SIZE),
+                "compressed": "true",
+            }
+            raw = await self.aget_bytes(
+                f"{database}/search",
+                params=params,
+                headers={"Accept": "text/plain; format=tsv"},
+                allow_404=True,
+                decompress=True,
             )
+            return UniProtEntries.from_tsv_bytes(raw)
 
-        batches = [b for b in self.map_batches(clean_accs, 100, _fetch_chunk) if len(b) > 0]
-        result = (
-            batches[0] if len(batches) == 1 else (UniProtEntries.concat(batches) if batches else UniProtEntries.empty())
-        )
-        if not allow_missing:
-            self._verify_fetched_keys(
-                clean_accs,
-                result.accessions.tolist(),
-                label="UniProt",
-                allow_missing=False,
-                strip_version=True,
-                strip_isoform=True,
-            )
-        return result
+        batches = [b for b in self.map_batches(uniq, min(max(1, int(batch_size)), 250), _fetch_chunk) if len(b) > 0]
+        if not batches:
+            raise KeyError(f"UniProt entry {bytes(uniq[0])!r} not found.")
+        entries = batches[0] if len(batches) == 1 else UniProtEntries.concat(batches)
+        return self.scatter_keyed(entries, uniq, inv, label="UniProt")

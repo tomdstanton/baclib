@@ -232,6 +232,34 @@ class Cigars(RaggedBatch[Cigar]):
 
     # Parallel Rust Parsing & Formatting -------------------------------------------------------------------------------
     @classmethod
+    def parse_spans(cls, buf: Types.UInt8Array, starts: Types.Int32Array, ends: Types.Int32Array) -> Self:
+        r"""Parse ASCII [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) byte spans `(starts, ends)` directly from `buf` in parallel.
+
+        Zero-copy companion to [`TabularReader`][baclib.io.tabular.TabularReader] `SPANS` tags
+        such as PAF `b"cg:Z:"`. Empty spans (`starts[i] == ends[i]`) and `b"*"` decode as 0-op
+        unannotated records.
+
+        Args:
+            buf: Contiguous 1D byte buffer containing ASCII CIGAR tokens.
+            starts: Inclusive 0-based byte start offsets into `buf`.
+            ends: Exclusive 0-based byte end offsets into `buf`.
+
+        Returns:
+            Parsed [`Cigars`][baclib.seq.align.cigar.Cigars] batch of length `len(starts)`.
+
+        Raises:
+            ValueError: If `starts` and `ends` differ in length or any span is malformed.
+        """
+        if len(starts) != len(ends):
+            raise ValueError(f"starts ({len(starts)}) and ends ({len(ends)}) must have equal length.")
+        if len(starts) == 0:
+            return cls.empty()
+        ok, cigars = NativeAlign.cigar_parse_spans(buf, starts, ends, cls)
+        if not ok:
+            raise ValueError("Malformed CIGAR string encountered in byte buffer.")
+        return cigars
+
+    @classmethod
     def parse(cls, strings: Sequence[bytes | str] | Types.BytesArray) -> Self:
         r"""Parse a sequence or byte array of ASCII [CIGAR](https://en.wikipedia.org/wiki/Sequence_alignment#Representations) strings into a `Cigars` batch.
 
@@ -269,10 +297,7 @@ class Cigars(RaggedBatch[Cigar]):
         ends = starts + lens
         joined = b"".join(raw_parts)
         buf = np.frombuffer(joined, dtype=np.uint8) if joined else Types.EMPTY_U8
-        ok, cigars = NativeAlign.cigar_parse_spans(buf, starts, ends, cls)
-        if not ok:
-            raise ValueError("Malformed CIGAR string encountered in byte buffer.")
-        return cigars
+        return cls.parse_spans(buf, starts, ends)
 
     @classmethod
     def from_exact_matches(cls, match_lengths: Types.Int32Array | Sequence[int]) -> Self:

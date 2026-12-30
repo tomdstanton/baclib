@@ -10,7 +10,7 @@ Key capabilities:
 - **Multi-endpoint metadata filtering**:
   [`PlsdbClient.filter_accessions`][baclib.client.plsdb.PlsdbClient.filter_accessions] queries
   the nuccore, biosample, and taxonomy filter endpoints concurrently and intersects the matching
-  `NUCCORE_ACC` accession sets.
+  `NUCCORE_ACC` accession sets via [`BytesIndex`][baclib.hashing.BytesIndex].
 - **Ragged plasmid metadata and annotations**:
   [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] stores per-plasmid scalar metadata
   alongside ragged 0-based half-open [`Features`][baclib.seq.models.Features] and pairs
@@ -73,7 +73,7 @@ Examples:
     assert hits[0].plasmid.rep_types == b"IncFII"
     ```
 
-    Filter plasmid accessions and download annotated plasmid records over the network:
+    Filter plasmid accessions and download plasmid records over the network:
 
     <!-- live-network -->
     ```python
@@ -84,7 +84,7 @@ Examples:
         accs = client.filter_accessions(
             source=PlsdbSource.REFSEQ,
             circular=True,
-            taxon=562,
+            taxids=562,
             taxon_rank=TaxonomicRank.SPECIES,
         )
         plasmids = client.fetch_plasmids(accs[:3])
@@ -96,9 +96,8 @@ import json
 import math
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from enum import IntEnum
-from pathlib import Path
 from typing import Any, ClassVar, Self
 from urllib.error import HTTPError
 
@@ -110,7 +109,7 @@ from baclib.interval import Interval, Intervals, Strand
 from baclib.io.fasta import FastaReader, FastaWriter
 from baclib.phylo.ranks import TaxonomicRank
 from baclib.seq.annotated import AnnotatedSeqs
-from baclib.seq.models import FeatureKey, Features, Qualifiers, Seq, Seqs
+from baclib.seq.models import FeatureKey, Features, Qualifiers, Seqs
 from baclib.struct import Batch, Column, RaggedBatch, View
 from baclib.types import Types
 
@@ -425,23 +424,27 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
     offsets: Types.Int32Array
     lengths: Types.Int32Array
 
-    @classmethod
-    def _parse_sequence_annotations(cls, seq_ann: Any) -> Features:
+    @staticmethod
+    def _parse_sequence_annotations(
+        seq_ann: Any,
+        f_keys: list[int],
+        f_starts: list[int],
+        f_ends: list[int],
+        f_strands: list[int],
+        f_qual_lens: list[int],
+        q_keys: list[bytes],
+        q_vals: list[bytes],
+    ) -> int:
         if not isinstance(seq_ann, Mapping):
-            return Features.empty()
-        f_keys: list[int] = []
-        starts: list[int] = []
-        ends: list[int] = []
-        strands: list[int] = []
-        q_batches: list[Qualifiers] = []
-        q_lens: list[int] = []
+            return 0
+        before = len(f_keys)
 
         def _append_feat(
             fkey: FeatureKey,
             raw_start: Any,
             raw_end: Any,
             strand: Strand,
-            pairs: list[tuple[bytes, bytes]],
+            pairs: tuple[tuple[bytes, bytes], ...],
         ) -> None:
             s_val = Client.clean_int(raw_start, 0)
             e_val = Client.clean_int(raw_end, 0)
@@ -450,14 +453,17 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
             lo, hi = (s_val, e_val) if s_val <= e_val else (e_val, s_val)
             if strand is Strand.UNSTRANDED and s_val != e_val:
                 strand = Strand.FORWARD if s_val < e_val else Strand.REVERSE
-            non_empty = [(k, v) for k, v in pairs if v]
-            quals = Qualifiers.from_mapping(non_empty) if non_empty else Qualifiers.empty()
+            q_count = 0
+            for k, v in pairs:
+                if v:
+                    q_keys.append(k)
+                    q_vals.append(v)
+                    q_count += 1
             f_keys.append(int(fkey))
-            starts.append(lo - 1)
-            ends.append(hi)
-            strands.append(int(strand))
-            q_batches.append(quals)
-            q_lens.append(len(quals))
+            f_starts.append(lo - 1)
+            f_ends.append(hi)
+            f_strands.append(int(strand))
+            f_qual_lens.append(q_count)
 
         for amr in seq_ann.get("AMR") or ():
             if not isinstance(amr, Mapping):
@@ -467,7 +473,7 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
                 amr.get("input_gene_start"),
                 amr.get("input_gene_stop"),
                 Strand.parse(amr.get("strand_orientation")),
-                [
+                (
                     (b"source", Client.clean_bytes(amr.get("analysis_software_name") or b"amrfinderplus")),
                     (b"gene", Client.clean_bytes(amr.get("gene_symbol"))),
                     (b"product", Client.clean_bytes(amr.get("gene_name"))),
@@ -475,7 +481,7 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
                     (b"antimicrobial_agent", Client.clean_bytes(amr.get("antimicrobial_agent"))),
                     (b"identity", Client.clean_bytes(amr.get("sequence_identity"))),
                     (b"coverage", Client.clean_bytes(amr.get("coverage_percentage"))),
-                ],
+                ),
             )
 
         for mob in seq_ann.get("MOB_details") or ():
@@ -488,7 +494,7 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
                 mob.get("sstart"),
                 mob.get("send"),
                 Strand.parse(mob.get("sstrand")),
-                [
+                (
                     (b"source", b"mob_suite"),
                     (b"biomarker", biomarker),
                     (b"element", Client.clean_bytes(mob.get("element"))),
@@ -497,7 +503,7 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
                     (b"coverage", Client.clean_bytes(mob.get("qcovhsp"))),
                     (b"evalue", Client.clean_bytes(mob.get("evalue"))),
                     (b"bitscore", Client.clean_bytes(mob.get("bitscore"))),
-                ],
+                ),
             )
 
         for bgc in seq_ann.get("BGC") or ():
@@ -508,28 +514,15 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
                 bgc.get("start"),
                 bgc.get("end"),
                 Strand.parse(bgc.get("strand")),
-                [
+                (
                     (b"source", b"antismash"),
                     (b"bgc_type", Client.clean_bytes(bgc.get("bgc_type"))),
                     (b"completeness", Client.clean_bytes(bgc.get("completeness"))),
                     (b"gene_count", Client.clean_bytes(bgc.get("gene_count"))),
-                ],
+                ),
             )
 
-        if not f_keys:
-            return Features.empty()
-        q_lens_arr = np.array(q_lens, dtype=np.int32)
-        return Features(
-            keys=np.array(f_keys, dtype=np.uint8),
-            intervals=Intervals(
-                starts=np.array(starts, dtype=np.int32),
-                ends=np.array(ends, dtype=np.int32),
-                strands=np.array(strands, dtype=np.int8),
-            ),
-            qualifiers=Qualifiers.concat(q_batches),
-            offsets=Features.lengths_to_offsets(q_lens_arr),
-            lengths=q_lens_arr,
-        )
+        return len(f_keys) - before
 
     @staticmethod
     def _field(sec: Mapping[str, Any], prefix: str, key: str, *, is_flat: bool) -> Any:
@@ -540,7 +533,8 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
         """Pack [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) summary payloads or search `table_result` dicts into `PlsdbPlasmids`.
 
         Handles both nested summary objects (with `Metadata_annotations` and
-        `Sequence_annotations`) and flattened `PREFIX__field` rows from sequence search tables.
+        `Sequence_annotations`) and flattened `PREFIX__field` rows from sequence search tables,
+        accumulating feature and qualifier tapes in a single flat pass.
 
         Args:
             items: JSON mappings representing PLSDB plasmid records.
@@ -549,8 +543,14 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
             [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch.
         """
         rows: list[tuple[Any, ...]] = []
-        feat_batches: list[Features] = []
         feat_lens: list[int] = []
+        f_keys: list[int] = []
+        f_starts: list[int] = []
+        f_ends: list[int] = []
+        f_strands: list[int] = []
+        f_qual_lens: list[int] = []
+        q_keys: list[bytes] = []
+        q_vals: list[bytes] = []
 
         for raw in items:
             if not isinstance(raw, Mapping):
@@ -562,11 +562,11 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
                 tax = meta.get("TAXONOMY") if isinstance(meta.get("TAXONOMY"), Mapping) else {}
                 typ = meta.get("Typing") if isinstance(meta.get("Typing"), Mapping) else {}
                 is_flat = False
-                feats = cls._parse_sequence_annotations(raw.get("Sequence_annotations"))
+                seq_ann = raw.get("Sequence_annotations")
             else:
                 nuc = bio = asm = tax = typ = raw
                 is_flat = True
-                feats = Features.empty()
+                seq_ann = None
 
             acc = Client.clean_bytes(nuc.get("NUCCORE_ACC"))
             if not acc:
@@ -608,11 +608,46 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
                     Client.clean_bytes(nuc.get("BGC_types")),
                 )
             )
-            feat_batches.append(feats)
-            feat_lens.append(len(feats))
+            n_added = (
+                cls._parse_sequence_annotations(
+                    seq_ann, f_keys, f_starts, f_ends, f_strands, f_qual_lens, q_keys, q_vals
+                )
+                if seq_ann is not None
+                else 0
+            )
+            feat_lens.append(n_added)
 
         if not rows:
             return cls.empty()
+
+        if q_keys:
+            qv_lens = np.fromiter((len(v) for v in q_vals), dtype=np.int32, count=len(q_vals))
+            joined = b"".join(q_vals)
+            quals = Qualifiers(
+                keys=np.array(q_keys, dtype="S"),
+                values=np.frombuffer(joined, dtype=np.uint8).copy() if joined else np.empty(0, dtype=np.uint8),
+                offsets=Qualifiers.lengths_to_offsets(qv_lens),
+                lengths=qv_lens,
+            )
+        else:
+            quals = Qualifiers.empty()
+
+        if f_keys:
+            fq_lens = np.array(f_qual_lens, dtype=np.int32)
+            features = Features(
+                keys=np.array(f_keys, dtype=np.uint8),
+                intervals=Intervals(
+                    starts=np.array(f_starts, dtype=np.int32),
+                    ends=np.array(f_ends, dtype=np.int32),
+                    strands=np.array(f_strands, dtype=np.int8),
+                ),
+                qualifiers=quals,
+                offsets=Features.lengths_to_offsets(fq_lens),
+                lengths=fq_lens,
+            )
+        else:
+            features = Features.empty()
+
         cols = tuple(zip(*rows, strict=True))
         lens_arr = np.array(feat_lens, dtype=np.int32)
         kwargs: dict[str, Any] = {
@@ -621,7 +656,7 @@ class PlsdbPlasmids(RaggedBatch[PlsdbPlasmid], KeyedBase):
         }
         return cls(
             **kwargs,
-            features=Features.concat(feat_batches),
+            features=features,
             offsets=cls.lengths_to_offsets(lens_arr),
             lengths=lens_arr,
         )
@@ -802,8 +837,9 @@ class PlsdbHits(Batch[PlsdbHit]):
     ) -> Self:
         """Parse a completed [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) 2025 sequence search JSON payload into `PlsdbHits`.
 
-        Joins each record in `result` with its matching plasmid metadata row in `table_result`
-        and scales BLAST percentage identity and coverage fields into 0 to 1.
+        Parses unique `table_result` rows once into [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids],
+        joins each record in `result` via [`BytesIndex`][baclib.hashing.BytesIndex], and scales
+        BLAST percentage identity and coverage fields into 0 to 1.
 
         Args:
             payload: Parsed JSON dictionary returned by the PLSDB sequence search endpoint.
@@ -839,7 +875,7 @@ class PlsdbHits(Batch[PlsdbHit]):
         nan = float("nan")
         unstranded = int(Strand.UNSTRANDED)
         rows: list[tuple[Any, ...]] = []
-        meta_rows: list[Mapping[str, Any]] = []
+        missing_stubs: dict[bytes, Mapping[str, Any]] = {}
 
         for hit in raw_hits:
             if not isinstance(hit, Mapping):
@@ -879,16 +915,21 @@ class PlsdbHits(Batch[PlsdbHit]):
                     Client.clean_int(hit.get("median_multiplicity")),
                 )
             rows.append((n_type, qid_b, acc_b, *metrics, *q_iv, *t_iv))
-            meta_rows.append(meta_by_acc.get(acc_b, {"NUCCORE_ACC": acc_b.decode("ascii", errors="ignore")}))
+            if acc_b not in meta_by_acc and acc_b not in missing_stubs:
+                missing_stubs[acc_b] = {"NUCCORE_ACC": acc_b}
 
         if not rows:
             return cls.empty()
+
         cols = tuple(zip(*rows, strict=True))
         scalar_names = cls._all_fields[:12]
         scalar_kw: dict[str, Any] = {
             fname: np.array(col, dtype="S" if cls._field_dtypes[fname].kind == "S" else cls._field_dtypes[fname])
             for fname, col in zip(scalar_names, cols[:12], strict=True)
         }
+        unique_plasmids = PlsdbPlasmids.from_raw_dicts((*meta_by_acc.values(), *missing_stubs.values()))
+        hit_accs: Types.BytesArray = scalar_kw["accessions"]
+        plasmids = unique_plasmids[unique_plasmids.key_index().resolve_batch(hit_accs, label="PLSDB plasmid")]
         return cls(
             **scalar_kw,
             query_intervals=Intervals(
@@ -901,7 +942,7 @@ class PlsdbHits(Batch[PlsdbHit]):
                 np.array(cols[16], dtype=np.int32),
                 np.array(cols[17], dtype=np.int8),
             ),
-            plasmids=PlsdbPlasmids.from_raw_dicts(meta_rows),
+            plasmids=plasmids,
         )
 
 
@@ -919,10 +960,11 @@ class PlsdbClient(Client):
     Examples:
         <!-- live-network -->
         ```python
+        import numpy as np
         from baclib.client.plsdb import PlsdbClient
 
         with PlsdbClient() as client:
-            plasmids = client.fetch_plasmids(["NZ_CP031107.1"])
+            plasmids = client.fetch_plasmids(np.array([b"NZ_CP031107.1"], dtype="S"))
             assert len(plasmids) == 1
         ```
     """
@@ -945,27 +987,8 @@ class PlsdbClient(Client):
         TaxonomicRank.STRAIN: "TAXONOMY_strain",
     }
 
-    def __init__(self, *, base_url: str | bytes | None = None, **kwargs: Any) -> None:
+    def __init__(self, *, base_url: str | None = None, **kwargs: Any) -> None:
         super().__init__(base_url=base_url, **kwargs)
-
-    @classmethod
-    def _join_csv(cls, value: str | bytes | Sequence[str | bytes] | None) -> str:
-        if value is None:
-            return ""
-        if isinstance(value, (str, bytes, np.bytes_)):
-            return cls.to_str(value).strip()
-        return ",".join(s for x in value if (s := cls.to_str(x).strip()))
-
-    @classmethod
-    def _as_str(cls, val: int | str | bytes) -> str:
-        return cls.to_str(val) if isinstance(val, (str, bytes)) else str(int(val))
-
-    @staticmethod
-    def _is_int_token(val: int | str | bytes) -> bool:
-        if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
-            return True
-        text = (val.decode("utf-8", errors="ignore") if isinstance(val, bytes) else str(val)).strip()
-        return text.isdigit()
 
     @staticmethod
     def _encode_multipart(
@@ -996,30 +1019,49 @@ class PlsdbClient(Client):
         time.sleep(min(max(0.0, float(poll_interval)), max(0.0, deadline - time.monotonic())))
 
     @staticmethod
-    def _serialize_queries(queries: Seqs | Seq | str | bytes | Path) -> tuple[bytes, str]:
-        if isinstance(queries, Seqs):
-            if len(queries) == 0:
-                raise ValueError("queries Seqs batch is empty.")
-            return FastaWriter.to_bytes(queries), "queries.fasta"
-        if isinstance(queries, Seq):
-            return FastaWriter.to_bytes(queries), "query.fasta"
-        if isinstance(queries, Path):
-            raw = queries.read_bytes()
-            if not raw.strip():
-                raise ValueError(f"Query FASTA file {queries} is empty.")
-            return raw, queries.name
-        raw_b = queries.encode("utf-8") if isinstance(queries, str) else bytes(queries)
-        stripped = raw_b.lstrip()
-        if not stripped:
-            raise ValueError("Query sequence payload is empty.")
-        if stripped.startswith(b">"):
-            return raw_b, "queries.fasta"
-        return b">query\n" + stripped + b"\n", "query.fasta"
-
-    @staticmethod
     def _validate_unit_range(name: str, val: float, *, upper: float) -> None:
         if not (0.0 <= float(val) <= upper):
             raise ValueError(f"{name} must lie in [0, {upper}], got {val!r}.")
+
+    async def _afetch_summary(self, acc: str) -> Mapping[str, Any] | None:
+        try:
+            data = await self.aget_json("summary", params={"NUCCORE_ACC": acc}, allow_404=True)
+        except HTTPError as exc:
+            if exc.code == 401:
+                return None
+            raise
+        if isinstance(data, Mapping) and isinstance(data.get("Metadata_annotations"), Mapping):
+            return data
+        return None
+
+    def _submit_fasta_job(self, uniq: Types.BytesArray) -> str:
+        acc_csv = ";".join(bytes(tok).decode("utf-8", errors="ignore") for tok in uniq) + ";"
+        body, ctype = self._encode_multipart({"fastas": acc_csv})
+        submitted = self.post_json("fasta", content=body, headers={"Content-Type": ctype})
+        if not isinstance(submitted, Mapping) or not (job_id := str(submitted.get("job_id") or "")):
+            raise RuntimeError(f"Unexpected PLSDB POST /fasta response: {submitted!r}")
+        return job_id
+
+    def _poll_fasta_job(self, job_id: str, *, poll_interval: float, max_wait: float) -> Seqs:
+        deadline = time.monotonic() + max(0.0, float(max_wait))
+        while True:
+            raw = self.get_bytes(
+                "fasta",
+                params={"job_id": job_id},
+                decompress=True,
+                headers={"Accept": "*/*"},
+            )
+            if raw.lstrip().startswith(b"{"):
+                status = json.loads(raw)
+                label = str(status.get("label") or "").strip().lower()
+                if label in self._RUNNING_LABELS:
+                    self._wait_poll(job_id, poll_interval, max_wait, deadline)
+                    continue
+                if isinstance(nf := status.get("notfound"), list) and nf:
+                    missing = ", ".join(str(x) for x in nf)
+                    raise KeyError(f"PLSDB accession not found: {missing}")
+                raise RuntimeError(f"PLSDB FASTA job {job_id} failed with label {label!r}: {status!r}")
+            return FastaReader.parse_bytes(raw)
 
     # 1. Filtering (/filter_nuccore, /filter_biosample, /filter_taxonomy) ----------------------------------------------
     def filter_accessions(
@@ -1028,84 +1070,144 @@ class PlsdbClient(Client):
         source: PlsdbSource | None = None,
         circular: bool | None = None,
         has_identical: bool | None = None,
-        amr_genes: str | bytes | Sequence[str | bytes] | None = None,
-        bgc_types: str | bytes | Sequence[str | bytes] | None = None,
-        biosample_uid: int | str | bytes | None = None,
-        location: str | bytes | None = None,
-        ecosystem_tags: str | bytes | Sequence[str | bytes] | None = None,
-        host_taxon: int | str | bytes | None = None,
-        disease: str | bytes | None = None,
-        taxon: int | str | bytes | Mapping[TaxonomicRank, int | str | bytes] | None = None,
+        amr_genes: Types.BytesArray | None = None,
+        bgc_types: Types.BytesArray | None = None,
+        biosample_uid: bytes | None = None,
+        location: str | None = None,
+        ecosystem_tags: Types.BytesArray | None = None,
+        host_taxid: int | None = None,
+        host_taxon_name: str | None = None,
+        disease: str | None = None,
+        taxids: Mapping[TaxonomicRank, int] | int | None = None,
+        taxon_names: Mapping[TaxonomicRank, str] | str | None = None,
         taxon_rank: TaxonomicRank = TaxonomicRank.SPECIES,
     ) -> Types.BytesArray:
         """Filter [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) plasmids across nuccore, biosample, and taxonomy criteria.
 
         Queries the nuccore, biosample, and taxonomy filter endpoints concurrently for every
-        populated filter group and returns the ordered intersection of matching `NUCCORE_ACC`
-        accessions.
+        populated filter group and intersects matching `NUCCORE_ACC` arrays via
+        [`BytesIndex`][baclib.hashing.BytesIndex] while preserving first-endpoint deduplicated
+        order.
 
         Args:
             source: Primary archive filter (`PlsdbSource.REFSEQ` or `PlsdbSource.INSDC`).
             circular: Restrict to circular (`True`) or linear (`False`) topology.
             has_identical: If `True`, require plasmids with identical sequence entries.
-            amr_genes: One or more resistance-gene symbols joined as CSV for `AMR_genes`.
-            bgc_types: One or more antiSMASH BGC type labels joined as CSV for `BGC_types`.
-            biosample_uid: BioSample UID filter (`BIOSAMPLE_UID`).
-            location: Geographic location filter (`LOCATION_name`).
-            ecosystem_tags: One or more BioSample ecosystem tags (`ECOSYSTEM_tags`).
-            host_taxon: Associated BioSample ecosystem NCBI TaxID (`ECOSYSTEM_taxid`) or taxon
-                name (`ECOSYSTEM_taxid_name`).
+            amr_genes: 1D `BytesArray` of resistance-gene symbols joined as CSV for `AMR_genes`.
+            bgc_types: 1D `BytesArray` of antiSMASH BGC type labels joined as CSV for `BGC_types`.
+            biosample_uid: BioSample UID bytes filter (`BIOSAMPLE_UID`).
+            location: Geographic location string filter (`LOCATION_name`).
+            ecosystem_tags: 1D `BytesArray` of BioSample ecosystem tags (`ECOSYSTEM_tags`).
+            host_taxid: Positive NCBI TaxID for BioSample ecosystem (`ECOSYSTEM_taxid`).
+            host_taxon_name: Taxon name for BioSample ecosystem (`ECOSYSTEM_taxid_name`).
             disease: Disease Ontology identifier starting with `"DOID:"` (`DISEASE_ontid`) or
                 ontology term name (`DISEASE_ontid_name`).
-            taxon: Single NCBI TaxID or taxon name (paired with `taxon_rank`), or a mapping of
-                `TaxonomicRank` to TaxID or name across multiple ranks.
-            taxon_rank: [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank] applied when `taxon`
-                is scalar.
+            taxids: Single positive NCBI TaxID (paired with `taxon_rank`) or mapping of
+                `TaxonomicRank` to positive TaxIDs.
+            taxon_names: Single taxon name (paired with `taxon_rank`) or mapping of
+                `TaxonomicRank` to taxon names.
+            taxon_rank: [`TaxonomicRank`][baclib.phylo.ranks.TaxonomicRank] applied when `taxids`
+                or `taxon_names` is scalar.
 
         Returns:
             [NumPy](https://numpy.org/) byte array of intersected `NUCCORE_ACC` accessions
             (`Types.EMPTY_BYTES` when any active filter yields zero matches).
 
         Raises:
-            ValueError: If no filter criteria are provided or `taxon` specifies an unsupported
-                `TaxonomicRank`.
+            TypeError: If any filter argument does not match its expected type.
+            ValueError: If no filter criteria are provided, an array filter contains empty tokens,
+                a TaxID is non-positive, or a rank is unsupported.
         """
         nuccore_params: dict[str, str] = {}
-        if source is not None and source is not PlsdbSource.UNKNOWN:
-            nuccore_params["NUCCORE_Source"] = source.to_api_str()
+        if source is not None:
+            if not isinstance(source, PlsdbSource):
+                raise TypeError(f"source must be a PlsdbSource or None, got {type(source).__name__}.")
+            if source is not PlsdbSource.UNKNOWN:
+                nuccore_params["NUCCORE_Source"] = source.to_api_str()
         if circular is not None:
             nuccore_params["NUCCORE_Topology"] = "circular" if circular else "linear"
         if has_identical is True:
             nuccore_params["NUCCORE_has_identical"] = "yes"
-        if amr_s := self._join_csv(amr_genes):
-            nuccore_params["AMR_genes"] = amr_s
-        if bgc_s := self._join_csv(bgc_types):
-            nuccore_params["BGC_types"] = bgc_s
+        if amr_genes is not None:
+            clean_amr = self.require_bytes_array(amr_genes, label="PLSDB AMR gene")
+            if len(clean_amr) > 0:
+                nuccore_params["AMR_genes"] = ",".join(bytes(x).decode("utf-8", errors="ignore") for x in clean_amr)
+        if bgc_types is not None:
+            clean_bgc = self.require_bytes_array(bgc_types, label="PLSDB BGC type")
+            if len(clean_bgc) > 0:
+                nuccore_params["BGC_types"] = ",".join(bytes(x).decode("utf-8", errors="ignore") for x in clean_bgc)
 
         biosample_params: dict[str, str] = {}
-        if biosample_uid is not None and (bs_s := self._as_str(biosample_uid).strip()):
-            biosample_params["BIOSAMPLE_UID"] = bs_s
-        if location is not None and (loc_s := self.to_str(location).strip()):
-            biosample_params["LOCATION_name"] = loc_s
-        if eco_s := self._join_csv(ecosystem_tags):
-            biosample_params["ECOSYSTEM_tags"] = eco_s
-        if host_taxon is not None and (ht_s := self._as_str(host_taxon).strip()):
-            key = "ECOSYSTEM_taxid" if self._is_int_token(host_taxon) else "ECOSYSTEM_taxid_name"
-            biosample_params[key] = ht_s
-        if disease is not None and (dis_s := self.to_str(disease).strip()):
-            key = "DISEASE_ontid" if dis_s.upper().startswith("DOID:") else "DISEASE_ontid_name"
-            biosample_params[key] = dis_s
+        if biosample_uid is not None:
+            if not isinstance(biosample_uid, (bytes, np.bytes_)):
+                raise TypeError(f"biosample_uid must be bytes or None, got {type(biosample_uid).__name__}.")
+            if bs_s := bytes(biosample_uid).decode("utf-8", errors="ignore").strip():
+                biosample_params["BIOSAMPLE_UID"] = bs_s
+        if location is not None:
+            if not isinstance(location, str):
+                raise TypeError(f"location must be str or None, got {type(location).__name__}.")
+            if loc_s := location.strip():
+                biosample_params["LOCATION_name"] = loc_s
+        if ecosystem_tags is not None:
+            clean_eco = self.require_bytes_array(ecosystem_tags, label="PLSDB ecosystem tag")
+            if len(clean_eco) > 0:
+                biosample_params["ECOSYSTEM_tags"] = ",".join(
+                    bytes(x).decode("utf-8", errors="ignore") for x in clean_eco
+                )
+        if host_taxid is not None:
+            if isinstance(host_taxid, bool) or not isinstance(host_taxid, (int, np.integer)):
+                raise TypeError(f"host_taxid must be int or None, got {type(host_taxid).__name__}.")
+            if int(host_taxid) <= 0:
+                raise ValueError(f"host_taxid must be strictly positive, got {host_taxid!r}.")
+            biosample_params["ECOSYSTEM_taxid"] = str(int(host_taxid))
+        if host_taxon_name is not None:
+            if not isinstance(host_taxon_name, str):
+                raise TypeError(f"host_taxon_name must be str or None, got {type(host_taxon_name).__name__}.")
+            if htn_s := host_taxon_name.strip():
+                biosample_params["ECOSYSTEM_taxid_name"] = htn_s
+        if disease is not None:
+            if not isinstance(disease, str):
+                raise TypeError(f"disease must be str or None, got {type(disease).__name__}.")
+            if dis_s := disease.strip():
+                key = "DISEASE_ontid" if dis_s.upper().startswith("DOID:") else "DISEASE_ontid_name"
+                biosample_params[key] = dis_s
 
         tax_params: dict[str, str] = {}
-        if taxon is not None:
-            tax_map = taxon if isinstance(taxon, Mapping) else {taxon_rank: taxon}
-            for rank, val in tax_map.items():
+        if taxids is not None:
+            if isinstance(taxids, Mapping):
+                tid_map: Mapping[TaxonomicRank, int] = taxids
+            elif not isinstance(taxids, bool) and isinstance(taxids, (int, np.integer)):
+                tid_map = {taxon_rank: int(taxids)}
+            else:
+                raise TypeError(
+                    f"taxids must be int, Mapping[TaxonomicRank, int], or None, got {type(taxids).__name__}."
+                )
+            for rank, val in tid_map.items():
                 if (prefix := self._TAXON_RANK_PARAM.get(rank)) is None:
                     supported = ", ".join(r.name for r in self._TAXON_RANK_PARAM)
                     raise ValueError(f"Unsupported PLSDB taxonomic rank {rank!r}; expected one of: {supported}.")
-                if not (val_s := self._as_str(val).strip()):
-                    continue
-                tax_params[f"{prefix}_id" if self._is_int_token(val) else prefix] = val_s
+                if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+                    raise TypeError(f"taxids[{rank!r}] must be int, got {type(val).__name__}.")
+                if int(val) <= 0:
+                    raise ValueError(f"taxids[{rank!r}] must be strictly positive, got {val!r}.")
+                tax_params[f"{prefix}_id"] = str(int(val))
+        if taxon_names is not None:
+            if isinstance(taxon_names, Mapping):
+                tname_map: Mapping[TaxonomicRank, str] = taxon_names
+            elif isinstance(taxon_names, str):
+                tname_map = {taxon_rank: taxon_names}
+            else:
+                raise TypeError(
+                    f"taxon_names must be str, Mapping[TaxonomicRank, str], or None, got {type(taxon_names).__name__}."
+                )
+            for rank, val in tname_map.items():
+                if (prefix := self._TAXON_RANK_PARAM.get(rank)) is None:
+                    supported = ", ".join(r.name for r in self._TAXON_RANK_PARAM)
+                    raise ValueError(f"Unsupported PLSDB taxonomic rank {rank!r}; expected one of: {supported}.")
+                if not isinstance(val, str):
+                    raise TypeError(f"taxon_names[{rank!r}] must be str, got {type(val).__name__}.")
+                if val_s := val.strip():
+                    tax_params[prefix] = val_s
 
         calls: list[tuple[str, dict[str, str]]] = []
         if nuccore_params:
@@ -1117,184 +1219,157 @@ class PlsdbClient(Client):
         if not calls:
             raise ValueError("Provide at least one PLSDB filter criterion.")
 
-        def _fetch_filter(call: tuple[str, dict[str, str]]) -> list[bytes]:
+        async def _fetch_filter(call: tuple[str, dict[str, str]]) -> Types.BytesArray:
             endpoint, params = call
             try:
-                data = self.get_json(endpoint, params=params, allow_404=True)
+                data = await self.aget_json(endpoint, params=params, allow_404=True)
             except HTTPError as exc:
                 if exc.code == 401:
-                    return []
+                    return Types.EMPTY_BYTES
                 raise
             if not isinstance(data, Mapping) or not isinstance(raw_accs := data.get("NUCCORE_ACC"), list):
-                return []
-            return [b for x in raw_accs if (b := Client.clean_bytes(x))]
+                return Types.EMPTY_BYTES
+            cleaned = [b for x in raw_accs if (b := Client.clean_bytes(x))]
+            return np.array(cleaned, dtype="S") if cleaned else Types.EMPTY_BYTES
 
-        acc_lists: list[list[bytes]] = self.map_concurrent(_fetch_filter, calls)
-        if not acc_lists or any(not lst for lst in acc_lists):
+        acc_arrays: list[Types.BytesArray] = self.map_concurrent(_fetch_filter, calls)
+        if not acc_arrays or any(len(arr) == 0 for arr in acc_arrays):
             return Types.EMPTY_BYTES
 
-        result = list(dict.fromkeys(acc_lists[0]))
-        for other in acc_lists[1:]:
-            allowed = set(other)
-            result = [a for a in result if a in allowed]
-            if not result:
+        first = acc_arrays[0]
+        if len(first) > 1:
+            first_pos = BytesIndex.build(first).lookup_batch(first)
+            result = first[first_pos == np.arange(len(first), dtype=np.int32)]
+        else:
+            result = first
+        for other in acc_arrays[1:]:
+            result = result[BytesIndex.build(other).lookup_batch(result) >= 0]
+            if len(result) == 0:
                 return Types.EMPTY_BYTES
-        return np.array(result, dtype="S")
+        return result
 
     # 2. Plasmid Summaries (/summary) ----------------------------------------------------------------------------------
-    def fetch_plasmids(
-        self,
-        accessions: Client.IdInput | Types.BytesArray,
-        *,
-        allow_missing: bool = False,
-    ) -> PlsdbPlasmids:
+    def fetch_plasmids(self, accessions: Types.BytesArray) -> PlsdbPlasmids:
         """Concurrently fetch [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) plasmid metadata and coordinate annotations.
 
         Args:
-            accessions: One or more `NUCCORE_ACC` accessions.
-            allow_missing: If `True`, skip missing accessions instead of raising `KeyError`.
+            accessions: 1D `BytesArray` of `NUCCORE_ACC` accessions.
 
         Returns:
-            [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch containing scalar metadata
-            and AMR/MOB/BGC [`Features`][baclib.seq.models.Features].
+            [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch aligned 1-to-1 with
+            `accessions`.
 
         Raises:
-            KeyError: If one or more accessions are missing while `allow_missing=False`.
+            TypeError: If `accessions` is not a 1D `BytesArray`.
+            ValueError: If `accessions` contains empty or whitespace-only tokens.
+            KeyError: If any requested accession is not found.
         """
-        acc_list = self._normalize_tokens(accessions)
-        if not acc_list:
+        uniq, inv = self.unique_bytes(accessions, label="PLSDB accession")
+        if len(uniq) == 0:
             return PlsdbPlasmids.empty()
-
-        def _fetch_one(acc: str) -> Mapping[str, Any] | None:
-            try:
-                data = self.get_json("summary", params={"NUCCORE_ACC": acc}, allow_404=True)
-            except HTTPError as exc:
-                if exc.code == 401:
-                    return None
-                raise
-            if isinstance(data, Mapping) and isinstance(data.get("Metadata_annotations"), Mapping):
-                return data
-            return None
-
-        valid = self._fetch_optional_items(acc_list, _fetch_one, label="PLSDB", allow_missing=allow_missing)
-        return PlsdbPlasmids.from_raw_dicts(rec for _, rec in valid)
+        acc_strs = [bytes(tok).decode("utf-8", errors="ignore") for tok in uniq]
+        payloads: list[Mapping[str, Any] | None] = self.map_concurrent(self._afetch_summary, acc_strs)
+        missing = [acc for acc, rec in zip(acc_strs, payloads, strict=True) if rec is None]
+        if missing:
+            raise KeyError(f"PLSDB accession not found: {', '.join(missing)}")
+        plasmids = PlsdbPlasmids.from_raw_dicts(rec for rec in payloads if rec is not None)
+        return self.scatter_keyed(plasmids, uniq, inv, label="PLSDB accession")
 
     # 3. FASTA Downloads (POST/GET /fasta) -----------------------------------------------------------------------------
     def fetch_seqs(
         self,
-        accessions: Client.IdInput | Types.BytesArray,
+        plasmids: PlsdbPlasmids | Types.BytesArray,
         *,
-        allow_missing: bool = False,
         poll_interval: float = 2.0,
         max_wait: float = 300.0,
     ) -> Seqs:
         """Fetch [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) plasmid [FASTA](https://en.wikipedia.org/wiki/FASTA_format) sequences via asynchronous job polling.
 
-        Submits a multipart accession list, polls until the FASTA archive is ready, and parses
-        the payload into `Seqs`. When `allow_missing=True` and the server reports `notfound`
-        accessions, automatically resubmits the remaining valid accessions.
+        Submits a multipart accession list, polls until the FASTA archive is ready, parses the
+        payload into `Seqs`, and scatters records 1-to-1 back to input order.
 
         Args:
-            accessions: One or more `NUCCORE_ACC` accessions.
-            allow_missing: If `True`, omit unknown accessions and retry instead of raising
-                `KeyError`.
+            plasmids: Pre-fetched [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch or
+                1D `BytesArray` of `NUCCORE_ACC` accessions.
             poll_interval: Seconds to sleep between polling requests while the job runs.
             max_wait: Maximum total seconds to wait before raising `TimeoutError`.
 
         Returns:
-            [`Seqs`][baclib.seq.models.Seqs] batch of plasmid nucleotide sequences.
+            [`Seqs`][baclib.seq.models.Seqs] batch of plasmid nucleotide sequences aligned 1-to-1
+            with `plasmids`.
 
         Raises:
-            KeyError: If any accession is reported in `notfound` while `allow_missing=False`.
+            TypeError: If `plasmids` is neither `PlsdbPlasmids` nor a 1D `BytesArray`.
+            ValueError: If `plasmids` contains empty tokens.
+            KeyError: If any accession is reported in `notfound` or missing from the archive.
             TimeoutError: If the server job does not complete within `max_wait` seconds.
             RuntimeError: If the server returns an unexpected payload or terminal error state.
         """
-        pending = self._normalize_tokens(accessions)
-        if not pending:
+        accs = plasmids.accessions if isinstance(plasmids, PlsdbPlasmids) else plasmids
+        uniq, inv = self.unique_bytes(accs, label="PLSDB accession")
+        if len(uniq) == 0:
             return Seqs.empty()
-
-        while pending:
-            body, ctype = self._encode_multipart({"fastas": ";".join(pending) + ";"})
-            submitted = self.post_json("fasta", content=body, headers={"Content-Type": ctype})
-            if not isinstance(submitted, Mapping) or not (job_id := str(submitted.get("job_id") or "")):
-                raise RuntimeError(f"Unexpected PLSDB POST /fasta response: {submitted!r}")
-
-            deadline = time.monotonic() + max(0.0, float(max_wait))
-            retry_subset: list[str] | None = None
-            while True:
-                raw = self.get_bytes(
-                    "fasta",
-                    params={"job_id": job_id},
-                    decompress=True,
-                    headers={"Accept": "*/*"},
-                )
-                if raw.lstrip().startswith(b"{"):
-                    status = json.loads(raw)
-                    label = str(status.get("label") or "").strip().lower()
-                    if label in self._RUNNING_LABELS:
-                        self._wait_poll(job_id, poll_interval, max_wait, deadline)
-                        continue
-                    if isinstance(nf := status.get("notfound"), list) and nf:
-                        missing_list = [str(x) for x in nf]
-                        self._check_missing(missing_list, label="PLSDB", allow_missing=allow_missing)
-                        missing_set = set(missing_list)
-                        remaining = [a for a in pending if a not in missing_set]
-                        if len(remaining) == len(pending) or not remaining:
-                            return Seqs.empty()
-                        retry_subset = remaining
-                        break
-                    raise RuntimeError(f"PLSDB FASTA job {job_id} failed with label {label!r}: {status!r}")
-                return FastaReader.parse_bytes(raw)
-            pending = retry_subset or []
-        return Seqs.empty()
+        job_id = self._submit_fasta_job(uniq)
+        seqs = self._poll_fasta_job(job_id, poll_interval=poll_interval, max_wait=max_wait)
+        return self.scatter_keyed(seqs, uniq, inv, label="PLSDB accession")
 
     # 4. Annotated Sequences (/summary + /fasta -> AnnotatedSeqs) ------------------------------------------------------
     def fetch_annotated_seqs(
         self,
-        accessions: Client.IdInput | Types.BytesArray,
+        plasmids: PlsdbPlasmids | Types.BytesArray,
         *,
-        allow_missing: bool = False,
         poll_interval: float = 2.0,
         max_wait: float = 300.0,
     ) -> AnnotatedSeqs:
         """Fetch [PLSDB](https://ccb-microbe.cs.uni-saarland.de/plsdb2025/) plasmid sequences, circularity flags, and AMR/MOB/BGC features together.
 
-        Combines [`fetch_plasmids`][baclib.client.plsdb.PlsdbClient.fetch_plasmids] and
-        [`fetch_seqs`][baclib.client.plsdb.PlsdbClient.fetch_seqs] and aligns them zero-copy via
-        [`PlsdbPlasmids.to_annotated_seqs`][baclib.client.plsdb.PlsdbPlasmids.to_annotated_seqs].
+        When given a pre-fetched [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch,
+        downloads only sequences with zero `/summary` calls. When given a 1D `BytesArray`, submits
+        `POST /fasta` first so the server builds the archive while `/summary` JSONs fetch
+        concurrently, then polls the FASTA job and aligns both batches 1-to-1.
 
         Args:
-            accessions: One or more `NUCCORE_ACC` accessions.
-            allow_missing: If `True`, skip accessions missing from either summary or sequence
-                responses instead of raising `KeyError`.
-            poll_interval: Polling interval in seconds forwarded to
-                [`fetch_seqs`][baclib.client.plsdb.PlsdbClient.fetch_seqs].
-            max_wait: Maximum total polling wait in seconds forwarded to
-                [`fetch_seqs`][baclib.client.plsdb.PlsdbClient.fetch_seqs].
+            plasmids: Pre-fetched [`PlsdbPlasmids`][baclib.client.plsdb.PlsdbPlasmids] batch or
+                1D `BytesArray` of `NUCCORE_ACC` accessions.
+            poll_interval: Polling interval in seconds for the FASTA archive job.
+            max_wait: Maximum total polling wait in seconds for the FASTA archive job.
 
         Returns:
-            [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch.
+            [`AnnotatedSeqs`][baclib.seq.annotated.AnnotatedSeqs] batch aligned 1-to-1 with
+            `plasmids`.
+
+        Raises:
+            TypeError: If `plasmids` is neither `PlsdbPlasmids` nor a 1D `BytesArray`.
+            ValueError: If `plasmids` contains empty tokens.
+            KeyError: If any accession is missing from summary or FASTA responses.
+            TimeoutError: If the FASTA archive job exceeds `max_wait` seconds.
+            RuntimeError: If the server returns an unexpected payload or terminal error state.
         """
-        plasmids = self.fetch_plasmids(accessions, allow_missing=allow_missing)
-        if len(plasmids) == 0:
+        if isinstance(plasmids, PlsdbPlasmids):
+            if len(plasmids) == 0:
+                return AnnotatedSeqs.empty()
+            seqs = self.fetch_seqs(plasmids.accessions, poll_interval=poll_interval, max_wait=max_wait)
+            return plasmids.to_annotated_seqs(seqs)
+
+        uniq, inv = self.unique_bytes(plasmids, label="PLSDB accession")
+        if len(uniq) == 0:
             return AnnotatedSeqs.empty()
-        seqs = self.fetch_seqs(
-            plasmids.accessions,
-            allow_missing=allow_missing,
-            poll_interval=poll_interval,
-            max_wait=max_wait,
-        )
-        if len(seqs) == 0:
-            return AnnotatedSeqs.empty()
-        if allow_missing and len(seqs) < len(plasmids):
-            idx = BytesIndex.build(seqs.ids).lookup_batch(plasmids.accessions)
-            plasmids = plasmids[idx >= 0]
-        return plasmids.to_annotated_seqs(seqs)
+        job_id = self._submit_fasta_job(uniq)
+        acc_strs = [bytes(tok).decode("utf-8", errors="ignore") for tok in uniq]
+        payloads: list[Mapping[str, Any] | None] = self.map_concurrent(self._afetch_summary, acc_strs)
+        missing = [acc for acc, rec in zip(acc_strs, payloads, strict=True) if rec is None]
+        if missing:
+            raise KeyError(f"PLSDB accession not found: {', '.join(missing)}")
+        parsed_plasmids = PlsdbPlasmids.from_raw_dicts(rec for rec in payloads if rec is not None)
+        seqs = self._poll_fasta_job(job_id, poll_interval=poll_interval, max_wait=max_wait)
+        aligned_plasmids = self.scatter_keyed(parsed_plasmids, uniq, inv, label="PLSDB accession")
+        aligned_seqs = self.scatter_keyed(seqs, uniq, inv, label="PLSDB accession")
+        return aligned_plasmids.to_annotated_seqs(aligned_seqs)
 
     # 5. Sequence Search (POST/GET /sequence) --------------------------------------------------------------------------
     def search_seqs(
         self,
-        queries: Seqs | Seq | str | bytes | Path,
+        queries: Seqs[Any],
         *,
         search_type: PlsdbSearchType = PlsdbSearchType.MASH_SCREEN,
         mash_max_v: float = 0.1,
@@ -1315,9 +1390,7 @@ class PlsdbClient(Client):
         paired with matched plasmid metadata.
 
         Args:
-            queries: Query sequences as [`Seqs`][baclib.seq.models.Seqs],
-                [`Seq`][baclib.seq.models.Seq], raw FASTA or bare sequence text, or a local FASTA
-                `Path`.
+            queries: Non-empty [`Seqs`][baclib.seq.models.Seqs] batch of query sequences.
             search_type: Similarity search backend.
             mash_max_v: Maximum Mash p-value cutoff (0 to 1).
             mash_max_d: Maximum Mash distance cutoff (0 to 1).
@@ -1334,6 +1407,7 @@ class PlsdbClient(Client):
             [`PlsdbHits`][baclib.client.plsdb.PlsdbHits] batch of search hits.
 
         Raises:
+            TypeError: If `queries` is not a [`Seqs`][baclib.seq.models.Seqs] batch.
             ValueError: If `queries` is empty or any threshold lies outside its valid interval.
             TimeoutError: If the remote search job exceeds `max_wait` seconds.
             RuntimeError: If job submission or server execution fails.
@@ -1350,6 +1424,10 @@ class PlsdbClient(Client):
                 assert len(hits) >= 0
             ```
         """
+        if not isinstance(queries, Seqs):
+            raise TypeError(f"queries must be a Seqs batch, got {type(queries).__name__}.")
+        if len(queries) == 0:
+            raise ValueError("queries Seqs batch is empty.")
         mode = PlsdbSearchType(int(search_type))
         self._validate_unit_range("mash_max_v", mash_max_v, upper=1.0)
         self._validate_unit_range("mash_max_d", mash_max_d, upper=1.0)
@@ -1358,7 +1436,7 @@ class PlsdbClient(Client):
         self._validate_unit_range("blastn_min_c", blastn_min_c, upper=100.0)
         self._validate_unit_range("tblastn_min_c", tblastn_min_c, upper=100.0)
 
-        fasta_bytes, filename = self._serialize_queries(queries)
+        fasta_bytes = FastaWriter.to_bytes(queries)
         form_fields = {
             "search_type": mode.to_api_str(),
             "mash_max_v": str(float(mash_max_v)),
@@ -1372,7 +1450,7 @@ class PlsdbClient(Client):
         }
         body, ctype = self._encode_multipart(
             form_fields,
-            file_field=("fasta_file", filename, fasta_bytes, "application/octet-stream"),
+            file_field=("fasta_file", "queries.fasta", fasta_bytes, "application/octet-stream"),
         )
         submitted = self.post_json("sequence", content=body, headers={"Content-Type": ctype})
         if not isinstance(submitted, Mapping):
