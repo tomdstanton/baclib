@@ -8,6 +8,7 @@ Phylogenetic trees, evolutionary distance matrices, clade-support resampling, pa
 | :--- | :--- |
 | `baclib.phylo.models.DistanceMatrices` | Dense or sparse upper-triangular symmetric distance matrices (`from_dense`, `from_upper_coo`, `from_csr`, `to_dense`, `to_csr`) |
 | `baclib.phylo.models.PhyloTrees` | CSR batch of bit-packed phylogenetic/taxonomic trees (`from_parents`, `patristic_distances`, `mrca`, `lineage`, `induce`, `root_at_midpoint`, `root_at_outgroup`, `collapse_to_rank`) |
+| `baclib.phylo.likelihood.ResidueModel` | Reversible CTMC substitution model over any `Alphabet` (`JC69`, `K80`, `HKY85`, `GTR`, `from_substitution_matrix`, `with_frequencies`, `transition_matrix`) |
 | `baclib.phylo.ranks.TaxonomicRank` | 6-bit ordered Linnaean + microbial rank `IntEnum` (`DOMAIN` to `ISOLATE`, `from_str`) |
 | `baclib.io.newick.NewickReader` | Iterative [Newick](https://en.wikipedia.org/wiki/Newick_format) parser (`parse_with_taxa`, `parse_bytes`) and serializer `baclib.io.newick.NewickWriter` (`to_bytes`) |
 | `baclib.phylo.inference.UPGMA` | O(N^2) ultrametric [UPGMA](https://en.wikipedia.org/wiki/UPGMA) tree inference (`missing_distance`) |
@@ -26,6 +27,7 @@ Phylogenetic trees, evolutionary distance matrices, clade-support resampling, pa
 - **Distance matrices**: `DistanceMatrices` stores strictly upper-triangular pairs (i < j) with lossless float64 weights plus bit-packed leaf `taxon_ids` and `ranks`. Construct from 2D/3D arrays via `DistanceMatrices.from_dense(..., max_distance=...)` or sparse triplets via `DistanceMatrices.from_upper_coo(...)`, and materialize with `.to_dense(0)` or `.to_csr()`.
 - **Phylogenetic trees and taxonomic ranks**: `PhyloTrees` packs `is_leaf`, `is_root`, 6-bit `TaxonomicRank`, 7-bit `support` (0 to 100, or 127 unannotated), and 17-bit `taxon_id` into 32-bit `baclib.phylo.models.PhyloNode` words and binary16 branch lengths into 64-bit `baclib.phylo.models.PhyloEdge` words. Query structure in linear time via `.euler_tour()`, `.mrca(nodes)`, `.lineage(node)`, `.induce(nodes)`, `.patristic_distances(tips_only=True)`, `.root_at_midpoint()`, `.root_at_outgroup(...)`, and `.collapse_to_rank(TaxonomicRank.SPECIES)`.
 - **Newick round-tripping**: Parse trees and discover their 1-based taxon vocabulary via `NewickReader.parse_with_taxa(raw)` and serialize via `NewickWriter.to_bytes(trees, taxa=taxa, include_branch_lengths=True, include_support=True)`.
+- **Substitution models**: Use `baclib.phylo.likelihood.ResidueModel` singletons (`ResidueModel.JC69`, `ResidueModel.K80`, `ResidueModel.HKY85`, `ResidueModel.GTR`), parameterized factories (`.jc69`, `.k80`, `.hky85`, `.gtr`), `.with_frequencies(seqs)` for empirical alignment frequencies, or `.from_substitution_matrix(SubstitutionMatrix.BLOSUM62)` to obtain unit-flux spectral models and exact vectorized transition probability matrices via `.transition_matrix(t)`.
 
 ## Tree Inference, Robinson-Foulds & Resampling Support
 
@@ -46,8 +48,10 @@ Phylogenetic trees, evolutionary distance matrices, clade-support resampling, pa
 import numpy as np
 from baclib.io.newick import NewickReader, NewickWriter
 from baclib.phylo.inference import NeighborJoining, RobinsonFoulds, UPGMA
+from baclib.phylo.likelihood import ResidueModel
 from baclib.phylo.models import DistanceMatrices, PhyloTrees
 from baclib.phylo.ranks import TaxonomicRank
+from baclib.seq.align.score import SubstitutionMatrix
 
 # Dense additive distance matrix across four bacterial strains
 d = np.array(
@@ -84,6 +88,11 @@ tax_tree = PhyloTrees.from_parents(
     ranks=[TaxonomicRank.GENUS, TaxonomicRank.from_str("s__"), TaxonomicRank.STRAIN],
 )
 assert tax_tree.collapse_to_rank(TaxonomicRank.SPECIES).total_nodes == 2
+
+# Reversible CTMC transition probabilities across scalar and batched branch lengths
+p_batch = ResidueModel.HKY85.transition_matrix(np.array([0.1, 0.25, 0.35]))
+assert p_batch.shape == (3, 4, 4) and np.allclose(p_batch[0] @ p_batch[1], p_batch[2], atol=1e-12)
+assert len(ResidueModel.from_substitution_matrix(SubstitutionMatrix.BLOSUM62)) == 20
 ```
 
 ### Mashtree-Style Sketch Resampling & Clade Support
